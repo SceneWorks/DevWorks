@@ -2,6 +2,7 @@
 //! Transport credentials remain Git's concern; API authorization uses github.credential.
 use crate::ports::http::{HttpRequest, HttpResponse, HttpTransport, Method};
 pub(crate) mod delivery;
+pub(crate) mod publication;
 use crate::ports::secrets::{Secret, SecretResolver};
 use crate::ports::storage::{ApplicationStore, ReadOptions, read_snapshot};
 use crate::services::github::credentials;

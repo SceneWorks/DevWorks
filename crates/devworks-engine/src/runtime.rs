@@ -763,17 +763,17 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         }
         None => None,
     };
-    let github = git
+    let github_client = git
         .as_ref()
-        .and_then(|composition| composition.config.github.clone())
-        .map(|client| {
-            Arc::new(devworks_core::services::github::GitHubService::new(
-                store.clone(),
-                client,
-                ids.clone(),
-                clock.clone(),
-            ))
-        });
+        .and_then(|composition| composition.config.github.clone());
+    let github = github_client.clone().map(|client| {
+        Arc::new(devworks_core::services::github::GitHubService::new(
+            store.clone(),
+            client,
+            ids.clone(),
+            clock.clone(),
+        ))
+    });
     let git = git.and_then(|composition| {
         let fs = composition.config.filesystem.clone()?;
         let helpers = Arc::new(devworks_core::services::git::helper::SupervisedHelpers {
@@ -928,6 +928,27 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     if let Some(service) = &github {
         use_cases = use_cases.with_github(service.clone());
         consumers.push(crate::github::consumer(service.clone()));
+    }
+    let releases = github_client.map(|client| {
+        Arc::new(devworks_core::services::releases::DeliveryService::new(
+            store.clone(),
+            artifacts.clone(),
+            client,
+            ids.clone(),
+        ))
+    });
+    if let Some(service) = &releases {
+        use_cases = use_cases.with_releases(service.clone());
+        consumers.push(crate::effect_consumer::effect_consumer(
+            devworks_core::services::releases::EFFECT_CONSUMER,
+            service.clone(),
+            crate::effect_consumer::PanicReasons {
+                execute: "release effect panicked after dispatch",
+                observe: "release observation panicked",
+            },
+            crate::effect_consumer::STANDARD_RETRY,
+            None,
+        ));
     }
     if let Some(b) = &browser {
         use_cases = use_cases.with_browser(b.clone());
@@ -1341,6 +1362,9 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     }
     if let Some(database) = &database {
         owners = owners.register(database.clone());
+    }
+    if let Some(service) = &releases {
+        owners = owners.register(service.clone());
     }
     if let Some(packages) = &package_service {
         packages.set_approval_control(control.clone());

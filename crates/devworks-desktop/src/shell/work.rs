@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 mod actions;
 mod builders;
 mod forms;
+pub(crate) mod releases;
 mod replies;
 mod requests;
 pub(crate) mod reviews;
@@ -58,7 +59,7 @@ use workflow::{WorkflowAction, WorkflowUi};
 /// Feature list tabs and Issues tabs.
 pub const FEATURE_TABS: [&str; 2] = ["List", "Board"];
 pub const ISSUE_TABS: [&str; 2] = ["List", "History"];
-pub const OVERVIEW_TABS: [&str; 3] = ["Summary", "Activity", "Messages"];
+pub const OVERVIEW_TABS: [&str; 4] = ["Summary", "Activity", "Messages", "Delivery"];
 
 /// A bounded newest-first project or card feed: its events are a paged list (a refresh re-reads
 /// only the pages the user requested, and publishes the replacement once they are read), and the
@@ -85,6 +86,7 @@ impl std::ops::Deref for Activity {
 #[derive(Default)]
 pub struct WorkUi {
     pub messages: MessageBoard,
+    pub(crate) releases: BTreeMap<String, releases::ReleasePane>,
     pub histories: BTreeMap<String, Activity>,
     pub keep_working: BTreeMap<String, devworks_engine::KeepWorkingStatus>,
 
@@ -187,6 +189,7 @@ impl WorkUi {
         let owned = |id: &str| scope.work_ids.iter().any(|i| i.as_str() == id);
         self.histories.retain(|id, _| !owned(id));
         self.workflows.remove(project);
+        self.releases.remove(project);
         let claims = scope
             .record_ids
             .get(&devworks_core::ports::storage::ProjectRecordKind::AllocationClaims)
@@ -343,6 +346,7 @@ pub(crate) enum Action {
     SelectCard(Option<String>),
     OpenDetail(String),
     RefreshGit(String),
+    Release(releases::ReleaseAction),
     CodeReview(reviews::ReviewAction),
     ReadinessHistory(String, bool),
     /// Reads a root's linked history again (`None`), or the next page of one part of it.

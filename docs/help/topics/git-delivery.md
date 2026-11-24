@@ -11,3 +11,9 @@ Keep the tested source identity with verification evidence. Arrange review for t
 Review and delivery Settings record policy. The action still needs its qualified Git/GitHub runtime and current permissions. If sync or a remote request is unavailable, distinguish known local state from an unobserved remote outcome. Avoid repeating a push or PR mutation with a fresh identity after a timeout; reconcile the original operation first.
 
 Project deletion never cleans up local repositories or GitHub resources. Worktree cleanup is separate from artifact retention. See [Repositories](help:repositories), [Browser evidence](help:browser), [Approvals](help:approvals), and [Recovery](help:recovery).
+
+## Publish a release or deploy a revision
+
+Open the project's Overview and choose Delivery. Select an artifact from the project's work output and enter its repository ID and commit SHA. Choose a release version and, for a deployment, an existing GitHub environment. Read the delivery policy and prepare the action. DevWorks checks the artifact's recorded repository and commit and verifies that the delivered commit still reaches main.
+
+Publish or deploy after preparation. A GitHub release includes the exact artifact. A deployment stays in progress until GitHub reports its outcome. Use Refresh status to check a queued or uncertain action. Release and deployment outcomes stay separate from feature completion.
