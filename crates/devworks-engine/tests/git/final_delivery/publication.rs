@@ -149,7 +149,7 @@ impl HttpTransport for Wire {
             }
             (Method::Get, "/releases/41/assets") => {
                 let rows = (state.asset && state.asset_visible)
-                    .then(|| asset())
+                    .then(asset)
                     .into_iter()
                     .collect::<Vec<_>>();
                 json!(rows)
