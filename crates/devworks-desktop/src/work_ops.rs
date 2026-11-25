@@ -34,6 +34,7 @@ pub enum Family {
 pub enum WorkSlot {
     KeepWorking(String),
     ReleaseArtifacts(String, bool),
+    ReleaseCapture(String),
     ReleasePolicy(String),
     ReleaseCommand(String),
     ReleaseInspect(String),

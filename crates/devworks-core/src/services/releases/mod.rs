@@ -1,5 +1,8 @@
 //! Revision-bound release preparation, publication and deployment through one native owner.
+mod build;
 mod effect;
+
+pub use build::BuildArtifactRequest;
 
 use super::approvals::{OwnerPreview, SavedOperationOwners, owner_preview};
 use super::artifacts::ArtifactService;
@@ -44,6 +47,7 @@ struct Binding {
     registration_revision: i64,
     binding_revision: i64,
     account: Id,
+    remote_user: String,
     permissions: i64,
     credential_revision: i64,
 }
@@ -80,6 +84,7 @@ impl Action {
 struct Target {
     id: Id,
     project: ProjectId,
+    archive_epoch: i64,
     root: RootId,
     repository: Id,
     version: String,
@@ -87,6 +92,7 @@ struct Target {
     artifact: ArtifactRef,
     artifact_witness: String,
     asset_name: String,
+    actions_archive: Option<u64>,
     destination_id: Id,
     destination: Destination,
     provider: Binding,
@@ -102,6 +108,7 @@ impl Target {
 
     fn qualified(&self, pending: &Target) -> bool {
         self.id == pending.id
+            && self.archive_epoch == pending.archive_epoch
             && self.destination == pending.destination
             && self.provider == pending.provider
             && self.artifact_witness == pending.artifact_witness
@@ -251,6 +258,9 @@ fn observe_local_binding(
         registration_revision: registration.revision,
         binding_revision: binding.revision,
         account: account.id,
+        remote_user: account
+            .remote_user_id
+            .ok_or_else(|| storage_fault("account identity"))?,
         permissions: account.permission_revision,
         credential_revision: account.credential_revision,
     }))
@@ -354,7 +364,7 @@ fn artifact_witness(
     artifacts: &dyn ArtifactRead,
     request: &ReleaseCommandRequest,
     project: &ProjectId,
-) -> Result<(String, RootId, String), Failure> {
+) -> Result<(String, RootId, String, Option<u64>), Failure> {
     let unavailable = || {
         refuse(
             DomainErrorCode::SourceChanged,
@@ -376,7 +386,18 @@ fn artifact_witness(
         return Err(unavailable());
     }
     let name = asset_name(source, &request.artifact);
-    Ok((artifact_witness_digest(&witness)?, root, name))
+    let archive = &source["source"];
+    let actions_archive = (source["principalKind"] == "Host"
+        && archive["kind"] == "GitHubActionsBuild"
+        && archive["digest"] == request.artifact.sha256.as_str())
+    .then(|| archive["artifactId"].as_u64())
+    .flatten();
+    Ok((
+        artifact_witness_digest(&witness)?,
+        root,
+        name,
+        actions_archive,
+    ))
 }
 
 impl DeliveryService {
@@ -401,13 +422,6 @@ impl DeliveryService {
         action: Option<Action>,
         env: &Preparation<'_>,
     ) -> Result<Target, Failure> {
-        let project = ctx.project_id().ok_or_else(|| {
-            refuse(
-                DomainErrorCode::PermissionDenied,
-                "release_project",
-                &request.repository_id,
-            )
-        })?;
         let invalid = || {
             refuse(
                 DomainErrorCode::PermissionDenied,
@@ -415,44 +429,65 @@ impl DeliveryService {
                 &request.repository_id,
             )
         };
-        let (provider, witness, root, name) = env.read(|snapshot| {
-            Ok((|| -> Result<_, Failure> {
-                if !snapshot
-                    .projects()
-                    .members(project)?
-                    .contains(&request.repository_id)
-                {
-                    return Err(invalid());
-                }
-                let repo = snapshot
-                    .projects()
-                    .repository(&request.repository_id)?
-                    .ok_or_else(invalid)?;
-                let provider =
-                    observe_local_binding(snapshot.github(), snapshot.configuration(), &repo)?
+        let (project, archive_epoch, provider, witness, root, name, actions_archive) =
+            env.read(|snapshot| {
+                Ok((|| -> Result<_, Failure> {
+                    let project = snapshot
+                        .artifacts()
+                        .artifact(&request.artifact.artifact_id)?
+                        .and_then(|artifact| artifact.origin_project_id)
+                        .filter(|project| super::kernel::project_visible(ctx, Some(project)))
                         .ok_or_else(invalid)?;
-                let (witness, origin, name) =
-                    artifact_witness(snapshot.artifacts(), request, project)?;
-                let work = snapshot.work().work(&origin.0)?.ok_or_else(invalid)?;
-                if work.project_id != *project {
-                    return Err(invalid());
-                }
-                let root = RootId(work.parent_feature_id.unwrap_or(work.id));
-                if !super::git::verified_release_revision(
-                    snapshot,
-                    &root,
-                    &request.repository_id,
-                    &request.expected_revision,
-                )? {
-                    return Err(refuse(
-                        DomainErrorCode::SourceChanged,
-                        "verified_delivery_revision",
-                        &root.0,
-                    ));
-                }
-                Ok((provider, witness, root, name))
-            })())
-        })??;
+                    let archive_epoch = snapshot
+                        .projects()
+                        .project(&project)?
+                        .filter(|record| record.lifecycle == "Active")
+                        .ok_or_else(invalid)?
+                        .archive_epoch;
+                    if !snapshot
+                        .projects()
+                        .members(&project)?
+                        .contains(&request.repository_id)
+                    {
+                        return Err(invalid());
+                    }
+                    let repo = snapshot
+                        .projects()
+                        .repository(&request.repository_id)?
+                        .ok_or_else(invalid)?;
+                    let provider =
+                        observe_local_binding(snapshot.github(), snapshot.configuration(), &repo)?
+                            .ok_or_else(invalid)?;
+                    let (witness, origin, name, actions_archive) =
+                        artifact_witness(snapshot.artifacts(), request, &project)?;
+                    let work = snapshot.work().work(&origin.0)?.ok_or_else(invalid)?;
+                    if work.project_id != project {
+                        return Err(invalid());
+                    }
+                    let root = RootId(work.parent_feature_id.unwrap_or(work.id));
+                    if !super::git::verified_release_revision(
+                        snapshot,
+                        &root,
+                        &request.repository_id,
+                        &request.expected_revision,
+                    )? {
+                        return Err(refuse(
+                            DomainErrorCode::SourceChanged,
+                            "verified_delivery_revision",
+                            &root.0,
+                        ));
+                    }
+                    Ok((
+                        project,
+                        archive_epoch,
+                        provider,
+                        witness,
+                        root,
+                        name,
+                        actions_archive,
+                    ))
+                })())
+            })??;
         // Opening the exact immutable version checks the ordinary artifact visibility and its
         // current physical identity without buffering the bytes at admission.
         self.artifacts
@@ -460,6 +495,9 @@ impl DeliveryService {
         let destination = if request.destination_id == request.repository_id {
             Destination::Release
         } else {
+            if actions_archive.is_none() {
+                return Err(provider_refusal(&request.destination_id));
+            }
             Destination::Environment(
                 self.github
                     .publication_environment(
@@ -478,6 +516,7 @@ impl DeliveryService {
         let target = Target {
             id: Id::new(format!("release-{identity}")).map_err(|_| storage_fault("identifier"))?,
             project: project.clone(),
+            archive_epoch,
             root,
             repository: request.repository_id.clone(),
             version: request.version.clone(),
@@ -485,6 +524,7 @@ impl DeliveryService {
             artifact: request.artifact.clone(),
             artifact_witness: witness,
             asset_name: name,
+            actions_archive,
             destination_id: request.destination_id.clone(),
             destination,
             provider,
@@ -547,8 +587,14 @@ fn current_local(tx: &mut dyn WriteTransaction, target: &Target) -> Result<Setti
     let invalid = || refuse(DomainErrorCode::SourceChanged, "release_target", &target.id);
     if !tx
         .projects()
-        .members(&target.project)?
-        .contains(&target.repository)
+        .project(&target.project)?
+        .is_some_and(|record| {
+            record.lifecycle == "Active" && record.archive_epoch == target.archive_epoch
+        })
+        || !tx
+            .projects()
+            .members(&target.project)?
+            .contains(&target.repository)
     {
         return Err(invalid());
     }
@@ -588,6 +634,7 @@ fn current_local(tx: &mut dyn WriteTransaction, target: &Target) -> Result<Setti
         }
         (
             account.id,
+            account.remote_user_id,
             account.permission_revision,
             account.credential_revision,
         )
@@ -595,6 +642,7 @@ fn current_local(tx: &mut dyn WriteTransaction, target: &Target) -> Result<Setti
     if provider
         != (
             target.provider.account.clone(),
+            Some(target.provider.remote_user.clone()),
             target.provider.permissions,
             target.provider.credential_revision,
         )
@@ -766,6 +814,13 @@ impl DeliveryService {
                     ));
                 }
             }
+            (_, PrincipalKind::Human) if !ctx.human_release_matches(request) => {
+                return Err(refuse(
+                    DomainErrorCode::ApprovalRequired,
+                    "prepared_release",
+                    &target.id,
+                ));
+            }
             _ => {}
         }
         observed_state(&mut state, tx.operations())?;
@@ -821,7 +876,12 @@ impl DeliveryService {
             event_id: event,
             root_id: ctx.root_id().cloned(),
             operation_id: Some(operation.clone()),
-            partition: Some(target.id.as_str().to_owned()),
+            partition: Some(match action {
+                Action::Publish => {
+                    format!("release/{}/{}", target.provider.provider_id, target.version)
+                }
+                Action::Deploy => target.id.as_str().to_owned(),
+            }),
             priority: 0,
             ready_at_ms: now,
             payload: json!({}),
@@ -921,7 +981,7 @@ impl SavedOperationOwners for DeliveryService {
                     .ok_or_else(|| refuse(DomainErrorCode::NotFound,"prepared_release",&target.id))?;
                 decision_target(&state,ctx,action)?;
                 let policy = policy_entry(snapshot.configuration(),&target)?;
-                if !matches!(policy_value(&policy)?,ReleasePolicy::AskMe)
+                if matches!(policy_value(&policy)?,ReleasePolicy::Disabled)
                     || input.expected_policy_revision != policy.revision
                     || ctx.principal_kind() != PrincipalKind::Agent
                 {
@@ -971,7 +1031,7 @@ impl SavedOperationOwners for DeliveryService {
                 == serde_json::to_value(&request.artifact).ok();
         let policy = current_local(tx, target)?;
         if !exact
-            || !matches!(policy_value(&policy)?, ReleasePolicy::AskMe)
+            || matches!(policy_value(&policy)?, ReleasePolicy::Disabled)
             || request.expected_policy_revision != policy.revision
             || approval_value(&state, &policy)? != preview.binding
         {

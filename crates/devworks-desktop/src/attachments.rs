@@ -432,7 +432,8 @@ mod tests {
             | TaskOutput::ScreenContextNoticed
             | TaskOutput::NoticeText(..)
             | TaskOutput::PastedImage(_)
-            | TaskOutput::IndexSources(_) => {
+            | TaskOutput::IndexSources(_)
+            | TaskOutput::ReleaseArtifact(_) => {
                 panic!("expected a preview")
             }
         }

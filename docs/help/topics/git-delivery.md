@@ -14,6 +14,8 @@ Project deletion never cleans up local repositories or GitHub resources. Worktre
 
 ## Publish a release or deploy a revision
 
-Open the project's Overview and choose Delivery. Select an artifact from the project's work output and enter its repository ID and commit SHA. Choose a release version and, for a deployment, an existing GitHub environment. Read the delivery policy and prepare the action. DevWorks checks the artifact's recorded repository and commit and verifies that the delivered commit still reaches main.
+Open the project's Overview and choose Delivery. Select a project artifact or use **Capture a GitHub Actions artifact** with the repository ID, completed work ID, delivered commit SHA and Actions artifact ID. DevWorks checks the successful build's repository, commit and archive digest before storing the archive. Choose the release version, read the delivery policy and prepare the action.
 
-Publish or deploy after preparation. A GitHub release includes the exact artifact. A deployment stays in progress until GitHub reports its outcome. Use Refresh status to check a queued or uncertain action. Release and deployment outcomes stay separate from feature completion.
+Desktop apps such as DevWorks are distributed as installers. Build the release and test the installers on the supported machines. Projects with a deployment system can select a GitHub environment enrolled by the repository administrator. DevWorks sends the exact build archive identity and waits for the configured executor to report its outcome and artifact digest.
+
+Use Refresh status to check a queued or uncertain action. Release and deployment outcomes stay separate from feature completion.

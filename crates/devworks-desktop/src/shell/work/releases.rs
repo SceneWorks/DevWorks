@@ -3,15 +3,20 @@ use devworks_core::operations::{releases, settings};
 use devworks_core::protocol::data::{
     DataScope, GitOid, ObjectFormat, PublicationAction, ReleaseCommandRequest,
 };
+use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::{ArtifactRecord, ReleaseRecord, SettingEntry};
 use devworks_core::protocol::results::{DomainDecision, OperationResult};
-use devworks_core::protocol::{CommandReply, OperationState, RequestKey};
+use devworks_core::protocol::{CommandReply, OperationState, RequestKey, RootId};
+use devworks_core::services::releases::BuildArtifactRequest;
 
 #[derive(Default)]
 pub(crate) struct ReleasePane {
     artifacts: Vec<ArtifactRecord>,
     next: Option<String>,
     selected: Option<Id>,
+    captured: Option<ArtifactRef>,
+    build_work: String,
+    build_artifact: String,
     version: String,
     repository: String,
     head: String,
@@ -26,6 +31,7 @@ pub(crate) struct ReleasePane {
 #[derive(Clone, Debug)]
 pub(crate) enum ReleaseAction {
     Artifacts(String, Option<String>),
+    Capture(String, Id, GitOid, RootId, u64),
     Policy(String, Id, bool),
     Submit(String, Box<ReleaseCommandRequest>),
     Inspect(String, Id),
@@ -69,7 +75,16 @@ pub(crate) fn view(
             .iter()
             .find(|row| Some(&row.artifact.version_id) == pane.selected.as_ref());
         egui::ComboBox::from_id_salt(("release-artifact", project))
-            .selected_text(chosen.map_or("Select a release artifact", |row| row.name.0.as_str()))
+            .selected_text(chosen.map_or_else(
+                || {
+                    if pane.captured.is_some() {
+                        "Captured GitHub Actions artifact"
+                    } else {
+                        "Select a release artifact"
+                    }
+                },
+                |row| row.name.0.as_str(),
+            ))
             .show_ui(ui, |ui| {
                 for artifact in &pane.artifacts {
                     changed |= ui
@@ -82,6 +97,7 @@ pub(crate) fn view(
                 }
             });
         if pane.selected != selected_before {
+            pane.captured = None;
             let observed = pane
                 .artifacts
                 .iter()
@@ -91,14 +107,49 @@ pub(crate) fn view(
                 observed.map_or_else(String::new, |row| row.repository_id.as_str().into());
             pane.head = observed.map_or_else(String::new, |row| row.head.hex.clone());
         }
-        if pane.selected.is_some() {
-            changed |= ui
-                .add(egui::TextEdit::singleline(&mut pane.repository).hint_text("Repository ID"))
-                .changed();
-            changed |= ui
-                .add(egui::TextEdit::singleline(&mut pane.head).hint_text("Git commit SHA"))
-                .changed();
-        }
+        changed |= ui
+            .add(egui::TextEdit::singleline(&mut pane.repository).hint_text("Repository ID"))
+            .changed();
+        changed |= ui
+            .add(egui::TextEdit::singleline(&mut pane.head).hint_text("Git commit SHA"))
+            .changed();
+        ui.collapsing("Capture a GitHub Actions artifact", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut pane.build_work).hint_text("Completed work ID"));
+            ui.add(
+                egui::TextEdit::singleline(&mut pane.build_artifact)
+                    .hint_text("GitHub Actions artifact ID"),
+            );
+            let fields = Id::new(pane.repository.trim())
+                .ok()
+                .zip(Id::new(pane.build_work.trim()).ok())
+                .zip(
+                    pane.build_artifact
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|id| *id > 0),
+                );
+            if ui
+                .add_enabled(
+                    open && fields.is_some() && pane.head.trim().len() == 40,
+                    egui::Button::new("Capture archive"),
+                )
+                .clicked()
+                && let Some(((repository, work), artifact)) = fields
+            {
+                let revision = GitOid {
+                    format: ObjectFormat::Sha1,
+                    hex: pane.head.trim().to_owned(),
+                };
+                actions.push(Action::Release(ReleaseAction::Capture(
+                    project.into(),
+                    repository,
+                    revision,
+                    RootId(work),
+                    artifact,
+                )));
+            }
+        });
         changed |= ui
             .add(egui::TextEdit::singleline(&mut pane.version).hint_text("Release version"))
             .changed();
@@ -130,11 +181,13 @@ pub(crate) fn view(
     if pane.busy {
         ui.spinner();
     }
-    let Some(artifact) = pane
-        .artifacts
-        .iter()
-        .find(|row| Some(&row.artifact.version_id) == pane.selected.as_ref())
-    else {
+    let artifact = pane.captured.as_ref().or_else(|| {
+        pane.artifacts
+            .iter()
+            .find(|row| Some(&row.artifact.version_id) == pane.selected.as_ref())
+            .map(|row| &row.artifact)
+    });
+    let Some(artifact) = artifact else {
         return;
     };
     let repository = Id::new(pane.repository.trim()).ok();
@@ -226,7 +279,7 @@ pub(crate) fn view(
         },
         version: pane.version.trim().to_owned(),
         destination_id,
-        artifact: artifact.artifact.clone(),
+        artifact: artifact.clone(),
         expected_policy_revision: policy.revision.clone(),
     };
     let can_submit = pane.prepared.as_ref().is_none_or(|record| {
@@ -272,6 +325,31 @@ impl WorkCtl<'_, '_> {
                 );
                 (project, sent)
             }
+            ReleaseAction::Capture(project, repository, revision, work, artifact_id) => {
+                let sent = Id::new(&project)
+                    .ok()
+                    .zip(self.cx.client.as_deref_mut())
+                    .is_some_and(|(project_id, client)| {
+                        let received = client.control_epoch();
+                        let request = BuildArtifactRequest {
+                            project: ProjectId(project_id),
+                            work,
+                            repository,
+                            expected_revision: revision,
+                            artifact_id,
+                        };
+                        client.network_task(
+                            WorkSlot::ReleaseCapture(project.clone()).into(),
+                            "Capturing GitHub Actions archive",
+                            move |backend| {
+                                backend
+                                    .capture_release_build(request, received)
+                                    .map(TaskOutput::ReleaseArtifact)
+                            },
+                        )
+                    });
+                (project, sent)
+            }
             ReleaseAction::Policy(project, repository, deploy) => {
                 let scope = project.clone();
                 let sent = self.query(
@@ -306,22 +384,24 @@ impl WorkCtl<'_, '_> {
                     PublicationAction::Publish => "releases.publish",
                     PublicationAction::Deploy => "releases.deploy",
                 };
-                let sent = self.command(
-                    WorkSlot::ReleaseCommand(project.clone()),
-                    "Submitting delivery action",
-                    op,
-                    move |backend| {
-                        frame::with(backend, frame::Negotiate::Latest, || {
-                            request.request_key = frame::request_key(backend)?;
-                            let request = *request;
-                            Some(In::Releases(match request.action {
-                                PublicationAction::Prepare => releases::Input::Prepare(request),
-                                PublicationAction::Publish => releases::Input::Publish(request),
-                                PublicationAction::Deploy => releases::Input::Deploy(request),
-                            }))
-                        })
-                    },
-                );
+                let sent = self.cx.client.as_deref_mut().is_some_and(|client| {
+                    let backend = client.backend();
+                    let frame = frame::with(backend.as_ref(), frame::Negotiate::Latest, || {
+                        request.request_key = frame::request_key(backend.as_ref())?;
+                        let request = *request;
+                        Some(In::Releases(match request.action {
+                            PublicationAction::Prepare => releases::Input::Prepare(request),
+                            PublicationAction::Publish => releases::Input::Publish(request),
+                            PublicationAction::Deploy => releases::Input::Deploy(request),
+                        }))
+                    });
+                    let slot = WorkSlot::ReleaseCommand(project.clone()).into();
+                    if op == "releases.prepare" {
+                        client.command(slot, "Preparing delivery action", op, frame)
+                    } else {
+                        client.confirm_release(slot, op, frame)
+                    }
+                });
                 (project, sent)
             }
             ReleaseAction::Inspect(project, release_id) => {
@@ -354,6 +434,7 @@ impl WorkCtl<'_, '_> {
     ) -> Option<(WorkSlot, Reply)> {
         let project = match &slot {
             WorkSlot::ReleaseArtifacts(project, _)
+            | WorkSlot::ReleaseCapture(project)
             | WorkSlot::ReleasePolicy(project)
             | WorkSlot::ReleaseCommand(project)
             | WorkSlot::ReleaseInspect(project) => project.clone(),
@@ -371,6 +452,17 @@ impl WorkCtl<'_, '_> {
                     pane.next = next;
                 })
             }
+            (WorkSlot::ReleaseCapture(_), Reply::Task(result)) => match result {
+                Ok(TaskOutput::ReleaseArtifact(artifact)) => {
+                    pane.selected = None;
+                    pane.captured = Some(artifact);
+                    pane.prepared = None;
+                    pane.policy = None;
+                    Ok(())
+                }
+                Err(error) => Err(Failure::Other(error)),
+                _ => Err(Failure::Other("Unexpected archive capture result".into())),
+            },
             (WorkSlot::ReleasePolicy(_), Reply::Query(reply)) => ops::settings_entries(reply)
                 .and_then(|(_, mut entries)| {
                     pane.policy = entries.pop();

@@ -6778,7 +6778,7 @@ pub(super) static CATALOG: [OperationDescriptor; 391] = [
         result_schema: schema_of::<ReleaseRecord>,
         completion: true,
         revisions: &[SchemaRevision(1)],
-        native_execution: true,
+        native_execution: false,
         approval_required: false,
         human_only: false,
         assignment_scope: AssignmentScope::Project,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ports::storage::QueueState;
 use crate::services::effect::{EffectOutcome, JournaledEffect};
 use crate::services::effect_job::{self, JobBinding};
 use crate::services::git::github::{
@@ -25,6 +26,7 @@ impl Job {
             sha: &self.target.sha.hex,
             marker: self.id.as_str(),
             artifact_digest: self.target.artifact.sha256.as_str(),
+            archive_id: self.target.actions_archive,
         }
     }
 }
@@ -126,14 +128,64 @@ impl DeliveryService {
         })
     }
 
+    fn write_lease(
+        tx: &mut dyn WriteTransaction,
+        job: &Job,
+        held: &OperationRecord,
+    ) -> Result<(), StorageError> {
+        let lease_lost = || StorageError::LeaseLost {
+            kind: "release delivery",
+            id: job.queue.as_str().into(),
+        };
+        let actual = tx
+            .operations()
+            .operation(&held.id)?
+            .ok_or_else(lease_lost)?;
+        let attempt = actual.latest_attempt().ok_or_else(lease_lost)?;
+        let entry = tx.queue().entry(&job.queue)?.ok_or_else(lease_lost)?;
+        if actual.state != OperationState::Dispatching
+            || entry.state != QueueState::Claimed
+            || entry.owner.is_none()
+            || entry.claim_boot_id.as_ref() != tx.store().boot_id.as_ref()
+            || entry
+                .lease_until_ms
+                .is_none_or(|until| until <= tx.now_ms())
+            || attempt.binding.owner_generation != Some(entry.generation)
+        {
+            return Err(lease_lost());
+        }
+        Ok(())
+    }
+
+    fn authorize_write(&self, job: &Job, operation: &OperationRecord) -> Result<(), StorageError> {
+        let (job, operation) = (job.clone(), operation.clone());
+        run_write(self.store.as_ref(), WriteOptions::settlement(), move |tx| {
+            Self::authorize(tx, &job, &operation)?;
+            Self::write_lease(tx, &job, &operation)
+        })
+    }
+
     fn observe_scope(&self, job: &Job) -> bool {
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |snapshot| {
             let Some(repo) = snapshot.projects().repository(&job.target.repository)? else {
                 return Ok(false);
             };
+            if !snapshot
+                .projects()
+                .members(&job.target.project)?
+                .contains(&repo.id)
+            {
+                return Ok(false);
+            }
+            let saved = &job.target.provider;
             Ok(
-                observe_local_binding(snapshot.github(), snapshot.configuration(), &repo)?.as_ref()
-                    == Some(&job.target.provider),
+                observe_local_binding(snapshot.github(), snapshot.configuration(), &repo)?
+                    .is_some_and(|current| {
+                        current.account == saved.account
+                            && current.remote_user == saved.remote_user
+                            && current.provider_id == saved.provider_id
+                            && current.repository == saved.repository
+                    }),
             )
         })
         .unwrap_or(false)
@@ -260,10 +312,13 @@ impl DeliveryService {
                 {
                     return Err(Fault::Ambiguous);
                 }
-                match self
-                    .github
-                    .publication_status(store, repo, deployment, env)?
-                {
+                match self.github.publication_status(
+                    store,
+                    repo,
+                    deployment,
+                    env,
+                    candidate.artifact_digest,
+                )? {
                     DeploymentStatus::Pending => None,
                     status => Some(Evidence::DeploymentFinished(status)),
                 }
@@ -323,8 +378,26 @@ impl DeliveryService {
         }
     }
 
+    fn publication_credential(
+        &self,
+        target: &Target,
+    ) -> Result<crate::ports::secrets::Secret, Fault> {
+        let account = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |snapshot| {
+            Ok(snapshot.github().github_account()?.filter(|account| {
+                account.id == target.provider.account
+                    && account.remote_user_id.as_ref() == Some(&target.provider.remote_user)
+                    && account.permission_revision == target.provider.permissions
+                    && account.credential_revision == target.provider.credential_revision
+            }))
+        })
+        .map_err(|_| Fault::Unavailable)?
+        .ok_or(Fault::CredentialsRequired)?;
+        self.github.token_for_account(self.store.as_ref(), &account)
+    }
+
     fn provider_write(
         &self,
+        token: crate::ports::secrets::Secret,
         job: &Job,
         step: Step,
         state: &Publication,
@@ -332,20 +405,19 @@ impl DeliveryService {
     ) -> Result<(), Fault> {
         let target = &job.target;
         let repo = &target.provider.repository;
-        let store = self.store.as_ref();
         let candidate = job.candidate();
         match step {
-            Step::Tag => self.github.create_publication_tag(store, repo, &candidate),
+            Step::Tag => self.github.create_publication_tag(token, repo, &candidate),
             Step::Draft => self
                 .github
-                .create_publication_draft(store, repo, &candidate)
+                .create_publication_draft(token, repo, &candidate)
                 .map(drop),
             Step::Asset => {
                 let release = state.remote_release.ok_or(Fault::InvalidResponse)?;
                 let bytes = bytes.ok_or(Fault::InvalidResponse)?;
                 self.github
                     .upload_publication_asset(
-                        store,
+                        token,
                         repo,
                         release,
                         &target.asset_name,
@@ -357,7 +429,7 @@ impl DeliveryService {
             Step::Publish => self
                 .github
                 .publish_release(
-                    store,
+                    token,
                     repo,
                     state.remote_release.ok_or(Fault::InvalidResponse)?,
                     &candidate,
@@ -368,13 +440,7 @@ impl DeliveryService {
                     return Err(Fault::InvalidResponse);
                 };
                 self.github
-                    .create_publication_deployment(
-                        store,
-                        repo,
-                        environment,
-                        &candidate,
-                        &target.artifact,
-                    )
+                    .create_publication_deployment(token, repo, environment, &candidate)
                     .map(drop)
             }
         }
@@ -495,9 +561,21 @@ impl JournaledEffect for DeliveryService {
             } else {
                 None
             };
+            let token = match self.publication_credential(&job.target) {
+                Ok(token) => token,
+                Err(Fault::CredentialsRequired) => {
+                    return conflict("the selected GitHub credential changed before dispatch");
+                }
+                Err(_) => {
+                    return EffectOutcome::NotApplied(
+                        "GitHub credentials were unavailable before dispatch".into(),
+                    );
+                }
+            };
             let (saved_job, saved_operation) = (job.clone(), operation.clone());
             state = match self.with_effect(&job, operation, move |tx, state| {
                 Self::authorize(tx, &saved_job, &saved_operation)?;
+                Self::write_lease(tx, &saved_job, &saved_operation)?;
                 if state.started.is_some() {
                     return Err(invalid_state());
                 }
@@ -508,20 +586,25 @@ impl JournaledEffect for DeliveryService {
                 Ok(state) => state,
                 Err(_) => return uncertain(),
             };
-            if self.authorize_read(&job, operation).is_err() {
-                let cleared = self.with_effect(&job, operation, |_, state| {
+            if let Err(error) = self.authorize_write(&job, operation) {
+                let expired = matches!(error, StorageError::LeaseLost { .. });
+                let cleared = self.with_effect(&job, operation, move |_, state| {
                     state.started = None;
-                    state.state = OperationState::Failed;
+                    if !expired {
+                        state.state = OperationState::Failed;
+                    }
                     Ok(())
                 });
-                return if cleared.is_ok() {
+                return if cleared.is_ok() && expired {
+                    EffectOutcome::NotApplied("release dispatch lease ended before send".into())
+                } else if cleared.is_ok() {
                     conflict("release stopped before submitting the provider action")
                 } else {
                     uncertain()
                 };
             }
-            if let Err(Fault::Rejected(400 | 401 | 403 | 405 | 422)) =
-                self.provider_write(&job, step, &state, bytes)
+            if let Err(Fault::CredentialsRequired | Fault::Rejected(400 | 401 | 403 | 405 | 422)) =
+                self.provider_write(token, &job, step, &state, bytes)
             {
                 let refused = self.with_effect(&job, operation, |_, state| {
                     state.started = None;

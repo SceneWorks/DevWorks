@@ -2240,7 +2240,8 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::ScreenContextNoticed
                         | TaskOutput::NoticeText(..)
                         | TaskOutput::PastedImage(_)
-                        | TaskOutput::IndexSources(_),
+                        | TaskOutput::IndexSources(_)
+                        | TaskOutput::ReleaseArtifact(_),
                     ) => AttachState::Failed("unexpected reply".into()),
                     Err(e) => AttachState::Failed(e),
                 };
@@ -2327,7 +2328,8 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::ScreenContextNoticed
                             | TaskOutput::NoticeText(..)
                             | TaskOutput::PastedImage(_)
-                            | TaskOutput::IndexSources(_),
+                            | TaskOutput::IndexSources(_)
+                            | TaskOutput::ReleaseArtifact(_),
                         ) => {}
                         Err(e) => a.preview_note = Some(format!("No preview: {e}")),
                     }

@@ -1,8 +1,11 @@
 use super::*;
 use devworks_core::context::InvocationContext;
-use devworks_core::ports::files::SourceOrigin;
-use devworks_core::protocol::Id;
-use devworks_core::services::{effect::JournaledEffect, releases::DeliveryService};
+use devworks_core::ports::http::HttpExchange;
+use devworks_core::protocol::{DomainErrorCode, Id};
+use devworks_core::services::{
+    effect::JournaledEffect,
+    releases::{BuildArtifactRequest, DeliveryService},
+};
 
 const BYTES: &[u8] = b"native release content";
 const VERSION: &str = "v1.4.2-fixture";
@@ -17,13 +20,46 @@ struct State {
     asset_visible: bool,
     deployment: Option<Value>,
     deployed: bool,
+    untrusted_status: bool,
 }
 struct Wire {
     sha: String,
     state: Mutex<State>,
 }
 impl HttpTransport for Wire {
+    fn send_with_headers(&self, request: &HttpRequest) -> Result<HttpExchange, HttpError> {
+        assert_eq!(
+            request.url,
+            "https://api.github.com/repos/o/second/actions/artifacts/123/zip"
+        );
+        assert_eq!(
+            request.header_value("Authorization"),
+            Some("Bearer test-private-token")
+        );
+        Ok(HttpExchange {
+            response: HttpResponse {
+                status: 302,
+                body: Vec::new(),
+            },
+            headers: vec![(
+                "location".into(),
+                "https://productionresultssa9.blob.core.windows.net/build/archive?test=fixture"
+                    .into(),
+            )],
+        })
+    }
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        if request
+            .url
+            .starts_with("https://productionresultssa9.blob.core.windows.net/")
+        {
+            assert!(request.header_value("Authorization").is_none());
+            assert_eq!(request.max_response_bytes, BYTES.len());
+            return Ok(HttpResponse {
+                status: 200,
+                body: BYTES.to_vec(),
+            });
+        }
         assert_eq!(
             request.header_value("Authorization"),
             Some("Bearer test-private-token")
@@ -44,6 +80,28 @@ impl HttpTransport for Wire {
         let response = match (request.method, path) {
             (Method::Get, "") => {
                 json!({"id":11,"full_name":"o/second","permissions":{"push":true},"archived":false,"disabled":false})
+            }
+            (Method::Get, "/actions/artifacts/123") => json!({
+                "id":123,"name":"release","expired":false,"size_in_bytes":BYTES.len(),
+                "digest":format!("sha256:{}",devworks_core::fingerprint::sha256_hex(BYTES)),
+                "workflow_run":{"id":456,"repository_id":11,"head_repository_id":11,"head_sha":self.sha}
+            }),
+            (Method::Get, "/actions/runs/456") => json!({
+                "id":456,"repository":{"id":11},"head_repository":{"id":11},"head_sha":self.sha,
+                "status":"completed","conclusion":"success"
+            }),
+            (Method::Get, "/environments/staging/variables/DEVWORKS_DEPLOYMENT_EXECUTOR") => {
+                json!({"name":"DEVWORKS_DEPLOYMENT_EXECUTOR","value":"72"})
+            }
+            (Method::Get, "/environments/windows-signing") => {
+                json!({"id":63,"name":"windows-signing"})
+            }
+            (
+                Method::Get,
+                "/environments/windows-signing/variables/DEVWORKS_DEPLOYMENT_EXECUTOR",
+            ) => {
+                status = 404;
+                json!({})
             }
             (Method::Get, "/environments/staging") => json!({"id":62,"name":"staging"}),
             (Method::Get, "/git/ref/heads/main") => {
@@ -117,6 +175,7 @@ impl HttpTransport for Wire {
                 assert_eq!(body["ref"], self.sha);
                 assert_eq!(body["environment"], "staging");
                 assert_eq!(body["auto_merge"], false);
+                assert_eq!(body["payload"]["actionsArtifactId"], 123);
                 assert!(body.get("required_contexts").is_none());
                 assert!(state.deployment.is_none());
                 let row = json!({"id":94,"sha":self.sha,"environment":"staging","payload":body["payload"]});
@@ -127,7 +186,9 @@ impl HttpTransport for Wire {
             }
             (Method::Get, "/deployments/94/statuses") => {
                 json!([{"deployment_url":"https://api.github.com/repos/o/second/deployments/94","environment":"staging",
-                    "state":if state.deployed {"success"} else {"in_progress"}}])
+                    "state":if state.deployed {"success"} else {"in_progress"},
+                    "creator":{"id":if state.untrusted_status {73} else {72}},
+                    "description":format!("DevWorks artifact sha256 {}", devworks_core::fingerprint::sha256_hex(BYTES))}])
             }
             _ => panic!("unexpected publication request: {path}"),
         };
@@ -139,7 +200,7 @@ impl HttpTransport for Wire {
 }
 
 fn asset() -> Value {
-    json!({"id":73,"name":"release.bin","state":"uploaded","size":BYTES.len(),
+    json!({"id":73,"name":"release.zip","state":"uploaded","size":BYTES.len(),
         "digest":format!("sha256:{}",devworks_core::fingerprint::sha256_hex(BYTES))})
 }
 
@@ -151,29 +212,7 @@ pub(super) fn exercise(
     root: &RootId,
     revision: &str,
 ) {
-    // Materialize a real immutable artifact through the same native work-output capture as
-    // a production task. The main revision and its source record came from the actual merge.
-    let dir = h.root.join("release-output");
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("release.bin"), BYTES).unwrap();
     let sources = Arc::new(HostArtifactSources::new(h.clock(), h.ids.clone()));
-    let host = principal(store.as_ref(), "release-host", PrincipalKind::Host);
-    sources
-        .register_work_output(
-            &host,
-            &id("release-output"),
-            human.principal(),
-            project,
-            Some(root.clone()),
-            &dir,
-            "release.bin",
-            SourceOrigin {
-                repository_id: Some(id("second")),
-                repository_revision: Some(revision.into()),
-                original_name: Some("release.bin".into()),
-            },
-        )
-        .unwrap();
     let artifacts = Arc::new(ArtifactService::new(
         Arc::new(NativeArtifactFiles::new(
             h.root.clone(),
@@ -194,29 +233,6 @@ pub(super) fn exercise(
         authority: &authority,
         ids: h.ids.as_ref(),
     };
-    let capture = json!({"protocol":"1.0-draft.1","requestKey":"capture-release-artifact","command":{
-        "kind":"Save","projectId":project,"title":"Release test","mediaType":"application/octet-stream",
-        "source":{"kind":"WorkOutput","fileHandle":"release-output"},
-        "expectedDigest":devworks_core::fingerprint::sha256_hex(BYTES),"expectedBytes":BYTES.len().to_string(),
-    }});
-    let capture = gateway
-        .command(
-            human,
-            "artifacts.save",
-            capture.to_string().as_bytes(),
-            artifacts.clone(),
-        )
-        .unwrap();
-    let CommandReply::Recorded { receipt, .. } = capture else {
-        panic!("{capture:?}");
-    };
-    let DomainDecision::Applied {
-        result: OperationResult::ArtifactsSave { value },
-    } = receipt.decision
-    else {
-        panic!("{:?}", receipt.decision);
-    };
-    let reference = value.artifact.clone();
     let wire = Arc::new(Wire {
         sha: revision.into(),
         state: Mutex::new(State::default()),
@@ -233,9 +249,43 @@ pub(super) fn exercise(
         ))
     };
     // The invoking context is separate from the completed feature that produced the artifact.
-    let user = human
+    let scoped_user = human
         .clone()
         .with_lineage(Some(project.clone()), None, None);
+    let user = human.clone().with_lineage(None, None, None);
+    let build = |revision: &str| BuildArtifactRequest {
+        project: project.clone(),
+        work: root.clone(),
+        repository: id("second"),
+        expected_revision: devworks_core::protocol::data::GitOid {
+            format: devworks_core::protocol::data::ObjectFormat::Sha1,
+            hex: revision.into(),
+        },
+        artifact_id: 123,
+    };
+    let releases = make_service();
+    assert!(
+        releases
+            .prepare_build_archive(&user, build(&"a".repeat(40)))
+            .is_err()
+    );
+    let prepared = releases
+        .prepare_build_archive(&user, build(revision))
+        .unwrap();
+    let reference = releases.finish_build_archive(prepared, true).unwrap();
+    let repeated = releases
+        .finish_build_archive(
+            releases
+                .prepare_build_archive(&user, build(revision))
+                .unwrap(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&reference).unwrap(),
+        serde_json::to_value(&repeated).unwrap()
+    );
+    assert_eq!(reference.media_type, "application/zip");
     let issue = |op: &str,
                  action: &str,
                  key: &str,
@@ -245,8 +295,16 @@ pub(super) fn exercise(
         let frame = json!({"protocol":"1.0-draft.1","requestKey":key,"action":action,
             "repositoryId":"second","expectedRevision":{"format":"Sha1","hex":revision},
             "version":VERSION,"destinationId":destination,"artifact":reference,"expectedPolicyRevision":policy});
+        let context = if op == "releases.publish" {
+            let request = serde_json::from_value(frame.clone()).unwrap();
+            devworks_core::context::HostIngress::new(store.as_ref())
+                .human_release_context(&user, &request)
+                .unwrap()
+        } else {
+            user.clone()
+        };
         let reply = gateway
-            .command(&user, op, frame.to_string().as_bytes(), make_service())
+            .command(&context, op, frame.to_string().as_bytes(), make_service())
             .unwrap();
         let CommandReply::Recorded { receipt, .. } = reply else {
             panic!("{reply:?}");
@@ -306,7 +364,7 @@ pub(super) fn exercise(
             "1"
         ))
     );
-    let operation = begin(store.as_ref(), &publish);
+    let operation = begin_publication(store.as_ref(), &publish);
     assert!(matches!(
         make_service().execute(&operation),
         EffectOutcome::Unknown(_)
@@ -329,19 +387,30 @@ pub(super) fn exercise(
     );
     mark_settled(store.as_ref(), &publish, observed);
 
+    assert!(matches!(
+        issue(
+            "releases.prepare",
+            "Prepare",
+            "no-windows-signing-deployment",
+            "windows-signing",
+            revision,
+            "1"
+        ),
+        DomainDecision::Refused { .. }
+    ));
     let deploy_id = prepare("prepare-deploy", "staging", "1");
     assert_ne!(release_id, deploy_id);
     let deploy = approve_deployment(
         h,
         &gateway,
         store,
-        &user,
+        &scoped_user,
         make_service(),
         &deploy_id,
         json!({"action":"Deploy","repositoryId":"second","expectedRevision":{"format":"Sha1","hex":revision},
             "version":VERSION,"destinationId":"staging","artifact":reference,"expectedPolicyRevision":"1"}),
     );
-    let operation = begin(store.as_ref(), &deploy);
+    let operation = begin_publication(store.as_ref(), &deploy);
     assert!(matches!(
         make_service().execute(&operation),
         EffectOutcome::Unknown(_)
@@ -356,7 +425,16 @@ pub(super) fn exercise(
         Ok(())
     })
     .unwrap();
-    wire.state.lock().unwrap().deployed = true;
+    {
+        let mut state = wire.state.lock().unwrap();
+        state.deployed = true;
+        state.untrusted_status = true;
+    }
+    assert!(matches!(
+        make_service().observe(&operation),
+        EffectOutcome::Unknown(_)
+    ));
+    wire.state.lock().unwrap().untrusted_status = false;
     let observed = make_service().observe(&operation);
     assert!(
         matches!(&observed,EffectOutcome::Completed(value)
@@ -451,6 +529,44 @@ pub(super) fn exercise(
             .as_deref(),
         Some(VERIFIED)
     );
+}
+
+fn begin_publication(store: &dyn ApplicationStore, op: &OperationId) -> OperationRecord {
+    let op = op.clone();
+    write(store, move |tx| {
+        use devworks_core::ports::storage::ClaimRequest;
+        use devworks_core::services::releases::EFFECT_CONSUMER;
+        let row = tx.operations().operation(&op)?.unwrap();
+        let queue: Id = serde_json::from_value(row.payload["queue"].clone()).unwrap();
+        let claim = tx
+            .queue()
+            .claim_ready(&ClaimRequest {
+                consumer: EFFECT_CONSUMER.into(),
+                owner: id("release-fixture-dispatcher"),
+                lease_ms: 60_000,
+                limit: 25,
+            })?
+            .into_iter()
+            .find(|entry| entry.id == queue)
+            .unwrap();
+        let attempt = tx.operations().begin_attempt(
+            &op,
+            row.revision,
+            AttemptBinding {
+                owner_generation: Some(claim.generation),
+                ..AttemptBinding::default()
+            },
+        )?;
+        let row = tx.operations().operation(&op)?.unwrap();
+        tx.operations().transition(
+            &op,
+            row.revision,
+            Some(&attempt.fence()),
+            OperationState::Dispatching,
+            None,
+        )
+    })
+    .unwrap()
 }
 
 fn approve_deployment(

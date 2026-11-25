@@ -14253,7 +14253,7 @@
     "reviews.adjudicate": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "reviews.readiness": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "releases.inspect": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "releases.prepare": {"assignmentScope": "project", "nativeExecution": true, "approvalRequired": false, "humanOnly": false},
+    "releases.prepare": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "releases.publish": {"assignmentScope": "project", "nativeExecution": true, "approvalRequired": false, "humanOnly": false},
     "releases.deploy": {"assignmentScope": "project", "nativeExecution": true, "approvalRequired": false, "humanOnly": false},
     "github.account": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
