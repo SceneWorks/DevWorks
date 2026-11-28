@@ -15848,6 +15848,27 @@
     "schemaValid": false
   },
   {
+    "id": "r32-input-reviews.list-repository",
+    "entry": "domain-request.r32",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"reviews.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20},\"repositoryId\":\"repo-a\"},\"schemaRevision\":32}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r15-input-reviews.list-repository",
+    "entry": "domain-request.r15",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"reviews.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20},\"repositoryId\":\"repo-a\"},\"schemaRevision\":15}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-r1-input-reviews.list-repository",
+    "entry": "domain-request",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"reviews.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20},\"repositoryId\":\"repo-a\"},\"schemaRevision\":1}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
     "id": "r25-input-documents.import",
     "entry": "domain-request.r25",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.import\",\"scope\":{\"kind\":\"Workspace\"},\"source\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"title\":\"fixture\"},\"schemaRevision\":25}",
