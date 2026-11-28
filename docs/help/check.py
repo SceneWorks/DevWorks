@@ -77,9 +77,9 @@ def setting_rows():
                  'DELIVERY': 'Workspace → Project → Repository'}[args[4]]
         default = re.sub(r'\s+', ' ', args[6])
         rows.append((key, label, description, args[3], scope, default, args[7], args[8] if len(args) == 9 else 'Configurable'))
-    for variant, default in re.findall(r'role\(AgentRole::(\w+), \|\| \{\s*json!\(\s*("(?:[^"\\]|\\.)*")\s*\)\s*\}\)', source):
-        mapping = dict(re.findall(r'Self::(\w+) => "(roles\.[^"]+)"', source))
-        rows.append((mapping[variant], variant, 'Editable role instructions; policies and selected tools still apply.', 'Instructions', 'Workspace → Project', default, 'NextSafeStep', 'Configurable'))
+    mapping = dict(re.findall(r'Self::(\w+) => "(roles\.[^"]+)"', source))
+    for variant, default in re.findall(r'role\(AgentRole::(\w+), \|\| \{\s*json!\(\s*("(?:[^"\\]|\\[\s\S])*")\s*\)\s*\}\)', source):
+        rows.append((mapping[variant], variant, 'Editable role instructions; policies and selected tools still apply.', 'Instructions', 'Workspace → Project', json.dumps(rust_string(default), ensure_ascii=False), 'NextSafeStep', 'Configurable'))
     if not rows or len({row[0] for row in rows}) != len(rows):
         raise ValueError('missing or duplicate catalog settings')
     return rows

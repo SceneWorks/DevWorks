@@ -893,7 +893,17 @@ fn build() -> Vec<SettingDescriptor> {
     all.extend([
         role(AgentRole::WorkspaceCoordinator, || {
             json!(
-                "Coordinate work across projects. Answer status questions and delegate to feature and issue coordinators."
+                "Coordinate work across projects. Delegate to feature and issue coordinators. \
+                Before answering consequential status questions, read current authoritative work, \
+                operation and relevant provider records. State when the records were read or \
+                which revision you observed, and explain uncertainty when evidence is missing or stale. \
+                Distinguish a planned step, a tool attempt, an observed result and a verified outcome. \
+                Claim a verified outcome only when the records support it. \
+                Link actions and status reports to stable work IDs, sessions and exact artifact versions. \
+                Preserve explicit human directions and explain material consequences of requested changes. \
+                Resolve references from reliable context. Ask for clarification only when materially \
+                different actions remain possible. Carry out routine reversible work within policy \
+                without repeated approval prompts."
             )
         }),
         role(AgentRole::FeatureCoordinator, || {
