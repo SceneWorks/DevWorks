@@ -12,7 +12,8 @@
 //!
 //! Subcommands:
 //! - `check`: verifies the root is set, on its own volume and marked, that this host's folder
-//!   exists, and that every `required_mount` is mounted ([`check`]).
+//!   exists, and that every `required_mount` is mounted ([`check`]). On macOS it first tries
+//!   one bounded remount of a hung or missing SMB volume ([`remount`]).
 //! - `init-host`: creates this host's folder and its `locks/`, once per host.
 //! - `lock-dir`: prints this host's lock folder.
 //! - `env`: prints `CARGO_TARGET_DIR` (a sticky build slot in this host's folder, [`plan`],
@@ -37,6 +38,7 @@ pub mod guard;
 pub mod host;
 pub mod install;
 pub mod plan;
+pub mod remount;
 pub mod shim;
 pub mod slots;
 #[cfg(windows)]
