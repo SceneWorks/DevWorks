@@ -261,11 +261,23 @@ pub enum Step {
 
 /// The steps for a volume: nothing when it answers again, a remount when it is gone, and a
 /// force-unmount first when it is listed but dead. A source is needed only for a remount.
-pub fn plan(live: Live, source: Result<SmbSource, String>) -> Result<Vec<Step>, String> {
+///
+/// The remount is validated for `volume` ([`mount_command`]) before any step is returned, so a
+/// share that could not be mounted back at `volume` is never force-unmounted first.
+pub fn plan(
+    live: Live,
+    volume: &Path,
+    source: Result<SmbSource, String>,
+) -> Result<Vec<Step>, String> {
+    if live == Live::Responsive {
+        return Ok(Vec::new());
+    }
+    let source = source?;
+    mount_command(&source, volume)?;
     Ok(match live {
         Live::Responsive => Vec::new(),
-        Live::Absent => vec![Step::Mount(source?)],
-        Live::Unresponsive => vec![Step::ForceUnmount, Step::Mount(source?)],
+        Live::Absent => vec![Step::Mount(source)],
+        Live::Unresponsive => vec![Step::ForceUnmount, Step::Mount(source)],
     })
 }
 
@@ -662,7 +674,7 @@ pub fn recover<T>(
                 entry,
                 &system.sources_file(),
             );
-            plan(live, source).map_err(&fail)?
+            plan(live, &volume, source).map_err(&fail)?
         };
         if steps.is_empty() {
             system.notice("checking again");
@@ -1621,22 +1633,45 @@ mod tests {
     #[test]
     fn plan_matches_the_volume_state() {
         let source = || Ok(src("smb://michael@tower/Work"));
-        assert_eq!(plan(Live::Responsive, Err("unused".into())), Ok(vec![]));
+        let work = Path::new(WORK);
         assert_eq!(
-            plan(Live::Absent, source()),
+            plan(Live::Responsive, work, Err("unused".into())),
+            Ok(vec![])
+        );
+        assert_eq!(
+            plan(Live::Absent, work, source()),
             Ok(vec![Step::Mount(src("smb://michael@tower/Work"))])
         );
         assert_eq!(
-            plan(Live::Unresponsive, source()),
+            plan(Live::Unresponsive, work, source()),
             Ok(vec![
                 Step::ForceUnmount,
                 Step::Mount(src("smb://michael@tower/Work"))
             ])
         );
         assert_eq!(
-            plan(Live::Absent, Err("no source".into())),
+            plan(Live::Absent, work, Err("no source".into())),
             Err("no source".into())
         );
+        // A share NetFS could not mount back at this mount point is refused up front.
+        let mismatched = plan(
+            Live::Unresponsive,
+            work,
+            Ok(src("//michael@tower/devshare")),
+        );
+        assert!(mismatched.unwrap_err().contains("/Volumes/devshare"));
+    }
+
+    #[test]
+    fn a_share_that_cannot_be_remounted_here_is_never_force_unmounted() {
+        let fake = Fake {
+            table: RefCell::new(vec![smb_entry("//michael@tower/devshare", WORK)]),
+            ..Fake::default()
+        };
+        let err = run(&fake, hung(WORK), vec![]).unwrap_err();
+        assert!(err.to_string().contains("/Volumes/devshare"), "{err}");
+        assert!(!fake.calls().iter().any(|c| c.starts_with("unmount")));
+        assert!(!fake.calls().iter().any(|c| c.starts_with("users")));
     }
 
     #[test]
