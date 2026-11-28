@@ -165,10 +165,18 @@ fn local(kind: &str, source: &str) -> Id {
     Id::new(format!("import-{}", &key[..48])).unwrap()
 }
 
+fn import_root(name: &str) -> Root {
+    let mut root = Root::new(name);
+    // CI links Cargo's scratch directory to a RAM disk. The registered import root must use
+    // its canonical path, and the fixture guard still owns the original scratch entry.
+    root.0 = root.0.canonicalize().expect("canonical fixture root");
+    root
+}
+
 #[test]
 fn native_v1_import_deduplicates_preserves_history_and_never_adopts_source_work() {
     let _case = native_runtime_case();
-    let root = Root::new("selected-work-import");
+    let root = import_root("selected-work-import");
     let engine = start(&root);
     let backend = engine.backend();
     let b = &*backend;
@@ -273,7 +281,7 @@ fn native_runtime_accepts_export_from_frozen_mariadb_schema_when_supplied() {
         return;
     };
     let _case = native_runtime_case();
-    let root = Root::new("pinned-codegraph-export");
+    let root = import_root("pinned-codegraph-export");
     let engine = start(&root);
     std::fs::copy(fixture, root.0.join("work-imports/source.ndjson")).unwrap();
     let backend = engine.backend();
@@ -347,7 +355,7 @@ fn native_authorized_job_runs_delta_for_same_owner_and_scope() {
     use devworks_core::registry::SchemaRevision;
     use devworks_core::services::jobs::{argument_schema, capability_id};
     let _case = native_runtime_case();
-    let root = Root::new("scheduled-work-import");
+    let root = import_root("scheduled-work-import");
     let engine = start(&root);
     let backend = engine.backend();
     let b = &*backend;
@@ -443,7 +451,7 @@ fn historical_code_location_resolves_only_against_an_explicit_native_index() {
     use std::process::Command;
 
     let _case = native_runtime_case();
-    let root = Root::new("indexed-work-import");
+    let root = import_root("indexed-work-import");
     let sources = root.dir("import-index-sources");
     let repo = sources.join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -624,7 +632,7 @@ fn historical_code_location_resolves_only_against_an_explicit_native_index() {
 #[test]
 fn staged_import_survives_source_replacement_and_a_queued_stop_survives_restart() {
     let _case = native_runtime_case();
-    let root = Root::new("work-import-recovery");
+    let root = import_root("work-import-recovery");
     let captured = 1795300702715_i64;
     let path = root.0.join("work-imports/source.ndjson");
     let engine = start(&root);
@@ -710,7 +718,7 @@ fn staged_import_survives_source_replacement_and_a_queued_stop_survives_restart(
 fn settings_opens_the_native_snapshot_preview() {
     use eframe::egui::accesskit::Role;
     let _case = native_runtime_case();
-    let root = Root::new("work-import-shell");
+    let root = import_root("work-import-shell");
     let engine = start(&root);
     let path = root.0.join("work-imports/source.ndjson");
     export(
@@ -750,7 +758,7 @@ fn settings_opens_the_native_snapshot_preview() {
 #[test]
 fn first_delta_retains_the_older_parent_of_current_and_large_history() {
     let _case = native_runtime_case();
-    let root = Root::new("work-import-history-window");
+    let root = import_root("work-import-history-window");
     let engine = start(&root);
     let backend = engine.backend();
     let b = &*backend;
