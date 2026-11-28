@@ -136,6 +136,7 @@ pub struct SqliteConfig {
     pub read_wait: Duration,
     /// Bounded SQLite busy handling per connection.
     pub busy_timeout: Duration,
+    relaxed_durability: bool,
     /// Diagnostics only: counts the SQLite work every connection of this store performs.
     /// Absent in production, where reads keep their coarse cancellation check.
     pub work_probe: Option<Arc<WorkProbe>>,
@@ -208,10 +209,17 @@ impl SqliteConfig {
             bulk_share: 4,
             read_wait: Duration::from_secs(5),
             busy_timeout: Duration::from_secs(5),
+            relaxed_durability: false,
             work_probe: None,
             workspace_archives: None,
             app_update: None,
         }
+    }
+
+    /// Use WAL with NORMAL synchronization and no macOS full-fsync on a test store's writer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn relax_durability_for_tests(&mut self) {
+        self.relaxed_durability = true;
     }
 }
 
@@ -342,7 +350,12 @@ impl SqliteStore {
             let runtime = conn::verify_runtime(&probe)?;
             (None, runtime, meta, access, None)
         } else {
-            let writer_conn = conn::open(&path, Role::Writer, config.busy_timeout)?;
+            let writer_conn = conn::open_with_durability(
+                &path,
+                Role::Writer,
+                config.busy_timeout,
+                config.relaxed_durability,
+            )?;
             let runtime = conn::verify_runtime(&writer_conn)?;
             let ids = config.ids.clone();
             let (meta, access) = migrations::prepare(

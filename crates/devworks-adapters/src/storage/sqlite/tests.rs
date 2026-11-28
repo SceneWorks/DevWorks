@@ -53,7 +53,8 @@ impl Harness {
     /// Opens the store. An empty root is first seeded with a migrated copy carrying the identity,
     /// ledger time and build a fresh bootstrap would have written (see `seed`).
     pub(super) fn store(&self) -> SqliteStore {
-        let config = self.config();
+        let mut config = self.config();
+        config.relax_durability_for_tests();
         if !config.data_root.join(DATABASE_FILE).exists() {
             seed_migrated_store(
                 &config.data_root,
@@ -226,7 +227,7 @@ fn seeded_store_matches_a_fresh_bootstrap() {
 #[test]
 fn effective_durability_settings_are_verified() {
     let h = Harness::new();
-    let s = h.store();
+    let s = h.bootstrapped_store();
     let w = s.writer_settings().unwrap();
     assert_eq!(w.journal_mode.to_ascii_lowercase(), "wal");
     assert!(w.foreign_keys);
@@ -234,6 +235,7 @@ fn effective_durability_settings_are_verified() {
     assert!(!w.query_only);
     if cfg!(target_os = "macos") {
         assert!(w.fullfsync, "macOS full-fsync requested and honoured");
+        assert!(w.checkpoint_fullfsync);
     }
     let r = s.reader_settings().unwrap();
     assert!(r.foreign_keys && r.query_only);
@@ -241,6 +243,19 @@ fn effective_durability_settings_are_verified() {
     let lease = s.lease(None).unwrap();
     let conn = lease.conn.as_ref().unwrap();
     assert!(conn.execute("DELETE FROM actors", []).is_err());
+}
+
+#[test]
+fn shared_test_store_uses_relaxed_durability() {
+    let h = Harness::new();
+    let s = h.store();
+    let w = s.writer_settings().unwrap();
+    assert_eq!(w.journal_mode.to_ascii_lowercase(), "wal");
+    assert!(w.foreign_keys && !w.query_only);
+    assert_eq!(w.synchronous, 1, "synchronous=NORMAL on the test writer");
+    assert!(!w.fullfsync && !w.checkpoint_fullfsync);
+    let r = s.reader_settings().unwrap();
+    assert!(r.foreign_keys && r.query_only);
 }
 
 #[test]
