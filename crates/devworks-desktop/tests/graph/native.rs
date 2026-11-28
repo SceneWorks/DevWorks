@@ -297,10 +297,18 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
         })
     };
     let mut fallback = source(selected, 11, 0, 'a');
-    fallback["sourceId"] = json!("independent-reviewer");
+    fallback["sourceId"] = json!("fallback-reviewer-agent");
     fallback["sourceKind"] = json!("InAppFallback");
     fallback["state"] = json!("Failed");
     fallback["zeroFindingsConfirmed"] = json!(false);
+    let mut independent = source(selected, 12, 0, 'b');
+    independent["sourceId"] = json!("independent-reviewer");
+    independent["sourceKind"] = json!("InAppIndependent");
+    independent["runId"] = json!("review-session");
+    let independent_binding = json!({
+        "assignment_id":"review-assignment","session_id":"review-session",
+        "actor":"independent-reviewer-agent","repositories":[selected]
+    });
     let root = RootId(issue.id);
     let targets: Vec<_> = [selected, other_id]
         .into_iter()
@@ -325,20 +333,27 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
     let actor = store.info().host_actor.clone();
     let project_id = owner.clone();
     let root_id = root.clone();
-    let fixtures = [
-        ("review-01", vec![source(other_id, 99, 0, 'c')]),
+    let mut fixtures = vec![
+        ("review-01".into(), vec![source(other_id, 99, 0, 'c')]),
         (
-            "review-02",
+            "review-02".into(),
             vec![
                 source(selected, 11, 2, 'a'),
                 fallback,
                 source(other_id, 98, 1, 'c'),
             ],
         ),
-        ("review-03", vec![source(selected, 12, 0, 'b')]),
+        ("review-03".into(), vec![independent]),
     ];
+    fixtures.extend((0..24).map(|i| {
+        (
+            format!("review-extra-{i:02}"),
+            vec![source(selected, 100 + i, 0, 'b')],
+        )
+    }));
     run_write(&**store, WriteOptions::fixture(), move |tx| {
         for (id, sources) in fixtures {
+            let local_binding = (id == "review-03").then_some(&independent_binding);
             let id = Id::new(id).unwrap();
             tx.git().put_code_review(&StoredCodeReview {
                 id: id.clone(), project_id: project_id.clone(), root_id: root_id.clone(),
@@ -347,7 +362,7 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
                     "value":{"id":id,"revision":"1","rootId":root_id,"state":"ChangesRequired",
                         "findingIds":["aggregate-finding"],"headDigest":"e".repeat(64),"sources":sources},
                     "target":target,"requested_by":actor,"revision_of_policy":1,
-                    "source_artifacts":[],"local_binding":null,"operation":"review-operation",
+                    "source_artifacts":[],"local_binding":local_binding,"operation":"review-operation",
                     "restore_epoch":1,"failure":null
                 }),
             }, None)?;
@@ -355,8 +370,8 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
         Ok(())
     }).unwrap();
 
-    let listing = |revision, scope, repository: Option<&str>, cursor: Option<&str>| {
-        let mut body = json!({"kind":"reviews.list", "scope":scope, "page":{"limit":1}});
+    let listing = |revision, scope, repository: Option<&str>, cursor: Option<&str>, limit| {
+        let mut body = json!({"kind":"reviews.list", "scope":scope, "page":{"limit":limit}});
         if let Some(repo) = repository {
             body["repositoryId"] = json!(repo);
         }
@@ -386,7 +401,7 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
     let scope = json!({"kind":"Project","projectId":owner});
     for revision in [1, 15] {
         assert_eq!(
-            listing(revision, scope.clone(), None, None)
+            listing(revision, scope.clone(), None, None, 1)
                 .unwrap()
                 .items
                 .0[0]
@@ -395,15 +410,16 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
             "review-01"
         );
         assert_eq!(
-            listing(revision, scope.clone(), Some(selected), None).unwrap_err(),
+            listing(revision, scope.clone(), Some(selected), None, 1).unwrap_err(),
             DomainErrorCode::InvalidArgument
         );
     }
-    let first = listing(32, scope.clone(), Some(selected), None).unwrap();
+    let first = listing(32, scope.clone(), Some(selected), None, 1).unwrap();
     assert_eq!(first.items.0[0].id.as_str(), "review-02");
     let cursor = first.next_cursor.as_ref().unwrap().0.as_str();
-    let last = listing(32, scope.clone(), Some(selected), Some(cursor)).unwrap();
+    let last = listing(32, scope.clone(), Some(selected), Some(cursor), 25).unwrap();
     assert_eq!(last.items.0[0].id.as_str(), "review-03");
+    assert_eq!(last.items.0.len(), 25);
     assert!(last.next_cursor.is_none());
     let empty_scope = json!({"kind":"Project","projectId":empty});
     for (scope, repo) in [
@@ -412,12 +428,12 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
         (empty_scope.clone(), Some(selected)),
     ] {
         assert_eq!(
-            listing(32, scope, repo, Some(cursor)).unwrap_err(),
+            listing(32, scope, repo, Some(cursor), 1).unwrap_err(),
             DomainErrorCode::CursorExpired
         );
     }
     assert_eq!(
-        listing(32, empty_scope, Some(other_id), None).unwrap_err(),
+        listing(32, empty_scope, Some(other_id), None, 1).unwrap_err(),
         DomainErrorCode::NotFound
     );
 
@@ -443,7 +459,8 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
     for label in [
         "PR #12",
         "GitHub bot 42",
-        "In-app fallback reviewer",
+        "In-app fallback reviewer · fallback-reviewer-agent",
+        "Independent reviewer · independent-reviewer-agent",
         "Findings recorded · 2",
         "Findings recorded · 0",
         "Outcome · Completed",
@@ -453,6 +470,17 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
     }
     assert!(has_text(&h, &format!("Reviewed head · {}", sha('a'))));
     assert!(!has_text(&h, "PR #98"));
+
+    click(&mut h, Role::Button, "More reviews");
+    assert_eq!(h.query_all_by_label("PR #123").count(), 1);
+    assert!(
+        h.query_by_role_and_label(Role::Button, "More reviews")
+            .is_none()
+    );
+    h.get_by_role_and_label(Role::Button, "Refresh reviews")
+        .scroll_to_me();
+    settle(&mut h);
+    assert_eq!(h.query_all_by_label("PR #11").count(), 2);
 
     gate.close();
     h.get_by_role_and_label(Role::Button, "Refresh reviews")
@@ -1429,7 +1457,7 @@ fn native_repository_analysis_opens_the_measured_capture() {
     }
 
     let mut h = f.ui(backend);
-    click(&mut h, Role::Button, "Analysis");
+    graph_tab(&mut h, "Health");
     step_until_progressing(
         &mut h,
         "measured repository health",

@@ -210,8 +210,17 @@ impl RepositoryReviews {
                         id.strip_prefix("github-bot-")
                             .map_or_else(|| id.to_owned(), |number| format!("GitHub bot {number}"))
                     }
-                    ReviewSourceKind::InAppIndependent => "Independent reviewer".into(),
-                    ReviewSourceKind::InAppFallback => "In-app fallback reviewer".into(),
+                    ReviewSourceKind::InAppIndependent
+                        if review.source_id.as_str() == "independent-reviewer" =>
+                    {
+                        "Independent reviewer".into()
+                    }
+                    ReviewSourceKind::InAppIndependent => {
+                        format!("Independent reviewer · {}", review.source_id.as_str())
+                    }
+                    ReviewSourceKind::InAppFallback => {
+                        format!("In-app fallback reviewer · {}", review.source_id.as_str())
+                    }
                 });
                 ui.label(format!(
                     "Findings recorded · {}",
@@ -702,7 +711,13 @@ impl GraphScreen {
                                         None,
                                     ),
                                 )),
-                                4 => actions.push(Action::Reviews { more: false }),
+                                4 => {
+                                    state.reviews = RepositoryReviews {
+                                        loading: true,
+                                        ..Default::default()
+                                    };
+                                    actions.push(Action::Reviews { more: false });
+                                }
                                 _ => {}
                             }
                         }
