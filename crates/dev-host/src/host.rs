@@ -97,6 +97,22 @@ pub fn sanitize(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// [`local_name`], giving up after `timeout` so a stuck `scutil` (macOS) fails as itself and
+/// is never mistaken for a hung volume.
+pub fn local_name_within(timeout: std::time::Duration) -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(local_name());
+    });
+    rx.recv_timeout(timeout).unwrap_or_else(|_| {
+        Err(format!(
+            "reading this host's name did not finish within {}s (macOS: /usr/sbin/scutil \
+             --get LocalHostName); the storage was not probed",
+            timeout.as_secs()
+        ))
+    })
+}
+
 /// This machine's host name as the operating system reports it (not yet sanitized).
 #[cfg(target_os = "macos")]
 pub fn local_name() -> Result<String, String> {

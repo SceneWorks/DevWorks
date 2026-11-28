@@ -6,10 +6,17 @@
 //! fails with a [`Fault`] (a probe under `/Volumes/<name>` hung, or the volume is not mounted),
 //! [`recover`] tries, once per volume and within [`RECOVERY_TIMEOUT`] in all:
 //!
-//! 1. Read the mount table. A volume that is still listed gets [`LIVENESS_TIMEOUT`] to answer;
-//!    if it does, nothing is unmounted (a slow NAS is not a dead one, and another job may be
-//!    using the share) and the check simply runs again.
-//! 2. A listed volume that does not answer is force-unmounted (`diskutil unmount force`).
+//! 1. Read the mount table and say what it shows: the entry, the account that mounted it, and
+//!    the user and launchd session this check runs in. A volume that is still listed is given
+//!    time to answer before anything counts as hung: the very path that timed out gets
+//!    [`WAKE_GRACE`] (an idle NAS can take longer than the check's 8 s to wake its disks), a
+//!    listed volume that failed to stat gets [`LIVENESS_TIMEOUT`]. If it answers, nothing is
+//!    unmounted (a slow NAS is not a dead one, and another job may be using the share): the
+//!    time it took is reported and the check simply runs again.
+//! 2. A listed volume that does not answer is force-unmounted (`diskutil unmount force`,
+//!    falling back to `umount -f`), but only when no other process has a file open on it
+//!    (`lsof`): a share in use is never pulled out from under a build. If that cannot be
+//!    established, nothing is unmounted and the check fails.
 //! 3. The share is mounted again with this host's own account (E15: never as guest), from the
 //!    source named in [`SOURCES_FILE`] or, failing that, the source the mount table showed.
 //!    The password comes from the login keychain, as for a Finder mount; no credential is ever
@@ -26,6 +33,9 @@
 //!
 //! The decisions ([`plan`], [`choose_source`], [`verify_mounted`], [`recover`]) are pure over
 //! the [`MountSystem`] trait; [`SystemMounts`] is the real macOS implementation.
+//!
+//! Set-up (each Mac's own NAS account, keychain, `remount.conf`) and the rollout drill are in
+//! `crates/dev-host/docs/macos-shares.md`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -35,11 +45,24 @@ use crate::check::{CHECK_TIMEOUT, Failure, Fault, MARKER};
 /// The most time a recovery may take after the first check failed, the re-run check included.
 pub const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long a volume still in the mount table gets to answer before it counts as hung.
+/// How long a volume still in the mount table, which failed to stat, gets to answer before it
+/// counts as dead.
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the path that timed out gets to answer a second time before the volume counts as
+/// hung: the second, longer try at a share that may only be waking up. It is generous because
+/// a force-unmount breaks every other job using the share.
+pub const WAKE_GRACE: Duration = Duration::from_secs(25);
 
 /// How long reading the mount table may take.
 const TABLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long finding who still uses a share (`lsof`) may take.
+const USERS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The part of the budget a mount never gets, so a wrong mount (a guest one) can always be
+/// taken down again within the budget.
+const UNDO_RESERVE: Duration = Duration::from_secs(10);
 
 /// The optional per-host file naming each volume's SMB source, one
 /// `<mount point> = smb://<account>@<server>/<share>` per line (`#` starts a comment). It lives
@@ -129,6 +152,16 @@ pub struct MountEntry {
     pub source: String,
     pub mount_point: PathBuf,
     pub fs_type: String,
+    /// The account that mounted it (`mounted by <user>`), when the table says.
+    pub owner: Option<String>,
+}
+
+/// Whether two mount points name the same folder. `/Volumes` is on a case-insensitive APFS
+/// volume, so `/Volumes/work` is `/Volumes/Work`.
+pub fn same_mount_point(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('/'))
 }
 
 /// Parses `mount` output. Lines that do not fit the format are skipped.
@@ -137,11 +170,16 @@ pub fn parse_mount_table(text: &str) -> Vec<MountEntry> {
         .filter_map(|line| {
             let (head, options) = line.trim_end().rsplit_once(" (")?;
             let (source, mount_point) = head.split_once(" on ")?;
-            let fs_type = options.trim_end_matches(')').split(',').next()?.trim();
+            let mut options = options.trim_end_matches(')').split(',').map(str::trim);
+            let fs_type = options.next()?;
+            let owner = options
+                .find_map(|option| option.strip_prefix("mounted by "))
+                .map(str::to_owned);
             Some(MountEntry {
                 source: source.to_owned(),
                 mount_point: PathBuf::from(mount_point),
                 fs_type: fs_type.to_owned(),
+                owner,
             })
         })
         .collect()
@@ -249,7 +287,10 @@ pub fn verify_mounted(
     source: &SmbSource,
     table: &[MountEntry],
 ) -> Result<(), (String, bool)> {
-    let Some(entry) = table.iter().find(|e| e.mount_point == volume) else {
+    let Some(entry) = table
+        .iter()
+        .find(|e| same_mount_point(&e.mount_point, volume))
+    else {
         let elsewhere = table.iter().find(|e| {
             e.fs_type == "smbfs"
                 && SmbSource::parse(&e.source).is_ok_and(|found| found.same_share(source))
@@ -295,6 +336,65 @@ pub fn verify_mounted(
     }
 }
 
+/// The other processes `lsof -F pc` lists, as `pid <n> (<command>)`, leaving out `own_pid`
+/// (this check's own probe threads may still be waiting on the share).
+pub fn parse_lsof(text: &str, own_pid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pid: Option<u32> = None;
+    for line in text.lines() {
+        if let Some(n) = line.strip_prefix('p') {
+            pid = n.trim().parse().ok().filter(|&n| n != own_pid);
+            if let Some(n) = pid {
+                out.push(format!("pid {n}"));
+            }
+        } else if let (Some(command), Some(_)) = (line.strip_prefix('c'), pid)
+            && let Some(last) = out.last_mut()
+        {
+            last.push_str(&format!(" ({command})"));
+        }
+    }
+    out
+}
+
+/// Who this check runs as: the context an SMB mount must be reachable from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Context {
+    /// The user name (`id -un`).
+    pub user: Option<String>,
+    /// The launchd session type (`launchctl managername`: `Aqua` for a logged-in desktop
+    /// session, `Background`, `System`, ...).
+    pub session: Option<String>,
+}
+
+/// What the mount table and the check's own context say about `volume`, for the failure
+/// message and the log: the entry, the account that mounted it and the user and session this
+/// check runs in, with a note when the mount belongs to another account.
+pub fn diagnose(volume: &Path, entry: Option<&MountEntry>, context: &Context) -> String {
+    let unknown = || "unknown".to_owned();
+    let user = context.user.clone().unwrap_or_else(unknown);
+    let session = context.session.clone().unwrap_or_else(unknown);
+    let seen = match entry {
+        None => format!("{} is not in the mount table", volume.display()),
+        Some(e) => format!(
+            "mount table: {} on {} ({}, mounted by {})",
+            e.source,
+            e.mount_point.display(),
+            e.fs_type,
+            e.owner.clone().unwrap_or_else(unknown)
+        ),
+    };
+    let mut out = format!("{seen}; this check runs as {user} in launchd session {session}");
+    if let (Some(owner), Some(user)) = (entry.and_then(|e| e.owner.as_deref()), &context.user)
+        && owner != user
+    {
+        out.push_str(&format!(
+            "; the mount belongs to {owner}, not to {user}, and macOS SMB mounts serve the \
+             account that mounted them"
+        ));
+    }
+    out
+}
+
 /// Held while a recovery runs, so recoveries on one machine never overlap.
 pub struct Lock {
     /// Keeps the lock file (and its lock) open; `None` in fakes.
@@ -321,9 +421,15 @@ pub trait MountSystem {
     fn configured_source(&self, volume: &Path) -> Result<Option<String>, String>;
     /// Where [`SOURCES_FILE`] lives, for messages.
     fn sources_file(&self) -> PathBuf;
-    /// Whether `volume` answers a stat and a directory read within `timeout`.
-    fn responds(&self, volume: &Path, timeout: Duration) -> bool;
-    /// `diskutil unmount force <volume>`.
+    /// How long `path` took to answer a stat (and, for a folder, a directory read), or `None`
+    /// when it failed or did not answer within `timeout`.
+    fn responds(&self, path: &Path, timeout: Duration) -> Option<Duration>;
+    /// The user and launchd session this check runs in.
+    fn context(&self) -> Context;
+    /// The other processes with a file open on `volume` (`lsof`), as `pid <n> (<command>)`;
+    /// `Err` when that cannot be established in time.
+    fn users_of(&self, volume: &Path, timeout: Duration) -> Result<Vec<String>, String>;
+    /// `diskutil unmount force <volume>`, falling back to `umount -f`.
     fn force_unmount(&self, volume: &Path, timeout: Duration) -> Result<(), String>;
     /// Mounts `source` at `volume` with this host's account and the keychain's password.
     fn mount(&self, source: &SmbSource, volume: &Path, timeout: Duration) -> Result<(), String>;
@@ -385,7 +491,7 @@ pub fn recover<T>(
     mut recheck: impl FnMut(Duration) -> Result<T, Failure>,
     budget: Duration,
 ) -> Result<T, RecoveryError> {
-    if first.fault.is_none() {
+    if first.faults.is_empty() {
         return Err(RecoveryError::NotRecoverable(first.message));
     }
     let deadline = Instant::now() + budget;
@@ -394,27 +500,30 @@ pub fn recover<T>(
     let mut tried: Vec<PathBuf> = Vec::new();
     let mut lock: Option<Lock> = None;
     loop {
-        let Some(fault) = failure.fault.clone() else {
+        // The first fault on a volume not yet tried: each volume gets one recovery.
+        let Some(fault) = failure
+            .faults
+            .iter()
+            .find(|f| !tried.iter().any(|t| same_mount_point(t, f.volume())))
+            .cloned()
+        else {
             return Err(still_failing(&tried, failure));
         };
         let volume = fault.volume().to_path_buf();
-        if tried.contains(&volume) {
-            return Err(still_failing(&tried, failure));
-        }
-        let original = failure.message.clone();
-        let fail = |error: String| RecoveryError::Remount {
-            original: original.clone(),
+        let mut original = failure.message.clone();
+        let fail = |original: &str, error: String| RecoveryError::Remount {
+            original: original.to_owned(),
             volume: volume.clone(),
             error,
         };
         if left().is_zero() {
-            return Err(fail(format!(
-                "the {}s recovery budget ran out",
-                budget.as_secs()
-            )));
+            return Err(fail(
+                &original,
+                format!("the {}s recovery budget ran out", budget.as_secs()),
+            ));
         }
         if lock.is_none() {
-            let taken = system.lock(left()).map_err(&fail)?;
+            let taken = system.lock(left()).map_err(|e| fail(&original, e))?;
             let waited = taken.waited;
             lock = Some(taken);
             if waited {
@@ -429,24 +538,48 @@ pub fn recover<T>(
             }
         }
         tried.push(volume.clone());
-        let state = match fault {
-            Fault::Hung(_) => "is hung",
-            Fault::Missing(_) => "is not mounted",
+        let (state, probe, wait) = match &fault {
+            Fault::Hung { path, .. } => ("did not answer in time", path.clone(), WAKE_GRACE),
+            Fault::Missing(_) => ("is not mounted", volume.clone(), LIVENESS_TIMEOUT),
         };
+        let table = system
+            .mount_table(left().min(TABLE_TIMEOUT))
+            .map_err(|e| fail(&original, e))?;
+        let entry = table
+            .iter()
+            .find(|e| same_mount_point(&e.mount_point, &volume));
+        let seen = diagnose(&volume, entry, &system.context());
+        original = format!("{original} [{seen}]");
         system.notice(&format!(
-            "{} {state}; trying one remount (at most {}s)",
+            "{} {state}; {seen}; trying to recover it (at most {}s)",
             volume.display(),
             budget.as_secs()
         ));
-        let table = system
-            .mount_table(left().min(TABLE_TIMEOUT))
-            .map_err(&fail)?;
-        let entry = table.iter().find(|e| e.mount_point == volume);
         let live = match entry {
             None => Live::Absent,
-            Some(_) if system.responds(&volume, left().min(LIVENESS_TIMEOUT)) => Live::Responsive,
-            Some(_) => Live::Unresponsive,
+            Some(_) => {
+                if matches!(fault, Fault::Hung { .. }) {
+                    system.notice(&format!(
+                        "giving {} up to {}s more to answer before treating it as hung",
+                        probe.display(),
+                        wait.min(left()).as_secs()
+                    ));
+                }
+                match system.responds(&probe, left().min(wait)) {
+                    Some(took) => {
+                        system.notice(&format!(
+                            "{} answered after {:.1}s on the second try, so the share is slow \
+                             (a NAS waking up?), not hung; it stays mounted",
+                            probe.display(),
+                            took.as_secs_f64()
+                        ));
+                        Live::Responsive
+                    }
+                    None => Live::Unresponsive,
+                }
+            }
         };
+        let fail = |error: String| fail(&original, error);
         let configured = system.configured_source(&volume).map_err(&fail)?;
         let source = choose_source(
             &volume,
@@ -456,10 +589,7 @@ pub fn recover<T>(
         );
         let steps = plan(live, source).map_err(&fail)?;
         if steps.is_empty() {
-            system.notice(&format!(
-                "{} answers now, so it stays mounted; checking again",
-                volume.display()
-            ));
+            system.notice("checking again");
         }
         for step in &steps {
             if left().is_zero() {
@@ -470,10 +600,28 @@ pub fn recover<T>(
             }
             match step {
                 Step::ForceUnmount => {
-                    system.notice(&format!("force-unmounting {}", volume.display()));
+                    let users = system
+                        .users_of(&volume, left().min(USERS_TIMEOUT))
+                        .map_err(|e| {
+                            fail(format!(
+                                "it does not answer, but it could not be shown to be idle \
+                                 ({e}), so it was not force-unmounted"
+                            ))
+                        })?;
+                    if !users.is_empty() {
+                        return Err(fail(format!(
+                            "it does not answer, but other processes still use it ({}), so \
+                             it was not force-unmounted; retry when they finish",
+                            users.join(", ")
+                        )));
+                    }
+                    system.notice(&format!(
+                        "{} is idle and does not answer; force-unmounting it",
+                        volume.display()
+                    ));
                     system
                         .force_unmount(&volume, left())
-                        .map_err(|e| fail(format!("diskutil unmount force failed: {e}")))?;
+                        .map_err(|e| fail(format!("the force-unmount failed: {e}")))?;
                 }
                 Step::Mount(source) => {
                     system.notice(&format!(
@@ -482,15 +630,21 @@ pub fn recover<T>(
                         volume.display()
                     ));
                     system
-                        .mount(source, &volume, left())
+                        .mount(source, &volume, left().saturating_sub(UNDO_RESERVE))
                         .map_err(|e| fail(format!("mounting {} failed: {e}", source.url())))?;
                     let table = system
                         .mount_table(left().min(TABLE_TIMEOUT))
                         .map_err(&fail)?;
                     if let Err((reason, unmount)) = verify_mounted(&volume, source, &table) {
                         if unmount {
-                            let _ = system.force_unmount(&volume, left());
-                            return Err(fail(format!("{reason}; unmounted it again")));
+                            return Err(fail(match system.force_unmount(&volume, left()) {
+                                Ok(()) => format!("{reason}; unmounted it again"),
+                                Err(e) => format!(
+                                    "{reason}, and unmounting it again failed ({e}): unmount \
+                                     {} by hand",
+                                    volume.display()
+                                ),
+                            }));
                         }
                         return Err(fail(reason));
                     }
@@ -545,8 +699,26 @@ pub fn mount_command(
     source: &SmbSource,
     volume: &Path,
     mount_point_exists: bool,
-) -> (&'static str, Vec<String>) {
-    if mount_point_exists {
+) -> Result<(&'static str, Vec<String>), String> {
+    if !mount_point_exists {
+        // NetFS names the mount point after the share, so it can only recreate a volume whose
+        // folder name is the share's.
+        let share = source.share.rsplit('/').next().unwrap_or_default();
+        let folder = volume
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !share.eq_ignore_ascii_case(&folder) {
+            return Err(format!(
+                "{} is gone, and a Finder-style mount of {} would land at /Volumes/{share}; \
+                 mount it once by hand at {}",
+                volume.display(),
+                source.url(),
+                volume.display()
+            ));
+        }
+    }
+    Ok(if mount_point_exists {
         (
             "/sbin/mount_smbfs",
             vec!["-N".to_owned(), source.spec(), volume.display().to_string()],
@@ -561,7 +733,7 @@ pub fn mount_command(
                 format!("mount volume \"{}\"", source.url()),
             ],
         )
-    }
+    })
 }
 
 /// Escapes a GitHub Actions workflow-command message.
@@ -586,7 +758,7 @@ mod system {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use super::{Lock, MountEntry, MountSystem, SOURCES_FILE, SmbSource};
+    use super::{Context, Lock, MountEntry, MountSystem, SOURCES_FILE, SmbSource};
     use crate::Vars;
 
     /// The real macOS mount calls: `mount`, `diskutil`, `mount_smbfs` and `osascript`, each
@@ -613,6 +785,22 @@ mod system {
 
     /// Runs `program` with no input, killing it after `timeout`. Returns its stdout.
     fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
+        let (status, out, err) = run_status(program, args, timeout)?;
+        if status.success() {
+            Ok(out)
+        } else {
+            let said = if err.trim().is_empty() { out } else { err };
+            Err(format!("{program} exited with {status}: {}", said.trim()))
+        }
+    }
+
+    /// Runs `program` with no input, killing it after `timeout`. Returns its exit status,
+    /// stdout and stderr.
+    fn run_status(
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<(std::process::ExitStatus, String, String), String> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -653,13 +841,7 @@ mod system {
         let read = |rx: mpsc::Receiver<String>| {
             rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default()
         };
-        let (out, err) = (read(stdout), read(stderr));
-        if status.success() {
-            Ok(out)
-        } else {
-            let said = if err.trim().is_empty() { out } else { err };
-            Err(format!("{program} exited with {status}: {}", said.trim()))
-        }
+        Ok((status, read(stdout), read(stderr)))
     }
 
     /// Runs `probe` on a worker thread; `false` when it fails or does not finish in time.
@@ -689,7 +871,7 @@ mod system {
             Ok(sources
                 .into_iter()
                 .rev()
-                .find(|(mount_point, _)| mount_point == volume)
+                .find(|(mount_point, _)| super::same_mount_point(mount_point, volume))
                 .map(|(_, source)| source))
         }
 
@@ -700,22 +882,87 @@ mod system {
             }
         }
 
-        fn responds(&self, volume: &Path, timeout: Duration) -> bool {
-            let volume = volume.to_path_buf();
+        fn responds(&self, path: &Path, timeout: Duration) -> Option<Duration> {
+            let path = path.to_path_buf();
+            let started = Instant::now();
             within(timeout, move || {
-                std::fs::metadata(&volume).is_ok_and(|m| m.is_dir())
-                    && std::fs::read_dir(&volume)
-                        .is_ok_and(|mut entries| entries.next().is_none_or(|entry| entry.is_ok()))
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    return false;
+                };
+                // smbfs caches attributes and listings, so a dead mount can still answer for
+                // a path it has seen. A name never looked up before must go to the server,
+                // and a live server answers that it does not exist.
+                let dir = if meta.is_dir() {
+                    path.as_path()
+                } else {
+                    path.parent().unwrap_or(&path)
+                };
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default();
+                let fresh = dir.join(format!(".dev-host-probe-{}-{nanos}", std::process::id()));
+                matches!(
+                    std::fs::symlink_metadata(&fresh),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
             })
+            .then(|| started.elapsed())
+        }
+
+        fn users_of(&self, volume: &Path, timeout: Duration) -> Result<Vec<String>, String> {
+            // -b: never call stat/readlink, which would block on the hung share itself;
+            // +f --: the argument is a file system, so this lists every open file on it.
+            let args = [
+                "-b".to_owned(),
+                "-w".to_owned(),
+                "-F".to_owned(),
+                "pc".to_owned(),
+                "+f".to_owned(),
+                "--".to_owned(),
+                volume.display().to_string(),
+            ];
+            let (status, out, err) = run_status("/usr/sbin/lsof", &args, timeout)?;
+            match status.code() {
+                Some(0) => Ok(super::parse_lsof(&out, std::process::id())),
+                // lsof exits 1 when it finds no open file.
+                Some(1) if out.trim().is_empty() => Ok(Vec::new()),
+                _ => Err(format!(
+                    "/usr/sbin/lsof exited with {status}: {}",
+                    err.trim()
+                )),
+            }
+        }
+
+        fn context(&self) -> Context {
+            let ask = |program: &str, args: &[String]| {
+                run_bounded(program, args, Duration::from_secs(2))
+                    .ok()
+                    .map(|out| out.trim().to_owned())
+                    .filter(|out| !out.is_empty())
+            };
+            Context {
+                user: ask("/usr/bin/id", &["-un".to_owned()]),
+                session: ask("/bin/launchctl", &["managername".to_owned()]),
+            }
         }
 
         fn force_unmount(&self, volume: &Path, timeout: Duration) -> Result<(), String> {
-            let args = [
-                "unmount".to_owned(),
-                "force".to_owned(),
-                volume.display().to_string(),
-            ];
-            run_bounded("/usr/sbin/diskutil", &args, timeout).map(|_| ())
+            let deadline = Instant::now() + timeout;
+            let shown = volume.display().to_string();
+            let args = ["unmount".to_owned(), "force".to_owned(), shown.clone()];
+            let Err(first) = run_bounded("/usr/sbin/diskutil", &args, timeout) else {
+                return Ok(());
+            };
+            // diskutil goes through diskarbitrationd, which can refuse a wedged SMB mount that
+            // the kernel's own forced unmount still takes down.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(first);
+            }
+            run_bounded("/sbin/umount", &["-f".to_owned(), shown], left)
+                .map(|_| ())
+                .map_err(|second| format!("{first}; then {second}"))
         }
 
         fn mount(
@@ -724,15 +971,19 @@ mod system {
             volume: &Path,
             timeout: Duration,
         ) -> Result<(), String> {
+            let deadline = Instant::now() + timeout;
             let exists = {
                 let volume = volume.to_path_buf();
                 within(timeout.min(Duration::from_secs(5)), move || volume.is_dir())
             };
-            let (program, args) = super::mount_command(source, volume, exists);
-            run_bounded(program, &args, timeout).map(|_| ()).map_err(|e| {
+            let (program, args) = super::mount_command(source, volume, exists)?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            run_bounded(program, &args, left).map(|_| ()).map_err(|e| {
                 if e.contains("did not finish") {
                     format!(
-                        "{e} (a password or keychain-access dialog may be waiting on this                          Mac's screen: connect to {} once in Finder with this account, tick                          \"Remember this password in my keychain\", and allow access)",
+                        "{e} (a password or keychain-access dialog may be waiting on this \
+                         Mac's screen: connect to {} once in Finder with this account, tick \
+                         \"Remember this password in my keychain\", and allow access)",
                         source.url()
                     )
                 } else {
@@ -827,11 +1078,11 @@ mod tests {
             source: source.to_owned(),
             mount_point: PathBuf::from(at),
             fs_type: "smbfs".to_owned(),
+            owner: None,
         }
     }
 
     /// A scripted machine: a mount table that steps apply to, and a log of every call.
-    #[derive(Default)]
     struct Fake {
         table: RefCell<Vec<MountEntry>>,
         configured: Vec<(PathBuf, String)>,
@@ -842,7 +1093,29 @@ mod tests {
         unmount_error: Option<String>,
         marker_appears: bool,
         lock_waited: bool,
+        /// Other processes using the share, or why that could not be found out.
+        users: Result<Vec<String>, String>,
+        /// The time limit each mount and unmount was given.
+        limits: RefCell<Vec<(String, Duration)>>,
         calls: RefCell<Vec<String>>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                table: RefCell::default(),
+                configured: Vec::new(),
+                responsive: false,
+                mounts_as: None,
+                mount_error: None,
+                unmount_error: None,
+                marker_appears: false,
+                lock_waited: false,
+                users: Ok(Vec::new()),
+                limits: RefCell::default(),
+                calls: RefCell::default(),
+            }
+        }
     }
 
     impl Fake {
@@ -872,13 +1145,28 @@ mod tests {
             PathBuf::from("/h/.local/share/dev-host/remount.conf")
         }
 
-        fn responds(&self, volume: &Path, _timeout: Duration) -> bool {
-            self.log(format!("probe {}", volume.display()));
-            self.responsive
+        fn responds(&self, path: &Path, timeout: Duration) -> Option<Duration> {
+            self.log(format!("probe {} {}s", path.display(), timeout.as_secs()));
+            self.responsive.then_some(Duration::from_millis(1500))
         }
 
-        fn force_unmount(&self, volume: &Path, _timeout: Duration) -> Result<(), String> {
+        fn context(&self) -> Context {
+            Context {
+                user: Some("michael".to_owned()),
+                session: Some("Background".to_owned()),
+            }
+        }
+
+        fn users_of(&self, volume: &Path, _timeout: Duration) -> Result<Vec<String>, String> {
+            self.log(format!("users {}", volume.display()));
+            self.users.clone()
+        }
+
+        fn force_unmount(&self, volume: &Path, timeout: Duration) -> Result<(), String> {
             self.log(format!("unmount {}", volume.display()));
+            self.limits
+                .borrow_mut()
+                .push(("unmount".to_owned(), timeout));
             if let Some(e) = &self.unmount_error {
                 return Err(e.clone());
             }
@@ -890,9 +1178,10 @@ mod tests {
             &self,
             source: &SmbSource,
             volume: &Path,
-            _timeout: Duration,
+            timeout: Duration,
         ) -> Result<(), String> {
             self.log(format!("mount {} {}", source.spec(), volume.display()));
+            self.limits.borrow_mut().push(("mount".to_owned(), timeout));
             if let Some(e) = &self.mount_error {
                 return Err(e.clone());
             }
@@ -918,15 +1207,27 @@ mod tests {
     fn hung(volume: &str) -> Failure {
         Failure {
             message: format!("{ROOT} did not respond within 8s: its volume is hung"),
-            fault: Some(Fault::Hung(PathBuf::from(volume))),
+            faults: vec![Fault::Hung {
+                volume: PathBuf::from(volume),
+                path: Path::new(ROOT).join(MARKER),
+            }],
         }
     }
 
     fn missing(volume: &str) -> Failure {
         Failure {
             message: format!("{volume} is not mounted"),
-            fault: Some(Fault::Missing(PathBuf::from(volume))),
+            faults: vec![Fault::Missing(PathBuf::from(volume))],
         }
+    }
+
+    /// What the fake logs for the second, longer probe of the path that hung.
+    fn grace_probe() -> String {
+        format!(
+            "probe {} {}s",
+            Path::new(ROOT).join(MARKER).display(),
+            WAKE_GRACE.as_secs()
+        )
     }
 
     /// A re-check that returns the scripted results in order.
@@ -963,7 +1264,8 @@ mod tests {
         assert_eq!(
             fake.calls(),
             vec![
-                format!("probe {WORK}"),
+                grace_probe(),
+                format!("users {WORK}"),
                 format!("unmount {WORK}"),
                 format!("mount //michael@tower/Work {WORK}"),
                 format!("wait {}", Path::new(ROOT).join(MARKER).display()),
@@ -1015,7 +1317,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(run(&fake, hung(WORK), vec![Ok("passed")]), Ok("passed"));
-        assert_eq!(fake.calls(), vec![format!("probe {WORK}")]);
+        assert_eq!(fake.calls(), vec![grace_probe()]);
     }
 
     #[test]
@@ -1097,12 +1399,17 @@ mod tests {
         else {
             panic!("{err:?}");
         };
-        assert_eq!(original, &format!("{WORK} is not mounted"));
+        // The check's own message, then what the mount table and context showed.
+        assert!(
+            original.starts_with(&format!("{WORK} is not mounted [")),
+            "{original}"
+        );
+        assert!(original.contains("is not in the mount table"), "{original}");
         assert_eq!(volume, Path::new(WORK));
         assert!(error.contains("Authentication error"), "{error}");
         let shown = err.to_string();
         assert!(
-            shown.starts_with(&format!("{WORK} is not mounted; tried to remount {WORK}")),
+            shown.contains(&format!("]; tried to remount {WORK}")),
             "{shown}"
         );
     }
@@ -1116,7 +1423,8 @@ mod tests {
         };
         let err = run(&fake, hung(WORK), vec![]).unwrap_err();
         assert!(
-            err.to_string().contains("diskutil unmount force failed"),
+            err.to_string()
+                .contains("the force-unmount failed: Unmount failed"),
             "{err}"
         );
         assert!(!fake.calls().iter().any(|c| c.starts_with("mount")));
@@ -1132,7 +1440,7 @@ mod tests {
         let err = run(&fake, hung(WORK), vec![]).unwrap_err();
         assert!(err.to_string().contains("guest"), "{err}");
         assert!(err.to_string().contains("remount.conf"), "{err}");
-        assert_eq!(fake.calls(), vec![format!("probe {WORK}")]);
+        assert_eq!(fake.calls(), vec![grace_probe()]);
 
         // A remount that comes back as guest is unmounted again and fails.
         let fake = Fake {
@@ -1269,7 +1577,10 @@ mod tests {
         assert_eq!(table.len(), 4);
         assert_eq!(
             table[1],
-            smb_entry("//michael@Tower._smb._tcp.local/Work", WORK)
+            MountEntry {
+                owner: Some("michael".to_owned()),
+                ..smb_entry("//michael@Tower._smb._tcp.local/Work", WORK)
+            }
         );
         assert_eq!(table[2].mount_point, Path::new("/Volumes/My Models"));
         assert_eq!(table[3].fs_type, "autofs");
@@ -1344,15 +1655,187 @@ mod tests {
     #[test]
     fn mount_command_uses_mount_smbfs_only_on_an_existing_mount_point() {
         let source = src("//michael@tower/Work");
-        let (program, args) = mount_command(&source, Path::new(WORK), true);
+        let (program, args) = mount_command(&source, Path::new(WORK), true).unwrap();
         assert_eq!(program, "/sbin/mount_smbfs");
         assert_eq!(args, vec!["-N", "//michael@tower/Work", WORK]);
-        let (program, args) = mount_command(&source, Path::new(WORK), false);
+        let (program, args) = mount_command(&source, Path::new(WORK), false).unwrap();
         assert_eq!(program, "/usr/bin/osascript");
         assert_eq!(
             args,
             vec!["-e", "mount volume \"smb://michael@tower/Work\""]
         );
+    }
+
+    #[test]
+    fn a_hung_share_in_use_is_never_force_unmounted() {
+        // Builds still have files open on it: report them and touch nothing.
+        let fake = Fake {
+            table: RefCell::new(vec![smb_entry("//michael@tower/Work", WORK)]),
+            users: Ok(vec!["pid 412 (rustc)".to_owned()]),
+            ..Fake::default()
+        };
+        let err = run(&fake, hung(WORK), vec![]).unwrap_err();
+        assert!(err.to_string().contains("pid 412 (rustc)"), "{err}");
+        assert!(err.to_string().contains("not force-unmounted"), "{err}");
+        assert_eq!(fake.calls(), vec![grace_probe(), format!("users {WORK}")]);
+
+        // Not knowing whether it is idle is not idle either.
+        let fake = Fake {
+            table: RefCell::new(vec![smb_entry("//michael@tower/Work", WORK)]),
+            users: Err("/usr/sbin/lsof did not finish within 10s".to_owned()),
+            ..Fake::default()
+        };
+        let err = run(&fake, hung(WORK), vec![]).unwrap_err();
+        assert!(
+            err.to_string().contains("could not be shown to be idle"),
+            "{err}"
+        );
+        assert!(!fake.calls().iter().any(|c| c.starts_with("unmount")));
+    }
+
+    #[test]
+    fn the_failure_says_what_the_mount_table_and_context_showed() {
+        let mut entry = smb_entry("//GUEST:@tower/Work", WORK);
+        entry.owner = Some("admin".to_owned());
+        let fake = Fake {
+            table: RefCell::new(vec![entry.clone()]),
+            ..Fake::default()
+        };
+        let shown = run(&fake, hung(WORK), vec![]).unwrap_err().to_string();
+        assert!(
+            shown.contains(
+                "mount table: //GUEST:@tower/Work on /Volumes/Work (smbfs, mounted by admin)"
+            ),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("this check runs as michael in launchd session Background"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("the mount belongs to admin, not to michael"),
+            "{shown}"
+        );
+        let none = diagnose(Path::new(WORK), None, &Context::default());
+        assert_eq!(
+            none,
+            "/Volumes/Work is not in the mount table; this check runs as unknown in launchd \
+             session unknown"
+        );
+    }
+
+    #[test]
+    fn a_mount_always_leaves_time_to_undo_a_guest_result() {
+        let fake = Fake {
+            configured: vec![(PathBuf::from(WORK), "smb://michael@tower/Work".to_owned())],
+            mounts_as: Some("//GUEST:@tower/Work".to_owned()),
+            ..Fake::default()
+        };
+        let err = run(&fake, missing(WORK), vec![]).unwrap_err();
+        assert!(err.to_string().contains("unmounted it again"), "{err}");
+        let limits = fake.limits.borrow().clone();
+        let mount = limits.iter().find(|(what, _)| what == "mount").unwrap().1;
+        let unmount = limits.iter().find(|(what, _)| what == "unmount").unwrap().1;
+        assert!(mount <= RECOVERY_TIMEOUT - UNDO_RESERVE, "{mount:?}");
+        assert!(
+            unmount >= UNDO_RESERVE - Duration::from_secs(1),
+            "{unmount:?}"
+        );
+
+        // A guest result that cannot be unmounted again says so instead of claiming it was.
+        let fake = Fake {
+            configured: vec![(PathBuf::from(WORK), "smb://michael@tower/Work".to_owned())],
+            mounts_as: Some("//GUEST:@tower/Work".to_owned()),
+            unmount_error: Some("Resource busy".to_owned()),
+            ..Fake::default()
+        };
+        let err = run(&fake, missing(WORK), vec![]).unwrap_err().to_string();
+        assert!(
+            err.contains("unmounting it again failed (Resource busy)"),
+            "{err}"
+        );
+        assert!(err.contains("by hand"), "{err}");
+    }
+
+    #[test]
+    fn a_second_fault_is_tried_when_the_first_volume_was_already_tried() {
+        const EXTRA: &str = "/Volumes/Extra";
+        let fake = Fake {
+            configured: vec![
+                (
+                    PathBuf::from(MODELS),
+                    "smb://michael@tower/Models".to_owned(),
+                ),
+                (PathBuf::from(EXTRA), "smb://michael@tower/Extra".to_owned()),
+            ],
+            ..Fake::default()
+        };
+        let both = Failure {
+            message: "both down".to_owned(),
+            faults: vec![
+                Fault::Missing(PathBuf::from(MODELS)),
+                Fault::Missing(PathBuf::from(EXTRA)),
+            ],
+        };
+        let err = run(
+            &fake,
+            missing(MODELS),
+            vec![Err(both), Err(missing(MODELS))],
+        )
+        .unwrap_err();
+        assert!(matches!(err, RecoveryError::StillFailing { .. }), "{err:?}");
+        assert!(
+            fake.calls()
+                .contains(&format!("mount //michael@tower/Extra {EXTRA}"))
+        );
+        let models = fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("mount //michael@tower/Models"))
+            .count();
+        assert_eq!(models, 1);
+    }
+
+    #[test]
+    fn mount_points_compare_without_case_and_netfs_needs_a_matching_share_name() {
+        assert!(same_mount_point(
+            Path::new("/Volumes/work"),
+            Path::new(WORK)
+        ));
+        assert!(!same_mount_point(
+            Path::new("/Volumes/Work-1"),
+            Path::new(WORK)
+        ));
+        let table = vec![smb_entry("//michael@tower/Work", "/Volumes/work")];
+        assert_eq!(
+            verify_mounted(Path::new(WORK), &src("//michael@tower/Work"), &table),
+            Ok(())
+        );
+        let err =
+            mount_command(&src("//michael@tower/devshare"), Path::new(WORK), false).unwrap_err();
+        assert!(err.contains("/Volumes/devshare"), "{err}");
+        // mount_smbfs onto an existing folder does not care about the share's name.
+        assert!(mount_command(&src("//michael@tower/devshare"), Path::new(WORK), true).is_ok());
+    }
+
+    #[test]
+    fn lsof_output_lists_other_processes_only() {
+        let text = "p100\ncdev-host\np412\ncrustc\nf12\np9\n";
+        assert_eq!(
+            parse_lsof(text, 100),
+            vec!["pid 412 (rustc)".to_owned(), "pid 9".to_owned()]
+        );
+        assert!(parse_lsof("", 1).is_empty());
+    }
+
+    #[test]
+    fn mount_table_reads_the_mounting_account() {
+        let table = parse_mount_table(
+            "//michael@tower/Work on /Volumes/Work (smbfs, nodev, nosuid, mounted by michael)\n\
+             /dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n",
+        );
+        assert_eq!(table[0].owner.as_deref(), Some("michael"));
+        assert_eq!(table[1].owner, None);
     }
 
     #[test]

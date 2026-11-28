@@ -13,7 +13,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, CONFIG_FILE, REQUIRED_MOUNT};
 use crate::host::{self, Host};
@@ -23,8 +23,13 @@ use crate::{ROOT_VAR, Vars};
 pub const MARKER: &str = ".dev-host-root";
 
 /// How long `check` waits for the file system before reporting the volume as unresponsive.
-/// Kept under the 10 s the requirements allow, leaving room for process start and output.
+/// Kept under the 10 s the requirements allow, leaving room for the host name and output.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long reading this machine's host name may take (`scutil` on macOS). It runs before the
+/// file system is probed and outside [`CHECK_TIMEOUT`], so a slow `scutil` is never reported as
+/// a hung volume.
+pub const HOST_NAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Decides whether a root sits on the intended volume rather than the system volume.
 pub trait VolumeProbe: Send + Sync {
@@ -262,8 +267,8 @@ fn volume_mounted(root: &Path) -> bool {
 /// or is not mounted. Windows and other paths never carry one, so they fail as before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
-    /// A probe under this volume did not return within the check's timeout.
-    Hung(PathBuf),
+    /// A probe of `path`, on `volume`, did not return within the check's timeout.
+    Hung { volume: PathBuf, path: PathBuf },
     /// This volume is not mounted (or not reachable as a mount).
     Missing(PathBuf),
 }
@@ -272,30 +277,34 @@ impl Fault {
     /// The volume's mount point, for example `/Volumes/Work`.
     pub fn volume(&self) -> &Path {
         match self {
-            Self::Hung(volume) | Self::Missing(volume) => volume,
+            Self::Hung { volume, .. } | Self::Missing(volume) => volume,
         }
     }
 }
 
-/// A failed check: the message `dev-host check` prints, and the fault a remount could fix.
+/// A failed check: the message `dev-host check` prints, and every fault a remount could fix,
+/// in the order the check met them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub message: String,
-    pub fault: Option<Fault>,
+    pub faults: Vec<Fault>,
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self {
             message,
-            fault: None,
+            faults: Vec::new(),
         }
     }
 }
 
 impl Failure {
     fn with(message: String, fault: Option<Fault>) -> Self {
-        Self { message, fault }
+        Self {
+            message,
+            faults: fault.into_iter().collect(),
+        }
     }
 }
 
@@ -337,18 +346,30 @@ fn wrong_volume_hint(root: &Path) -> String {
     }
 }
 
-/// The path a check is probing, so a timeout can name the volume that hung.
+/// The step a check is in, the path it touches and when it started, so a timeout can name
+/// exactly what did not answer and for how long.
+#[derive(Clone)]
+struct Step {
+    what: &'static str,
+    path: PathBuf,
+    started: Instant,
+}
+
 #[derive(Default)]
-struct Probing(Mutex<Option<PathBuf>>);
+struct Probing(Mutex<Option<Step>>);
 
 impl Probing {
-    fn at(&self, path: &Path) {
+    fn at(&self, what: &'static str, path: &Path) {
         if let Ok(mut current) = self.0.lock() {
-            *current = Some(path.to_path_buf());
+            *current = Some(Step {
+                what,
+                path: path.to_path_buf(),
+                started: Instant::now(),
+            });
         }
     }
 
-    fn current(&self) -> Option<PathBuf> {
+    fn current(&self) -> Option<Step> {
         self.0.lock().ok().and_then(|current| current.clone())
     }
 }
@@ -371,7 +392,7 @@ fn verify_root(
     if !root.is_absolute() {
         return Err(format!("{ROOT_VAR}={raw} is not an absolute path").into());
     }
-    probing.at(&root);
+    probing.at("reading the root folder", &root);
     match std::fs::metadata(&root) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return Err(format!("{ROOT_VAR}={raw} is not a folder").into()),
@@ -383,12 +404,14 @@ fn verify_root(
             ));
         }
     }
+    probing.at("comparing the root's device with /", &root);
     probe.verify(&root).map_err(|reason| {
         Failure::with(
             format!("{ROOT_VAR}={raw}: {reason}; {}", wrong_volume_hint(&root)),
             missing_root_fault(&root),
         )
     })?;
+    probing.at("reading the marker", &root.join(MARKER));
     if !root.join(MARKER).is_file() {
         let fault = missing_root_fault(&root);
         let why = if volume_mounted(&root) {
@@ -412,10 +435,11 @@ fn missing_mounts(
     probe: &dyn VolumeProbe,
     probing: &Probing,
 ) -> Result<Vec<Failure>, String> {
+    probing.at("reading dev-host.conf", &root.join(CONFIG_FILE));
     let config = config::read(root)?;
     let mut missing = Vec::new();
     for mount in &config.required_mounts {
-        probing.at(mount);
+        probing.at("probing a required_mount", mount);
         if let Err(reason) = probe.verify_mount(mount) {
             missing.push(Failure::with(
                 format!(
@@ -431,18 +455,18 @@ fn missing_mounts(
     Ok(missing)
 }
 
-/// All problems as one failure, carrying the first remountable fault among them.
+/// All problems as one failure, carrying every remountable fault among them.
 fn joined(problems: Vec<Failure>) -> Result<(), Failure> {
     if problems.is_empty() {
         return Ok(());
     }
-    let fault = problems.iter().find_map(|p| p.fault.clone());
+    let faults = problems.iter().flat_map(|p| p.faults.clone()).collect();
     let message = problems
         .into_iter()
         .map(|p| p.message)
         .collect::<Vec<_>>()
         .join("; ");
-    Err(Failure::with(message, fault))
+    Err(Failure { message, faults })
 }
 
 fn root_with(vars: &Vars, probe: &dyn VolumeProbe, probing: &Probing) -> Result<PathBuf, Failure> {
@@ -461,7 +485,7 @@ fn host_with(
     let host = Host::new(root, host_name)?;
     let mut problems = Vec::new();
     let dir = host.dir();
-    probing.at(&dir);
+    probing.at("reading this host's folder", &dir);
     if let Err(e) = crate::confine(&dir, host.root(), host.root()) {
         problems.push(Failure::from(e));
     } else if !dir.is_dir() {
@@ -509,21 +533,35 @@ fn check_within<T: Send + 'static>(
     let owned = vars.clone();
     let probing = Arc::new(Probing::default());
     let worker = Arc::clone(&probing);
+    let started = Instant::now();
     std::thread::spawn(move || {
         let _ = tx.send(run(&owned, &worker));
     });
     rx.recv_timeout(timeout).unwrap_or_else(|_| {
-        let path = probing
-            .current()
-            .unwrap_or_else(|| PathBuf::from(vars.get(ROOT_VAR).unwrap_or_default()));
+        let step = probing.current();
+        let (path, doing) = match &step {
+            Some(step) => (
+                step.path.clone(),
+                format!(
+                    "{} took {:.1}s without an answer, {:.1}s into the check",
+                    step.what,
+                    step.started.elapsed().as_secs_f64(),
+                    step.started.duration_since(started).as_secs_f64()
+                ),
+            ),
+            None => (
+                PathBuf::from(vars.get(ROOT_VAR).unwrap_or_default()),
+                "the check never reached the file system".to_owned(),
+            ),
+        };
         Err(Failure::with(
             format!(
-                "{} did not respond within {}s: its volume is hung or {}",
+                "{} did not respond within {}s ({doing}): its volume is hung or {}",
                 path.display(),
                 timeout.as_secs(),
                 missing_mount(&path)
             ),
-            remountable(&path).map(Fault::Hung),
+            remountable(&path).map(|volume| Fault::Hung { volume, path }),
         ))
     })
 }
@@ -531,8 +569,8 @@ fn check_within<T: Send + 'static>(
 /// The real [`check`] for this machine with its OS-reported host name, giving up after
 /// `timeout`.
 fn host_check_within(vars: &Vars, timeout: Duration) -> Result<Host, Failure> {
-    check_within(vars, timeout, |vars, probing| {
-        let name = host::local_name()?;
+    let name = host::local_name_within(HOST_NAME_TIMEOUT)?;
+    check_within(vars, timeout, move |vars, probing| {
         host_with(vars, &SystemVolumeProbe, &name, probing)
     })
 }
@@ -574,9 +612,10 @@ pub fn check_host_recovering(vars: &Vars) -> Result<Host, String> {
 /// Runs the real [`check_root`] with the standard timeout and pairs the root with this
 /// machine's host name, for `dev-host init-host`.
 pub fn check_host_root(vars: &Vars) -> Result<Host, String> {
-    check_within(vars, CHECK_TIMEOUT, |vars, probing| {
+    let name = host::local_name_within(HOST_NAME_TIMEOUT)?;
+    check_within(vars, CHECK_TIMEOUT, move |vars, probing| {
         let root = root_with(vars, &SystemVolumeProbe, probing)?;
-        Ok(Host::new(root, &host::local_name()?)?)
+        Ok(Host::new(root, &name)?)
     })
     .map_err(|f| f.message)
 }
@@ -783,6 +822,45 @@ mod tests {
     }
 
     #[test]
+    fn only_unmounted_volumes_under_volumes_carry_a_fault() {
+        let scratch = Scratch::new("faults");
+        let root = marked_root(&scratch);
+        // A required_mount under /Volumes that is not mounted is a fault a remount could fix
+        // (never on Windows); one elsewhere, a missing host folder and a missing marker on a
+        // mounted volume are not.
+        let share = PathBuf::from("/Volumes/dev-host-test-no-such-share");
+        let other = scratch.path().join("models");
+        std::fs::write(
+            root.join(CONFIG_FILE),
+            format!(
+                "required_mount = {}\nrequired_mount = {}\n",
+                other.display(),
+                share.display()
+            ),
+        )
+        .unwrap();
+        let err = check_failure(&vars_for(&root), &Fake(true), "mac-b").unwrap_err();
+        let expected: Vec<Fault> = if cfg!(windows) {
+            Vec::new()
+        } else {
+            vec![Fault::Missing(share.clone())]
+        };
+        assert_eq!(err.faults, expected, "{}", err.message);
+        std::fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+        std::fs::remove_file(root.join(MARKER)).unwrap();
+        let err = check_failure(&vars_for(&root), &Fake(true), HOST).unwrap_err();
+        assert!(err.message.contains(MARKER), "{}", err.message);
+        assert_eq!(err.faults, Vec::new());
+        assert_eq!(remountable(Path::new("/srv/dev-host")), None);
+        if !cfg!(windows) {
+            assert_eq!(
+                remountable(Path::new("/Volumes/Work/dev-host/hosts/x")),
+                Some(PathBuf::from("/Volumes/Work"))
+            );
+        }
+    }
+
+    #[test]
     fn fails_when_unset() {
         let err = check(&Vars::default(), &Fake(true), HOST).unwrap_err();
         assert!(err.contains("DEV_HOST_ROOT is not set"), "{err}");
@@ -852,7 +930,7 @@ mod tests {
                 host_with(v, &probe, HOST, p)
             })
             .unwrap_err();
-            let fault = err.fault.clone();
+            let fault = err.faults.first().cloned();
             let err = err.message;
             assert!(started.elapsed() < timeout + Duration::from_secs(2));
             assert!(
@@ -865,7 +943,21 @@ mod tests {
                 "names what hung: {err}"
             );
             // The scratch folder is not under /Volumes, so no remount is offered for it.
-            assert_eq!(fault, remountable(named).map(Fault::Hung), "{err}");
+            assert_eq!(
+                fault,
+                remountable(named).map(|volume| Fault::Hung {
+                    volume,
+                    path: named.clone()
+                }),
+                "{err}"
+            );
+            // It says which step hung and for how long.
+            let step = if on_mount {
+                "probing a required_mount took"
+            } else {
+                "comparing the root's device with / took"
+            };
+            assert!(err.contains(step), "{err}");
             drop(unblock);
         }
     }
