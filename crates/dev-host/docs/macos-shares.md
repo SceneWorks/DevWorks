@@ -81,8 +81,11 @@ The runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`, the script
      in use, or one whose users can't be established, is never unmounted; the check fails and
      names the processes.
    - Mount the share again with this Mac's account and its keychain password, from
-     `remount.conf` or else the mount table entry. Use `mount_smbfs -N` onto an existing mount
-     point, or a Finder-style NetFS mount (`osascript … mount volume`) otherwise.
+     `remount.conf` or else the mount table entry, through a Finder-style NetFS mount
+     (`osascript … mount volume`): the path that reads Finder's saved keychain password
+     (`mount_smbfs -N` reads only `nsmb.conf`). NetFS names the mount point after the share,
+     so the share's name must match the folder (`Work` for `/Volumes/Work`), and a leftover
+     empty `/Volumes/Work` folder is removed first so the mount does not land at `Work-1`.
    - The new mount must be an authenticated SMB mount at the same mount point. A guest result
      is unmounted again; 10 s of the budget is always kept back for that.
    - Wait for the root's `.dev-host-root` marker, then run the full check again. Only its pass

@@ -19,7 +19,8 @@
 //!    established, nothing is unmounted and the check fails.
 //! 3. The share is mounted again with this host's own account (E15: never as guest), from the
 //!    source named in [`SOURCES_FILE`] or, failing that, the source the mount table showed.
-//!    The password comes from the login keychain, as for a Finder mount; no credential is ever
+//!    The mount is a Finder-style NetFS mount (`osascript ... mount volume`), so the password
+//!    comes from the login keychain exactly as for a Finder mount; no credential is ever
 //!    passed or stored by dev-host, and a source that names no account, the guest account or a
 //!    password is refused.
 //! 4. The new mount must be in the mount table at the same mount point, authenticated. For the
@@ -128,7 +129,7 @@ impl SmbSource {
         })
     }
 
-    /// `//account@server/share`, for `mount_smbfs`.
+    /// `//account@server/share`, the mount table's spelling.
     pub fn spec(&self) -> String {
         format!("//{}@{}/{}", self.account, self.server, self.share)
     }
@@ -140,10 +141,37 @@ impl SmbSource {
 
     /// Whether `other` names the same share, whatever the account. The server is not compared:
     /// one NAS shows up as `Tower`, `Tower.local` or `Tower._smb._tcp.local` depending on how
-    /// it was reached.
+    /// it was reached. Percent escapes are decoded first (`My%20Models` is `My Models`).
     fn same_share(&self, other: &Self) -> bool {
-        self.share.eq_ignore_ascii_case(&other.share)
+        percent_decode(&self.share).eq_ignore_ascii_case(&percent_decode(&other.share))
     }
+
+    /// The share's own folder name, decoded: what NetFS names its mount point after.
+    fn folder_name(&self) -> String {
+        percent_decode(self.share.rsplit('/').next().unwrap_or_default())
+    }
+}
+
+/// Decodes `%XX` escapes the way an SMB URL's share is decoded; anything malformed stays as
+/// written.
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// One line of the mount table: `<source> on <mount point> (<type>, <options>)`.
@@ -249,6 +277,15 @@ pub fn choose_source(
     live: Option<&MountEntry>,
     sources_file: &Path,
 ) -> Result<SmbSource, String> {
+    // A configured source picks the account to remount with; it never makes another kind of
+    // volume at this mount point (an APFS disk, say) something dev-host may unmount.
+    if let Some(entry) = live.filter(|e| e.fs_type != "smbfs") {
+        return Err(format!(
+            "{} is a {} mount, and dev-host remounts only SMB shares",
+            volume.display(),
+            entry.fs_type
+        ));
+    }
     if let Some(configured) = configured {
         return SmbSource::parse(configured).map_err(|e| {
             format!(
@@ -264,11 +301,6 @@ pub fn choose_source(
         sources_file.display()
     );
     match live {
-        Some(entry) if entry.fs_type != "smbfs" => Err(format!(
-            "{} is a {} mount, and dev-host remounts only SMB shares",
-            volume.display(),
-            entry.fs_type
-        )),
         Some(entry) => SmbSource::parse(&entry.source).map_err(|e| {
             format!("its current mount cannot be reused ({e}); {how_to} with this host's account")
         }),
@@ -354,6 +386,44 @@ pub fn parse_lsof(text: &str, own_pid: u32) -> Vec<String> {
         }
     }
     out
+}
+
+/// What an `lsof -F pc` run says about a share's users. lsof exits 1 both when it finds nothing
+/// and when it hit an error, so 1 counts as idle only with nothing at all on stdout or stderr;
+/// anything else means the share's users are unknown, and an unknown share is never
+/// force-unmounted.
+pub fn lsof_users(
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    own_pid: u32,
+) -> Result<Vec<String>, String> {
+    let said = stderr.trim();
+    match code {
+        Some(0) if said.is_empty() => Ok(parse_lsof(stdout, own_pid)),
+        Some(1) if stdout.trim().is_empty() && said.is_empty() => Ok(Vec::new()),
+        _ => Err(format!(
+            "lsof exited with {} and could not inspect every open file{}",
+            code.map_or_else(|| "a signal".to_owned(), |c| c.to_string()),
+            if said.is_empty() {
+                String::new()
+            } else {
+                format!(": {said}")
+            }
+        )),
+    }
+}
+
+/// The folder whose fresh-name lookup shows that the share answers, given what a stat of
+/// `path` returned (`Ok(is_dir)` or the error kind). A path that is gone (an optional
+/// `dev-host.conf`, a folder removed meanwhile) is a valid answer too, so its parent is asked
+/// instead; any other error means no answer.
+pub fn probe_dir(path: &Path, stat: Result<bool, std::io::ErrorKind>) -> Option<PathBuf> {
+    match stat {
+        Ok(true) => Some(path.to_path_buf()),
+        Ok(false) | Err(std::io::ErrorKind::NotFound) => path.parent().map(Path::to_path_buf),
+        Err(_) => None,
+    }
 }
 
 /// Who this check runs as: the context an SMB mount must be reachable from.
@@ -580,14 +650,20 @@ pub fn recover<T>(
             }
         };
         let fail = |error: String| fail(&original, error);
-        let configured = system.configured_source(&volume).map_err(&fail)?;
-        let source = choose_source(
-            &volume,
-            configured.as_deref(),
-            entry,
-            &system.sources_file(),
-        );
-        let steps = plan(live, source).map_err(&fail)?;
+        // A share that answers again needs no remount, so nothing about remount sources (an
+        // unreadable or malformed remount.conf) may stop its re-check.
+        let steps = if live == Live::Responsive {
+            Vec::new()
+        } else {
+            let configured = system.configured_source(&volume).map_err(&fail)?;
+            let source = choose_source(
+                &volume,
+                configured.as_deref(),
+                entry,
+                &system.sources_file(),
+            );
+            plan(live, source).map_err(&fail)?
+        };
         if steps.is_empty() {
             system.notice("checking again");
         }
@@ -691,49 +767,38 @@ fn still_failing(tried: &[PathBuf], failure: Failure) -> RecoveryError {
     }
 }
 
-/// The program and arguments that mount `source` at `volume`. An existing (empty) mount point
-/// takes `mount_smbfs -N`, which mounts exactly there; a missing one is created by a
-/// Finder-style NetFS mount (`osascript ... mount volume`), since only root may create folders
-/// in `/Volumes`. Both read the password from the login keychain and never prompt for it.
+/// The program and arguments that mount `source` at `volume`: a Finder-style NetFS mount
+/// (`osascript -e 'mount volume "smb://..."'`), the path that reads the password Finder saved in
+/// the login keychain. (`mount_smbfs -N` does not: it reads only `nsmb.conf`.) NetFS creates
+/// the mount point itself, named after the share, so the volume's folder name must be the
+/// share's; the caller first clears a leftover empty folder at `volume`, or NetFS would mount
+/// beside it at `<volume>-1`.
 pub fn mount_command(
     source: &SmbSource,
     volume: &Path,
-    mount_point_exists: bool,
 ) -> Result<(&'static str, Vec<String>), String> {
-    if !mount_point_exists {
-        // NetFS names the mount point after the share, so it can only recreate a volume whose
-        // folder name is the share's.
-        let share = source.share.rsplit('/').next().unwrap_or_default();
-        let folder = volume
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !share.eq_ignore_ascii_case(&folder) {
-            return Err(format!(
-                "{} is gone, and a Finder-style mount of {} would land at /Volumes/{share}; \
-                 mount it once by hand at {}",
-                volume.display(),
-                source.url(),
-                volume.display()
-            ));
-        }
+    let share = source.folder_name();
+    let folder = volume
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !share.eq_ignore_ascii_case(&folder) {
+        return Err(format!(
+            "a Finder-style mount of {} lands at /Volumes/{share}, not at {}; mount it once by \
+             hand there",
+            source.url(),
+            volume.display()
+        ));
     }
-    Ok(if mount_point_exists {
-        (
-            "/sbin/mount_smbfs",
-            vec!["-N".to_owned(), source.spec(), volume.display().to_string()],
-        )
-    } else {
-        // `SmbSource::parse` refuses quotes and backslashes, so the URL is a safe AppleScript
-        // string literal.
-        (
-            "/usr/bin/osascript",
-            vec![
-                "-e".to_owned(),
-                format!("mount volume \"{}\"", source.url()),
-            ],
-        )
-    })
+    // `SmbSource::parse` refuses quotes and backslashes, so the URL is a safe AppleScript
+    // string literal; it stays percent-encoded, as NetFS expects.
+    Ok((
+        "/usr/bin/osascript",
+        vec![
+            "-e".to_owned(),
+            format!("mount volume \"{}\"", source.url()),
+        ],
+    ))
 }
 
 /// Escapes a GitHub Actions workflow-command message.
@@ -761,7 +826,7 @@ mod system {
     use super::{Context, Lock, MountEntry, MountSystem, SOURCES_FILE, SmbSource};
     use crate::Vars;
 
-    /// The real macOS mount calls: `mount`, `diskutil`, `mount_smbfs` and `osascript`, each
+    /// The real macOS mount calls: `mount`, `lsof`, `diskutil`, `umount` and `osascript`, each
     /// killed when its time runs out.
     pub struct SystemMounts {
         /// `$HOME/.local/share/dev-host`, when `HOME` is set.
@@ -886,17 +951,15 @@ mod system {
             let path = path.to_path_buf();
             let started = Instant::now();
             within(timeout, move || {
-                let Ok(meta) = std::fs::metadata(&path) else {
+                let stat = std::fs::metadata(&path)
+                    .map(|meta| meta.is_dir())
+                    .map_err(|e| e.kind());
+                let Some(dir) = super::probe_dir(&path, stat) else {
                     return false;
                 };
                 // smbfs caches attributes and listings, so a dead mount can still answer for
                 // a path it has seen. A name never looked up before must go to the server,
                 // and a live server answers that it does not exist.
-                let dir = if meta.is_dir() {
-                    path.as_path()
-                } else {
-                    path.parent().unwrap_or(&path)
-                };
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
@@ -923,15 +986,7 @@ mod system {
                 volume.display().to_string(),
             ];
             let (status, out, err) = run_status("/usr/sbin/lsof", &args, timeout)?;
-            match status.code() {
-                Some(0) => Ok(super::parse_lsof(&out, std::process::id())),
-                // lsof exits 1 when it finds no open file.
-                Some(1) if out.trim().is_empty() => Ok(Vec::new()),
-                _ => Err(format!(
-                    "/usr/sbin/lsof exited with {status}: {}",
-                    err.trim()
-                )),
-            }
+            super::lsof_users(status.code(), &out, &err, std::process::id())
         }
 
         fn context(&self) -> Context {
@@ -972,11 +1027,24 @@ mod system {
             timeout: Duration,
         ) -> Result<(), String> {
             let deadline = Instant::now() + timeout;
+            let (program, args) = super::mount_command(source, volume)?;
+            let short = timeout.min(Duration::from_secs(5));
             let exists = {
                 let volume = volume.to_path_buf();
-                within(timeout.min(Duration::from_secs(5)), move || volume.is_dir())
+                within(short, move || volume.is_dir())
             };
-            let (program, args) = super::mount_command(source, volume, exists)?;
+            if exists {
+                // A leftover empty mount point would send NetFS beside it (`Work-1`).
+                let leftover = volume.to_path_buf();
+                if !within(short, move || std::fs::remove_dir(&leftover).is_ok()) {
+                    return Err(format!(
+                        "{} is a leftover folder, not a mount, and a Finder-style mount would \
+                         land beside it; remove it (sudo rmdir {}) and run dev-host check again",
+                        volume.display(),
+                        volume.display()
+                    ));
+                }
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             run_bounded(program, &args, left).map(|_| ()).map_err(|e| {
                 if e.contains("did not finish") {
@@ -1095,6 +1163,8 @@ mod tests {
         lock_waited: bool,
         /// Other processes using the share, or why that could not be found out.
         users: Result<Vec<String>, String>,
+        /// Why reading remount.conf fails, if it does.
+        configured_error: Option<String>,
         /// The time limit each mount and unmount was given.
         limits: RefCell<Vec<(String, Duration)>>,
         calls: RefCell<Vec<String>>,
@@ -1112,6 +1182,7 @@ mod tests {
                 marker_appears: false,
                 lock_waited: false,
                 users: Ok(Vec::new()),
+                configured_error: None,
                 limits: RefCell::default(),
                 calls: RefCell::default(),
             }
@@ -1134,6 +1205,9 @@ mod tests {
         }
 
         fn configured_source(&self, volume: &Path) -> Result<Option<String>, String> {
+            if let Some(e) = &self.configured_error {
+                return Err(e.clone());
+            }
             Ok(self
                 .configured
                 .iter()
@@ -1686,17 +1760,103 @@ mod tests {
     }
 
     #[test]
-    fn mount_command_uses_mount_smbfs_only_on_an_existing_mount_point() {
+    fn mount_command_is_a_keychain_aware_netfs_mount() {
         let source = src("//michael@tower/Work");
-        let (program, args) = mount_command(&source, Path::new(WORK), true).unwrap();
-        assert_eq!(program, "/sbin/mount_smbfs");
-        assert_eq!(args, vec!["-N", "//michael@tower/Work", WORK]);
-        let (program, args) = mount_command(&source, Path::new(WORK), false).unwrap();
+        let (program, args) = mount_command(&source, Path::new(WORK)).unwrap();
         assert_eq!(program, "/usr/bin/osascript");
         assert_eq!(
             args,
             vec!["-e", "mount volume \"smb://michael@tower/Work\""]
         );
+        // A share with a space: compared decoded, passed encoded.
+        let spaced = src("smb://michael@tower/My%20Models");
+        let (_, args) = mount_command(&spaced, Path::new("/Volumes/My Models")).unwrap();
+        assert_eq!(args[1], "mount volume \"smb://michael@tower/My%20Models\"");
+        assert!(mount_command(&spaced, Path::new("/Volumes/Models")).is_err());
+        assert_eq!(percent_decode("My%20Models%zz%4"), "My Models%zz%4");
+    }
+
+    #[test]
+    fn a_responsive_share_rechecks_even_when_remount_conf_is_unreadable() {
+        let fake = Fake {
+            table: RefCell::new(vec![smb_entry("//michael@tower/Work", WORK)]),
+            responsive: true,
+            configured_error: Some("remount.conf: line 3: expected <mount point> = ...".to_owned()),
+            ..Fake::default()
+        };
+        assert_eq!(run(&fake, hung(WORK), vec![Ok("passed")]), Ok("passed"));
+        assert_eq!(fake.calls(), vec![grace_probe()]);
+    }
+
+    #[test]
+    fn a_non_smb_volume_is_never_unmounted_even_with_a_configured_source() {
+        let apfs = MountEntry {
+            fs_type: "apfs".to_owned(),
+            ..smb_entry("/dev/disk5s1", WORK)
+        };
+        let fake = Fake {
+            table: RefCell::new(vec![apfs.clone()]),
+            configured: vec![(PathBuf::from(WORK), "smb://michael@tower/Work".to_owned())],
+            ..Fake::default()
+        };
+        let err = run(&fake, hung(WORK), vec![]).unwrap_err();
+        assert!(err.to_string().contains("apfs mount"), "{err}");
+        assert!(!fake.calls().iter().any(|c| c.starts_with("unmount")));
+        assert!(
+            choose_source(
+                Path::new(WORK),
+                Some("smb://michael@tower/Work"),
+                Some(&apfs),
+                Path::new("/h/remount.conf")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lsof_errors_mean_unknown_users_never_idle() {
+        assert_eq!(lsof_users(Some(1), "", "", 7), Ok(vec![]));
+        assert_eq!(
+            lsof_users(Some(0), "p9\ncrustc\n", "", 7),
+            Ok(vec!["pid 9 (rustc)".to_owned()])
+        );
+        // Status 1 with an inspection error is not "no users".
+        let err = lsof_users(
+            Some(1),
+            "",
+            "lsof: can't stat() smbfs file system /Volumes/Work",
+            7,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("could not inspect") && err.contains("can't stat()"),
+            "{err}"
+        );
+        assert!(lsof_users(Some(0), "p9\n", "lsof: WARNING", 7).is_err());
+        assert!(lsof_users(None, "", "", 7).is_err());
+        assert!(lsof_users(Some(2), "", "", 7).is_err());
+        // And recovery then refuses to unmount (as for any users_of error).
+        let fake = Fake {
+            table: RefCell::new(vec![smb_entry("//michael@tower/Work", WORK)]),
+            users: lsof_users(Some(1), "", "lsof: status error", 7),
+            ..Fake::default()
+        };
+        assert!(run(&fake, hung(WORK), vec![]).is_err());
+        assert!(!fake.calls().iter().any(|c| c.starts_with("unmount")));
+    }
+
+    #[test]
+    fn a_gone_path_is_probed_through_its_parent() {
+        let conf = Path::new("/Volumes/Work/dev-host/dev-host.conf");
+        let root = Path::new("/Volumes/Work/dev-host");
+        assert_eq!(probe_dir(root, Ok(true)), Some(root.to_path_buf()));
+        assert_eq!(probe_dir(conf, Ok(false)), Some(root.to_path_buf()));
+        // An absent optional dev-host.conf on a share that woke up is an answer, not a hang.
+        assert_eq!(
+            probe_dir(conf, Err(std::io::ErrorKind::NotFound)),
+            Some(root.to_path_buf())
+        );
+        assert_eq!(probe_dir(conf, Err(std::io::ErrorKind::TimedOut)), None);
     }
 
     #[test]
@@ -1844,11 +2004,10 @@ mod tests {
             verify_mounted(Path::new(WORK), &src("//michael@tower/Work"), &table),
             Ok(())
         );
-        let err =
-            mount_command(&src("//michael@tower/devshare"), Path::new(WORK), false).unwrap_err();
+        let err = mount_command(&src("//michael@tower/devshare"), Path::new(WORK)).unwrap_err();
         assert!(err.contains("/Volumes/devshare"), "{err}");
-        // mount_smbfs onto an existing folder does not care about the share's name.
-        assert!(mount_command(&src("//michael@tower/devshare"), Path::new(WORK), true).is_ok());
+        // The share name compares without case, as the mount point does.
+        assert!(mount_command(&src("//michael@tower/work"), Path::new(WORK)).is_ok());
     }
 
     #[test]
