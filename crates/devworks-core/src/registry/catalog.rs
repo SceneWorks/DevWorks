@@ -6562,7 +6562,7 @@ pub(super) static CATALOG: [OperationDescriptor; 391] = [
         result_type: "Page<ReviewRecord>",
         result_schema: schema_of::<Page<ReviewRecord>>,
         completion: false,
-        revisions: &[SchemaRevision(1), SchemaRevision(15)],
+        revisions: &[SchemaRevision(1), SchemaRevision(15), SchemaRevision(32)],
         native_execution: false,
         approval_required: false,
         human_only: false,

@@ -102,6 +102,14 @@ pub trait GitRead {
         after: Option<&Id>,
         limit: u16,
     ) -> Result<Vec<StoredCodeReview>, StorageError>;
+    fn code_reviews_for_repository(
+        &self,
+        repository: &Id,
+        project: Option<&crate::protocol::ProjectId>,
+        root: Option<&RootId>,
+        after: Option<&Id>,
+        limit: u16,
+    ) -> Result<Vec<StoredCodeReview>, StorageError>;
     fn code_finding(&self, id: &Id) -> Result<Option<StoredCodeFinding>, StorageError>;
     fn code_findings(
         &self,
