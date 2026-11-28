@@ -629,7 +629,8 @@ fn admit(
         // mutation and can recover when that scope is restored, without rotating credentials.
         let restored_scope = failed.latest_attempt().is_some_and(|attempt| {
             attempt.observations.iter().any(|observation| {
-                observation["outcome"] == "failed" && observation["cause"] == WITNESS_SCOPE_CHANGED
+                let effect = &observation["effect"];
+                effect["outcome"] == "failed" && effect["cause"] == WITNESS_SCOPE_CHANGED
             })
         });
         let current_source = same_issue(&previous.original, &observation.payload, false)
