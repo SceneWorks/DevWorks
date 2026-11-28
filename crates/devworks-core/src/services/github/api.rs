@@ -107,10 +107,12 @@ pub struct ApiPage {
     pub control: ResponseControl,
     pub value: Option<Value>,
     pub next_page: Option<String>,
+    throttled_by_body: bool,
 }
 impl ApiPage {
     pub(super) fn throttled(&self) -> bool {
-        self.status == 429
+        self.throttled_by_body
+            || self.status == 429
             || self.status == 403
                 && (self.control.remaining == Some(0) || self.control.retry_after_supplied)
     }
@@ -189,7 +191,7 @@ impl GitHubClient {
             .send_with_headers(&request)
             .map_err(|_| Fault::Unavailable)?;
         let endpoint = Endpoint::new("https://api.github.com/graphql", None)?;
-        decode(&endpoint, response, now_ms, minimum_poll_ms)
+        decode(&endpoint, response, now_ms, minimum_poll_ms, true)
     }
 
     fn graphql_document(
@@ -240,7 +242,7 @@ impl GitHubClient {
             .http
             .send_with_headers(&request)
             .map_err(|_| Fault::Unavailable)?;
-        decode(endpoint, response, now_ms, minimum_poll_ms)
+        decode(endpoint, response, now_ms, minimum_poll_ms, false)
     }
 }
 
@@ -273,15 +275,36 @@ fn decode(
     response: HttpExchange,
     now_ms: i64,
     minimum_poll_ms: i64,
+    graphql: bool,
 ) -> Result<ApiPage, Fault> {
-    let control = ResponseControl::observe(&response, now_ms, minimum_poll_ms)
-        .map_err(|_| Fault::InvalidResponse)?;
     let status = response.response.status;
-    let value = if response.response.success() && status != 204 {
+    let success_body = response.response.success() && status != 204;
+    let value: Option<Value> = if success_body {
         Some(serde_json::from_slice(&response.response.body).map_err(|_| Fault::InvalidResponse)?)
+    } else if status == 403 {
+        serde_json::from_slice(&response.response.body).ok()
     } else {
         None
     };
+    let secondary_limit = |error: &Value| {
+        error["message"].as_str().is_some_and(|message| {
+            message
+                .to_ascii_lowercase()
+                .contains("secondary rate limit")
+        })
+    };
+    let throttled_by_body = value.as_ref().is_some_and(|body| {
+        (status == 403 && secondary_limit(body))
+            || (graphql
+                && matches!(status, 200 | 403)
+                && body["errors"].as_array().is_some_and(|errors| {
+                    errors
+                        .iter()
+                        .any(|error| error["type"] == "RATE_LIMITED" || secondary_limit(error))
+                }))
+    });
+    let control = ResponseControl::observe(&response, now_ms, minimum_poll_ms, throttled_by_body)
+        .map_err(|_| Fault::InvalidResponse)?;
     let next_page = if status == 200 {
         next_link(endpoint, &control.links)?
     } else {
@@ -290,8 +313,9 @@ fn decode(
     Ok(ApiPage {
         status,
         control,
-        value,
+        value: value.filter(|_| success_body),
         next_page,
+        throttled_by_body,
     })
 }
 
@@ -445,6 +469,40 @@ mod tests {
         }
     }
     #[test]
+    fn graphql_body_rate_limits_share_backoff_without_confusing_permission_errors() {
+        let page = |status, body: Value| {
+            decode(
+                &Endpoint::new("https://api.github.com/graphql", None).unwrap(),
+                HttpExchange {
+                    response: HttpResponse {
+                        status,
+                        body: body.to_string().into_bytes(),
+                    },
+                    headers: Vec::new(),
+                },
+                100_000,
+                15_000,
+                true,
+            )
+            .unwrap()
+        };
+        for status in [200, 403] {
+            let limited = page(
+                status,
+                serde_json::json!({"errors": [{"type":"RATE_LIMITED"}]}),
+            );
+            assert!(limited.throttled());
+            assert_eq!(limited.shared_backoff(), Some(160_000));
+        }
+        let denied = page(
+            403,
+            serde_json::json!({"message": "Resource not accessible"}),
+        );
+        assert!(!denied.throttled());
+        assert_eq!(denied.shared_backoff(), None);
+    }
+
+    #[test]
     fn conditional_not_modified_and_throttled_responses_preserve_metadata_without_parsing_error_bodies()
      {
         for status in [304, 403, 429] {
@@ -462,6 +520,7 @@ mod tests {
                 },
                 100_000,
                 60_000,
+                false,
             )
             .unwrap();
             assert_eq!(result.status, status);

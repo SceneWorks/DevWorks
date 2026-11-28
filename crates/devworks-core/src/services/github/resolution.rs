@@ -7,9 +7,9 @@ use crate::ports::IdKind;
 use crate::ports::storage::{
     DesiredExecution, GithubIntakeFilter, GithubIssueKey, GithubObservationFilter,
     GithubResolutionRetry, GithubScope, NewEvent, NewOperation, NewQueueEntry, OperationRecord,
-    ReadOptions, SequenceKey, StorageError, StoredGithubIssueIntake, StoredGithubPollCursor,
-    StoredGithubResolution, StoredGithubResolutionWitness, VERIFIED, WriteOptions,
-    WriteTransaction, read_snapshot, run_write,
+    ReadOptions, SequenceKey, StorageError, StoredGithubIssueIntake, StoredGithubObservation,
+    StoredGithubPollCursor, StoredGithubResolution, StoredGithubResolutionWitness, StoredLink,
+    VERIFIED, WriteOptions, WriteTransaction, read_snapshot, run_write,
 };
 use crate::protocol::{EventId, Id, OperationId, OperationState, ProjectId, RootId};
 use crate::services::effect::EffectOutcome;
@@ -193,7 +193,7 @@ impl GitHubService {
         let operation_id = operation.id.clone();
         let permitted = match run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             issue_poll::ensure_target(tx, &expected)?;
-            resolution_permitted(tx, &request, &operation_id, close)
+            resolution_permitted(tx, &expected, &request, &operation_id, close)
         }) {
             Ok(permitted) => permitted,
             Err(_) => {
@@ -564,7 +564,11 @@ fn admit(
             {
                 return Ok(());
             }
-            if row.completion_digest == completion_digest {
+            if row.obligation_revision != obligation_revision {
+                continue;
+            }
+            let status = resolution_witness_status(tx, target, registrations, row)?;
+            if status == WitnessStatus::Current {
                 let Some(mode) = GithubResolutionRetry::after(comment.state, close.state) else {
                     return Ok(());
                 };
@@ -575,7 +579,14 @@ fn admit(
                 } else {
                     (None, comment)
                 };
-                retry = Some((row.clone(), retained_comment, failed));
+                if retained_comment.is_some() || retry.is_none() {
+                    retry = Some((row.clone(), retained_comment, failed));
+                }
+            } else if row.completion_digest == completion_digest
+                || (status == WitnessStatus::ScopeChanged
+                    && comment.state == OperationState::ObservedComplete)
+            {
+                return Ok(());
             }
         }
         if page.len() < usize::from(PAGE) {
@@ -599,6 +610,9 @@ fn admit(
     let Some(remote_user_id) = &target.account.remote_user_id else {
         return Ok(());
     };
+    let completion_digest = retry
+        .as_ref()
+        .map_or(completion_digest, |(row, ..)| row.completion_digest.clone());
     let (resolution_id, original, marker, body) = if let Some((row, retained_comment, failed)) =
         &retry
     {
@@ -773,34 +787,17 @@ fn merged_evidence(
     project: &ProjectId,
     root: &RootId,
 ) -> Result<Option<Value>, StorageError> {
-    let pull_prefix = format!("{}/pull/", target.repository.url);
     let mut after = None;
     loop {
         let links = tx
             .sessions()
             .links(root, &["pull_request"], after.as_ref(), PAGE)?;
         for link in &links {
-            if &link.project_id != project {
-                continue;
-            }
-            let Some(registration) = link
-                .repository_id
-                .as_ref()
-                .filter(|registration| registrations.contains(*registration))
-            else {
-                continue;
-            };
-            let Some(number) = link.target_id.strip_prefix(&pull_prefix).filter(|num| {
-                num.parse::<i64>()
-                    .is_ok_and(|n| n > 0 && n.to_string() == *num)
-            }) else {
+            let Some((scope, number)) = pull_scope(target, registrations, project, link) else {
                 continue;
             };
             let filter = GithubObservationFilter {
-                scope: GithubScope {
-                    repositories: vec![registration.clone()],
-                    project_id: Some(project.clone()),
-                },
+                scope,
                 kinds: vec!["PullRequest".into()],
                 subject_id: Some(number.into()),
                 head: link.revision.clone(),
@@ -811,17 +808,8 @@ fn merged_evidence(
                     tx.github()
                         .github_observations(&filter, page_after.as_ref(), PAGE)?;
                 for observation in &observations {
-                    if observation.payload["state"] == "merged"
-                        && observation.payload["mergeCommit"]
-                            .as_str()
-                            .is_some_and(super::indexing::valid_oid)
-                        && observation.head.is_some()
-                        && observation.head == link.revision
-                    {
-                        return Ok(Some(json!({
-                            "localPullLink":link.id, "githubObservationId":observation.id,
-                            "pullUrl":observation.url, "head":observation.head, "mergeCommit":observation.payload["mergeCommit"],
-                        })));
+                    if let Some(evidence) = pull_evidence(target, link, number, observation) {
+                        return Ok(Some(evidence));
                     }
                 }
                 if observations.len() < usize::from(PAGE) {
@@ -841,8 +829,65 @@ fn merged_evidence(
     }
 }
 
+fn pull_scope<'a>(
+    target: &PollTarget,
+    registrations: &HashSet<Id>,
+    project: &ProjectId,
+    link: &'a StoredLink,
+) -> Option<(GithubScope, &'a str)> {
+    if &link.project_id != project || link.kind != "pull_request" {
+        return None;
+    }
+    let registration = link
+        .repository_id
+        .as_ref()
+        .filter(|id| registrations.contains(*id))?;
+    let number = link
+        .target_id
+        .strip_prefix(&target.repository.url)?
+        .strip_prefix("/pull/")?;
+    if !number
+        .parse::<i64>()
+        .is_ok_and(|n| n > 0 && n.to_string() == number)
+    {
+        return None;
+    }
+    Some((
+        GithubScope {
+            repositories: vec![registration.clone()],
+            project_id: Some(project.clone()),
+        },
+        number,
+    ))
+}
+
+fn pull_evidence(
+    target: &PollTarget,
+    link: &StoredLink,
+    number: &str,
+    observation: &StoredGithubObservation,
+) -> Option<Value> {
+    let merge = observation.payload["mergeCommit"].as_str()?;
+    if observation.repository_id != target.repository.id
+        || observation.kind != "PullRequest"
+        || observation.subject_id != number
+        || observation.url != link.target_id
+        || observation.payload["state"] != "merged"
+        || !super::indexing::valid_oid(merge)
+        || observation.head.is_none()
+        || observation.head != link.revision
+    {
+        return None;
+    }
+    Some(json!({
+        "localPullLink":link.id, "githubObservationId":observation.id,
+        "pullUrl":observation.url, "head":observation.head, "mergeCommit":merge,
+    }))
+}
+
 fn resolution_permitted(
     tx: &mut dyn WriteTransaction,
+    target: &PollTarget,
     job: &ResolutionEffect,
     id: &OperationId,
     close: bool,
@@ -868,6 +913,30 @@ fn resolution_permitted(
     } else if &binding.comment_operation_id != id {
         return Ok(false);
     }
+    let registrations =
+        super::references::bound_registrations(tx.github(), &binding.key.repository_id)?
+            .into_iter()
+            .collect();
+    Ok(resolution_witness_status(tx, target, &registrations, &binding)? == WitnessStatus::Current)
+}
+
+#[derive(PartialEq, Eq)]
+enum WitnessStatus {
+    Current,
+    WorkChanged,
+    ScopeChanged,
+}
+
+fn resolution_witness_status(
+    tx: &mut dyn WriteTransaction,
+    target: &PollTarget,
+    registrations: &HashSet<Id>,
+    binding: &StoredGithubResolution,
+) -> Result<WitnessStatus, StorageError> {
+    if binding.state != "Sealed" {
+        return Ok(WitnessStatus::WorkChanged);
+    }
+    let mut status = WitnessStatus::Current;
     let mut after = None;
     loop {
         let page =
@@ -878,16 +947,57 @@ fn resolution_permitted(
                 work.revision == witness.work_revision
                     && work.completion.as_deref() == Some(VERIFIED)
                     && work.project_id == witness.project_id
-            }) || !permits_publication(tx, &witness.work_id)?
+            }) {
+                return Ok(WitnessStatus::WorkChanged);
+            }
+            if !permits_publication(tx, &witness.work_id)?
+                || !tx
+                    .projects()
+                    .project(&witness.project_id)?
+                    .is_some_and(|project| project.lifecycle == "Active")
+                || !stored_pull_permitted(tx, target, registrations, witness)?
             {
-                return Ok(false);
+                status = WitnessStatus::ScopeChanged;
             }
         }
         if page.len() < usize::from(PAGE) {
-            return Ok(true);
+            return Ok(status);
         }
         after = page.last().map(|row| row.work_id.clone());
     }
+}
+
+fn stored_pull_permitted(
+    tx: &mut dyn WriteTransaction,
+    target: &PollTarget,
+    registrations: &HashSet<Id>,
+    witness: &StoredGithubResolutionWitness,
+) -> Result<bool, StorageError> {
+    let id = |name: &str| {
+        witness.evidence[name]
+            .as_str()
+            .and_then(|value| Id::new(value).ok())
+    };
+    let (Some(link_id), Some(observation_id)) = (id("localPullLink"), id("githubObservationId"))
+    else {
+        return Ok(false);
+    };
+    let Some(link) = tx
+        .sessions()
+        .link(&link_id)?
+        .filter(|link| link.root_id == witness.work_id)
+    else {
+        return Ok(false);
+    };
+    let Some((scope, number)) = pull_scope(target, registrations, &witness.project_id, &link)
+    else {
+        return Ok(false);
+    };
+    let evidence = tx
+        .github()
+        .github_observation(&observation_id, &scope)?
+        .and_then(|observation| pull_evidence(target, &link, number, &observation));
+    Ok(evidence.as_ref() == Some(&witness.evidence))
 }
 
 fn permits_publication(tx: &mut dyn WriteTransaction, root: &RootId) -> Result<bool, StorageError> {

@@ -600,6 +600,7 @@ struct RecordedCodeReviews {
     requests: Mutex<Vec<String>>,
     reported: AtomicBool,
     throttle_policy: AtomicBool,
+    graphql_policy: bool,
 }
 
 impl HttpTransport for RecordedCodeReviews {
@@ -642,9 +643,44 @@ impl HttpTransport for RecordedCodeReviews {
     }
 
     fn send_with_headers(&self, request: &HttpRequest) -> Result<HttpExchange, HttpError> {
-        if self.throttle_policy.load(Ordering::SeqCst)
-            && request.url.ends_with("/branches/main/protection")
-        {
+        let throttle = self.throttle_policy.load(Ordering::SeqCst);
+        if self.graphql_policy {
+            let response = match request.url.as_str() {
+                path if path.ends_with("/branches/main/protection") => Some((404, Value::Null)),
+                path if path.ends_with("/branches/main") => Some((
+                    200,
+                    json!({
+                        "name":"main", "protected":true,
+                    }),
+                )),
+                "https://api.github.com/graphql" if throttle => Some((
+                    200,
+                    json!({
+                        "errors":[{"message":"You have exceeded a secondary rate limit."}]
+                    }),
+                )),
+                "https://api.github.com/graphql" => Some((
+                    200,
+                    json!({
+                        "data":{"repository":{"nameWithOwner":"Acme/watch","ref":{
+                            "name":"main", "prefix":"refs/heads/", "branchProtectionRule":null,
+                        }}}
+                    }),
+                )),
+                _ => None,
+            };
+            if let Some((status, body)) = response {
+                self.requests.lock().unwrap().push(request.url.clone());
+                return Ok(HttpExchange {
+                    response: HttpResponse {
+                        status,
+                        body: body.to_string().into_bytes(),
+                    },
+                    headers: Vec::new(),
+                });
+            }
+        }
+        if throttle && request.url.ends_with("/branches/main/protection") {
             self.requests.lock().unwrap().push(request.url.clone());
             return Ok(HttpExchange {
                 response: HttpResponse {
@@ -707,12 +743,18 @@ fn native_final_review_branch_policy_shares_account_cooldown() {
     final_review_case(ReviewExercise::PolicyPacing);
 }
 
+#[test]
+fn native_final_review_graphql_policy_shares_body_only_rate_limit() {
+    final_review_case(ReviewExercise::GraphqlPolicyPacing);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewExercise {
     Repair,
     RecoverFallback,
     BaseChangeAndDismissal,
     PolicyPacing,
+    GraphqlPolicyPacing,
 }
 
 #[derive(Default)]
@@ -762,7 +804,8 @@ impl StreamingHttp for ReviewFallback {
 fn final_review_case(exercise: ReviewExercise) {
     let recover = exercise == ReviewExercise::RecoverFallback;
     let change_base = exercise == ReviewExercise::BaseChangeAndDismissal;
-    let pace_policy = exercise == ReviewExercise::PolicyPacing;
+    let graphql_policy = exercise == ReviewExercise::GraphqlPolicyPacing;
+    let pace_policy = exercise == ReviewExercise::PolicyPacing || graphql_policy;
     use crate::code_review_tests::git;
     use devworks_core::authority::destructive::FilesystemResolver;
     use devworks_core::ports::storage::{
@@ -794,6 +837,7 @@ fn final_review_case(exercise: ReviewExercise) {
             base:base.clone(), head:head.clone(), requests:Mutex::default(),
             reported:AtomicBool::new(!recover),
             throttle_policy:AtomicBool::new(pace_policy),
+            graphql_policy,
         });
         let client = Arc::new(GitHubClient { http:wire.clone(), secrets:Arc::new(Credentials) });
         qualify(&fx, client.clone(), "Acme/watch");
@@ -928,18 +972,20 @@ fn final_review_case(exercise: ReviewExercise) {
             );
             let operation = read(&*fx.store, |s| s.operations().operation(&operation)).unwrap();
             let policy_requests = || wire.requests.lock().unwrap().iter()
-                .filter(|url| url.ends_with("/branches/main/protection")).count();
+                .filter(|url| url.ends_with("/branches/main/protection")
+                    || url.as_str() == "https://api.github.com/graphql").count();
+            let requests_per_read = if graphql_policy { 2 } else { 1 };
             reviews.poll_final_review(&operation, true).unwrap();
-            assert_eq!(policy_requests(), 1, "protection sends once and receives a rate limit");
+            assert_eq!(policy_requests(), requests_per_read, "policy sends once and receives a rate limit");
             assert!(!wire.requests.lock().unwrap().iter().any(|url| url.ends_with("/pulls/42")),
                 "the review watcher shares the branch policy deadline");
             wire.throttle_policy.store(false, Ordering::SeqCst);
-            fx.h.advance(119_999);
+            fx.h.advance(if graphql_policy { 59_999 } else { 119_999 });
             reviews.poll_final_review(&operation, true).unwrap();
-            assert_eq!(policy_requests(), 1, "protection rate limit extends account cooldown");
+            assert_eq!(policy_requests(), requests_per_read, "protection rate limit extends account cooldown");
             fx.h.advance(1);
             reviews.poll_final_review(&operation, true).unwrap();
-            assert_eq!(policy_requests(), 2);
+            assert_eq!(policy_requests(), 2 * requests_per_read);
             assert!(wire.requests.lock().unwrap().iter().any(|url| url.ends_with("/rules/branches/main")));
             return;
         }

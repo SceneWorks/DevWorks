@@ -875,6 +875,7 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
             .link_github_work(&source_for_seed, &RootId(id("github-work-2")), 1)?;
         let host = stored_for_reference.info().host_actor;
         for (label, project, registration, pr) in [
+            ("github-work", "github-project", "github-sync-repo-2", 80),
             ("github-work", "github-project", "github-sync-repo", 81),
             (
                 "github-work-2",
@@ -913,7 +914,7 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
                 root_id: Some(work_id.clone()),
                 operation_id: None,
                 aggregate_kind: "fixture".into(),
-                aggregate_id: label.into(),
+                aggregate_id: format!("{label}-{pr}"),
                 aggregate_revision: 1,
                 kind: "FixturePullRequest".into(),
                 payload: json!({}),
@@ -977,6 +978,11 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
     assert_ne!(
         original_witnesses[0].project_id,
         original_witnesses[1].project_id
+    );
+    assert!(
+        original_witnesses
+            .iter()
+            .any(|witness| witness.evidence["pullUrl"] == "https://github.com/Acme/kit/pull/81")
     );
     let sweep = |github: &GitHubService| {
         for _ in 0..2 {
@@ -1142,6 +1148,15 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
         github.poll_issue_page(&repo).unwrap(),
         IssuePageResult::Captured { .. }
     ));
+    // This older matching link now qualifies. It must not replace the sealed proof whose
+    // comment already reached GitHub.
+    write(store.as_ref(), |tx| {
+        tx.projects().set_members(
+            &ProjectId(id("github-project")),
+            &[id("github-sync-repo"), id("github-sync-repo-2")],
+        )
+    })
+    .unwrap();
     sweep(&github);
     let resumed = resolutions();
     assert_eq!(resumed.len(), 1);
@@ -1149,6 +1164,44 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
     assert_eq!(resumed.comment_operation_id, sealed.comment_operation_id);
     assert_ne!(resumed.close_operation_id, sealed.close_operation_id);
     assert_eq!(witnesses(), original_witnesses);
+
+    // A different project's registration loses its authorization after close is admitted.
+    // The polling registration and accepted work revisions remain current.
+    let authorize_second = |authorized| {
+        write(store.as_ref(), move |tx| {
+            let repos = if authorized {
+                vec![id("github-sync-repo-2")]
+            } else {
+                vec![]
+            };
+            tx.projects()
+                .set_members(&ProjectId(id("github-project-2")), &repos)
+        })
+        .unwrap();
+    };
+    authorize_second(false);
+    script.0.lock().unwrap().push_back(Request {
+        path: "/repos/Acme/kit/issues/42",
+        query: "",
+        result: exchange(200, open_after_comment.clone(), &[]),
+    });
+    runtime().block_on(outbox.run_until_idle()).unwrap();
+    assert!(script.0.lock().unwrap().is_empty());
+    assert_eq!(
+        operation(&resumed.close_operation_id).state,
+        OperationState::Failed
+    );
+    sweep(&github);
+    assert_eq!(resolutions(), vec![resumed.clone()]);
+    authorize_second(true);
+    rotate(4, "restore-authorization-before-resolution-close");
+    sweep(&github);
+    let restored = resolutions();
+    assert_eq!(restored.len(), 1);
+    let restored = &restored[0];
+    assert_eq!(restored.comment_operation_id, resumed.comment_operation_id);
+    assert_ne!(restored.close_operation_id, resumed.close_operation_id);
+    let resumed = restored;
     script.0.lock().unwrap().extend([
         Request {
             path: "/repos/Acme/kit/issues/42",
