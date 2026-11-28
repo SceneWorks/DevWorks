@@ -400,7 +400,7 @@ impl GitHubService {
         ))
     }
 
-    fn observe_watch_page(
+    pub(super) fn observe_watch_page(
         &self,
         account: &PollAccount,
         endpoint: &Endpoint,

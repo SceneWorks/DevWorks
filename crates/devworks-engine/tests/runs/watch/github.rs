@@ -599,6 +599,7 @@ struct RecordedCodeReviews {
     head: String,
     requests: Mutex<Vec<String>>,
     reported: AtomicBool,
+    throttle_policy: AtomicBool,
 }
 
 impl HttpTransport for RecordedCodeReviews {
@@ -637,6 +638,25 @@ impl HttpTransport for RecordedCodeReviews {
         Ok(HttpResponse {
             status: 200,
             body: value.to_string().into_bytes(),
+        })
+    }
+
+    fn send_with_headers(&self, request: &HttpRequest) -> Result<HttpExchange, HttpError> {
+        if self.throttle_policy.load(Ordering::SeqCst)
+            && request.url.ends_with("/branches/main/protection")
+        {
+            self.requests.lock().unwrap().push(request.url.clone());
+            return Ok(HttpExchange {
+                response: HttpResponse {
+                    status: 429,
+                    body: Vec::new(),
+                },
+                headers: vec![("retry-after".into(), "120".into())],
+            });
+        }
+        self.send(request).map(|response| HttpExchange {
+            response,
+            headers: Vec::new(),
         })
     }
 }
@@ -682,11 +702,17 @@ fn native_final_review_requires_fresh_bot_evidence_after_base_change_and_honors_
     final_review_case(ReviewExercise::BaseChangeAndDismissal);
 }
 
+#[test]
+fn native_final_review_branch_policy_shares_account_cooldown() {
+    final_review_case(ReviewExercise::PolicyPacing);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewExercise {
     Repair,
     RecoverFallback,
     BaseChangeAndDismissal,
+    PolicyPacing,
 }
 
 #[derive(Default)]
@@ -736,6 +762,7 @@ impl StreamingHttp for ReviewFallback {
 fn final_review_case(exercise: ReviewExercise) {
     let recover = exercise == ReviewExercise::RecoverFallback;
     let change_base = exercise == ReviewExercise::BaseChangeAndDismissal;
+    let pace_policy = exercise == ReviewExercise::PolicyPacing;
     use crate::code_review_tests::git;
     use devworks_core::authority::destructive::FilesystemResolver;
     use devworks_core::ports::storage::{
@@ -766,6 +793,7 @@ fn final_review_case(exercise: ReviewExercise) {
         let wire = Arc::new(RecordedCodeReviews {
             base:base.clone(), head:head.clone(), requests:Mutex::default(),
             reported:AtomicBool::new(!recover),
+            throttle_policy:AtomicBool::new(pace_policy),
         });
         let client = Arc::new(GitHubClient { http:wire.clone(), secrets:Arc::new(Credentials) });
         qualify(&fx, client.clone(), "Acme/watch");
@@ -887,6 +915,34 @@ fn final_review_case(exercise: ReviewExercise) {
             },
             other => panic!("review receipt {other:?}"),
         };
+        if pace_policy {
+            let git = app.git().unwrap().clone();
+            let artifacts = app.artifacts().clone();
+            app.shutdown().await;
+            wire.requests.lock().unwrap().clear();
+            let github = Arc::new(GitHubService::new(
+                fx.store.clone(), client, fx.h.ids.clone(), fx.h.clock(),
+            ));
+            let reviews = devworks_core::services::reviews::ReviewService::new(
+                fx.h.ids.clone(), fx.store.clone(), git, artifacts, fx.h.clock(), Some(github.clone()),
+            );
+            let operation = read(&*fx.store, |s| s.operations().operation(&operation)).unwrap();
+            let policy_requests = || wire.requests.lock().unwrap().iter()
+                .filter(|url| url.ends_with("/branches/main/protection")).count();
+            reviews.poll_final_review(&operation, true).unwrap();
+            assert_eq!(policy_requests(), 1, "protection sends once and receives a rate limit");
+            assert!(!wire.requests.lock().unwrap().iter().any(|url| url.ends_with("/pulls/42")),
+                "the review watcher shares the branch policy deadline");
+            wire.throttle_policy.store(false, Ordering::SeqCst);
+            fx.h.advance(119_999);
+            reviews.poll_final_review(&operation, true).unwrap();
+            assert_eq!(policy_requests(), 1, "protection rate limit extends account cooldown");
+            fx.h.advance(1);
+            reviews.poll_final_review(&operation, true).unwrap();
+            assert_eq!(policy_requests(), 2);
+            assert!(wire.requests.lock().unwrap().iter().any(|url| url.ends_with("/rules/branches/main")));
+            return;
+        }
         if recover {
             let status = |fx: &Fx| read(&*fx.store, |s| {
                 Ok(s.git().code_reviews(Some(&project),Some(&root),None,3)?.remove(0))

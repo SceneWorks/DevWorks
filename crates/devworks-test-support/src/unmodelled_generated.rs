@@ -1760,6 +1760,14 @@ impl GithubRepository for Unmodelled {
     ) -> Result<StoredGithubResolution, StorageError> {
         unmodelled()
     }
+    fn retry_github_resolution(
+        &mut self,
+        _: &StoredGithubResolution,
+        _: &OperationId,
+        _: &OperationId,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
     fn insert_github_resolution_witness(
         &mut self,
         _: &StoredGithubResolutionWitness,

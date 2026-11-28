@@ -172,11 +172,24 @@ impl GitHubClient {
         document: &'static str,
         variables: Value,
     ) -> Result<Value, Fault> {
-        let value = self.graphql_document(token, document, variables)?;
-        if value.get("errors").is_some() {
-            return Err(Fault::InvalidResponse);
-        }
-        value.get("data").cloned().ok_or(Fault::InvalidResponse)
+        graphql_data(self.graphql_document(token, document, variables)?)
+    }
+
+    pub(super) fn observe_graphql_query(
+        &self,
+        token: Secret,
+        document: &'static str,
+        variables: Value,
+        now_ms: i64,
+        minimum_poll_ms: i64,
+    ) -> Result<ApiPage, Fault> {
+        let request = graphql_request(token, document, variables)?;
+        let response = self
+            .http
+            .send_with_headers(&request)
+            .map_err(|_| Fault::Unavailable)?;
+        let endpoint = Endpoint::new("https://api.github.com/graphql", None)?;
+        decode(&endpoint, response, now_ms, minimum_poll_ms)
     }
 
     fn graphql_document(
@@ -185,16 +198,7 @@ impl GitHubClient {
         document: &'static str,
         variables: Value,
     ) -> Result<Value, Fault> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "query": document,
-            "variables": variables,
-        }))
-        .map_err(|_| Fault::InvalidResponse)?;
-        let mut request =
-            HttpRequest::post("https://api.github.com/graphql", "application/json", body)
-                .secret_header("Authorization", token);
-        request.timeout_ms = 15_000;
-        request.max_response_bytes = 524_288;
+        let request = graphql_request(token, document, variables)?;
         let response = self.http.send(&request).map_err(|_| Fault::Ambiguous)?;
         if !response.success() {
             return Err(Fault::Rejected(response.status));
@@ -238,6 +242,30 @@ impl GitHubClient {
             .map_err(|_| Fault::Unavailable)?;
         decode(endpoint, response, now_ms, minimum_poll_ms)
     }
+}
+
+fn graphql_request(
+    token: Secret,
+    document: &'static str,
+    variables: Value,
+) -> Result<HttpRequest, Fault> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "query": document,
+        "variables": variables,
+    }))
+    .map_err(|_| Fault::InvalidResponse)?;
+    let mut request = HttpRequest::post("https://api.github.com/graphql", "application/json", body)
+        .secret_header("Authorization", token);
+    request.timeout_ms = 15_000;
+    request.max_response_bytes = 524_288;
+    Ok(request)
+}
+
+pub(super) fn graphql_data(value: Value) -> Result<Value, Fault> {
+    if value.get("errors").is_some() {
+        return Err(Fault::InvalidResponse);
+    }
+    value.get("data").cloned().ok_or(Fault::InvalidResponse)
 }
 
 fn decode(
