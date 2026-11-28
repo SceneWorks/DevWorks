@@ -5,7 +5,10 @@
 //! campaign work, the runner folder, Docker) lives there; `weights/`, `cache/` and campaign
 //! evidence stay shared at the root. `<host>` is the name the operating system reports, never
 //! a variable a caller could override:
-//! - macOS: the LocalHostName (`scutil --get LocalHostName`);
+//! - macOS: the LocalHostName (`scutil --get LocalHostName`), the Bonjour name set in System
+//!   Settings > General > Sharing. Unlike `hostname`/`gethostname`, which follows DHCP and
+//!   reverse DNS on a laptop that changes networks, it stays put; macOS only changes it on a
+//!   Bonjour name conflict (appending `-2`), which `dev-host check` points out;
 //! - Windows: the computer's NetBIOS name (`GetComputerNameExW`, the value `COMPUTERNAME`
 //!   carries);
 //! - other Unix: `gethostname`.

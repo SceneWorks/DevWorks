@@ -374,6 +374,60 @@ impl Probing {
     }
 }
 
+/// What to say about a missing `hosts/<name>/`: the key this host looked for and where it came
+/// from, what `hosts/` holds, and a hint when an entry looks like this host under an older name
+/// (macOS appends `-2`, `-3`, ... to the LocalHostName when another device claims the name).
+fn missing_host_hint(name: &str, hosts: &Path, found: std::io::Result<Vec<String>>) -> String {
+    let source = if cfg!(target_os = "macos") {
+        "this Mac's LocalHostName (scutil --get LocalHostName)"
+    } else if cfg!(windows) {
+        "this computer's name"
+    } else {
+        "this host's name (gethostname)"
+    };
+    let mut entries = match found {
+        Ok(entries) => entries,
+        Err(e) => {
+            return format!(
+                "dev-host looked for {name:?}, {source}, and cannot list {}: {e}",
+                hosts.display()
+            );
+        }
+    };
+    entries.sort();
+    let held = if entries.is_empty() {
+        "nothing".to_owned()
+    } else {
+        entries.join(", ")
+    };
+    let base = |n: &str| -> String {
+        match n.rsplit_once('-') {
+            Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
+                head.to_owned()
+            }
+            _ => n.to_owned(),
+        }
+    };
+    let renamed: Vec<&String> = entries
+        .iter()
+        .filter(|e| e.as_str() != name && base(e).eq_ignore_ascii_case(&base(name)))
+        .collect();
+    let mut out = format!(
+        "dev-host looked for {name:?}, {source}; {} holds: {held}",
+        hosts.display()
+    );
+    if let Some(old) = renamed.first() {
+        out.push_str(&format!(
+            ". {old:?} looks like this host under another name: if the name changed (macOS adds \
+             -2, -3 on a name conflict), set it back (sudo scutil --set LocalHostName {old}) or \
+             rename the folder"
+        ));
+    } else {
+        out.push_str("; create it once with `dev-host init-host`");
+    }
+    out
+}
+
 /// The root checks: `DEV_HOST_ROOT` is set, names a folder on the intended volume, and holds
 /// the marker.
 fn verify_root(
@@ -485,13 +539,24 @@ fn host_with(
     let host = Host::new(root, host_name)?;
     let mut problems = Vec::new();
     let dir = host.dir();
+    probing.at("checking that this host's folder is not a link", &dir);
+    let confined = crate::confine(&dir, host.root(), host.root());
     probing.at("reading this host's folder", &dir);
-    if let Err(e) = crate::confine(&dir, host.root(), host.root()) {
+    if let Err(e) = confined {
         problems.push(Failure::from(e));
     } else if !dir.is_dir() {
+        let hosts = host.root().join(crate::host::HOSTS_DIR);
+        probing.at("listing hosts/", &hosts);
+        let found = std::fs::read_dir(&hosts).map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        });
         problems.push(Failure::from(format!(
-            "this host's folder {} is missing; create it once with `dev-host init-host`",
-            dir.display()
+            "this host's folder {} is missing (it answered at once, so the share is up); {}",
+            dir.display(),
+            missing_host_hint(host.name(), &hosts, found)
         )));
     }
     problems.extend(missing_mounts(host.root(), probe, probing)?);
@@ -556,7 +621,9 @@ fn check_within<T: Send + 'static>(
         };
         Err(Failure::with(
             format!(
-                "{} did not respond within {}s ({doing}): its volume is hung or {}",
+                "{} did not respond within {}s ({doing}; no answer at all, which is not a \
+                 missing path: a missing path is reported at once as missing): its volume is \
+                 hung or {}",
                 path.display(),
                 timeout.as_secs(),
                 missing_mount(&path)
@@ -818,6 +885,32 @@ mod tests {
             SystemVolumeProbe
                 .verify_mount(&scratch.path().join("absent"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_missing_host_folder_lists_hosts_and_spots_a_renamed_host() {
+        let scratch = Scratch::new("hostlist");
+        let root = marked_root(&scratch);
+        std::fs::create_dir_all(root.join("hosts/Michaels-MacBook-Pro")).unwrap();
+        let err = check(&vars_for(&root), &Fake(true), "Michaels-MacBook-Pro-2").unwrap_err();
+        assert!(err.contains("answered at once"), "{err}");
+        assert!(err.contains("Michaels-MacBook-Pro, mac-a"), "{err}");
+        assert!(
+            err.contains("\"Michaels-MacBook-Pro\" looks like this host under another name"),
+            "{err}"
+        );
+        let err = check(&vars_for(&root), &Fake(true), "elsewhere").unwrap_err();
+        assert!(err.contains("dev-host init-host"), "{err}");
+        assert!(!err.contains("looks like this host"), "{err}");
+        let hint = missing_host_hint(
+            "x",
+            Path::new("/r/hosts"),
+            Err(std::io::Error::other("denied")),
+        );
+        assert!(
+            hint.contains("cannot list") && hint.contains("denied"),
+            "{hint}"
         );
     }
 

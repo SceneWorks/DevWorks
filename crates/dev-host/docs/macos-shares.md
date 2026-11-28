@@ -61,7 +61,9 @@ The runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`, the script
 
 1. **Read the host name.** `scutil --get LocalHostName` gets 2 s, on its own. A slow `scutil`
    fails as itself and is never reported as a hung volume.
-2. **Run the fast check.** It gets 8 s, unchanged. If it times out, the message names the step
+2. **Run the fast check.** It gets 8 s, unchanged. A missing `hosts/<host>/` is reported at
+   once, together with the key dev-host looked for (the LocalHostName) and what `hosts/`
+   holds, and it points out an entry that looks like this Mac under an earlier name (`-2`). If it times out, the message names the step
    and the path that did not answer, and how long it waited, for example:
    `/Volumes/Work/dev-host/.dev-host-root did not respond within 8s (reading the marker took
    8.0s without an answer, 0.1s into the check)`.
@@ -125,12 +127,19 @@ the job's `dev-host` log lines:
 ```sh
 mount | grep -i smbfs
 ls -la /Volumes
+ls -la /Volumes/Work/dev-host/hosts/
+scutil --get LocalHostName   # the key dev-host uses for hosts/<host>
+scutil --get HostName; scutil --get ComputerName; hostname
 time stat /Volumes/Work/dev-host/.dev-host-root
+time stat /Volumes/Work/dev-host/hosts/"$(scutil --get LocalHostName)"
+time cat /Volumes/Work/dev-host/dev-host.conf >/dev/null
 cat ~/.local/share/dev-host/remount.conf
 ls ~/Library/LaunchAgents | grep -i actions.runner
 launchctl print gui/$(id -u) | grep -i actions.runner
 launchctl managername
 ```
 
-Then run `launchctl print gui/$(id -u)/<label from the line above>`. Its `username`, `state`
+Run the three `time` lines twice: a first run that takes seconds and a second that is
+instant means the NAS was waking a disk. Then run `launchctl print gui/$(id -u)/<label from
+the line above>`. Its `username`, `state`
 and `domain` show which account and session the runner runs in.
