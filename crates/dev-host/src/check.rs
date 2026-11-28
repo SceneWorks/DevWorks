@@ -933,11 +933,18 @@ mod tests {
         )
         .unwrap();
         let err = check_failure(&vars_for(&root), &Fake(true), "mac-b").unwrap_err();
-        let expected: Vec<Fault> = if cfg!(windows) {
-            Vec::new()
+        // The scratch folder itself may sit under /Volumes (the macOS CI runners keep TMPDIR on
+        // a RAM disk there), so its required_mount gets the fault the same rule gives it.
+        let expected: Vec<Fault> = [remountable(&other), remountable(&share)]
+            .into_iter()
+            .flatten()
+            .map(Fault::Missing)
+            .collect();
+        if cfg!(windows) {
+            assert!(expected.is_empty());
         } else {
-            vec![Fault::Missing(share.clone())]
-        };
+            assert!(expected.contains(&Fault::Missing(share.clone())));
+        }
         assert_eq!(err.faults, expected, "{}", err.message);
         std::fs::remove_file(root.join(CONFIG_FILE)).unwrap();
         std::fs::remove_file(root.join(MARKER)).unwrap();
