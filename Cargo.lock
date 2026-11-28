@@ -1444,6 +1444,7 @@ dependencies = [
  "rusqlite",
  "scip",
  "semver",
+ "serde",
  "serde_json",
  "tokio",
 ]

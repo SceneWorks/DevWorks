@@ -8769,6 +8769,8 @@ mod scheduled_inference;
 mod systemone_tools;
 #[path = "runs/workspace_reply.rs"]
 mod workspace_reply;
+#[path = "runs/workspace_status.rs"]
+mod workspace_status;
 
 #[test]
 fn boot_binds_configured_workspace_coordinator_before_opening_the_human_chat() {
