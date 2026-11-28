@@ -2,6 +2,7 @@ use super::workspace_reply::{open_home, send_workspace, wait_for_replies, worksp
 use super::*;
 use devworks_core::ports::files::FileFault;
 use devworks_core::protocol::provider::ArtifactRef;
+use devworks_core::providers::context::{ContentBlock, ProviderContext, ResultBlock};
 use devworks_engine::WorkspaceReplyStatus;
 
 fn response(delta: Value, finish: &str) -> Result<Box<dyn HttpStream>, TransportError> {
@@ -86,18 +87,28 @@ impl StreamingHttp for StatusWire {
                 "{edit}"
             );
             assert_eq!(edit["receipt"]["decision"]["kind"], "Applied");
-            assert_eq!(missing["kind"], "Failed", "{missing}");
-            assert!(missing.get("coordinatorEvidence").is_none());
+            assert_eq!(missing["is_error"], true, "{missing}");
+            let failure: Value =
+                serde_json::from_str(missing["content"].as_str().unwrap()).unwrap();
+            assert_eq!(failure["kind"], "Failed");
+            assert!(failure.get("coordinatorEvidence").is_none());
+            let describe = |work: &Value, evidence: &Value| {
+                format!(
+                    "{} for work {} at {} ms in session {}, response {}, artifact {} version {}.",
+                    evidence["observation"]["outcomeKind"].as_str().unwrap(),
+                    work["id"].as_str().unwrap(),
+                    evidence["observation"]["observedAtMs"].as_str().unwrap(),
+                    evidence["sessionId"].as_str().unwrap(),
+                    evidence["transcriptSequence"].as_str().unwrap(),
+                    evidence["resultArtifact"]["artifactId"].as_str().unwrap(),
+                    evidence["resultArtifact"]["versionId"].as_str().unwrap(),
+                )
+            };
             let answer = format!(
-                "{} for work {} at {} ms, read stamp {}. Session {} records result {}. {} for the edit, result {}.",
-                observed["observation"]["outcomeKind"].as_str().unwrap(),
-                read["result"]["value"]["id"].as_str().unwrap(),
-                observed["observation"]["observedAtMs"].as_str().unwrap(),
+                "{} Read stamp {}. {}",
+                describe(&read["result"]["value"], observed),
                 read["stamp"]["sequence"].as_str().unwrap(),
-                observed["sessionId"].as_str().unwrap(),
-                observed["resultArtifact"]["artifactId"].as_str().unwrap(),
-                attempted["observation"]["outcomeKind"].as_str().unwrap(),
-                attempted["resultArtifact"]["artifactId"].as_str().unwrap(),
+                describe(&edit["receipt"]["decision"]["result"]["value"], attempted),
             );
             *self.answer.lock().unwrap() = Some(answer.clone());
             return response(json!({"content":answer}), "stop");
@@ -205,8 +216,54 @@ fn workspace_status_replays_the_original_read_time_and_exact_action_evidence() {
         let requests = wire.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 3);
         let entries = read(&*f.store, |r| r.sessions().entries(&session, 0, 80));
+        let answer = wire.answer.lock().unwrap().clone().unwrap();
+        assert!(answer.contains("ObservedResult for work root-i"));
+        assert!(answer.contains("ToolAttempt for work root-i"));
+        let report = entries
+            .iter()
+            .find(|e| e.kind == "AssistantAttempt" && e.body["visibleText"] == answer)
+            .unwrap();
+        // Traverse the host's stored report-to-input link, independently of the visible answer.
+        let result = read(&*f.store, |r| {
+            r.history().page(
+                &EventFilter::Aggregate {
+                    kind: "provider_result".into(),
+                    id: report.body["attemptId"].as_str().unwrap().into(),
+                },
+                0,
+                1,
+            )
+        });
+        let recorded = &result.events[0];
+        assert_eq!(recorded.kind, "ProviderResultRecorded");
+        assert_eq!(recorded.payload["outcome"], "Completed");
+        assert_eq!(recorded.payload["attemptId"], report.body["attemptId"]);
+        let source: ArtifactRef =
+            serde_json::from_value(recorded.payload["sourceContext"].clone()).unwrap();
+        let (bytes, _) = app
+            .artifacts()
+            .read_exact(&*f.store, &f.user, &source, 1024 * 1024)
+            .unwrap();
+        let report_input: ProviderContext = serde_json::from_slice(&bytes).unwrap();
         for call in ["issue-read", "issue-edit"] {
             let output = submitted_tool(&requests[1], call).unwrap();
+            let input = report_input
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        call_id, content, ..
+                    } if call_id == call => match content.as_slice() {
+                        [ResultBlock::Text { text }] => {
+                            Some(serde_json::from_str::<Value>(text).unwrap())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(input, output, "the exact input sent for the saved report");
             let evidence = &output["coordinatorEvidence"];
             let entry = entries
                 .iter()
@@ -246,14 +303,6 @@ fn workspace_status_replays_the_original_read_time_and_exact_action_evidence() {
         let work = read(&*f.store, |r| r.work().work(&id("root-i"))).unwrap();
         assert_eq!(work.title, "Observed issue");
         assert_eq!(work.revision, 2, "recovery must preserve the single edit");
-        let answer = wire.answer.lock().unwrap().clone().unwrap();
-        assert!(answer.contains("ObservedResult for work root-i"));
-        assert!(answer.contains("ToolAttempt"));
-        assert!(
-            entries
-                .iter()
-                .any(|e| { e.kind == "AssistantAttempt" && e.body["visibleText"] == answer })
-        );
         app.shutdown().await;
     });
 }
