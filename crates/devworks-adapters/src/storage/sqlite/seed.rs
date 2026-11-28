@@ -4,7 +4,7 @@
 //! followed by `foreign_key_check` and `quick_check`. Test suites that open a fresh store per test
 //! paid that cost hundreds of times: about 3.5 s per store on the 3-vCPU macOS CI runner, most of
 //! the adapters and engine suites' time. [`seed_migrated_store`] instead copies a database file
-//! migrated once (through the production writer connection), then sets the bootstrap identity,
+//! migrated once (through the normal migration path), then sets the bootstrap identity,
 //! ledger time and build the caller would have bootstrapped with. The result is exactly what a
 //! fresh bootstrap writes: `seeded_store_matches_a_fresh_bootstrap` compares every schema object
 //! and row. Opening the seeded root runs the normal existing-store path (gate, check, boot).
@@ -18,14 +18,18 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+fn open_seed_writer(path: &Path) -> Connection {
+    conn::open_with_durability(path, Role::Writer, Duration::from_secs(5), true)
+        .expect("open seed store")
+}
+
 /// The migrated database file, built on first use.
 fn template() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         let dir = tempfile::tempdir().expect("template directory");
         let path = dir.path().join(DATABASE_FILE);
-        let conn =
-            conn::open(&path, Role::Writer, Duration::from_secs(5)).expect("open template store");
+        let conn = open_seed_writer(&path);
         migrations::prepare(&conn, MIGRATIONS, || "template".into(), 0, "template")
             .expect("migrate template store");
         // Closing the only connection checkpoints the WAL into the main file and removes it.
@@ -42,7 +46,7 @@ pub fn seed_migrated_store(data_root: &Path, store_id: &str, now_ms: i64, app_bu
     let path = data_root.join(DATABASE_FILE);
     assert!(!path.exists(), "{} already exists", path.display());
     std::fs::write(&path, template()).expect("write seeded store");
-    let conn = Connection::open(&path).expect("open seeded store");
+    let conn = open_seed_writer(&path);
     conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     conn.execute(
         "UPDATE store_meta SET store_id=?1 WHERE singleton=1",

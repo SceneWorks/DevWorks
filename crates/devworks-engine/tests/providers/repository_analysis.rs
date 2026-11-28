@@ -573,55 +573,77 @@ async fn check_repository_documentation(
         OperationState::ObservedComplete,
         "{completed:?}"
     );
+    let analysis_run = completed.payload["runId"].as_str().expect("analysis run");
+    let analysis_events = EventFilter::Aggregate {
+        kind: "analysis_run".into(),
+        id: analysis_run.into(),
+    };
+    let documentation_events = EventFilter::Aggregate {
+        kind: "repository_documentation".into(),
+        id: tree.id.as_str().into(),
+    };
     let evidence = within(
         "synthesis generates owned repository documentation",
         async {
             loop {
-                let page = read(f.store.as_ref(), |read| {
-                    read.history().page(&EventFilter::All, 0, 500)
-                });
-                if let Some(event) = page
-                    .events
-                    .iter()
-                    .find(|event| event.kind == "RepositoryDocumentationGenerated")
-                {
-                    break event.clone();
-                }
-                let synthesis = page
-                    .events
-                    .iter()
-                    .find(|event| {
-                        event.kind == "RepositoryAnalysisSynthesized"
-                            && event.operation_id.as_ref() == Some(&summary)
-                    })
-                    .expect("project synthesis event");
-                let delivery = read(f.store.as_ref(), |read| {
-                    read.queue().delivery(
-                        devworks_core::services::graph::repository_analysis::DOCS_CONSUMER,
-                        &synthesis.id,
-                    )
-                })
-                .expect("documentation delivery");
-                assert!(
-                    !matches!(delivery.state, QueueState::Failed | QueueState::Reconciling),
-                    "{delivery:?}"
-                );
-                if delivery.state == QueueState::Completed {
-                    let tree =
-                        read(f.store.as_ref(), |read| read.git().git_worktree(&tree.id)).unwrap();
-                    if let Some(op) = &tree.pending_operation_id {
-                        let effect =
-                            read(f.store.as_ref(), |read| read.operations().operation(op)).unwrap();
-                        assert!(
-                            !matches!(
-                                effect.state,
-                                OperationState::Failed | OperationState::OutcomeUnknown
-                            ),
-                            "{effect:?}"
-                        );
-                    } else {
-                        assert_eq!(tree.last_operation_id.as_ref(), Some(&checkout), "{tree:?}");
+                // Completion commits the worktree and its evidence event together.
+                let evidence = read(f.store.as_ref(), |read| {
+                    if let Some(event) = read
+                        .history()
+                        .page(&documentation_events, 0, 100)?
+                        .events
+                        .into_iter()
+                        .find(|event| {
+                            event.kind == "RepositoryDocumentationGenerated"
+                                && event.payload["analysisRunId"] == analysis_run
+                        })
+                    {
+                        return Ok(Some(event));
                     }
+                    let synthesis = read
+                        .history()
+                        .page(&analysis_events, 0, 100)?
+                        .events
+                        .into_iter()
+                        .find(|event| {
+                            event.kind == "RepositoryAnalysisSynthesized"
+                                && event.operation_id.as_ref() == Some(&summary)
+                        })
+                        .expect("project synthesis event");
+                    let delivery = read
+                        .queue()
+                        .delivery(
+                            devworks_core::services::graph::repository_analysis::DOCS_CONSUMER,
+                            &synthesis.id,
+                        )?
+                        .expect("documentation delivery");
+                    assert!(
+                        !matches!(delivery.state, QueueState::Failed | QueueState::Reconciling),
+                        "{delivery:?}"
+                    );
+                    if delivery.state == QueueState::Completed {
+                        let tree = read.git().git_worktree(&tree.id)?.unwrap();
+                        if let Some(op) = &tree.pending_operation_id {
+                            let effect = read.operations().operation(op)?.unwrap();
+                            assert!(
+                                !matches!(
+                                    effect.state,
+                                    OperationState::Failed | OperationState::OutcomeUnknown
+                                ),
+                                "{effect:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                tree.last_operation_id.as_ref(),
+                                Some(&checkout),
+                                "{tree:?}"
+                            );
+                        }
+                    }
+                    Ok(None)
+                });
+                if let Some(event) = evidence {
+                    break event;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

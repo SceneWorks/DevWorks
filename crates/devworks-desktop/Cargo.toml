@@ -44,7 +44,7 @@ libc = "=0.2.191"
 [features]
 # The hand-written request helpers in `frame::fixture`, for tests only. Integration tests reach
 # them through the self dev-dependency below; production builds do not compile them.
-test-support = []
+test-support = ["devworks-adapters/test-support"]
 
 [dev-dependencies]
 lopdf = { version = "=0.47.0", default-features = false }

@@ -115,6 +115,9 @@ pub struct DesktopConfig {
     pub startup_admission: Option<devworks_engine::runtime::StartupAdmission>,
     #[cfg(feature = "test-support")]
     pub update_fixture: Option<(Arc<dyn ReleaseSource>, RunningApplication)>,
+    /// Use relaxed SQLite writer durability for a disposable test store.
+    #[cfg(feature = "test-support")]
+    pub relax_sqlite_durability_for_tests: bool,
     /// Shared bound of the owned-process stop at shutdown (AD20 default 30 s).
     pub shutdown_bound: Duration,
     /// An explicitly configured Chromium-family browser executable (`DEVWORKS_BROWSER`), offered
@@ -180,6 +183,8 @@ impl DesktopConfig {
             startup_admission: None,
             #[cfg(feature = "test-support")]
             update_fixture: None,
+            #[cfg(feature = "test-support")]
+            relax_sqlite_durability_for_tests: false,
             shutdown_bound: Duration::from_secs(30),
             browser_path: std::env::var_os("DEVWORKS_BROWSER")
                 .filter(|p| !p.is_empty())
@@ -958,6 +963,10 @@ impl Engine {
                         ids.clone(),
                         ActorId(Id::new(HOST_ACTOR).expect("valid actor")),
                     );
+                    #[cfg(feature = "test-support")]
+                    if config.relax_sqlite_durability_for_tests {
+                        sqlite.relax_durability_for_tests();
+                    }
                     sqlite.app_build = config.app_build.clone();
                     sqlite.app_update = config.app_update.clone();
                     let archive_files = Arc::new(NativeWorkspaceArchives::new(

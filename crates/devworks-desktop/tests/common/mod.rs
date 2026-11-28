@@ -109,6 +109,7 @@ impl Root {
 
 pub fn config(root: &Path) -> DesktopConfig {
     let mut c = DesktopConfig::new(root);
+    c.relax_sqlite_durability_for_tests = true;
     // A fresh store applies every migration with its checks and flushed commits, seconds per
     // root on CI. An empty root instead gets a copy of one store migrated once per test binary,
     // equal to what the host would bootstrap; a root that already holds a store is left alone.
