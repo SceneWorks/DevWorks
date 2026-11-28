@@ -22470,6 +22470,13 @@ pub enum DomainQuery {
         scope: DataScope,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_id: Option<RootId>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Id", extend("x-since" = 32))]
+        repository_id: Option<Id>,
         page: PageRequest,
     },
     #[serde(rename = "reviews.inspect")]
@@ -24077,10 +24084,12 @@ impl Check for DomainQuery {
             Self::ReviewsList {
                 scope,
                 root_id,
+                repository_id,
                 page,
             } => {
                 scope.check()?;
                 root_id.check()?;
+                repository_id.check()?;
                 page.check()?;
             }
             Self::ReviewsInspect { review_id } => {
@@ -24914,6 +24923,11 @@ impl Revisioned for DomainQuery {
                 }
                 if revision < 3 {
                     *completion_only = None;
+                }
+            }
+            Self::ReviewsList { repository_id, .. } => {
+                if revision < 32 {
+                    *repository_id = None;
                 }
             }
             Self::ReviewsReadiness { local_target, .. } => {

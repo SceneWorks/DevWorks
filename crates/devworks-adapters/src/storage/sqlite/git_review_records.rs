@@ -30,6 +30,7 @@ pub(super) fn reviews(
     conn: &Connection,
     project: Option<&ProjectId>,
     root: Option<&RootId>,
+    repository: Option<&Id>,
     after: Option<&Id>,
     limit: u16,
 ) -> Result<Vec<StoredCodeReview>, StorageError> {
@@ -37,13 +38,19 @@ pub(super) fn reviews(
     let mut query = db(conn.prepare(
         "SELECT body_json FROM integration_records WHERE kind='CodeReview'
          AND (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR root_id=?2)
-         AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4",
+         AND (?3 IS NULL OR id>?3)
+         AND (?4 IS NULL OR EXISTS (
+            SELECT 1 FROM json_each(body_json, '$.body.value.sources') AS source
+            WHERE json_extract(source.value, '$.repositoryId')=?4
+         ))
+         ORDER BY id LIMIT ?5",
     ))?;
     let rows = db(query.query_map(
         params![
             project.map(|value| value.0.as_str()),
             root.map(|value| value.0.as_str()),
             after.map(Id::as_str),
+            repository.map(Id::as_str),
             limit,
         ],
         |row| row.get::<_, String>(0),

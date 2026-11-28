@@ -3,6 +3,7 @@ use super::Shell;
 use crate::{
     analysis_screen::{self, Action as AnalysisAction, Query as AnalysisQuery},
     backend::{Reply, Slot, TaskOutput, Unresolved},
+    frame::{self, Negotiate},
     graph_ops::{self, GraphSlot},
     graph_screen::{self, Action, GraphScreen, Read},
     memory::RouteMemory,
@@ -11,11 +12,14 @@ use crate::{
     screen::{Cx, Screen, ScreenContext, ScreenId, controller},
     widgets::Tone,
 };
-use devworks_core::ports::storage::ProjectPurgeClientScope;
 use devworks_core::protocol::{
     CommandReply,
     data::{GraphResult, ViewSelection},
-    results::DomainDecision,
+    results::{DomainDecision, OperationResult},
+};
+use devworks_core::{
+    operations::{OperationInput, reviews},
+    ports::storage::ProjectPurgeClientScope,
 };
 use eframe::egui::Ui;
 
@@ -216,6 +220,32 @@ impl GraphCtl<'_, '_> {
     }
     fn apply_graph(&mut self, slot: GraphSlot, reply: Reply) -> Option<(GraphSlot, Reply)> {
         match (slot, reply) {
+            (GraphSlot::ReviewsRead(generation), Reply::Query(outcome)) => {
+                if self.graph.opened && self.graph.tab == 4 && self.graph.sequence == generation {
+                    let state = &mut self.graph.reviews;
+                    state.loading = false;
+                    match ops::query_result(outcome) {
+                        Ok((OperationResult::ReviewsList { value }, _)) => {
+                            state.next_cursor = value.next_cursor.map(|cursor| cursor.0);
+                            state.rows.extend(
+                                value
+                                    .items
+                                    .0
+                                    .into_iter()
+                                    .flat_map(|record| record.sources.0)
+                                    .filter(|source| {
+                                        source.repository_id.as_str() == self.graph.repository
+                                    }),
+                            );
+                        }
+                        Ok(_) => {
+                            state.error =
+                                Some("DevWorks returned an unexpected review result.".into())
+                        }
+                        Err(error) => state.error = Some(error.describe()),
+                    }
+                }
+            }
             (GraphSlot::AnalysisRead(generation), Reply::Query(outcome)) => {
                 let state = &mut self.graph.analysis;
                 if self.graph.opened && state.generation == generation {
@@ -493,6 +523,7 @@ impl GraphCtl<'_, '_> {
                 }
                 Action::Indexing => self.navigate(Route::Indexing),
                 Action::Analysis(action) => self.analysis_action(action),
+                Action::Reviews { more } => self.read_reviews(more),
                 Action::Repository(repository) => {
                     self.open_graph_read(Read::overview(&repository), true);
                     self.graph.repository = repository;
@@ -622,6 +653,43 @@ impl GraphCtl<'_, '_> {
             self.graph.project.as_deref().unwrap_or("workspace"),
             self.graph.repository
         )
+    }
+
+    fn read_reviews(&mut self, more: bool) {
+        let cursor = if more {
+            let Some(cursor) = self.graph.reviews.next_cursor.clone() else {
+                return;
+            };
+            Some(cursor)
+        } else {
+            self.graph.reviews = Default::default();
+            None
+        };
+        let scope = self.graph.scope();
+        let repository = frame::id(&self.graph.repository);
+        self.graph.sequence = self.graph.sequence.wrapping_add(1);
+        let generation = self.graph.sequence;
+        self.graph.reviews.error = None;
+        self.graph.reviews.loading = self.query(
+            GraphSlot::ReviewsRead(generation),
+            "Reading repository reviews",
+            "reviews.list",
+            move |backend| {
+                frame::with(backend, Negotiate::Latest, || {
+                    Some(OperationInput::Reviews(reviews::Input::List(
+                        reviews::ListInput {
+                            scope: scope?,
+                            root_id: None,
+                            repository_id: Some(repository?),
+                            page: frame::page(25, cursor.as_deref())?,
+                        },
+                    )))
+                })
+            },
+        );
+        if !self.graph.reviews.loading {
+            self.graph.reviews.error = Some("DevWorks is offline or closing.".into());
+        }
     }
 
     fn read_analysis(&mut self, query: AnalysisQuery, cursor: Option<String>) {

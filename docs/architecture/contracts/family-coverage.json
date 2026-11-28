@@ -13342,11 +13342,19 @@
               "queryReplySchema": "domain-query-reply.r15.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 32,
+              "inputSchema": "domain-request.r32.schema.json",
+              "resultSchema": "operation-result.r31.schema.json",
+              "queryReplySchema": "domain-query-reply.r31.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "",
+          "semanticRules": "Revision 32 adds an optional registered repository filter. A project must currently include the registration. The filter selects records with saved PR source evidence from that repository before paging. The page limit counts review records, and its cursor binds the repository, project and work root.",
           "familyRules": "Exact heads/policies and independent verified-read evidence. Actionable findings require resolution; changed heads invalidate readiness.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",

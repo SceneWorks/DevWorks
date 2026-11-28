@@ -22,9 +22,9 @@ use serde_json::json;
 #[serde(deny_unknown_fields)]
 pub(super) struct LocalBinding {
     assignment_id: AssignmentId,
-    session_id: Id,
+    pub(super) session_id: Id,
     pub(super) actor: ActorId,
-    repositories: Vec<Id>,
+    pub(super) repositories: Vec<Id>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
