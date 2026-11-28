@@ -1194,7 +1194,6 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
     sweep(&github);
     assert_eq!(resolutions(), vec![resumed.clone()]);
     authorize_second(true);
-    rotate(4, "restore-authorization-before-resolution-close");
     sweep(&github);
     let restored = resolutions();
     assert_eq!(restored.len(), 1);

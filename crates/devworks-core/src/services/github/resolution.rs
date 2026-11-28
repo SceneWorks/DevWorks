@@ -23,6 +23,7 @@ pub(super) const COMMENT: &str = "github.resolution.comment";
 pub(super) const CLOSE: &str = "github.resolution.close";
 const ENDPOINT: &str = "resolution-intake";
 const PAGE: u16 = 64;
+const WITNESS_SCOPE_CHANGED: &str = "GitHub resolution witness scope changed before dispatch";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -191,24 +192,27 @@ impl GitHubService {
         let expected = target.clone();
         let request = job.clone();
         let operation_id = operation.id.clone();
-        let permitted = match run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+        let status = match run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             issue_poll::ensure_target(tx, &expected)?;
             resolution_permitted(tx, &expected, &request, &operation_id, close)
         }) {
-            Ok(permitted) => permitted,
+            Ok(status) => status,
             Err(_) => {
                 return EffectOutcome::NotApplied(
                     "GitHub resolution permission check deferred".into(),
                 );
             }
         };
-        if !permitted || self.is_stopped() {
-            if !permitted {
-                self.cancel_companion_close(operation, &job);
-                return EffectOutcome::Failed(
-                    "GitHub resolution obligation changed before dispatch".into(),
-                );
-            }
+        if status != WitnessStatus::Current {
+            self.cancel_companion_close(operation, &job);
+            let cause = if status == WitnessStatus::ScopeChanged {
+                WITNESS_SCOPE_CHANGED
+            } else {
+                "GitHub resolution obligation changed before dispatch"
+            };
+            return EffectOutcome::Failed(cause.into());
+        }
+        if self.is_stopped() {
             return EffectOutcome::NotApplied("GitHub resolution stopped before mutation".into());
         }
         let token = match self.client.token_for_account(&*self.store, &target.account) {
@@ -621,10 +625,20 @@ fn admit(
         let refreshed = target.account.permission_revision > previous.permission_revision
             || (target.binding.repository_id == previous.registration_id
                 && target.binding.revision > previous.binding_revision);
+        // Admission has revalidated the exact witnesses. A local scope refusal made no
+        // mutation and can recover when that scope is restored, without rotating credentials.
+        let restored_scope = failed.latest_attempt().is_some_and(|attempt| {
+            attempt.observations.iter().any(|observation| {
+                observation["outcome"] == "failed" && observation["cause"] == WITNESS_SCOPE_CHANGED
+            })
+        });
         let current_source = same_issue(&previous.original, &observation.payload, false)
             || (retained_comment.is_some()
                 && same_issue(&previous.original, &observation.payload, true));
-        if !refreshed || &previous.remote_user_id != remote_user_id || !current_source {
+        if !(refreshed || restored_scope)
+            || &previous.remote_user_id != remote_user_id
+            || !current_source
+        {
             return Ok(());
         }
         (
@@ -891,15 +905,15 @@ fn resolution_permitted(
     job: &ResolutionEffect,
     id: &OperationId,
     close: bool,
-) -> Result<bool, StorageError> {
+) -> Result<WitnessStatus, StorageError> {
     let Some(binding) = tx.github().github_resolution(&job.resolution_id)? else {
-        return Ok(false);
+        return Ok(WitnessStatus::WorkChanged);
     };
     if binding.state != "Sealed"
         || binding.completion_digest != job.completion_digest
         || binding.obligation_revision != tx.github().github_obligation_revision(&binding.key)?
     {
-        return Ok(false);
+        return Ok(WitnessStatus::WorkChanged);
     }
     if close {
         if &binding.close_operation_id != id
@@ -908,16 +922,16 @@ fn resolution_permitted(
                 .operation(&binding.comment_operation_id)?
                 .is_some_and(|row| row.state == OperationState::ObservedComplete)
         {
-            return Ok(false);
+            return Ok(WitnessStatus::WorkChanged);
         }
     } else if &binding.comment_operation_id != id {
-        return Ok(false);
+        return Ok(WitnessStatus::WorkChanged);
     }
     let registrations =
         super::references::bound_registrations(tx.github(), &binding.key.repository_id)?
             .into_iter()
             .collect();
-    Ok(resolution_witness_status(tx, target, &registrations, &binding)? == WitnessStatus::Current)
+    resolution_witness_status(tx, target, &registrations, &binding)
 }
 
 #[derive(PartialEq, Eq)]
