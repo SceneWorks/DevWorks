@@ -238,6 +238,245 @@ fn graph_tab(h: &mut egui_kittest::Harness<'_, Shell>, label: &str) {
         .click();
     settle(h);
 }
+
+#[test]
+fn native_repository_review_history_keeps_scope_and_exact_sources() {
+    use devworks_core::{
+        ports::storage::StoredCodeReview,
+        protocol::{DomainErrorCode, Id, RootId, results::OperationResult},
+        services::work::workflow::default_status_id,
+    };
+    use devworks_desktop::{analysis_screen::Query, work_ops};
+
+    let f = Fx::with(
+        "graph-native-review-history",
+        &[("README.md", "# Review home".into())],
+    );
+    f.index(false);
+    let other_path = f.repo.parent().unwrap().join("other");
+    std::fs::create_dir(&other_path).unwrap();
+    git(&other_path, &["init", "-q"]);
+    git(
+        &other_path,
+        &["commit", "-q", "--allow-empty", "-m", "other"],
+    );
+    let backend = f.engine.backend();
+    let other = ops::discover_result(backend.query("indexing.discover", &ops::discover(&*backend)))
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|record| record.id != f.record.id)
+        .unwrap();
+    let project = |name, members: &[String]| {
+        ops::project_changed(backend.command(
+            "projects.create",
+            &ops::project_create(&*backend, name, "", members),
+        ))
+        .unwrap()
+        .id
+    };
+    let selected = f.record.id.as_str();
+    let other_id = other.id.as_str();
+    let owner = project("Review project", &[selected.into(), other_id.into()]);
+    let empty = project("Empty review project", &[selected.into()]);
+    let issue = work_ops::work_changed(backend.command("issues.create", json!({
+        "mode":"Command", "protocol":ops::PROTOCOL, "requestKey":backend.token("review-fixture"),
+        "body":{"kind":"issues.create", "projectId":owner, "title":"Recorded final review",
+            "description":"Review history fixture", "statusId":default_status_id(&owner, "backlog"),
+            "repositoryIds":[selected, other_id], "priority":1}
+    }).to_string().as_bytes())).unwrap();
+
+    let sha = |c: char| c.to_string().repeat(40);
+    let source = |repo: &str, pr: u32, count: u32, c: char| {
+        json!({
+            "sourceId":"github-bot-42", "sourceKind":"GitHubAutomation", "repositoryId":repo,
+            "pullRequestNumber":pr.to_string(), "head":{"format":"Sha1","hex":sha(c)},
+            "headDigest":"e".repeat(64), "policyRevision":"1", "cycle":"1", "state":"Completed",
+            "completedAt":"100", "findingCount":count.to_string(), "zeroFindingsConfirmed":count == 0,
+            "findingsCoverage":{"state":"Complete","gaps":[],"moreGaps":false}, "evidence":[]
+        })
+    };
+    let mut fallback = source(selected, 11, 0, 'a');
+    fallback["sourceId"] = json!("independent-reviewer");
+    fallback["sourceKind"] = json!("InAppFallback");
+    fallback["state"] = json!("Failed");
+    fallback["zeroFindingsConfirmed"] = json!(false);
+    let root = RootId(issue.id);
+    let targets: Vec<_> = [selected, other_id]
+        .into_iter()
+        .map(|repository| {
+            json!({
+                "repositoryId": repository, "pullRequestId": format!("pull-{repository}"),
+                "baseRef":"refs/heads/main", "expectedHead":{"format":"Sha1","hex":sha('a')},
+                "observedBase":{"format":"Sha1","hex":sha('d')}, "reviewSource":"GitHubAutomated",
+                "mergeMethod":"Squash", "policyRevision":"1",
+                "evidence":{"artifactId":"fixture-artifact", "versionId":"fixture-version",
+                    "sha256":"0".repeat(64), "byteLength":"0", "mediaType":"text/plain"}
+            })
+        })
+        .collect();
+    let target = json!({
+        "kind":"PullRequests",
+        "barrier":{"protocol":ops::PROTOCOL,"deliveryId":"review-delivery","rootId":root,
+            "kind":"StandaloneIssue","revision":"1","approvedScopeDigest":"e".repeat(64),
+            "dependencies":[],"repositories":targets}
+    });
+    let store = f.engine.host().runtime().store();
+    let actor = store.info().host_actor.clone();
+    let project_id = owner.clone();
+    let root_id = root.clone();
+    let fixtures = [
+        ("review-01", vec![source(other_id, 99, 0, 'c')]),
+        (
+            "review-02",
+            vec![
+                source(selected, 11, 2, 'a'),
+                fallback,
+                source(other_id, 98, 1, 'c'),
+            ],
+        ),
+        ("review-03", vec![source(selected, 12, 0, 'b')]),
+    ];
+    run_write(&**store, WriteOptions::fixture(), move |tx| {
+        for (id, sources) in fixtures {
+            let id = Id::new(id).unwrap();
+            tx.git().put_code_review(&StoredCodeReview {
+                id: id.clone(), project_id: project_id.clone(), root_id: root_id.clone(),
+                revision: 1, state: "ChangesRequired".into(),
+                body: json!({
+                    "value":{"id":id,"revision":"1","rootId":root_id,"state":"ChangesRequired",
+                        "findingIds":["aggregate-finding"],"headDigest":"e".repeat(64),"sources":sources},
+                    "target":target,"requested_by":actor,"revision_of_policy":1,
+                    "source_artifacts":[],"local_binding":null,"operation":"review-operation",
+                    "restore_epoch":1,"failure":null
+                }),
+            }, None)?;
+        }
+        Ok(())
+    }).unwrap();
+
+    let listing = |revision, scope, repository: Option<&str>, cursor: Option<&str>| {
+        let mut body = json!({"kind":"reviews.list", "scope":scope, "page":{"limit":1}});
+        if let Some(repo) = repository {
+            body["repositoryId"] = json!(repo);
+        }
+        if let Some(cursor) = cursor {
+            body["page"]["cursor"] = json!(cursor);
+        }
+        ops::query_result(
+            backend.query(
+                "reviews.list",
+                json!({
+                    "mode":"Query", "protocol":ops::PROTOCOL, "queryId":backend.token("q"),
+                    "schemaRevision":revision, "body":body
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+        )
+        .map(|(result, _)| match result {
+            OperationResult::ReviewsList { value } => value,
+            _ => panic!("expected the review list result"),
+        })
+        .map_err(|error| match error {
+            ops::Failure::Refused(fault) => fault.code,
+            error => panic!("unexpected review query failure {error:?}"),
+        })
+    };
+    let scope = json!({"kind":"Project","projectId":owner});
+    for revision in [1, 15] {
+        assert_eq!(
+            listing(revision, scope.clone(), None, None)
+                .unwrap()
+                .items
+                .0[0]
+                .id
+                .as_str(),
+            "review-01"
+        );
+        assert_eq!(
+            listing(revision, scope.clone(), Some(selected), None).unwrap_err(),
+            DomainErrorCode::InvalidArgument
+        );
+    }
+    let first = listing(32, scope.clone(), Some(selected), None).unwrap();
+    assert_eq!(first.items.0[0].id.as_str(), "review-02");
+    let cursor = first.next_cursor.as_ref().unwrap().0.as_str();
+    let last = listing(32, scope.clone(), Some(selected), Some(cursor)).unwrap();
+    assert_eq!(last.items.0[0].id.as_str(), "review-03");
+    assert!(last.next_cursor.is_none());
+    let empty_scope = json!({"kind":"Project","projectId":empty});
+    for (scope, repo) in [
+        (scope.clone(), Some(other_id)),
+        (scope.clone(), None),
+        (empty_scope.clone(), Some(selected)),
+    ] {
+        assert_eq!(
+            listing(32, scope, repo, Some(cursor)).unwrap_err(),
+            DomainErrorCode::CursorExpired
+        );
+    }
+    assert_eq!(
+        listing(32, empty_scope, Some(other_id), None).unwrap_err(),
+        DomainErrorCode::NotFound
+    );
+
+    let gate = Gate::holding_replies("reviews.list");
+    let mut h = f.ui(gate.over(backend));
+    struct Release(Gate);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let _release = Release(gate.clone());
+    assert_eq!(h.state().graph.tab, 0);
+    assert!(has_text(&h, "Overview"));
+    graph_tab(&mut h, "Health");
+    assert!(matches!(
+        h.state().graph.analysis.query,
+        Some(Query::Health)
+    ));
+    assert!(h.state().graph.analysis.result.is_some());
+    graph_tab(&mut h, "Reviews");
+    assert_eq!(h.query_all_by_label("PR #11").count(), 2);
+    for label in [
+        "PR #12",
+        "GitHub bot 42",
+        "In-app fallback reviewer",
+        "Findings recorded · 2",
+        "Findings recorded · 0",
+        "Outcome · Completed",
+        "Outcome · Failed",
+    ] {
+        assert!(has_text(&h, label), "missing {label}");
+    }
+    assert!(has_text(&h, &format!("Reviewed head · {}", sha('a'))));
+    assert!(!has_text(&h, "PR #98"));
+
+    gate.close();
+    h.get_by_role_and_label(Role::Button, "Refresh reviews")
+        .click();
+    step_until(&mut h, "review refresh reply waits", |_| gate.has_waiter());
+    h.state_mut().open_repository_graph(other_id, "other");
+    h.step();
+    h.get_by_role_and_label(Role::Button, "Reviews").click();
+    step_until(&mut h, "both repository review replies wait", |_| {
+        gate.waiters() == 2
+    });
+    gate.open();
+    settle(&mut h);
+    assert_eq!(h.query_all_by_label("PR #98").count(), 1);
+    assert!(has_text(&h, "PR #99"));
+    assert!(!has_text(&h, "PR #11"));
+
+    h.state_mut().select_project(Some(empty.0.as_str().into()));
+    h.state_mut().open_repository_graph(selected, "svc");
+    graph_tab(&mut h, "Reviews");
+    assert!(has_text(&h, "No pull request reviews for this repository."));
+    assert!(!has_text(&h, "PR #11"));
+}
+
 fn read(h: &mut egui_kittest::Harness<'_, Shell>, label: &str, operation: &str, expected: &str) {
     click(h, Role::Button, label);
     assert!(

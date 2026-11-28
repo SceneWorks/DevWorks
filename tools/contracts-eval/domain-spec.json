@@ -10560,12 +10560,14 @@
       "fields": {
         "scope": "DataScope",
         "root_id": "?RootId",
+        "repository_id": "?Id",
         "page": "PageRequest"
       },
       "result": "Page<ReviewRecord>",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": ""
+      "rules": "Revision 32 adds an optional registered repository filter. A project must currently include the registration. The filter selects records with saved PR source evidence from that repository before paging. The page limit counts review records, and its cursor binds the repository, project and work root.",
+      "since": {"repository_id": 32}
     },
     "reviews.inspect": {
       "operation": "reviews.inspect",
@@ -12891,7 +12893,7 @@
       20
     ],
     "git.integrate": [1, 17],
-    "reviews.list": [1, 15],
+    "reviews.list": [1, 15, 32],
     "reviews.inspect": [1, 15],
     "reviews.request": [1, 15],
     "reviews.findings": [1, 15],

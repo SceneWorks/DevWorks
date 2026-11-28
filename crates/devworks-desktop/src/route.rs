@@ -5,6 +5,8 @@
 use crate::screen::ScreenId;
 use serde::{Deserialize, Serialize};
 
+pub(crate) const REPOSITORY_TABS: &[&str] = &["Overview", "Nodes", "Graph", "Health", "Reviews"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Route {
     Chat,
@@ -176,11 +178,9 @@ pub static SCREENS: [Screen; 21] = [
         summary: "Source, structure, health and review history.",
         group: NavGroup::Project,
         help_topic: "repositories",
-        subviews: &["Overview", "Nodes", "Graph", "Health", "Reviews"],
+        subviews: REPOSITORY_TABS,
         inner_sidebar: Some("Repository"),
         summary_strip: &[],
-        // Registrations, texts and index removal are bound (DW-11); the Nodes, Graph, Health and
-        // Reviews subviews show their owners (DW-28, DW-29).
         pending: None,
         link: Some(("Indexing logs", Route::Indexing)),
         owner: ScreenId::Projects,

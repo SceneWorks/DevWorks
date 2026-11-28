@@ -192,6 +192,7 @@ impl WorkCtl<'_, '_> {
                                     project_id: ProjectId(frame::id(&project)?),
                                 },
                                 root_id: Some(RootId(frame::id(&query_root)?)),
+                                repository_id: None,
                                 page: PageRequest {
                                     cursor,
                                     limit: Limit::new(25).expect("bounded page size"),

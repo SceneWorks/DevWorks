@@ -1416,6 +1416,16 @@ impl GitRead for Unmodelled {
     ) -> Result<Vec<StoredCodeReview>, StorageError> {
         unmodelled()
     }
+    fn code_reviews_for_repository(
+        &self,
+        _: &Id,
+        _: Option<&devworks_core::protocol::ProjectId>,
+        _: Option<&RootId>,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredCodeReview>, StorageError> {
+        unmodelled()
+    }
     fn code_finding(&self, _: &Id) -> Result<Option<StoredCodeFinding>, StorageError> {
         unmodelled()
     }

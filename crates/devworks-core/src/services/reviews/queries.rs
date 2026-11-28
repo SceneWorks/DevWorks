@@ -57,25 +57,45 @@ impl ReviewService {
             }
             1
         };
+        let repository = input.repository_id.as_ref();
+        if let Some(repository) = repository {
+            let projects = snapshot.projects();
+            crate::services::projects::visible_repository(projects, ctx, repository)?;
+            if let Some(project) = project
+                && ctx.project_id() != Some(project)
+                && !projects.members(project)?.contains(repository)
+            {
+                return Err(not_found("repository", repository).into());
+            }
+        }
         let wire = schema_revision.to_string();
-        let binding = CursorBinding::new(
-            ctx,
-            "reviews.list",
-            &[
-                project.map_or("", |project| project.0.as_str()),
-                input.root_id.as_ref().map_or("", |root| root.0.as_str()),
-                &wire,
-            ],
-            revision,
-        );
+        let mut parts = vec![
+            project.map_or("", |project| project.0.as_str()),
+            input.root_id.as_ref().map_or("", |root| root.0.as_str()),
+            &wire,
+        ];
+        if let Some(repository) = repository {
+            parts.push(repository.as_str());
+        }
+        let binding = CursorBinding::new(ctx, "reviews.list", &parts, revision);
         let page = cursor::page(
             &binding,
             &input.page,
             |after, limit| {
                 let after = page_id(after)?;
-                snapshot
-                    .git()
-                    .code_reviews(project, input.root_id.as_ref(), after.as_ref(), limit)
+                let git = snapshot.git();
+                match repository {
+                    Some(repository) => git.code_reviews_for_repository(
+                        repository,
+                        project,
+                        input.root_id.as_ref(),
+                        after.as_ref(),
+                        limit,
+                    ),
+                    None => {
+                        git.code_reviews(project, input.root_id.as_ref(), after.as_ref(), limit)
+                    }
+                }
             },
             |review| review.id.as_str().to_owned(),
         )?;

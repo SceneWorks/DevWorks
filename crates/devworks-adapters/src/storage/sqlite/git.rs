@@ -40,7 +40,17 @@ macro_rules! reads {
                 after: Option<&Id>,
                 limit: u16,
             ) -> Result<Vec<StoredCodeReview>, StorageError> {
-                review_records::reviews(self.conn, project, root, after, limit)
+                review_records::reviews(self.conn, project, root, None, after, limit)
+            }
+            fn code_reviews_for_repository(
+                &self,
+                repository: &Id,
+                project: Option<&devworks_core::protocol::ProjectId>,
+                root: Option<&devworks_core::protocol::RootId>,
+                after: Option<&Id>,
+                limit: u16,
+            ) -> Result<Vec<StoredCodeReview>, StorageError> {
+                review_records::reviews(self.conn, project, root, Some(repository), after, limit)
             }
             fn code_finding(&self, id: &Id) -> Result<Option<StoredCodeFinding>, StorageError> {
                 review_records::lookup(self.conn, "CodeReviewFinding", id)
