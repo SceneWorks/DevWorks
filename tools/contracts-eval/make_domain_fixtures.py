@@ -1575,6 +1575,10 @@ case('r31-result-knowledge.search-budget','operation-result.r31',search_r31)
 case('r31-result-knowledge.search-unbounded','operation-result.r31',{'kind':'knowledge.search','value':{'items':[],'hasMore':False,'mode':'LexicalOnly','workLimited':False,'approximateTokens':'0'}})
 case('r31-result-knowledge.search-r30-shape','operation-result.r31',search_r30)
 case('reject-r30-result-knowledge.search-tokens','operation-result.r30',search_r31,False,False)
+# DW-456 adds repository-scoped review history without changing older requests.
+case('r32-input-reviews.list-repository','domain-request.r32',domain('reviews.list',32,repositoryId='repo-a'))
+case('reject-r15-input-reviews.list-repository','domain-request.r15',domain('reviews.list',15,repositoryId='repo-a'),False,False)
+case('reject-r1-input-reviews.list-repository','domain-request',domain('reviews.list',1,repositoryId='repo-a'),False,False)
 # Revisions 25 and 28 change document results and retain the existing request envelopes.
 for revision in (25,28):
  for name,mode in [('documents.import','Command'),('documents.list','Query')]:
