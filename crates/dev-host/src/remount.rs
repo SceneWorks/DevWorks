@@ -1321,6 +1321,39 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_guest_mount_recovers_without_any_remount_or_source() {
+        // The Macs today: both shares are guest mounts and there is no remount.conf. A share
+        // that only stalled must still pass on the second try; nothing is unmounted, and no
+        // source is needed because nothing is mounted.
+        let mut work = smb_entry("//GUEST:@Tower._smb._tcp.local/Work", WORK);
+        work.owner = Some("michael".to_owned());
+        let fake = Fake {
+            table: RefCell::new(vec![work]),
+            responsive: true,
+            ..Fake::default()
+        };
+        assert_eq!(run(&fake, hung(WORK), vec![Ok("passed")]), Ok("passed"));
+        assert_eq!(fake.calls(), vec![grace_probe()]);
+        // The mount table spellings of a guest source on these Macs are both refused as
+        // sources, so a dead guest mount is never remounted as guest.
+        for guest in [
+            "//GUEST:@Tower._smb._tcp.local/Work",
+            "//GUEST@Tower._smb._tcp.local/Models",
+        ] {
+            assert!(
+                SmbSource::parse(guest).unwrap_err().contains("guest"),
+                "{guest}"
+            );
+        }
+        let table = parse_mount_table(
+            "//GUEST@Tower._smb._tcp.local/Models on /Volumes/Models (smbfs, nodev, nosuid, noowners, mounted by michael)
+",
+        );
+        assert_eq!(table[0].fs_type, "smbfs");
+        assert_eq!(table[0].owner.as_deref(), Some("michael"));
+    }
+
+    #[test]
     fn the_root_and_then_a_required_mount_are_each_recovered_once() {
         let fake = Fake {
             table: RefCell::new(vec![smb_entry("//michael@tower/Work", WORK)]),
