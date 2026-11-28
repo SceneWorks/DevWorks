@@ -60,6 +60,7 @@ impl ResponseControl {
         response: &HttpExchange,
         now_ms: i64,
         minimum_poll_ms: i64,
+        throttled_by_body: bool,
     ) -> Result<Self, InvalidControl> {
         if now_ms < 0 || minimum_poll_ms < 0 {
             return Err(InvalidControl::Time);
@@ -96,7 +97,9 @@ impl ResponseControl {
         let reset = single(response, "x-ratelimit-reset")?
             .map(seconds)
             .transpose()?;
-        let fallback = matches!(response.response.status, 403 | 429) || remaining == Some(0);
+        let fallback = throttled_by_body
+            || matches!(response.response.status, 403 | 429)
+            || remaining == Some(0);
         let backoff_until_ms = if fallback {
             // A missing/stale reset cannot create a tight retry loop. A supplied retry
             // deadline and exhausted primary reset both apply, so take the later one.
@@ -182,7 +185,7 @@ mod tests {
                 ("X-OAuth-Scopes", "repo, read:org, repo"),
             ],
         );
-        let c = ResponseControl::observe(&r, 100_000, 60_000).unwrap();
+        let c = ResponseControl::observe(&r, 100_000, 60_000, false).unwrap();
         assert_eq!(c.etag.as_deref(), Some("W/\"opaque\""));
         assert_eq!(
             c.last_modified.as_deref(),
@@ -208,7 +211,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                ResponseControl::observe(&r, 100_000, 0)
+                ResponseControl::observe(&r, 100_000, 0, false)
                     .unwrap()
                     .backoff_until_ms,
                 Some(160_000)
@@ -220,13 +223,13 @@ mod tests {
             .unwrap()
             .as_millisecond();
         assert_eq!(
-            ResponseControl::observe(&r, 100_000, 0)
+            ResponseControl::observe(&r, 100_000, 0, false)
                 .unwrap()
                 .backoff_until_ms,
             Some(expected)
         );
         assert!(
-            ResponseControl::observe(&exchange(200, &[]), 100_000, 0)
+            ResponseControl::observe(&exchange(200, &[]), 100_000, 0, false)
                 .unwrap()
                 .granted_scopes
                 .is_none()
@@ -240,11 +243,11 @@ mod tests {
             exchange(200, &[("x-poll-interval", "18446744073709551615")]),
             exchange(200, &[("etag", "injected\r\nvalue")]),
         ] {
-            assert!(ResponseControl::observe(&r, 100_000, 0).is_err());
+            assert!(ResponseControl::observe(&r, 100_000, 0, false).is_err());
         }
-        assert!(ResponseControl::observe(&exchange(200, &[]), i64::MAX, 1).is_err());
+        assert!(ResponseControl::observe(&exchange(200, &[]), i64::MAX, 1, false).is_err());
         assert_eq!(
-            ResponseControl::observe(&exchange(429, &[("retry-after", "0")]), 100_000, 0)
+            ResponseControl::observe(&exchange(429, &[("retry-after", "0")]), 100_000, 0, false)
                 .unwrap()
                 .backoff_until_ms,
             Some(100_000)

@@ -561,7 +561,12 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
     let h = Harness::new();
     let store = h.open();
     set_up(&h, &store);
-    write(store.as_ref(), |tx| {
+    let second_location = h
+        .root
+        .join("second-registration")
+        .to_string_lossy()
+        .into_owned();
+    write(store.as_ref(), move |tx| {
         let project = ProjectId(id("github-project"));
         tx.projects().insert_project(&StoredProject {
             id: project.clone(),
@@ -579,6 +584,16 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
         })?;
         tx.projects()
             .set_members(&project, &[id("github-sync-repo")])?;
+        let mut second = tx.projects().project(&project)?.unwrap();
+        second.id = ProjectId(id("github-project-2"));
+        second.name = "Second GitHub project".into();
+        tx.projects().insert_project(&second)?;
+        let mut registration = tx.projects().repository(&id("github-sync-repo"))?.unwrap();
+        registration.id = id("github-sync-repo-2");
+        registration.location = second_location;
+        registration.primary = false;
+        tx.projects().insert_repository(&registration)?;
+        tx.projects().set_members(&second.id, &[registration.id])?;
         let work = StoredWork {
             id: id("github-work"),
             project_id: project,
@@ -607,6 +622,7 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
         })?;
         tx.work().insert_work(&StoredWork {
             id: id("github-work-2"),
+            project_id: second.id,
             title: "Second obligation on #42".into(),
             ..work.clone()
         })?;
@@ -847,13 +863,28 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
     let canonical = source.repository_id.clone();
     let stored_for_reference = store.clone();
     let source_for_seed = source.clone();
+    let second_binding = StoredGithubRepositoryBinding {
+        repository_id: id("github-sync-repo-2"),
+        ..binding
+    };
     write(store.as_ref(), move |tx| {
         use devworks_core::protocol::EventId;
         tx.github()
+            .put_github_repository_binding(&second_binding, None)?;
+        tx.github()
             .link_github_work(&source_for_seed, &RootId(id("github-work-2")), 1)?;
         let host = stored_for_reference.info().host_actor;
-        let project = ProjectId(id("github-project"));
-        for (label, pr) in [("github-work", 81), ("github-work-2", 82)] {
+        for (label, project, registration, pr) in [
+            ("github-work", "github-project", "github-sync-repo-2", 80),
+            ("github-work", "github-project", "github-sync-repo", 81),
+            (
+                "github-work-2",
+                "github-project-2",
+                "github-sync-repo-2",
+                82,
+            ),
+        ] {
+            let project = ProjectId(id(project));
             let work_id = RootId(id(label));
             let head = if pr == 81 {
                 "d".repeat(40)
@@ -883,7 +914,7 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
                 root_id: Some(work_id.clone()),
                 operation_id: None,
                 aggregate_kind: "fixture".into(),
-                aggregate_id: label.into(),
+                aggregate_id: format!("{label}-{pr}"),
                 aggregate_revision: 1,
                 kind: "FixturePullRequest".into(),
                 payload: json!({}),
@@ -901,7 +932,7 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
                 actor: host.clone(),
                 event_id: event.0,
                 sequence: seq,
-                repository_id: Some(id("github-sync-repo")),
+                repository_id: Some(id(registration)),
                 revision: Some(head),
                 summary: "Fixture linked pull request".into(),
                 body: json!({}),
@@ -928,7 +959,92 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
     github.queue_one_resolution(&repo).unwrap();
     let sealed = resolutions();
     assert_eq!(sealed.len(), 1);
+    let original = &sealed[0];
+    let operation = |id: &OperationId| {
+        read(store.as_ref(), |snapshot| {
+            snapshot.operations().operation(id)
+        })
+        .unwrap()
+    };
+    let witnesses = || {
+        read(store.as_ref(), |snapshot| {
+            snapshot
+                .github()
+                .github_resolution_witnesses(&original.id, None, None, 10)
+        })
+    };
+    let original_witnesses = witnesses();
+    assert_eq!(original_witnesses.len(), 2);
+    assert_ne!(
+        original_witnesses[0].project_id,
+        original_witnesses[1].project_id
+    );
+    assert!(
+        original_witnesses
+            .iter()
+            .any(|witness| witness.evidence["pullUrl"] == "https://github.com/Acme/kit/pull/81")
+    );
+    let sweep = |github: &GitHubService| {
+        for _ in 0..2 {
+            h.advance(60_000);
+            github.queue_one_resolution(&repo).unwrap();
+        }
+    };
+    let rotate = |revision, key| {
+        write(store.as_ref(), move |tx| {
+            let schema = devworks_core::settings::catalog::descriptor("github.credential")
+                .unwrap().schema_ref();
+            tx.configuration().append_revision(&ConfigScope::Workspace, "settings", revision, 1,
+                json!({"values":{"github.credential":{"schema":schema,
+                    "value":{"secretRef":devworks_core::authority::redact::SecretRef::mint(u128::try_from(revision).unwrap()).as_str()}}}}),
+            ).map(|_| ())
+        }).unwrap();
+        assert!(script.0.lock().unwrap().is_empty());
+        runtime().block_on(outbox.run_until_idle()).unwrap();
+        script.0.lock().unwrap().extend([
+            Request { path: "/user", query: "", result: exchange(200,
+                json!({"login":"signed-in-user","id":17}), &[]) },
+            Request { path: "/repos/Acme/kit", query: "", result: exchange(200, json!({
+                "id":12,"node_id":"opaque-repository-node","name":"kit","full_name":"Acme/kit",
+                "owner":{"login":"Acme","type":"Organization"},
+                "html_url":"https://github.com/Acme/kit","default_branch":"main",
+                "archived":false,"disabled":false,"permissions":{"pull":true}
+            }), &[]) },
+        ]);
+        let request = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
+            "requestKey":key,"body":{"kind":"github.account","action":"Refresh"}});
+        assert!(
+            matches!(gateway.command(&actor, "github.account", request.to_string().as_bytes(), github.clone()).unwrap(),
+                CommandReply::Recorded { receipt, .. } if matches!(receipt.decision, DomainDecision::Applied { .. })
+            )
+        );
+        github.qualify_registration(&repo).unwrap();
+        assert!(script.0.lock().unwrap().is_empty());
+    };
+    rotate(2, "rotate-before-resolution-comment");
+    assert_eq!(
+        operation(&original.comment_operation_id).state,
+        OperationState::Failed
+    );
+    sweep(&github);
+    assert_eq!(
+        operation(&original.close_operation_id).state,
+        OperationState::CancelledBeforeDispatch
+    );
+    let sealed = resolutions();
+    assert_eq!(sealed.len(), 1);
     let sealed = &sealed[0];
+    assert_ne!(sealed.comment_operation_id, original.comment_operation_id);
+    assert_ne!(sealed.close_operation_id, original.close_operation_id);
+    assert_eq!(
+        sealed,
+        &StoredGithubResolution {
+            comment_operation_id: sealed.comment_operation_id.clone(),
+            close_operation_id: sealed.close_operation_id.clone(),
+            ..original.clone()
+        }
+    );
+    assert_eq!(witnesses(), original_witnesses);
     assert_eq!(sealed.state, "Sealed");
     let pending = read(store.as_ref(), |snapshot| {
         snapshot
@@ -946,6 +1062,7 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
     let open_before_comment = issue("open", "2023-11-14T22:13:20Z");
     let mut open_after_comment = open_before_comment.clone();
     open_after_comment["comments"] = json!(1);
+    open_after_comment["updated_at"] = json!("2023-11-14T22:14:20Z");
     let mut closed_after_close = open_after_comment.clone();
     closed_after_close["state"] = json!("closed");
 
@@ -979,21 +1096,6 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
                 &[],
             ),
         },
-        Request {
-            path: "/repos/Acme/kit/issues/42",
-            query: "",
-            result: exchange(200, open_after_comment, &[]),
-        },
-        Request {
-            path: "/graphql",
-            query: "",
-            result: exchange(502, Value::Null, &[]),
-        },
-        Request {
-            path: "/repos/Acme/kit/issues/42",
-            query: "",
-            result: exchange(200, closed_after_close, &[]),
-        },
     ]);
     // Step 1: comment dispatches and gets 502; close stays IntentRecorded!
     runtime().block_on(outbox.run_until_idle()).unwrap();
@@ -1013,9 +1115,16 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
         .state,
         OperationState::IntentRecorded
     );
-    // Step 2: observe_unknown recovers comment -> settlement queues close -> run_until_idle dispatches close (gets 502)!
+    let restarted = service(&h, &store, script.clone());
+    sweep(&restarted);
+    assert_eq!(
+        resolutions(),
+        vec![sealed.clone()],
+        "an ambiguous comment keeps ownership"
+    );
+    // Confirm the comment before rotating credentials again. The close now has an intent
+    // but has not hit the GitHub endpoint.
     runtime().block_on(outbox.observe_unknown()).unwrap();
-    runtime().block_on(outbox.run_until_idle()).unwrap();
     assert_eq!(
         read(store.as_ref(), |s| s
             .operations()
@@ -1024,18 +1133,110 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
         .state,
         OperationState::ObservedComplete
     );
+    rotate(3, "rotate-before-resolution-close");
+    assert_eq!(
+        operation(&sealed.close_operation_id).state,
+        OperationState::Failed
+    );
+
+    script.0.lock().unwrap().push_back(Request {
+        path: "/repos/Acme/kit/issues",
+        query: "state=open",
+        result: exchange(200, json!([open_after_comment.clone()]), &[]),
+    });
+    assert!(matches!(
+        github.poll_issue_page(&repo).unwrap(),
+        IssuePageResult::Captured { .. }
+    ));
+    // This older matching link now qualifies. It must not replace the sealed proof whose
+    // comment already reached GitHub.
+    write(store.as_ref(), |tx| {
+        tx.projects().set_members(
+            &ProjectId(id("github-project")),
+            &[id("github-sync-repo"), id("github-sync-repo-2")],
+        )
+    })
+    .unwrap();
+    sweep(&github);
+    let resumed = resolutions();
+    assert_eq!(resumed.len(), 1);
+    let resumed = &resumed[0];
+    assert_eq!(resumed.comment_operation_id, sealed.comment_operation_id);
+    assert_ne!(resumed.close_operation_id, sealed.close_operation_id);
+    assert_eq!(witnesses(), original_witnesses);
+
+    // A different project's registration loses its authorization after close is admitted.
+    // The polling registration and accepted work revisions remain current.
+    let authorize_second = |authorized| {
+        write(store.as_ref(), move |tx| {
+            let repos = if authorized {
+                vec![id("github-sync-repo-2")]
+            } else {
+                vec![]
+            };
+            tx.projects()
+                .set_members(&ProjectId(id("github-project-2")), &repos)
+        })
+        .unwrap();
+    };
+    authorize_second(false);
+    script.0.lock().unwrap().push_back(Request {
+        path: "/repos/Acme/kit/issues/42",
+        query: "",
+        result: exchange(200, open_after_comment.clone(), &[]),
+    });
+    runtime().block_on(outbox.run_until_idle()).unwrap();
+    assert!(script.0.lock().unwrap().is_empty());
+    assert_eq!(
+        operation(&resumed.close_operation_id).state,
+        OperationState::Failed
+    );
+    sweep(&github);
+    assert_eq!(resolutions(), vec![resumed.clone()]);
+    authorize_second(true);
+    sweep(&github);
+    let restored = resolutions();
+    assert_eq!(restored.len(), 1);
+    let restored = &restored[0];
+    assert_eq!(restored.comment_operation_id, resumed.comment_operation_id);
+    assert_ne!(restored.close_operation_id, resumed.close_operation_id);
+    let resumed = restored;
+    script.0.lock().unwrap().extend([
+        Request {
+            path: "/repos/Acme/kit/issues/42",
+            query: "",
+            result: exchange(200, open_after_comment, &[]),
+        },
+        Request {
+            path: "/graphql",
+            query: "",
+            result: exchange(502, Value::Null, &[]),
+        },
+        Request {
+            path: "/repos/Acme/kit/issues/42",
+            query: "",
+            result: exchange(200, closed_after_close, &[]),
+        },
+    ]);
+    runtime().block_on(outbox.run_until_idle()).unwrap();
     assert_eq!(
         read(store.as_ref(), |s| s
             .operations()
-            .operation(&sealed.close_operation_id))
+            .operation(&resumed.close_operation_id))
         .unwrap()
         .state,
         OperationState::OutcomeUnknown
     );
+    sweep(&restarted);
+    assert_eq!(
+        resolutions(),
+        vec![resumed.clone()],
+        "an ambiguous close keeps ownership"
+    );
     // Step 3: observe_unknown recovers close via issue state=="closed" without repeating comment!
     runtime().block_on(outbox.observe_unknown()).unwrap();
     runtime().block_on(outbox.run_until_idle()).unwrap();
-    for operation in [&sealed.comment_operation_id, &sealed.close_operation_id] {
+    for operation in [&resumed.comment_operation_id, &resumed.close_operation_id] {
         let row = read(store.as_ref(), |snapshot| {
             snapshot.operations().operation(operation)
         })
@@ -1043,6 +1244,12 @@ fn github_issue_link_requires_revision_three_and_recovers_publication_and_multi_
         assert_eq!(row.state, OperationState::ObservedComplete);
         assert_eq!(row.attempts.len(), 1);
     }
+    sweep(&restarted);
+    assert_eq!(
+        resolutions(),
+        vec![resumed.clone()],
+        "successful effects stay deduplicated"
+    );
     assert!(script.0.lock().unwrap().is_empty());
 }
 

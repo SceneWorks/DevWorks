@@ -5,24 +5,25 @@ use super::issue_poll::{self, PollTarget};
 use crate::fingerprint::{canonical_digest, sha256_hex};
 use crate::ports::IdKind;
 use crate::ports::storage::{
-    DesiredExecution, GithubIntakeFilter, GithubIssueKey, GithubObservationFilter, NewEvent,
-    NewOperation, NewQueueEntry, OperationRecord, ReadOptions, SequenceKey, StorageError,
-    StoredGithubIssueIntake, StoredGithubPollCursor, StoredGithubResolution,
-    StoredGithubResolutionWitness, VERIFIED, WriteOptions, WriteTransaction, read_snapshot,
-    run_write,
+    DesiredExecution, GithubIntakeFilter, GithubIssueKey, GithubObservationFilter,
+    GithubResolutionRetry, GithubScope, NewEvent, NewOperation, NewQueueEntry, OperationRecord,
+    ReadOptions, SequenceKey, StorageError, StoredGithubIssueIntake, StoredGithubObservation,
+    StoredGithubPollCursor, StoredGithubResolution, StoredGithubResolutionWitness, StoredLink,
+    VERIFIED, WriteOptions, WriteTransaction, read_snapshot, run_write,
 };
-use crate::protocol::{EventId, Id, OperationId, OperationState, RootId};
+use crate::protocol::{EventId, Id, OperationId, OperationState, ProjectId, RootId};
 use crate::services::effect::EffectOutcome;
 use crate::services::git::github::Fault;
 use crate::services::runs::control_of;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub(super) const COMMENT: &str = "github.resolution.comment";
 pub(super) const CLOSE: &str = "github.resolution.close";
 const ENDPOINT: &str = "resolution-intake";
 const PAGE: u16 = 64;
+const WITNESS_SCOPE_CHANGED: &str = "GitHub resolution witness scope changed before dispatch";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -77,6 +78,10 @@ impl GitHubService {
         };
         run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             issue_poll::ensure_target(tx, &target)?;
+            let registrations =
+                super::references::bound_registrations(tx.github(), &target.repository.id)?
+                    .into_iter()
+                    .collect();
             let last = rows.last().map_or(0, |row| row.key.number);
             for row in rows {
                 // The source and all completion evidence are checked inside the same transaction.
@@ -87,7 +92,7 @@ impl GitHubService {
                     continue;
                 };
                 if latest.remote_revision == row.remote_revision {
-                    admit(tx, &target, &latest)?;
+                    admit(tx, &target, &registrations, &latest)?;
                 }
             }
             let revision = cursor.as_ref().map(|row| row.revision);
@@ -187,24 +192,27 @@ impl GitHubService {
         let expected = target.clone();
         let request = job.clone();
         let operation_id = operation.id.clone();
-        let permitted = match run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+        let status = match run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             issue_poll::ensure_target(tx, &expected)?;
-            resolution_permitted(tx, &request, &operation_id, close)
+            resolution_permitted(tx, &expected, &request, &operation_id, close)
         }) {
-            Ok(permitted) => permitted,
+            Ok(status) => status,
             Err(_) => {
                 return EffectOutcome::NotApplied(
                     "GitHub resolution permission check deferred".into(),
                 );
             }
         };
-        if !permitted || self.is_stopped() {
-            if !permitted {
-                self.cancel_companion_close(operation, &job);
-                return EffectOutcome::Failed(
-                    "GitHub resolution obligation changed before dispatch".into(),
-                );
-            }
+        if status != WitnessStatus::Current {
+            self.cancel_companion_close(operation, &job);
+            let cause = if status == WitnessStatus::ScopeChanged {
+                WITNESS_SCOPE_CHANGED
+            } else {
+                "GitHub resolution obligation changed before dispatch"
+            };
+            return EffectOutcome::Failed(cause.into());
+        }
+        if self.is_stopped() {
             return EffectOutcome::NotApplied("GitHub resolution stopped before mutation".into());
         }
         let token = match self.client.token_for_account(&*self.store, &target.account) {
@@ -383,7 +391,7 @@ fn cancel_close_if_unqueued(
             close_op.revision,
             None,
             OperationState::CancelledBeforeDispatch,
-            Some(json!({"reason": "companion comment operation failed before completion"})),
+            None,
         )?;
     }
     Ok(())
@@ -446,6 +454,8 @@ pub fn settle_effect(
     if tx.queue().entry(&queue_id)?.is_some() {
         return Ok(());
     }
+    let close_job: ResolutionEffect =
+        serde_json::from_value(close_op.payload).map_err(|_| invalid())?;
     let actor = tx.store().host_actor.clone();
     let event = EventId(tx.new_id(IdKind::Event));
     tx.history().append(NewEvent {
@@ -459,7 +469,7 @@ pub fn settle_effect(
         aggregate_revision: 2,
         kind: "GithubResolutionCloseRequested".into(),
         payload: json!({
-            "repositoryId": job.registration_id,
+            "repositoryId": close_job.registration_id,
             "issueNumber": job.issue_number,
             "resolutionId": binding.id,
         }),
@@ -472,7 +482,7 @@ pub fn settle_effect(
             event_id: event,
             root_id: None,
             operation_id: Some(binding.close_operation_id),
-            partition: Some(format!("resolution:{}", binding.id.as_str())),
+            partition: Some(resolution_partition(&close_op.id)),
             priority: 0,
             ready_at_ms: now,
             payload: json!({}),
@@ -483,6 +493,7 @@ pub fn settle_effect(
 fn admit(
     tx: &mut dyn WriteTransaction,
     target: &PollTarget,
+    registrations: &HashSet<Id>,
     source: &StoredGithubIssueIntake,
 ) -> Result<(), StorageError> {
     let mut witnesses = Vec::new();
@@ -507,7 +518,9 @@ fn admit(
             {
                 return Ok(());
             }
-            let Some(evidence) = merged_evidence(tx, target, &link.work_id)? else {
+            let Some(evidence) =
+                merged_evidence(tx, target, registrations, &link.project_id, &link.work_id)?
+            else {
                 return Ok(());
             };
             witnesses.push(StoredGithubResolutionWitness {
@@ -531,30 +544,53 @@ fn admit(
     }))
     .map_err(|_| invalid())?;
     let mut after_resolution = None;
+    let mut retry = None;
     loop {
         let page = tx
             .github()
             .github_resolutions(&source.key, after_resolution.as_ref(), PAGE)?;
         for row in &page {
-            if row.completion_digest == completion_digest {
+            let Some(comment) = tx.operations().operation(&row.comment_operation_id)? else {
                 return Ok(());
-            }
-            if let Some(comment_op) = tx.operations().operation(&row.comment_operation_id)?
-                && matches!(
-                    comment_op.state,
-                    OperationState::Failed | OperationState::CancelledBeforeDispatch
-                )
-            {
+            };
+            if matches!(
+                comment.state,
+                OperationState::Failed | OperationState::CancelledBeforeDispatch
+            ) {
                 cancel_close_if_unqueued(tx, &row.id, &row.comment_operation_id)?;
             }
-            for op in [&row.comment_operation_id, &row.close_operation_id] {
-                if tx
-                    .operations()
-                    .operation(op)?
-                    .is_none_or(|op| !crate::ports::storage::is_terminal(op.state))
-                {
+            let Some(close) = tx.operations().operation(&row.close_operation_id)? else {
+                return Ok(());
+            };
+            if ![comment.state, close.state]
+                .into_iter()
+                .all(crate::ports::storage::is_terminal)
+            {
+                return Ok(());
+            }
+            if row.obligation_revision != obligation_revision {
+                continue;
+            }
+            let status = resolution_witness_status(tx, target, registrations, row)?;
+            if status == WitnessStatus::Current {
+                let Some(mode) = GithubResolutionRetry::after(comment.state, close.state) else {
                     return Ok(());
+                };
+                // Read a failed close's binding when only close is retryable. Its authority can
+                // be newer than the one that published the verified comment.
+                let (retained_comment, failed) = if mode == GithubResolutionRetry::Close {
+                    (Some(comment), close)
+                } else {
+                    (None, comment)
+                };
+                if retained_comment.is_some() || retry.is_none() {
+                    retry = Some((row.clone(), retained_comment, failed));
                 }
+            } else if row.completion_digest == completion_digest
+                || (status == WitnessStatus::ScopeChanged
+                    && comment.state == OperationState::ObservedComplete)
+            {
+                return Ok(());
             }
         }
         if page.len() < usize::from(PAGE) {
@@ -569,44 +605,95 @@ fn admit(
             &issue_poll::scope(&target.binding.repository_id),
         )?
         .ok_or_else(invalid)?;
-    let Some(remote_issue_id) = observation.payload["remoteIssueId"].as_str() else {
+    let Some(remote_issue_id) = observation.payload["remoteIssueId"]
+        .as_str()
+        .map(str::to_owned)
+    else {
         return Ok(());
     };
     let Some(remote_user_id) = &target.account.remote_user_id else {
         return Ok(());
     };
-    let resolution_id = tx.new_id(IdKind::Operation);
-    let comment = OperationId(tx.new_id(IdKind::Operation));
-    let close = OperationId(tx.new_id(IdKind::Operation));
-    let marker = format!("<!-- devworks-resolution:{completion_digest} -->");
-    let links: BTreeSet<_> = witnesses
-        .iter()
-        .filter_map(|w| w.evidence["pullUrl"].as_str())
-        .collect();
-    let summary = links
-        .iter()
-        .map(|url| format!("- {url}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = format!(
-        "Verified and integrated the resolution in the following pull requests.\n\n{summary}\n\n{marker}"
+    let completion_digest = retry
+        .as_ref()
+        .map_or(completion_digest, |(row, ..)| row.completion_digest.clone());
+    let (resolution_id, original, marker, body) = if let Some((row, retained_comment, failed)) =
+        &retry
+    {
+        let previous: ResolutionEffect =
+            serde_json::from_value(failed.payload.clone()).map_err(|_| invalid())?;
+        let refreshed = target.account.permission_revision > previous.permission_revision
+            || (target.binding.repository_id == previous.registration_id
+                && target.binding.revision > previous.binding_revision);
+        // Admission has revalidated the exact witnesses. A local scope refusal made no
+        // mutation and can recover when that scope is restored, without rotating credentials.
+        let restored_scope = failed.latest_attempt().is_some_and(|attempt| {
+            attempt.observations.iter().any(|observation| {
+                let effect = &observation["effect"];
+                effect["outcome"] == "failed" && effect["cause"] == WITNESS_SCOPE_CHANGED
+            })
+        });
+        let current_source = same_issue(&previous.original, &observation.payload, false)
+            || (retained_comment.is_some()
+                && same_issue(&previous.original, &observation.payload, true));
+        if !(refreshed || restored_scope)
+            || &previous.remote_user_id != remote_user_id
+            || !current_source
+        {
+            return Ok(());
+        }
+        (
+            row.id.clone(),
+            previous.original,
+            previous.marker,
+            previous.body,
+        )
+    } else {
+        let marker = format!("<!-- devworks-resolution:{completion_digest} -->");
+        let links: BTreeSet<_> = witnesses
+            .iter()
+            .filter_map(|w| w.evidence["pullUrl"].as_str())
+            .collect();
+        let summary = links
+            .iter()
+            .map(|url| format!("- {url}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!(
+            "Verified and integrated the resolution in the following pull requests.\n\n{summary}\n\n{marker}"
+        );
+        (
+            tx.new_id(IdKind::Operation),
+            observation.payload,
+            marker,
+            body,
+        )
+    };
+    let retained_comment = retry.as_ref().and_then(|(_, comment, _)| comment.as_ref());
+    let comment = retained_comment.map_or_else(
+        || OperationId(tx.new_id(IdKind::Operation)),
+        |op| op.id.clone(),
     );
+    let close = OperationId(tx.new_id(IdKind::Operation));
     let job = ResolutionEffect {
         resolution_id: resolution_id.clone(),
         repository_id: source.key.repository_id.clone(),
         registration_id: target.binding.repository_id.clone(),
         issue_number: source.key.number,
-        remote_issue_id: remote_issue_id.into(),
+        remote_issue_id,
         binding_revision: target.binding.revision,
         permission_revision: target.account.permission_revision,
         remote_user_id: remote_user_id.clone(),
-        original: observation.payload,
+        original,
         completion_digest: completion_digest.clone(),
         marker,
         body,
     };
     let payload = serde_json::to_value(&job).map_err(|_| invalid())?;
     for (id, capability) in [(&comment, COMMENT), (&close, CLOSE)] {
+        if capability == COMMENT && retained_comment.is_some() {
+            continue;
+        }
         tx.operations().record_intent(NewOperation {
             id: id.clone(),
             root_id: None,
@@ -616,6 +703,14 @@ fn admit(
             args_digest: completion_digest.clone(),
             payload: payload.clone(),
         })?;
+    }
+    if let Some((previous, ..)) = &retry {
+        tx.github()
+            .retry_github_resolution(previous, &comment, &close)?;
+        if let Some(comment) = retained_comment {
+            return settle_effect(tx, comment);
+        }
+        return enqueue_resolution_comment(tx, target, source, &resolution_id, comment, &close);
     }
     let resolution = tx
         .github()
@@ -641,6 +736,24 @@ fn admit(
         &resolution_id,
         i64::try_from(witnesses.len()).map_err(|_| invalid())?,
     )?;
+    enqueue_resolution_comment(
+        tx,
+        target,
+        source,
+        &resolution_id,
+        comment,
+        &resolution.close_operation_id,
+    )
+}
+
+fn enqueue_resolution_comment(
+    tx: &mut dyn WriteTransaction,
+    target: &PollTarget,
+    source: &StoredGithubIssueIntake,
+    resolution_id: &Id,
+    comment: OperationId,
+    close: &OperationId,
+) -> Result<(), StorageError> {
     // Enqueue only the comment operation initially; close is queued by settle_effect once the
     // comment operation reaches ObservedComplete (whether directly or via observation recovery).
     let actor = tx.store().host_actor.clone();
@@ -669,7 +782,7 @@ fn admit(
         event_id: event,
         root_id: None,
         operation_id: Some(comment),
-        partition: Some(format!("resolution:{}", resolution_id.as_str())),
+        partition: Some(resolution_partition(close)),
         priority: 0,
         ready_at_ms: now,
         payload: json!({}),
@@ -677,9 +790,16 @@ fn admit(
     Ok(())
 }
 
+fn resolution_partition(close: &OperationId) -> String {
+    // A failed delivery stays in its partition. Each replacement attempt has a new close ID.
+    format!("resolution:{}", close.0.as_str())
+}
+
 fn merged_evidence(
     tx: &mut dyn WriteTransaction,
     target: &PollTarget,
+    registrations: &HashSet<Id>,
+    project: &ProjectId,
     root: &RootId,
 ) -> Result<Option<Value>, StorageError> {
     let mut after = None;
@@ -688,18 +808,11 @@ fn merged_evidence(
             .sessions()
             .links(root, &["pull_request"], after.as_ref(), PAGE)?;
         for link in &links {
-            if link.repository_id.as_ref() != Some(&target.binding.repository_id) {
-                continue;
-            }
-            let spread = format!("{}/pull/", target.repository.url);
-            let Some(number) = link.target_id.strip_prefix(&spread).filter(|num| {
-                num.parse::<i64>()
-                    .is_ok_and(|n| n > 0 && n.to_string() == *num)
-            }) else {
+            let Some((scope, number)) = pull_scope(target, registrations, project, link) else {
                 continue;
             };
             let filter = GithubObservationFilter {
-                scope: issue_poll::scope(&target.binding.repository_id),
+                scope,
                 kinds: vec!["PullRequest".into()],
                 subject_id: Some(number.into()),
                 head: link.revision.clone(),
@@ -710,17 +823,8 @@ fn merged_evidence(
                     tx.github()
                         .github_observations(&filter, page_after.as_ref(), PAGE)?;
                 for observation in &observations {
-                    if observation.payload["state"] == "merged"
-                        && observation.payload["mergeCommit"]
-                            .as_str()
-                            .is_some_and(super::indexing::valid_oid)
-                        && observation.head.is_some()
-                        && observation.head == link.revision
-                    {
-                        return Ok(Some(json!({
-                            "localPullLink":link.id, "githubObservationId":observation.id,
-                            "pullUrl":observation.url, "head":observation.head, "mergeCommit":observation.payload["mergeCommit"],
-                        })));
+                    if let Some(evidence) = pull_evidence(target, link, number, observation) {
+                        return Ok(Some(evidence));
                     }
                 }
                 if observations.len() < usize::from(PAGE) {
@@ -740,20 +844,77 @@ fn merged_evidence(
     }
 }
 
+fn pull_scope<'a>(
+    target: &PollTarget,
+    registrations: &HashSet<Id>,
+    project: &ProjectId,
+    link: &'a StoredLink,
+) -> Option<(GithubScope, &'a str)> {
+    if &link.project_id != project || link.kind != "pull_request" {
+        return None;
+    }
+    let registration = link
+        .repository_id
+        .as_ref()
+        .filter(|id| registrations.contains(*id))?;
+    let number = link
+        .target_id
+        .strip_prefix(&target.repository.url)?
+        .strip_prefix("/pull/")?;
+    if !number
+        .parse::<i64>()
+        .is_ok_and(|n| n > 0 && n.to_string() == number)
+    {
+        return None;
+    }
+    Some((
+        GithubScope {
+            repositories: vec![registration.clone()],
+            project_id: Some(project.clone()),
+        },
+        number,
+    ))
+}
+
+fn pull_evidence(
+    target: &PollTarget,
+    link: &StoredLink,
+    number: &str,
+    observation: &StoredGithubObservation,
+) -> Option<Value> {
+    let merge = observation.payload["mergeCommit"].as_str()?;
+    if observation.repository_id != target.repository.id
+        || observation.kind != "PullRequest"
+        || observation.subject_id != number
+        || observation.url != link.target_id
+        || observation.payload["state"] != "merged"
+        || !super::indexing::valid_oid(merge)
+        || observation.head.is_none()
+        || observation.head != link.revision
+    {
+        return None;
+    }
+    Some(json!({
+        "localPullLink":link.id, "githubObservationId":observation.id,
+        "pullUrl":observation.url, "head":observation.head, "mergeCommit":merge,
+    }))
+}
+
 fn resolution_permitted(
     tx: &mut dyn WriteTransaction,
+    target: &PollTarget,
     job: &ResolutionEffect,
     id: &OperationId,
     close: bool,
-) -> Result<bool, StorageError> {
+) -> Result<WitnessStatus, StorageError> {
     let Some(binding) = tx.github().github_resolution(&job.resolution_id)? else {
-        return Ok(false);
+        return Ok(WitnessStatus::WorkChanged);
     };
     if binding.state != "Sealed"
         || binding.completion_digest != job.completion_digest
         || binding.obligation_revision != tx.github().github_obligation_revision(&binding.key)?
     {
-        return Ok(false);
+        return Ok(WitnessStatus::WorkChanged);
     }
     if close {
         if &binding.close_operation_id != id
@@ -762,11 +923,35 @@ fn resolution_permitted(
                 .operation(&binding.comment_operation_id)?
                 .is_some_and(|row| row.state == OperationState::ObservedComplete)
         {
-            return Ok(false);
+            return Ok(WitnessStatus::WorkChanged);
         }
     } else if &binding.comment_operation_id != id {
-        return Ok(false);
+        return Ok(WitnessStatus::WorkChanged);
     }
+    let registrations =
+        super::references::bound_registrations(tx.github(), &binding.key.repository_id)?
+            .into_iter()
+            .collect();
+    resolution_witness_status(tx, target, &registrations, &binding)
+}
+
+#[derive(PartialEq, Eq)]
+enum WitnessStatus {
+    Current,
+    WorkChanged,
+    ScopeChanged,
+}
+
+fn resolution_witness_status(
+    tx: &mut dyn WriteTransaction,
+    target: &PollTarget,
+    registrations: &HashSet<Id>,
+    binding: &StoredGithubResolution,
+) -> Result<WitnessStatus, StorageError> {
+    if binding.state != "Sealed" {
+        return Ok(WitnessStatus::WorkChanged);
+    }
+    let mut status = WitnessStatus::Current;
     let mut after = None;
     loop {
         let page =
@@ -777,16 +962,57 @@ fn resolution_permitted(
                 work.revision == witness.work_revision
                     && work.completion.as_deref() == Some(VERIFIED)
                     && work.project_id == witness.project_id
-            }) || !permits_publication(tx, &witness.work_id)?
+            }) {
+                return Ok(WitnessStatus::WorkChanged);
+            }
+            if !permits_publication(tx, &witness.work_id)?
+                || !tx
+                    .projects()
+                    .project(&witness.project_id)?
+                    .is_some_and(|project| project.lifecycle == "Active")
+                || !stored_pull_permitted(tx, target, registrations, witness)?
             {
-                return Ok(false);
+                status = WitnessStatus::ScopeChanged;
             }
         }
         if page.len() < usize::from(PAGE) {
-            return Ok(true);
+            return Ok(status);
         }
         after = page.last().map(|row| row.work_id.clone());
     }
+}
+
+fn stored_pull_permitted(
+    tx: &mut dyn WriteTransaction,
+    target: &PollTarget,
+    registrations: &HashSet<Id>,
+    witness: &StoredGithubResolutionWitness,
+) -> Result<bool, StorageError> {
+    let id = |name: &str| {
+        witness.evidence[name]
+            .as_str()
+            .and_then(|value| Id::new(value).ok())
+    };
+    let (Some(link_id), Some(observation_id)) = (id("localPullLink"), id("githubObservationId"))
+    else {
+        return Ok(false);
+    };
+    let Some(link) = tx
+        .sessions()
+        .link(&link_id)?
+        .filter(|link| link.root_id == witness.work_id)
+    else {
+        return Ok(false);
+    };
+    let Some((scope, number)) = pull_scope(target, registrations, &witness.project_id, &link)
+    else {
+        return Ok(false);
+    };
+    let evidence = tx
+        .github()
+        .github_observation(&observation_id, &scope)?
+        .and_then(|observation| pull_evidence(target, &link, number, &observation));
+    Ok(evidence.as_ref() == Some(&witness.evidence))
 }
 
 fn permits_publication(tx: &mut dyn WriteTransaction, root: &RootId) -> Result<bool, StorageError> {
