@@ -114,12 +114,24 @@ class Fixture(ThreadingHTTPServer):
         self.requests = 0
         self.sequence = 0
         self.stopping = threading.Event()
+        self.trace_failed = threading.Event()
 
     def record_locked(self, event, **fields):
         self.sequence += 1
         row = dict(event=event, sequence=self.sequence, monotonicNs=time.monotonic_ns(),
                    unixNs=time.time_ns(), active=self.active, **fields)
-        print(json.dumps(row, separators=(",", ":")), file=self.trace, flush=True)
+        if self.trace_failed.is_set():
+            raise OSError("fixture trace write failed")
+        try:
+            print(json.dumps(row, separators=(",", ":")), file=self.trace, flush=True)
+        except OSError:
+            self.trace_failed.set()
+            self.stopping.set()
+            raise OSError("fixture trace write failed") from None
+
+    def service_actions(self):
+        if self.trace_failed.is_set():
+            raise OSError("fixture trace write failed")
 
     def record(self, event, **fields):
         with self.lock:
@@ -127,18 +139,24 @@ class Fixture(ThreadingHTTPServer):
 
     def admit(self, model):
         with self.lock:
-            if self.active >= STREAM_COUNT or self.requests >= MAX_STREAMS_PER_RUN:
+            if (self.stopping.is_set() or self.active >= STREAM_COUNT
+                    or self.requests >= MAX_STREAMS_PER_RUN):
                 return None
             self.active += 1
             self.requests += 1
             fields = dict(request=self.requests, model=model, workRoot=self.roots[model])
-            self.record_locked("admitted", **fields)
+            try:
+                self.record_locked("admitted", **fields)
+            except OSError:
+                self.active -= 1
+                raise
             return fields
 
     def settle(self, fields, outcome):
         with self.lock:
             self.active -= 1
-            self.record_locked("closed", outcome=outcome, **fields)
+            if not self.trace_failed.is_set():
+                self.record_locked("closed", outcome=outcome, **fields)
 
     def process_request(self, request, client_address):
         request.settimeout(SOCKET_TIMEOUT)
@@ -217,11 +235,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
+        if self.server.stopping.is_set():
+            self.send_error(503)
+            return
         if self.path != "/v1/models":
             self.refuse(404, "Unknown fixture route.")
             return
         self.reply(200, {"object": "list", "data": [
-            {"id": model, "object": "model", "created": 0, "owned_by": "devworks-fixture"}
+            {"id": model, "object": "model", "created": 0, "owned_by": "devworks-fixture",
+             "output_modalities": ["text"]}
             for model in self.server.scripts
         ]})
 
@@ -258,7 +280,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(model, str) or model not in self.server.scripts:
             self.refuse(404, "Unknown fixture model.")
             return
-        fields = self.server.admit(model)
+        try:
+            fields = self.server.admit(model)
+        except OSError:
+            fields = None
         if fields is None:
             self.send_error(503)
             return
@@ -308,8 +333,9 @@ class Handler(BaseHTTPRequestHandler):
             outcome = "unexpected_input"
             self.server.record("unexpected_input", **fields)
         except OSError:
-            outcome = "disconnected"
-            self.server.record("disconnect", **fields)
+            if not self.server.trace_failed.is_set():
+                outcome = "disconnected"
+                self.server.record("disconnect", **fields)
         finally:
             self.server.settle(fields, outcome)
 

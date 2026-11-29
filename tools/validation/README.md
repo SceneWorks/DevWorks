@@ -93,13 +93,13 @@ python3 tools/validation/test_stream_provider.py "$workload_run/full" \
 ```
 
 With a responder running without a release file and with the default chunk delay, run the
-opt-in native streaming adapter and CompatibleChat decoder check:
+opt-in native catalog discovery, streaming adapter, and CompatibleChat decoder checks:
 
 ```sh
 DEVWORKS_WORKLOAD_STREAM_ENDPOINT="$fixture_endpoint" \
 DEVWORKS_WORKLOAD_STREAM_INPUTS="$workload_run/full" \
   cargo test -p devworks-adapters --lib \
-  frozen_workload_reaches_the_native_compatible_chat_adapter -- --ignored
+  frozen_workload_reaches_the_native_compatible_chat -- --ignored
 ```
 
 These checks establish fixture readiness. Retain separate measurements from the installed

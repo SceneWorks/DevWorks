@@ -11,19 +11,20 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from stream_provider import MAX_BODY, frozen_inputs
+from stream_provider import MAX_BODY, Fixture, frozen_inputs
 
 
 @contextmanager
-def fixture(inputs, digest, hold=False):
+def fixture(inputs, digest, hold=False, delay_ms=1):
     with tempfile.TemporaryDirectory(prefix="dw-stream-fixture-") as temporary:
         trace = Path(temporary) / "trace.jsonl"
         gate = Path(temporary) / "release"
         command = [
             sys.executable, str(Path(__file__).with_name("stream_provider.py")), str(inputs),
-            "--manifest-sha256", digest, "--trace", str(trace), "--chunk-delay-ms", "1",
+            "--manifest-sha256", digest, "--trace", str(trace), "--chunk-delay-ms", str(delay_ms),
         ]
         if hold:
             command += ["--release-file", str(gate)]
@@ -108,13 +109,16 @@ def check_trace(rows, scripts, roots, manifest_digest):
 
 
 def verify_single(inputs, digest, scripts, roots):
-    with fixture(inputs, digest) as (port, trace, _):
+    delay_ms = 25
+    with fixture(inputs, digest, delay_ms=delay_ms) as (port, trace, _):
         connection = new_connection(port)
         try:
             connection.request("GET", "/v1/models")
             discovery = connection.getresponse()
             assert discovery.status == 200
-            assert [item["id"] for item in json.load(discovery)["data"]] == list(scripts)
+            models = json.load(discovery)["data"]
+            assert [item["id"] for item in models] == list(scripts)
+            assert all(item["output_modalities"] == ["text"] for item in models)
             for path in ("/invalid", "/v1/models?route=unknown"):
                 connection.request("GET", path)
                 response = connection.getresponse()
@@ -135,6 +139,11 @@ def verify_single(inputs, digest, scripts, roots):
             connection.close()
         rows = wait_for(trace, lambda rows: rows[-1]["event"] == "closed")
         check_trace(rows, {first: expected}, roots, digest)
+        chunks = [row["monotonicNs"] for row in rows if row["event"] == "chunk"]
+        # The timestamp follows the socket write. Allow small per-write and timer jitter,
+        # with no tight upper bound on a host whose scheduler can delay either handler.
+        minimum_ns = (delay_ms - 3) * 1_000_000
+        assert all(end - start >= minimum_ns for start, end in zip(chunks, chunks[1:]))
 
 
 def verify_concurrent(inputs, digest, scripts, roots):
@@ -199,6 +208,29 @@ def verify_tamper(inputs, digest):
             shutil.copyfile(inputs / name, target)
 
 
+def verify_trace_failure(scripts, roots):
+    class BrokenTrace:
+        def write(self, _):
+            raise OSError("unreported underlying path detail")
+
+    with Fixture(SimpleNamespace(port=0), scripts, roots, BrokenTrace()) as server:
+        model = next(iter(scripts))
+        try:
+            server.admit(model)
+        except OSError as error:
+            assert str(error) == "fixture trace write failed"
+        else:
+            raise AssertionError("fixture admitted a stream without an audit")
+        assert server.active == 0 and server.trace_failed.is_set()
+        assert server.admit(model) is None
+        try:
+            server.service_actions()
+        except OSError as error:
+            assert str(error) == "fixture trace write failed"
+        else:
+            raise AssertionError("fixture did not fail after losing its trace")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -206,10 +238,11 @@ def main():
     args = parser.parse_args()
     scripts, roots = frozen_inputs(args.directory, args.manifest_sha256)
     verify_tamper(args.directory, args.manifest_sha256)
+    verify_trace_failure(scripts, roots)
     verify_single(args.directory, args.manifest_sha256, scripts, roots)
     verify_concurrent(args.directory, args.manifest_sha256, scripts, roots)
     verify_disconnect(args.directory, args.manifest_sha256, scripts)
-    print("Verified frozen input tampering, discovery, refusals, exact single-stream and 20-stream responses, held concurrency, and disconnect")
+    print("Verified frozen input tampering, discovery, refusals, exact single-stream and 20-stream responses, held concurrency, configured pacing, and disconnect")
 
 
 if __name__ == "__main__":

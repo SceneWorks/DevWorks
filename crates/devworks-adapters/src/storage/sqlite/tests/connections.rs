@@ -220,10 +220,14 @@ struct Cx {
 
 impl Cx {
     fn new() -> Self {
+        Self::with_transport(None)
+    }
+    fn with_transport(transport: Option<Arc<dyn HttpTransport>>) -> Self {
         let cx = Self::open(
             Harness::new(),
             Arc::new(FakeHttp::default()),
             Arc::new(SessionSecrets::new()),
+            transport,
         );
         cx.write(|tx| {
             for (a, k) in [
@@ -254,7 +258,12 @@ impl Cx {
         });
         cx
     }
-    fn open(h: Harness, http: Arc<FakeHttp>, secrets: Arc<SessionSecrets>) -> Self {
+    fn open(
+        h: Harness,
+        http: Arc<FakeHttp>,
+        secrets: Arc<SessionSecrets>,
+        transport: Option<Arc<dyn HttpTransport>>,
+    ) -> Self {
         let store = Arc::new(h.store());
         let hooked = Arc::new(Hooked {
             inner: secrets.clone(),
@@ -267,7 +276,7 @@ impl Cx {
                 h.ids.clone(),
                 h.clock.clone(),
                 store.clone(),
-                http.clone(),
+                transport.unwrap_or_else(|| http.clone()),
                 hooked.clone(),
                 Arc::new(Counting(AtomicU8::new(0))),
             )
@@ -319,7 +328,7 @@ impl Cx {
             n,
         } = self;
         drop((cases, svc, store, hooked));
-        let cx = Self::open(h, http, secrets);
+        let cx = Self::open(h, http, secrets, None);
         cx.n.store(n.load(Ordering::SeqCst), Ordering::SeqCst);
         cx
     }
@@ -4080,4 +4089,41 @@ fn a_settings_secret_resolved_through_the_resolver_never_reaches_a_diagnostic_ex
         text.contains("the search provider echoed [REDACTED]"),
         "{text}"
     );
+}
+
+#[test]
+#[ignore = "requires the opt-in frozen W03/W09 loopback fixture from tools/validation"]
+fn frozen_workload_reaches_the_native_compatible_chat_catalog() {
+    use devworks_core::services::router::connections::discovered_model_id;
+
+    let endpoint = std::env::var("DEVWORKS_WORKLOAD_STREAM_ENDPOINT").unwrap();
+    let port: u16 = endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|value| value.strip_suffix("/v1"))
+        .expect("loopback fixture endpoint")
+        .parse()
+        .unwrap();
+    assert_ne!(port, 0);
+    let connection = id("workload-loopback");
+    let cx = Cx::with_transport(Some(Arc::new(crate::http::NativeHttp::direct())));
+    cx.add(connection.as_str(), "CompatibleChat", &endpoint, None);
+    summary(cx.configure(json!({
+        "kind": "SignIn", "connectionId": connection.as_str(), "action": "Inspect"
+    })));
+
+    let OperationResult::RouterCatalog { value } = result(cx.query(
+        &cx.user(),
+        "router.catalog",
+        json!({"page":{"limit":100}, "includeDisabled":false}),
+        Some(3),
+    )) else {
+        panic!("catalog")
+    };
+    for index in 0..20 {
+        let upstream = format!("scripted-stream-{index}");
+        let model = discovered_model_id("CompatibleChat", &connection, &upstream);
+        let row = value.items.0.iter().find(|row| row.id == model).unwrap();
+        assert_eq!(row.available, Some(true), "{upstream}");
+        assert!(cx.availability(model.as_str()).available, "{upstream}");
+    }
 }
