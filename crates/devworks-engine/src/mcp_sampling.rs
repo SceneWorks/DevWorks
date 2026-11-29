@@ -57,6 +57,7 @@ pub struct McpSampling {
     router: Arc<InferenceRouter>,
     /// Who asked: an MCP server's sampling, or a package's brokered inference.
     origin: Origin,
+    evaluation_route: Option<devworks_core::services::router::AuxiliaryRoute>,
 }
 
 /// Who a routed text inference during a tool call answers.
@@ -93,6 +94,7 @@ impl McpSampling {
             providers,
             router,
             origin: Origin::Mcp,
+            evaluation_route: None,
         }
     }
 
@@ -127,6 +129,13 @@ impl McpSampling {
         }
     }
 
+    pub(crate) fn with_evaluation_route(
+        mut self,
+        route: Option<devworks_core::services::router::AuxiliaryRoute>,
+    ) -> Self {
+        self.evaluation_route = route;
+        self
+    }
     pub(crate) fn for_analysis(
         store: Arc<dyn ApplicationStore>,
         artifacts: Arc<ArtifactService>,
@@ -241,6 +250,16 @@ impl McpSampling {
                 .map_err(unavailable("sampling journal unavailable"))?;
             if matches!(&self.origin, Origin::Evaluation { model, .. }
                 if result.binding.as_ref().is_none_or(|binding| &binding.model_id != model))
+                || self.evaluation_route.as_ref().is_some_and(|route| {
+                    result.binding.as_ref().is_none_or(|binding| {
+                        binding.connection_id != route.connection_id
+                            || serde_json::to_value(&binding.endpoint_profile)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .as_deref()
+                                != Some(&route.endpoint_profile)
+                    })
+                })
                 || !self.same_material(grant, call, result.source_context.as_ref())
             {
                 return Err(SamplingRefusal::Failed(
@@ -327,16 +346,22 @@ impl McpSampling {
                 };
                 (choice_of(&pin)?.intent, Some(pin))
             };
-            let route = self.router.route_auxiliary(
-                read,
-                &AuxiliaryRequest {
-                    purpose: Purpose::Enrichment,
-                    session_id: (!evaluation).then(|| session_id.clone()),
-                    intent: intent.clone(),
-                    effort: EffortName::Default,
-                    required_capabilities: vec![],
-                },
-            )?;
+            // A hypothetical tier has already passed the native router's full pool assessment.
+            // Normal attempt admission independently checks the selected model and connection.
+            let route = if let Some(frozen) = &self.evaluation_route {
+                Ok(frozen.clone())
+            } else {
+                self.router.route_auxiliary(
+                    read,
+                    &AuxiliaryRequest {
+                        purpose: Purpose::Enrichment,
+                        session_id: (!evaluation).then(|| session_id.clone()),
+                        intent: intent.clone(),
+                        effort: EffortName::Default,
+                        required_capabilities: vec![],
+                    },
+                )?
+            };
             let Ok(route) = route.map_err(|_| ()).and_then(|route| {
                 (route.pin_id == pin.as_ref().map(|pin| pin.pin_id.clone()))
                     .then_some(route)

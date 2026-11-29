@@ -1085,9 +1085,13 @@ fn deferred_approval_is_rechecked_against_the_current_measurement_before_activat
             app.record_human_decision(&user,&serde_json::to_vec(&frame).unwrap()).unwrap()
         };
         let first=propose();
+        let staged_reason=review_reason(&fx,&app,&user,&first,"Confirm this candidate under these measurement inputs");
+        applied(fx.command(&app,&user,"roles.draft",json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"1","name":"worker","content":fx.upload(&user,"New role before review.")})));
+        assert_eq!(refused(approve(&first,&staged_reason)),"PermissionDenied");
         let reason=review_reason(&fx,&app,&user,&first,"Confirm this candidate under these measurement inputs");
+        assert_ne!(staged_reason,reason);
         applied(approve(&first,&reason));
-        applied(fx.command(&app,&user,"roles.draft",json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"1","name":"worker","content":fx.upload(&user,"Changed worker instructions.")})));
+        applied(fx.command(&app,&user,"roles.draft",json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"2","name":"worker","content":fx.upload(&user,"Changed worker instructions.")})));
         app.approval_resumes().tick().await.unwrap();
         assert!(app.effective_skills().unwrap().skills.is_empty());
         let updated=propose();

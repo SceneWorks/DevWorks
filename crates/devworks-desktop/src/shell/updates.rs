@@ -215,7 +215,7 @@ impl Panel {
                 }
             });
         self.open = open;
-        if let Some((update, evaluation)) = self.confirm.clone() {
+        if let Some((update, evaluation)) = self.confirm.take() {
             let own = evaluation["ownBuild"] == true;
             let overridden = evaluation["overrideRequired"] == true;
             let mut dismissed = false;
@@ -230,10 +230,13 @@ impl Panel {
                     let next = stage.manifest.migrations.last().map_or(0, |item| item.version);
                     ui.label(format!("This release updates the workspace to storage revision {next}. The previous app can return only if it can still write the resulting data safely."));
                 }
-                crate::decisions_screen::eval_summary(ui, &evaluation["subjects"][0]);
+                egui::ScrollArea::vertical()
+                    .id_salt("update-evaluation")
+                    .max_height(ctx.content_rect().height() * 0.35)
+                    .show(ui, |ui| crate::decisions_screen::eval_summary(ui, &evaluation["subjects"][0]));
                 if !own {
                     let label = ui.label(if overridden { "Override reason" } else { "Decision rationale" });
-                    ui.text_edit_multiline(&mut self.rationale).labelled_by(label.id);
+                    ui.add(egui::TextEdit::multiline(&mut self.rationale).char_limit(4000)).labelled_by(label.id);
                 }
                 ui.horizontal(|ui| {
                     dismissed = ui.button("Keep current version").clicked();
@@ -241,8 +244,9 @@ impl Panel {
                     ui.add_enabled(own || !self.rationale.trim().is_empty(), egui::Button::new(caption)).clicked()
                 }).inner
             }).inner;
-            if confirmed || dismissed || !self.open {
-                self.confirm = None;
+            if !confirmed && !dismissed && self.open {
+                self.confirm = Some((update, evaluation));
+                return;
             }
             if confirmed && let Some(client) = client {
                 let epoch = client.control_epoch();

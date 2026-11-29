@@ -56,6 +56,20 @@ struct Manifest {
     build: Option<BuildEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build_preparation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<TierBinding>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct TierBinding {
+    proposal: Id,
+    key: String,
+    candidate: bool,
+    content: Digest,
+    preparation: String,
+}
+enum OwnerInput {
+    Instruction(InstructionBinding),
+    Tier(TierBinding),
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct InstructionBinding {
@@ -282,13 +296,13 @@ impl NativeTrials {
             arm,
             case,
             repetitions,
-            Some(InstructionBinding {
+            Some(OwnerInput::Instruction(InstructionBinding {
                 settings: None,
                 preparation,
                 item,
                 content: source.digest,
                 subject: source.subject,
-            }),
+            })),
         )
         .await
     }
@@ -336,13 +350,13 @@ impl NativeTrials {
             arm,
             case,
             repetitions,
-            Some(InstructionBinding {
+            Some(OwnerInput::Instruction(InstructionBinding {
                 settings: Some(settings),
                 preparation: Some(preparation),
                 item,
                 content,
                 subject,
-            }),
+            })),
         )
         .await
     }
@@ -370,6 +384,93 @@ impl NativeTrials {
                 role,
                 settings.candidate,
             )
+        })
+        .await
+    }
+    /// Measure the actual selection of a pending tier policy with a fresh trial-local
+    /// cursor. The production pin and cursor never enter the experiment.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_settings_tier(
+        &self,
+        ctx: &InvocationContext,
+        arm: TrialArm,
+        proposal: Id,
+        key: String,
+        candidate: bool,
+        case: &FrozenTrial,
+        repetitions: u16,
+    ) -> Result<(), StorageError> {
+        if arm.subject_field != SubjectField::Model
+            || !devworks_core::services::router::TIERS
+                .iter()
+                .any(|(_, k)| *k == key)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let owner = ctx.clone();
+        let logical = arm.subject.clone();
+        let revision = arm.revision.clone();
+        let bound = store::read(&self.store, move |read| {
+            let (scope, change, _) =
+                devworks_core::services::evals::adoption::settings::trial_value(
+                    read, &owner, &proposal, &key, candidate,
+                )?;
+            let expected = if candidate {
+                Some(&change.candidate)
+            } else {
+                change.baseline.as_ref()
+            }
+            .ok_or(StorageError::ScopeDenied)?;
+            if logical != change.source_id || expected.revision != revision {
+                return Err(StorageError::ScopeDenied);
+            }
+            let preparation =
+                devworks_core::services::evals::adoption::preparation(read, &scope, &change)?;
+            Ok(TierBinding {
+                proposal,
+                key,
+                candidate,
+                content: expected.content.clone(),
+                preparation,
+            })
+        })
+        .await?;
+        self.begin_bound(ctx, arm, case, repetitions, Some(OwnerInput::Tier(bound)))
+            .await
+    }
+    async fn tier_route(
+        &self,
+        ctx: &InvocationContext,
+        bound: &TierBinding,
+        repetition: u16,
+    ) -> Result<devworks_core::services::router::AuxiliaryRoute, StorageError> {
+        let owner = ctx.clone();
+        let bound = bound.clone();
+        let router = self.router.clone();
+        store::read(&self.store, move |read| {
+            let (scope, change, value) =
+                devworks_core::services::evals::adoption::settings::trial_value(
+                    read,
+                    &owner,
+                    &bound.proposal,
+                    &bound.key,
+                    bound.candidate,
+                )?;
+            let expected = if bound.candidate {
+                Some(&change.candidate)
+            } else {
+                change.baseline.as_ref()
+            }
+            .ok_or(StorageError::ScopeDenied)?;
+            if expected.content != bound.content
+                || devworks_core::services::evals::adoption::preparation(read, &scope, &change)?
+                    != bound.preparation
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let members =
+                serde_json::from_value(value).map_err(|_| invalid("invalid tier member list"))?;
+            router.trial_tier_route(read, &bound.key, members, repetition - 1)
         })
         .await
     }
@@ -402,9 +503,9 @@ impl NativeTrials {
         arm: TrialArm,
         case: &FrozenTrial,
         repetitions: u16,
-        instruction: Option<InstructionBinding>,
+        input: Option<OwnerInput>,
     ) -> Result<(), StorageError> {
-        self.begin_arms(ctx, vec![(arm, None)], case, repetitions, instruction)
+        self.begin_arms(ctx, vec![(arm, None)], case, repetitions, input)
             .await
     }
     /// Bind both arms atomically to one release authorization, frozen case and common
@@ -466,7 +567,7 @@ impl NativeTrials {
         arms: Vec<(TrialArm, Option<BuildEvidence>)>,
         case: &FrozenTrial,
         repetitions: u16,
-        instruction: Option<InstructionBinding>,
+        input: Option<OwnerInput>,
     ) -> Result<(), StorageError> {
         let arm = &arms[0].0;
         if !(1..=1000).contains(&repetitions)
@@ -492,6 +593,11 @@ impl NativeTrials {
             chunks.push(source[offset..end].to_string());
             offset = end;
         }
+        let (instruction, tier) = match input {
+            Some(OwnerInput::Instruction(bound)) => (Some(bound), None),
+            Some(OwnerInput::Tier(bound)) => (None, Some(bound)),
+            None => (None, None),
+        };
         let manifests: Vec<_> = arms
             .into_iter()
             .map(|(arm, build)| {
@@ -506,6 +612,7 @@ impl NativeTrials {
                             .and_then(|_| self.builds.as_ref()?.authority.preparation.clone()),
                         build,
                         instruction: instruction.clone(),
+                        tier: tier.clone(),
                         snapshot: case.identity.clone().try_into().expect("snapshot digest"),
                         repetitions,
                         chunks: chunks.len(),
@@ -683,6 +790,14 @@ impl NativeTrials {
                     .collect(),
             );
         }
+        let mut execution = m.clone();
+        let selected = match &m.tier {
+            Some(bound) => Some(self.tier_route(ctx, bound, repetition).await?),
+            None => None,
+        };
+        if let Some(route) = &selected {
+            execution.arm.model = route.model_id.clone();
+        }
         let opening = match (&m.build, m.arm.subject_field) {
             (Some(bound), SubjectField::Build) => {
                 let host = self
@@ -735,7 +850,8 @@ impl NativeTrials {
                 let agent = Agent {
                     owner: self,
                     grant,
-                    arm: &m.arm,
+                    arm: &execution.arm,
+                    route: selected.clone(),
                 };
                 run_one_with_worker(
                     &campaign,
@@ -749,7 +865,23 @@ impl NativeTrials {
                 .await
             }
         };
-        let mut receipt = receipt(m, case, &run, id)?;
+        if let Some(route) = selected
+            && run
+                .steps
+                .iter()
+                .filter_map(|s| s.inference.as_ref())
+                .any(|s| {
+                    s.model != route.model_id
+                        || s.connection != route.connection_id
+                        || s.upstream != route.upstream_model_id
+                        || s.endpoint_profile != route.endpoint_profile
+                })
+        {
+            return Err(invalid(
+                "the executing provider differed from the trial's selected tier route",
+            ));
+        }
+        let mut receipt = receipt(&execution, case, &run, id)?;
         if let Some(build) = &m.build {
             let host = self
                 .builds
@@ -913,6 +1045,7 @@ struct Agent<'a> {
     owner: &'a NativeTrials,
     grant: SamplingGrant,
     arm: &'a TrialArm,
+    route: Option<devworks_core::services::router::AuxiliaryRoute>,
 }
 impl TrialInference for Agent<'_> {
     async fn generate(
@@ -928,7 +1061,8 @@ impl TrialInference for Agent<'_> {
             a.router.clone(),
             turn.request_id.clone(),
             self.arm.model.clone(),
-        );
+        )
+        .with_evaluation_route(self.route.clone());
         let call = SamplingCall {
             ordinal: turn.turn,
             messages: vec![SamplingMessage {
@@ -1060,7 +1194,9 @@ fn receipt(
         );
     }
     let field_model = arm.subject_field == SubjectField::Model;
-    let subject_content = if let Some(bound) = &m.instruction {
+    let subject_content = if let Some(bound) = &m.tier {
+        bound.content.clone()
+    } else if let Some(bound) = &m.instruction {
         bound.content.clone()
     } else if let Some(build) = &m.build {
         build.artifact.sha256.clone()
@@ -1106,11 +1242,20 @@ fn receipt(
         verified_subject: m
             .instruction
             .as_ref()
-            .map(|binding| binding.subject.clone()),
+            .map(|binding| binding.subject.clone())
+            .or_else(|| {
+                m.tier
+                    .as_ref()
+                    .map(|b| devworks_core::protocol::records::EvalSubjectRef {
+                        kind: devworks_core::protocol::records::EvalSubjectKind::Routing,
+                        name: devworks_core::protocol::support::BoundedText(b.key.clone()),
+                    })
+            }),
         proposal_preparation: m
             .instruction
             .as_ref()
-            .and_then(|binding| binding.preparation.clone()),
+            .and_then(|binding| binding.preparation.clone())
+            .or_else(|| m.tier.as_ref().map(|b| b.preparation.clone())),
         build: m.build.clone(),
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),

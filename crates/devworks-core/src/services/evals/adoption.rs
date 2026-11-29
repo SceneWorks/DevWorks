@@ -46,6 +46,17 @@ impl Reader<'_> {
             Self::Write(t) => t.packages(),
         }
     }
+    fn routing_environment(&mut self) -> Result<String, StorageError> {
+        match self {
+            Self::Snapshot(s) => {
+                crate::services::router::trial_environment(s.router(), s.stamp().now_ms)
+            }
+            Self::Write(t) => {
+                let now = t.now_ms();
+                crate::services::router::trial_environment(t.router(), now)
+            }
+        }
+    }
     fn config(&mut self) -> &dyn ConfigurationRead {
         match self {
             Self::Snapshot(s) => s.configuration(),
@@ -71,18 +82,18 @@ fn namespace(change: &Change, suite: Option<&Id>) -> String {
 
 // Only public active measurement revisions can contribute to approval. A draft or a
 // project-confined grade must never become readable through a workspace proposal.
-/// Resolve the current workspace-approved measurement resources for a staged build.
-pub fn build_trial_suites(
+pub fn applicable_suites(
     read: &dyn ReadSnapshot,
-    change: &Change,
+    scope: &ConfigScope,
+    subject: &EvalSubjectRef,
 ) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
-    applicable(&mut Reader::Snapshot(read), &ConfigScope::Workspace, change)
+    applicable(&mut Reader::Snapshot(read), scope, subject)
 }
 
 fn applicable(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
-    change: &Change,
+    subject: &EvalSubjectRef,
 ) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     if let Some(project) = scope.project_id() {
@@ -130,11 +141,7 @@ fn applicable(
                 continue;
             }
             let parsed = crate::services::instructions::suite::parsed_of(&rev)?;
-            if parsed
-                .measures
-                .iter()
-                .any(|s| json!(s) == json!(change.subject))
-            {
+            if parsed.measures.iter().any(|s| json!(s) == json!(subject)) {
                 found.push((item, rev));
             }
         }
@@ -207,7 +214,7 @@ pub(crate) fn preparation_in(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<String, StorageError> {
-    let suites = applicable(read, scope, change)?;
+    let suites = applicable(read, scope, &change.subject)?;
     fingerprint(read, scope, change, &suites)
 }
 
@@ -235,6 +242,7 @@ fn fingerprint(
         change,
         baseline_id,
         settings_digest(read.config(), scope)?,
+        read.routing_environment()?,
         suites
             .iter()
             .map(|(i, r)| (&i.id, i.active_revision, &r.content_digest))
@@ -292,7 +300,7 @@ pub fn attach_comparison(
             "proposal comparison binding changed".into(),
         ));
     }
-    let suites = applicable(&mut Reader::Write(tx), scope, change)?;
+    let suites = applicable(&mut Reader::Write(tx), scope, &change.subject)?;
     let measured = suites.iter().find(|(i, r)| {
         i.id == definition.measurement.suite_id
             && r.revision == definition.measurement.suite_revision.get()
@@ -414,7 +422,7 @@ pub fn attach_contrast(
         return Err(StorageError::ScopeDenied);
     }
     if json!(contrast.definition().subject) != json!(change)
-        || !applicable(&mut Reader::Write(tx), scope, change)?.is_empty()
+        || !applicable(&mut Reader::Write(tx), scope, &change.subject)?.is_empty()
         || preparation_in(&mut Reader::Write(tx), scope, change)? != prepared
     {
         return Err(StorageError::InvalidRecord("paired contrast requires the same subject and frozen preparation without an applicable suite".into()));
@@ -457,7 +465,7 @@ pub(crate) fn evaluate(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<Value, StorageError> {
-    let suites = applicable(read, scope, change)?;
+    let suites = applicable(read, scope, &change.subject)?;
     let prepared = fingerprint(read, scope, change, &suites)?;
     let mut results = Vec::new();
     for (item, rev) in &suites {
@@ -500,7 +508,7 @@ pub(crate) fn review(results: Vec<Value>, agent_authored: bool) -> Option<Value>
             .iter()
             .any(|r| matches!(r["label"].as_str(), Some("regressed" | "unvalidated")));
     Some(
-        json!({"binding":digest(&json!([agent_authored,results])),"overrideRequired":blocked,"subjects":results}),
+        json!({"binding":digest(&json!([agent_authored,results])),"overrideRequired":blocked,"agentAuthored":agent_authored,"subjects":results}),
     )
 }
 
@@ -509,6 +517,10 @@ pub(crate) fn review(results: Vec<Value>, agent_authored: bool) -> Option<Value>
 pub fn decision_reason(review: &Value, reason: &str, accept_override: bool) -> Option<String> {
     if reason.trim().is_empty() || (review["overrideRequired"] == true) != accept_override {
         return None;
+    }
+    if review["agentAuthored"] == false {
+        // Human-authored proposals keep the normal decision rationale and an observation.
+        return Some(reason.to_owned());
     }
     let action = if accept_override {
         "Override eval"
@@ -522,6 +534,9 @@ pub fn decision_reason(review: &Value, reason: &str, accept_override: bool) -> O
     ))
 }
 pub(crate) fn accepts(review: &Value, reason: &str) -> bool {
+    if review["agentAuthored"] == false {
+        return !reason.trim().is_empty();
+    }
     let Some((_, text)) = reason.split_once('\n') else {
         return false;
     };
@@ -540,4 +555,35 @@ pub(crate) fn adopted(
         aggregate_kind:"eval_adoption".into(),aggregate_id:change.source_id.as_str().into(),aggregate_revision:change.candidate.revision.get(),
         kind:"EvalSubjectAdopted".into(),payload:json!({"subject":change,"scope":scope.key(),"evidence":result,"provenance":provenance}) })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_observations_keep_normal_rationale_and_agent_decisions_bind_the_shown_result() {
+        for label in ["regressed", "unvalidated", "inconclusive", "improved"] {
+            let result = json!({"label":label,"subject":"candidate"});
+            let human = review(vec![result.clone()], false).unwrap();
+            assert_eq!(
+                decision_reason(&human, "Reviewed change", false).as_deref(),
+                Some("Reviewed change")
+            );
+            assert!(accepts(&human, "Reviewed change"));
+            assert!(!accepts(&human, " "));
+            let agent = review(vec![result], true).unwrap();
+            let needs_override = matches!(label, "regressed" | "unvalidated");
+            let reason = decision_reason(&agent, "Reviewed change", needs_override).unwrap();
+            assert!(accepts(&agent, &reason));
+            assert!(!accepts(&agent, "Reviewed change"));
+            assert!(decision_reason(&agent, "Reviewed change", !needs_override).is_none());
+            let changed = review(
+                vec![json!({"label":label,"subject":"changed candidate"})],
+                true,
+            )
+            .unwrap();
+            assert!(!accepts(&changed, &reason));
+        }
+    }
 }

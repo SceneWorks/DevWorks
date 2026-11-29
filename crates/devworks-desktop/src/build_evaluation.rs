@@ -112,7 +112,7 @@ pub(super) fn run(
     let grant =
         AuthorizedPair::from_verified_update(&stage, image, proposal, project.clone(), &images)?;
     let suite_revisions = read_snapshot(store, &ReadOptions::default(), |s| {
-        adoption::build_trial_suites(s, &stage.change)
+        adoption::applicable_suites(s, &ConfigScope::Workspace, &stage.change.subject)
     })
     .map_err(|e| e.to_string())?;
     let mut cases = Vec::new();
