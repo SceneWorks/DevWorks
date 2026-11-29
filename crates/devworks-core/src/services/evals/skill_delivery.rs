@@ -220,10 +220,9 @@ struct SessionEvidence {
     observed_omissions: Option<BTreeSet<SkillRevision>>,
     context_complete: bool,
     opening_complete: bool,
-    role: Option<Id>,
     role_revisions: BTreeSet<String>,
     context_revisions: BTreeSet<String>,
-    peak_tokens: u64,
+    peak_tokens_by_role: BTreeMap<String, u64>,
 }
 
 impl SessionEvidence {
@@ -254,16 +253,13 @@ impl SessionEvidence {
         context_revision: String,
         tokens: u64,
     ) {
-        self.role = match self.role.take() {
-            Some(previous) if previous != role => {
-                self.context_complete = false;
-                Some(previous)
-            }
-            _ => Some(role),
-        };
+        let peak = self
+            .peak_tokens_by_role
+            .entry(role.as_str().to_owned())
+            .or_default();
+        *peak = (*peak).max(tokens);
         self.role_revisions.insert(role_revision);
         self.context_revisions.insert(context_revision);
-        self.peak_tokens = self.peak_tokens.max(tokens);
     }
 }
 
@@ -332,7 +328,6 @@ fn provider_context(
     let Some(event) = page.events.first().filter(|event| {
         event.kind == PROVIDER_RESULT_KIND
             && event.project_id == session.project_id
-            && event.root_id == session.root_id
             && event.payload["attemptId"].as_str() == Some(attempt.as_str())
             && event.payload["binding"]["contextEpoch"]
                 .as_str()
@@ -651,9 +646,10 @@ fn report(
                             && !evidence.unknown_opening.contains(&skill.instruction_id)),
                 );
             }
-            if let Some(role) = evidence.role.filter(|_| evidence.context_complete) {
+            if evidence.context_complete && !evidence.peak_tokens_by_role.is_empty() {
                 let revision = if evidence.context_revisions.len() == 1
                     && evidence.role_revisions.len() == 1
+                    && evidence.peak_tokens_by_role.len() == 1
                 {
                     AlwaysOnRevision::Exact {
                         revision: evidence
@@ -665,10 +661,12 @@ fn report(
                 } else {
                     AlwaysOnRevision::Mixed
                 };
-                groups
-                    .entry((role.as_str().to_owned(), revision))
-                    .or_default()
-                    .push(evidence.peak_tokens);
+                for (role, tokens) in evidence.peak_tokens_by_role {
+                    groups
+                        .entry((role, revision.clone()))
+                        .or_default()
+                        .push(tokens);
+                }
             } else {
                 result.always_on_evidence_unavailable += 1;
             }
