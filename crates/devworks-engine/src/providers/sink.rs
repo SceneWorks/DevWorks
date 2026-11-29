@@ -853,24 +853,21 @@ impl OwnedInferenceSink for ProviderSink {
         } else {
             None
         };
+        let role = if eval_context.is_none() {
+            None
+        } else if context.workspace_reply().is_some() {
+            Some(
+                devworks_core::protocol::Id::new(
+                    devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator.as_str(),
+                )
+                .expect("workspace coordinator ID"),
+            )
+        } else {
+            // Admission already bound this role to the caller's authority revision.
+            skill_delivery::provider_role(&current.role)
+        };
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &current)?;
-            let role = if eval_context.is_none() {
-                None
-            } else if let Some(assignment) = context.assignment_id() {
-                tx.runs()
-                    .agent_assignment_context(assignment)?
-                    .map(|source| source.role_id)
-            } else if context.workspace_reply().is_some() {
-                Some(
-                    devworks_core::protocol::Id::new(
-                        devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator.as_str(),
-                    )
-                    .expect("workspace coordinator ID"),
-                )
-            } else {
-                skill_delivery::provider_role(&current.role)
-            };
             let event = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
                 id: event,
