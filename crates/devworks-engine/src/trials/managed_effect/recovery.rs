@@ -2,7 +2,7 @@ use super::*;
 
 /// Native attempts belonging to one exact case, proposal, arm and private store. A host
 /// may replay a receipt after restart. Only a reservation proven never dispatched can resume.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub enum ManagedRecovery {
     BeforeSend {
         reference: ManagedEffectRef,
@@ -61,10 +61,24 @@ fn latest(
             });
         };
         let reference: ManagedEffectRef = decoded(row["effect"].clone())?;
-        if prior_ref.as_ref().is_some_and(|r| r != &reference)
-            || row["profile"] != json!(key)
-            || row["child"] != json!(profile.store().info().store_id)
-        {
+        if let Some(previous) = prior_ref.as_ref().filter(|r| *r != &reference) {
+            let alias = tx
+                .evals()
+                .eval_evidence(
+                    &key.project,
+                    &key.campaign,
+                    &format!("managed/effect/{}/replacement/{number}", request.as_str()),
+                )?
+                .ok_or(StorageError::ScopeDenied)?;
+            if alias["from"] != json!(previous)
+                || alias["to"] != json!(reference)
+                || alias["input"] != row["input"]
+                || alias["profile"] != json!(key)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
+        if row["profile"] != json!(key) || row["child"] != json!(profile.store().info().store_id) {
             return Err(StorageError::ScopeDenied);
         }
         let id: Id = decoded(row["attempt"].clone())?;
@@ -80,7 +94,12 @@ fn latest(
             return Err(StorageError::ScopeDenied);
         }
         if attempt.state == AttemptState::CancelledBeforeDispatch
-            && tx.store().boot_id.as_ref() != Some(&admission.admitted_boot_id)
+            && (tx.store().boot_id.as_ref() != Some(&admission.admitted_boot_id)
+                || tx.evals().eval_evidence(
+                    &key.project,
+                    &key.campaign,
+                    &format!("managed/effect/{}/released/{number}", request.as_str()),
+                )? == Some(json!(attempt.attempt_id)))
         {
             if tx.evals().eval_evidence(
                 &key.project,
@@ -111,11 +130,14 @@ fn latest(
 }
 
 pub(super) fn current_reservation(
-    profile: &ManagedProfile,
+    effect: &Effect,
     tx: &mut dyn WriteTransaction,
-    request: &Id,
-    reference: &ManagedEffectRef,
+    record: bool,
 ) -> Result<u16, StorageError> {
+    let profile = &effect.profile;
+    let reference = &effect.effect;
+    let request = &effect.request;
+    let input = &effect.input;
     let prior = latest(profile, tx, request)?;
     if prior.attempt.is_none()
         && tx
@@ -129,12 +151,114 @@ pub(super) fn current_reservation(
     {
         return Err(StorageError::ScopeDenied);
     }
-    if prior.reference.as_ref().is_some_and(|r| r != reference)
-        || prior
-            .attempt
-            .is_some_and(|a| a.state == AttemptState::CancelledBeforeDispatch)
+    if prior
+        .attempt
+        .as_ref()
+        .is_some_and(|a| a.state == AttemptState::CancelledBeforeDispatch)
     {
         return Err(StorageError::ScopeDenied);
+    }
+    if let Some(previous) = prior.reference.as_ref().filter(|r| *r != reference) {
+        if prior.attempt.is_some() || prior.number == 0 {
+            return Err(StorageError::ScopeDenied);
+        }
+        let lineage = profile
+            .restart_lineage(tx)?
+            .ok_or(StorageError::ScopeDenied)?;
+        if lineage.previous_session == lineage.session
+            || profile.actor().session_id() != Some(&lineage.session)
+            || continuation::unsent(profile, tx)?.digest() != &lineage.journal
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let same_choice = match (previous, reference) {
+            (
+                ManagedEffectRef::SystemOne {
+                    candidate_id: a,
+                    candidate_revision: ar,
+                    ..
+                },
+                ManagedEffectRef::SystemOne {
+                    candidate_id: b,
+                    candidate_revision: br,
+                    ..
+                },
+            ) => a == b && ar == br,
+            (
+                ManagedEffectRef::Low {
+                    local_session: old,
+                    candidate_id: a,
+                    candidate_revision: ar,
+                    ordinal: ao,
+                },
+                ManagedEffectRef::Low {
+                    local_session: new,
+                    candidate_id: b,
+                    candidate_revision: br,
+                    ordinal: bo,
+                },
+            ) => {
+                *old == lineage.previous_session
+                    && *new == lineage.session
+                    && a == b
+                    && ar == br
+                    && ao == bo
+            }
+            (
+                ManagedEffectRef::Conversation {
+                    local_session: old,
+                    turn: a,
+                    ..
+                },
+                ManagedEffectRef::Conversation {
+                    local_session: new,
+                    turn: b,
+                    ..
+                },
+            ) => *old == lineage.previous_session && *new == lineage.session && a == b,
+            _ => false,
+        };
+        let k = profile.key();
+        let old = tx
+            .evals()
+            .eval_evidence(
+                &k.project,
+                &k.campaign,
+                &format!(
+                    "managed/effect/{}/{}",
+                    request.as_str(),
+                    claim_part(prior.number - 1)
+                ),
+            )?
+            .ok_or(StorageError::ScopeDenied)?;
+        if !same_choice
+            || (!matches!(reference, ManagedEffectRef::Conversation { .. })
+                && old["input"] != json!(input))
+            || old["model"] != json!(effect.model)
+            || old["connection"] != json!(effect.connection)
+            || old["producer"] != json!(profile.assignment_producer())
+            || old["source"] != json!(profile.source_digest())
+            || old["routing"] != json!(profile.routing_digest())
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        if record {
+            put(
+                tx,
+                &k.project,
+                &k.campaign,
+                format!(
+                    "managed/effect/{}/replacement/{}",
+                    request.as_str(),
+                    prior.number
+                ),
+                json!({
+                    "profile": k, "priorInput": old["input"], "input": input, "from": previous, "to": reference,
+                    "authorization": lineage.authorization, "journal": lineage.journal,
+                    "oldAssignment": lineage.previous_assignment, "assignment": lineage.assignment
+                }),
+            )?;
+        }
     }
     Ok(prior.number)
 }

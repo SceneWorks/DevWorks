@@ -25,8 +25,9 @@ impl NativeTrials {
             }
             let stage = Stage::Conversation(*turn);
             let row_key = format!(
-                "managed/effect/{}/sandbox",
-                Effect::request(&profile, &stage).as_str()
+                "managed/effect/{}/sandbox/{}",
+                Effect::request(&profile, &stage).as_str(),
+                digest(&reference).as_str()
             );
             let key = profile.key();
             let witness: SandboxWitness =
@@ -36,7 +37,21 @@ impl NativeTrials {
                             .ok_or(StorageError::ScopeDenied)?,
                     )
                 })?;
-            let (material, phase) = profile.current_task_context().await?;
+            let (outbound, phase) = Box::pin(profile.outbound_sandbox_task(
+                super::managed_assignment::ManagedSandboxInput {
+                    campaign: &key.campaign,
+                    case_identity: &key.case_identity,
+                    snapshot: &key.snapshot,
+                    repetition: key.repetition,
+                    turn: u8::try_from(*turn).map_err(|_| StorageError::ScopeDenied)?,
+                    prompt: &witness.public_prompt,
+                },
+            ))
+            .await?;
+            if outbound.pin != *pin_id || outbound.response_headroom > i64::from(witness.max_tokens)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
             if witness.pin != *pin_id
                 || witness.session != *session
                 || witness.turn != *turn
@@ -47,28 +62,15 @@ impl NativeTrials {
             {
                 return Err(StorageError::ScopeDenied);
             }
-            let (pin, head, route, requested) =
+            let (pin, route, requested) =
                 snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
                     let pin = s
                         .router()
                         .session_pin(session)?
                         .filter(|p| p.pin_id == *pin_id)
                         .ok_or(StorageError::ScopeDenied)?;
-                    let session_row = s
-                        .sessions()
-                        .session(session)?
-                        .ok_or(StorageError::ScopeDenied)?;
-                    let head = s
-                        .sessions()
-                        .provider_context_head(session)?
-                        .filter(|h| {
-                            h.context_epoch == session_row.context_epoch
-                                && h.observed_sequence == session_row.last_durable_sequence()
-                        })
-                        .ok_or(StorageError::ScopeDenied)?;
                     Ok((
                         pin,
-                        head,
                         s.router().auto_route(session)?,
                         crate::auto_routing::unpinned_selection(s, profile.actor(), session)?.0,
                     ))
@@ -103,43 +105,29 @@ impl NativeTrials {
                 (RouteIntent::Tier { tier: t }, _) if json!(t) == json!(tier) => {}
                 _ => return Err(StorageError::ScopeDenied),
             }
-            let binding: devworks_core::protocol::provider::NativeBinding = decoded(head.binding)?;
             let account = profile
                 .selection()
                 .connection_generation(&pin.connection_id)
                 .ok_or(StorageError::ScopeDenied)?;
-            if binding.connection_id != pin.connection_id
-                || binding.model_id != pin.model_id
-                || binding.account_revision.get() != account.account
-                || json!(binding.endpoint_profile) != json!(account.profile)
-                || binding.context_epoch.get() != head.context_epoch
-                || pin.endpoint_profile.as_ref() != Some(&account.profile)
+            if outbound.parent_account_revision.get() != account.account
+                || Some(outbound.parent_model_revision.get())
+                    != profile.selection().model_revision(&pin.model_id)
+                || outbound.pin_revision.get() != pin.revision
+                || outbound.binding.model_id != pin.model_id
+                || outbound.binding.connection_id != pin.connection_id
+                || pin.upstream_model_id.as_ref() != Some(&outbound.upstream_model)
+                || json!(outbound.intent) != json!(pinned)
             {
                 return Err(StorageError::ScopeDenied);
             }
-            let material = with_scenario(material, witness.public_prompt);
-            let artifact: ArtifactRef = decoded(head.artifact)?;
-            let (recorded, _) = profile
-                .artifacts()
-                .read_exact(
-                    profile.store().as_ref(),
-                    profile.actor(),
-                    &artifact,
-                    8 * 1024 * 1024,
-                )
-                .map_err(|_| StorageError::ScopeDenied)?;
-            let from_head: ProviderContext =
-                serde_json::from_slice(&recorded).map_err(|_| invalid("managed context head"))?;
-            if digest(&material) != digest(&from_head) {
-                return Err(StorageError::ScopeDenied);
-            }
+            let material = outbound.context;
             let effect = Arc::new(Effect::new(
                 profile,
                 stage,
                 reference,
                 pin.model_id.clone(),
                 pin.connection_id.clone(),
-                digest(&material),
+                phase.clone(),
                 Some(phase),
                 #[cfg(feature = "test-support")]
                 self.managed_interruptions.clone(),
@@ -159,8 +147,10 @@ impl NativeTrials {
                 path: Path::Conversation {
                     route,
                     intent: RouteIntent::Tier { tier },
-                    capabilities: pin.required_capabilities,
-                    capacity: witness.max_tokens,
+                    capabilities: outbound.required_capabilities,
+                    capacity: u32::try_from(outbound.response_headroom)
+                        .map_err(|_| StorageError::ScopeDenied)?,
+                    tools: outbound.tools,
                     decision,
                 },
             });
@@ -183,11 +173,7 @@ impl NativeTrials {
                 Ok((record, operation))
             })?;
         let source: Source = decoded(record.source)?;
-        let material = classifier_material(
-            profile.store().as_ref(),
-            profile.actor(),
-            profile.classifier_context().await?,
-        )?;
+        let material = profile.classifier_rendered_context().await?;
         let (bytes, _) = profile
             .artifacts()
             .read_exact(
@@ -336,11 +322,7 @@ impl ManagedProfile {
         if !matches!(requested.0, RouteIntent::DevWorksAuto {}) {
             return Err(StorageError::ScopeDenied);
         }
-        let context = classifier_material(
-            self.store().as_ref(),
-            self.actor(),
-            self.classifier_context().await?,
-        )?;
+        let context = self.classifier_rendered_context().await?;
         crate::auto_routing::capture_source(
             self.store().as_ref(),
             self.artifacts(),
@@ -360,11 +342,7 @@ impl ManagedProfile {
         cancel: &Cancellation,
     ) -> Result<Option<OperationId>, StorageError> {
         let source = self.capture_classifier(cancel).await?;
-        let context = classifier_material(
-            self.store().as_ref(),
-            self.actor(),
-            self.classifier_context().await?,
-        )?;
+        let context = self.classifier_rendered_context().await?;
         let (text, media) = material_for_decision(&context)?;
         let request = auto_decision_input(&source, &text, &media);
         let service = devworks_core::services::router::decisions::DecisionService::new(Arc::new(
@@ -405,11 +383,7 @@ impl NativeTrials {
             ))
         })?;
         let intent: DecisionIntent = decoded(op.payload.clone())?;
-        let ctx = classifier_material(
-            profile.store().as_ref(),
-            profile.actor(),
-            profile.classifier_context().await?,
-        )?;
+        let ctx = profile.classifier_rendered_context().await?;
         let (text, media) = material_for_decision(&ctx)?;
         let expected = auto_decision_input(&source, &text, &media);
         if json!(expected) != json!(intent.input)

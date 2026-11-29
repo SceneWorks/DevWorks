@@ -191,7 +191,8 @@ pub(super) fn configure_managed_review(fx: &Fx) {
                 "value": value,
             });
         }
-        tx.configuration().append_revision(&scope, "settings", current.revision, 1, settings)?;
+        tx.configuration()
+            .append_revision(&scope, "settings", current.revision, 1, settings)?;
         Ok(())
     });
 }
@@ -207,17 +208,7 @@ pub(super) async fn source_runtime(fx: &Fx) -> devworks_engine::Runtime {
         }),
         Arc::new(FakeHost::default()),
     );
-    composed.indexing = Some(devworks_engine::IndexComposition {
-        parser: Arc::new(devworks_adapters::index::treesitter::TreeSitterParser::new()),
-        source: Arc::new(devworks_adapters::index::NativeSourceTree::new()),
-        fs: Arc::new(NativeFilesystem::new()),
-        settings: Default::default(),
-        config: devworks_engine::IndexingConfig {
-            discover_at_boot: false,
-            ..Default::default()
-        },
-        enrichers: vec![],
-    });
+    enable_source_index(&mut composed);
     boot(composed).await.unwrap()
 }
 pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
@@ -862,5 +853,19 @@ fn native_pending_review_keeps_current_legacy_work_dispatchable() {
         });
         assert_eq!(eligible()["eligible"], false);
         assert_eq!(next(), Some(1));
+    });
+}
+
+pub(super) fn enable_source_index(composed: &mut Composition) {
+    composed.indexing = Some(devworks_engine::IndexComposition {
+        parser: Arc::new(devworks_adapters::index::treesitter::TreeSitterParser::new()),
+        source: Arc::new(devworks_adapters::index::NativeSourceTree::new()),
+        fs: Arc::new(NativeFilesystem::new()),
+        settings: Default::default(),
+        config: devworks_engine::IndexingConfig {
+            discover_at_boot: false,
+            ..Default::default()
+        },
+        enrichers: vec![],
     });
 }

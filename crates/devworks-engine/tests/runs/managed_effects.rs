@@ -40,8 +40,25 @@ fn a_revoked_suite_with_an_accepted_request_keeps_only_its_charge() {
     exercise(Scenario::Revoke);
 }
 
+#[test]
+fn private_boot_restart_retires_the_unsent_reservation_before_one_native_send() {
+    exercise(Scenario::Restart);
+}
+#[test]
+fn native_tool_proposal_is_returned_without_dispatch_on_the_parent() {
+    exercise(Scenario::ToolReply);
+}
+#[test]
+fn restart_delivers_a_settled_classifier_receipt_before_advancing_the_same_session() {
+    exercise(Scenario::ReceiptRestart);
+}
+#[test]
+fn a_replacement_plan_reviewer_reclaims_only_a_proven_unsent_task_turn() {
+    exercise(Scenario::PlanRestart);
+}
 struct ObservedWire {
     inner: Arc<AutoWire>,
+    tool: bool,
     callback: Box<dyn Fn(&Cancellation) + Send + Sync>,
 }
 impl StreamingHttp for ObservedWire {
@@ -51,7 +68,24 @@ impl StreamingHttp for ObservedWire {
         limits: &StreamLimits,
         cancel: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
-        let stream = self.inner.open(request, limits, cancel)?;
+        let mut stream = self.inner.open(request, limits, cancel)?;
+        if self.tool {
+            let value: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let available = value["tools"].as_array().unwrap();
+            let name = available
+                .iter()
+                .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+                .find(|n| n.contains("list"))
+                .unwrap_or_else(|| available[0]["function"]["name"].as_str().unwrap());
+            let frame = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"private-read","type":"function","function":{"name":name,"arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":15,"completion_tokens":2}});
+            stream = Box::new(AgentStream {
+                head: ResponseHead {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                },
+                body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
+            });
+        }
         (self.callback)(cancel);
         Ok(stream)
     }
@@ -64,6 +98,10 @@ enum Scenario {
     Disabled,
     Cancel,
     Revoke,
+    Restart,
+    ToolReply,
+    ReceiptRestart,
+    PlanRestart,
 }
 
 fn exercise(scenario: Scenario) {
@@ -88,6 +126,7 @@ fn exercise(scenario: Scenario) {
     let parent = f.store.clone();
     let observed = ObservedWire {
         inner: wire.clone(),
+        tool: scenario == Scenario::ToolReply,
         callback: Box::new(move |cancel| match scenario {
             Scenario::Cancel => cancel.cancel(),
             Scenario::Revoke => write(parent.as_ref(), |tx| {
@@ -105,13 +144,19 @@ fn exercise(scenario: Scenario) {
     };
     let mut ports = systemone_ports(&f, Arc::new(observed));
     ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
-    runtime().block_on(run_case(scenario, f, ports, wire));
+    if matches!(scenario, Scenario::ToolReply | Scenario::PlanRestart) {
+        super::plan_review_tests::enable_source_index(&mut ports);
+    }
+    runtime().block_on(Box::pin(run_case(scenario, f, ports, wire)));
 }
 
 async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoWire>) {
     let typed = matches!(scenario, Scenario::SystemOne | Scenario::LostTypedResult);
     let interrupted = scenario == Scenario::LostTypedResult;
-    let baseline = scenario == Scenario::Disabled;
+    let baseline = matches!(
+        scenario,
+        Scenario::Disabled | Scenario::ToolReply | Scenario::PlanRestart
+    );
     let app = boot(ports).await.unwrap();
     let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
@@ -135,37 +180,52 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
                 body:json!({"entries":[{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref(),"value":true}}]})})?;
             Ok(())
         });
-    applied(&f.start(&f.user, "root-i", 1, 1));
-    let activation = f.launch("managed-source");
-    let agents = AgentService::new(f.h.ids.clone(), f.service.clone());
-    let host = principal(&*f.store, "host", PrincipalKind::Host);
-    let primary = f.tx(move |_, tx| {
-        Ok(agents
-            .materialize_primary(tx, &host, &activation.id, activation.owner_epoch)
-            .unwrap())
-    });
-    let scope = read(&*f.store, |s| {
-        s.runs().agent_assignment_context(&primary.assignment_id)
-    })
-    .unwrap();
-    let case = FrozenTrial::freeze(TrialCase {
-        source: "recorded assignment".into(),
-        captured_at_ms: 1,
-        task: scope.brief,
-        files: Default::default(),
-        new_paths: Default::default(),
-        read_only: true,
-        checks_pass: true,
-        review_approved: false,
-        grade: Grade {
-            expected_answer: "private grading answer".into(),
-            accepted_answers: vec![],
-            expected_files: Default::default(),
-            require_delivery: false,
-            private_resources: Default::default(),
-        },
-    })
-    .unwrap();
+    let (plan, primary, case) = if matches!(scenario, Scenario::ToolReply | Scenario::PlanRestart) {
+        let host = principal(&*f.store, "host", PrincipalKind::Host);
+        let (actor, case, _, _) = super::managed_profiles::plan_source_case(
+            &f,
+            app.artifacts(),
+            &host,
+            &human,
+            &app,
+            false,
+        );
+        (true, actor, case)
+    } else {
+        applied(&f.start(&f.user, "root-i", 1, 1));
+        let activation = f.launch("managed-source");
+        let agents = AgentService::new(f.h.ids.clone(), f.service.clone());
+        let host = principal(&*f.store, "host", PrincipalKind::Host);
+        let primary = f.tx(move |_, tx| {
+            Ok(agents
+                .materialize_primary(tx, &host, &activation.id, activation.owner_epoch)
+                .unwrap())
+        });
+        let scope = read(&*f.store, |s| {
+            s.runs().agent_assignment_context(&primary.assignment_id)
+        })
+        .unwrap();
+        let ordinary = FrozenTrial::freeze(TrialCase {
+            source: "recorded assignment".into(),
+            captured_at_ms: 1,
+            task: scope.brief,
+            files: Default::default(),
+            source_files: Default::default(),
+            new_paths: Default::default(),
+            read_only: true,
+            checks_pass: true,
+            review_approved: false,
+            grade: Grade {
+                expected_answer: "private grading answer".into(),
+                accepted_answers: vec![],
+                expected_files: Default::default(),
+                require_delivery: false,
+                private_resources: Default::default(),
+            },
+        })
+        .unwrap();
+        (false, primary, ordinary)
+    };
     let measurement = approved_suite(&f, &case);
     use devworks_engine::trials::native::{SubjectField, TrialArm, campaign};
     let arm = TrialArm {
@@ -175,7 +235,7 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
         subject_field: SubjectField::Model,
         instructions: String::new(),
         model: id("watch-model"),
-        max_tokens: 128,
+        max_tokens: 8192,
         temperature: None,
         check_id: id("check"),
         measurement_binding: Some(measurement),
@@ -207,7 +267,7 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
         profiles
             .open(
                 &human,
-                campaign,
+                campaign.clone(),
                 id("managed-proposal"),
                 primary.assignment_id.clone(),
                 &case,
@@ -263,12 +323,101 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
             profile.enqueue_classifier(&Cancellation::new()).await,
             Err(StorageError::ScopeDenied)
         ));
-        pin(&f, &profile, json!({"kind":"Tier","tier":"High"}));
+        if plan {
+            super::managed_profiles::pin_reviewer(&profile);
+            if scenario == Scenario::PlanRestart {
+                use devworks_engine::trials::native::managed_effect::{
+                    ManagedInterruption, ManagedRecovery,
+                };
+                owner.interrupt_managed_once(ManagedInterruption::BeforeDispatch);
+                assert!(
+                    owner
+                        .scripted_managed_first_turn(profile.clone(), &case)
+                        .await
+                        .is_err()
+                );
+                let stages = write(f.store.as_ref(), {
+                    let p = profile.clone();
+                    move |tx| p.effect_recovery(tx)
+                })
+                .unwrap();
+                let [
+                    ManagedRecovery::BeforeSend {
+                        reference: old_ref,
+                        request: original,
+                    },
+                ] = stages.as_slice()
+                else {
+                    panic!("actual unsent plan turn expected")
+                };
+                let original = original.clone();
+                let initial_session = profile.actor().session_id().unwrap().clone();
+                drop(profile);
+                let reopened = Arc::new(
+                    profiles
+                        .open(
+                            &human,
+                            campaign.clone(),
+                            id("managed-proposal"),
+                            primary.assignment_id.clone(),
+                            &case,
+                            id("check"),
+                            Arm::Baseline,
+                            1,
+                        )
+                        .await
+                        .unwrap(),
+                );
+                let restart = reopened.restart_request().await.unwrap();
+                let resumed = Arc::new(
+                    reopened
+                        .continue_managed_before_send(&human, &restart)
+                        .await
+                        .unwrap(),
+                );
+                assert_ne!(resumed.actor().session_id(), Some(&initial_session));
+                super::managed_profiles::pin_reviewer(&resumed);
+                let (new_ref, result) = owner
+                    .scripted_managed_first_turn(resumed.clone(), &case)
+                    .await
+                    .unwrap();
+                assert_ne!(&new_ref, old_ref);
+                assert_eq!(result.request, original);
+                assert!(is_completed_turn(&result.response));
+                assert!(
+                    owner
+                        .managed_effect(resumed, old_ref.clone(), Cancellation::new())
+                        .await
+                        .is_err()
+                );
+                assert_eq!(wire.requests.lock().unwrap().len(), 1);
+                app.shutdown().await;
+                return;
+            }
+            super::managed_profiles::allow_plan_source(&f, &primary.assignment_id);
+            let (initial, _) = Box::pin(profile.outbound_task(0)).await.unwrap();
+            super::managed_profiles::record_report(&profile, &initial, true);
+            profile.enable_plan_sources().await.unwrap();
+        } else {
+            pin(&f, &profile, json!({"kind":"Tier","tier":"High"}));
+        }
         let (reference, result) = owner
             .scripted_managed_first_turn(profile.clone(), &case)
             .await
             .unwrap();
-        assert!(matches!(&result.response,ManagedResponse::Text{text} if text=="completed turn"));
+        if scenario == Scenario::ToolReply {
+            assert!(
+                matches!(&result.response,ManagedResponse::Turn{turn} if turn.frames.iter().any(|f|matches!(f,devworks_engine::providers::managed_turn::ManagedFrame::ToolCall{native_call_id,arguments_raw,..} if native_call_id=="private-read"&&arguments_raw=="{}")))
+            );
+            assert!(
+                read(&*f.store, |s| s
+                    .router()
+                    .session_pin(profile.actor().session_id().unwrap()))
+                .is_none()
+            );
+        } else {
+            assert!(is_completed_turn(&result.response));
+        }
         assert_eq!(wire.requests.lock().unwrap().len(), 1);
         assert_eq!(
             json!(
@@ -423,6 +572,39 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
         );
         assert_eq!(wire.requests.lock().unwrap().len(), 1);
         assert!(read(&*f.store, |s| s.usage().attempt_balance(&prior.attempt)).is_some());
+        drop(profile);
+        let reopened = Arc::new(
+            profiles
+                .open(
+                    &human,
+                    campaign.clone(),
+                    id("managed-proposal"),
+                    primary.assignment_id.clone(),
+                    &case,
+                    id("check"),
+                    Arm::Candidate,
+                    1,
+                )
+                .await
+                .unwrap(),
+        );
+        let restart = reopened.restart_request().await.unwrap();
+        assert!(
+            reopened
+                .continue_managed_before_send(&human, &restart)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            json!(
+                owner
+                    .managed_effect(reopened, ref_for(0), Cancellation::new())
+                    .await
+                    .unwrap()
+            ),
+            json!(prior)
+        );
+        assert_eq!(wire.requests.lock().unwrap().len(), 1);
         app.shutdown().await;
         return;
     }
@@ -439,6 +621,75 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
             matches!(&recover()[..],[ManagedRecovery::BeforeSend{reference,..}] if *reference==ref_for(0))
         );
     }
+    if scenario == Scenario::Restart {
+        let old = profile.store().info().boot_id;
+        let before = recover();
+        let ManagedRecovery::BeforeSend { request, .. } = &before[0] else {
+            panic!("expected prepared reservation")
+        };
+        let request = request.clone();
+        let original = read(&*f.store, |s| {
+            let route = s.router().route_request(&request)?.unwrap();
+            Ok(s.operations()
+                .operation(&route.operation_id)?
+                .unwrap()
+                .latest_attempt()
+                .unwrap()
+                .id
+                .0
+                .clone())
+        });
+        drop(profile);
+        let reopened = Arc::new(
+            profiles
+                .open(
+                    &human,
+                    campaign,
+                    id("managed-proposal"),
+                    primary.assignment_id.clone(),
+                    &case,
+                    id("check"),
+                    Arm::Candidate,
+                    1,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_ne!(reopened.store().info().boot_id, old);
+        let restart = reopened.restart_request().await.unwrap();
+        assert!(
+            reopened
+                .continue_before_first_effect(&human, &restart)
+                .await
+                .is_err()
+        );
+        let resumed = Arc::new(
+            reopened
+                .continue_managed_before_send(&human, &restart)
+                .await
+                .unwrap(),
+        );
+        let first = owner
+            .managed_effect(resumed.clone(), ref_for(0), Cancellation::new())
+            .await
+            .unwrap();
+        assert!(matches!(first.response, ManagedResponse::Unusable { .. }));
+        assert_ne!(first.attempt, original);
+        let old_balance = read(&*f.store, |s| s.usage().attempt_balance(&original)).unwrap();
+        assert_eq!(old_balance.priced_micro_usd, Some(0));
+        assert_eq!(
+            json!(
+                owner
+                    .managed_effect(resumed, ref_for(0), Cancellation::new())
+                    .await
+                    .unwrap()
+            ),
+            json!(first)
+        );
+        assert_eq!(wire.requests.lock().unwrap().len(), 1);
+        app.shutdown().await;
+        return;
+    }
     let (a, duplicate) = tokio::join!(
         owner.managed_effect(profile.clone(), ref_for(0), Cancellation::new()),
         owner.managed_effect(profile.clone(), ref_for(0), Cancellation::new())
@@ -446,6 +697,67 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
     let a = a.unwrap();
     assert_eq!(json!(a), json!(duplicate.unwrap()));
     assert!(matches!(a.response, ManagedResponse::Unusable { .. }));
+    if scenario == Scenario::ReceiptRestart {
+        drop(profile);
+        let reopened = Arc::new(
+            profiles
+                .open(
+                    &human,
+                    campaign.clone(),
+                    id("managed-proposal"),
+                    primary.assignment_id.clone(),
+                    &case,
+                    id("check"),
+                    Arm::Candidate,
+                    1,
+                )
+                .await
+                .unwrap(),
+        );
+        let restart = reopened.restart_request().await.unwrap();
+        assert!(
+            reopened
+                .continue_managed_before_send(&human, &restart)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            json!(
+                owner
+                    .managed_effect(reopened.clone(), ref_for(0), Cancellation::new())
+                    .await
+                    .unwrap()
+            ),
+            json!(a)
+        );
+        owner
+            .acknowledge_classifier_rejection(reopened.clone(), &ref_for(0))
+            .await
+            .unwrap();
+        let resumed = Arc::new(
+            reopened
+                .continue_managed_before_send(&human, &restart)
+                .await
+                .unwrap(),
+        );
+        let b = owner
+            .managed_effect(resumed.clone(), ref_for(1), Cancellation::new())
+            .await
+            .unwrap();
+        assert!(matches!(b.response, ManagedResponse::Tier { .. }));
+        assert_eq!(
+            json!(
+                owner
+                    .managed_effect(resumed, ref_for(0), Cancellation::new())
+                    .await
+                    .unwrap()
+            ),
+            json!(a)
+        );
+        assert_eq!(wire.requests.lock().unwrap().len(), 2);
+        app.shutdown().await;
+        return;
+    }
     owner.interrupt_managed_once(ManagedInterruption::BeforeAcknowledgement);
     assert!(matches!(
         owner
@@ -520,7 +832,7 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
         .scripted_managed_first_turn(profile.clone(), &case)
         .await
         .unwrap();
-    assert!(matches!(&final_result.response,ManagedResponse::Text{text} if text=="completed turn"));
+    assert!(is_completed_turn(&final_result.response));
     let again = owner
         .managed_effect(profile.clone(), reference.clone(), Cancellation::new())
         .await
@@ -615,4 +927,28 @@ fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
         tx.instructions().update_instruction_item(&item)?;
         measurement::resolve(&item,&revision)?.unwrap().measurement.binding()
     })
+}
+
+fn is_completed_turn(response: &ManagedResponse) -> bool {
+    match response {
+        ManagedResponse::Text { text } => text == "completed turn",
+        ManagedResponse::Turn { turn } => {
+            turn.frames
+                .iter()
+                .filter_map(|f| {
+                    if let devworks_engine::providers::managed_turn::ManagedFrame::Text {
+                        text,
+                        ..
+                    } = f
+                    {
+                        Some(text.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<String>()
+                == "completed turn"
+        }
+        _ => false,
+    }
 }

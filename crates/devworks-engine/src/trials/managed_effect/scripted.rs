@@ -14,43 +14,13 @@ impl TrialInference for Observer<'_> {
         cancel: Cancellation,
     ) -> Result<TrialResponse, &'static str> {
         let result = async {
-            let bound = turn.attest_managed(self.profile.clone()).await?;
-            let actor = self.profile.actor();
-            let session = actor.session_id().ok_or(StorageError::ScopeDenied)?;
-            let pin = snapshot(
-                self.profile.store().as_ref(),
-                &ReadOptions::default(),
-                |s| {
-                    s.router()
-                        .session_pin(session)?
-                        .ok_or(StorageError::ScopeDenied)
-                },
-            )?;
-            let connection = self
-                .profile
-                .selection()
-                .connection_generation(&pin.connection_id)
-                .ok_or(StorageError::ScopeDenied)?;
-            let binding = devworks_core::protocol::provider::NativeBinding {
-                connection_id: pin.connection_id,
-                model_id: pin.model_id,
-                account_revision: Revision::new(connection.account)
-                    .map_err(|_| StorageError::ScopeDenied)?,
-                endpoint_profile: decoded(json!(connection.profile))?,
-                context_epoch: devworks_core::protocol::Counter::new(0).unwrap(),
-            };
-            crate::tool_turn::publish_initial_context(
-                self.profile.store().as_ref(),
-                self.profile.artifacts(),
-                actor,
-                session,
-                &binding,
-                &bound.context,
-            )?;
-            let response = self
-                .owner
-                .managed_effect(self.profile.clone(), bound.reference.clone(), cancel)
-                .await?;
+            let bound = Box::pin(turn.attest_managed(self.profile.clone())).await?;
+            let response = Box::pin(self.owner.managed_effect(
+                self.profile.clone(),
+                bound.reference.clone(),
+                cancel,
+            ))
+            .await?;
             Ok((bound.reference, response))
         }
         .await;

@@ -4,10 +4,11 @@ use super::*;
 impl Effect {
     fn authorize(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
         if let Some(phase) = &self.task_phase {
-            self.profile.authorize_task_context(tx, phase)?;
+            self.profile.authorize_outbound_task(tx, phase)?;
             self.profile.authorize_measurement(tx)?;
         } else {
-            self.profile.authorize_effect(tx)?;
+            self.profile.authorize_dispatch(tx)?;
+            self.profile.authorize_measurement(tx)?;
         }
         let k = self.profile.key();
         let previous = match self.stage {
@@ -115,7 +116,35 @@ impl Effect {
             source: self.profile.source_digest().clone(),
             routing: self.profile.routing_digest().clone(),
             endpoint_profile: attempt.endpoint_profile.clone(),
-            upstream: attempt.provider_model_id.clone(),
+            upstream: accounting::snapshot(&attempt)?.quoted_provider_model_id,
+            reported_upstream: attempt.provider_model_id.clone(),
+            child: self.profile.store().info().store_id,
+            session: self
+                .profile
+                .actor()
+                .session_id()
+                .ok_or(StorageError::ScopeDenied)?
+                .clone(),
+            assignment: self
+                .profile
+                .actor()
+                .assignment_id()
+                .ok_or(StorageError::ScopeDenied)?
+                .clone(),
+            model_revision: match &self.effect {
+                ManagedEffectRef::SystemOne {
+                    candidate_revision, ..
+                }
+                | ManagedEffectRef::Low {
+                    candidate_revision, ..
+                } => candidate_revision.get(),
+                ManagedEffectRef::Conversation { .. } => self
+                    .profile
+                    .selection()
+                    .model_revision(&self.model)
+                    .ok_or(StorageError::ScopeDenied)?,
+            },
+            credential_revision: account.credential,
             account_revision: account.account,
             request: self.request.clone(),
             attempt: id,
@@ -150,9 +179,7 @@ impl AttemptCustody for Effect {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.authorize(tx)?;
-        if recovery::current_reservation(&self.profile, tx, &self.request, &self.effect)?
-            != self.reservation
-        {
+        if recovery::current_reservation(self, tx, true)? != self.reservation {
             return Err(StorageError::ScopeDenied);
         }
         self.put(

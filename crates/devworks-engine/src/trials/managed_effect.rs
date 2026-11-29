@@ -1,4 +1,6 @@
 //! Parent-side custody of one billable effect of a registered private assignment.
+#[path = "managed_effect/continuation.rs"]
+mod continuation;
 #[path = "managed_effect/custody.rs"]
 mod custody;
 #[path = "managed_effect/material.rs"]
@@ -8,7 +10,7 @@ mod resolve;
 #[path = "managed_effect/sandbox.rs"]
 mod sandbox;
 pub use sandbox::ManagedSandboxTurn;
-use sandbox::{SandboxWitness, with_scenario};
+use sandbox::SandboxWitness;
 #[path = "managed_effect/evidence.rs"]
 mod evidence;
 use evidence::{read_evidence, write_evidence};
@@ -76,6 +78,12 @@ pub struct ManagedResult {
     pub producer: Digest,
     pub endpoint_profile: String,
     pub upstream: Option<String>,
+    pub reported_upstream: Option<String>,
+    pub child: devworks_core::protocol::StoreId,
+    pub session: Id,
+    pub assignment: devworks_core::protocol::AssignmentId,
+    pub model_revision: i64,
+    pub credential_revision: i64,
     pub account_revision: i64,
     pub request: Id,
     pub attempt: Id,
@@ -139,10 +147,10 @@ impl Effect {
     }
 }
 
-use crate::auto_routing::{auto_decision_input, classifier_material, material_for_decision};
+use crate::auto_routing::{auto_decision_input, material_for_decision};
 use devworks_core::ports::storage::{OperationRecord, read_snapshot as snapshot};
 use devworks_core::protocol::records::{RouteIntent, TierName};
-use devworks_core::providers::context::{ContentBlock, Message, MessageRole, ProviderContext};
+use devworks_core::providers::context::{ContentBlock, ProviderContext};
 use devworks_core::services::router::{
     AuxiliaryRoute,
     auto_routing::{Assignment, LowCandidate, Source},
@@ -167,6 +175,7 @@ enum Path {
         intent: RouteIntent,
         capabilities: Vec<String>,
         capacity: u32,
+        tools: Vec<devworks_core::protocol::provider::ToolSchema>,
         decision: Option<Assignment>,
     },
 }
@@ -185,8 +194,9 @@ impl NativeTrials {
     async fn managed_receipt(
         &self,
         profile: Arc<ManagedProfile>,
-        reverse: String,
+        reference: ManagedEffectRef,
     ) -> Result<Option<ManagedResult>, StorageError> {
+        let reverse = Self::managed_reference_key(&profile, &reference);
         store::write(&self.store, WriteOptions::host_state(), move |tx| {
             let k = profile.key();
             let Some(request) = read_evidence(tx.evals(), &k.project, &k.campaign, &reverse)?
@@ -204,7 +214,13 @@ impl NativeTrials {
                 return Ok(None);
             };
             let mut result: ManagedResult = decoded(row)?;
-            if result.request != request {
+            if result.effect != reference
+                || result.request != request
+                || result.profile != *k
+                || result.child != profile.store().info().store_id
+                || Some(&result.session) != profile.actor().session_id()
+                || Some(&result.assignment) != profile.actor().assignment_id()
+            {
                 return Err(StorageError::ScopeDenied);
             }
             match profile.authorize_effect(tx) {
@@ -224,14 +240,24 @@ impl NativeTrials {
         reference: ManagedEffectRef,
         cancel: Cancellation,
     ) -> Result<ManagedResult, StorageError> {
+        Box::pin(self.execute_managed_effect(profile, reference, cancel)).await
+    }
+    async fn execute_managed_effect(
+        &self,
+        profile: Arc<ManagedProfile>,
+        reference: ManagedEffectRef,
+        cancel: Cancellation,
+    ) -> Result<ManagedResult, StorageError> {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled);
         }
-        let reverse_key = Self::managed_reference_key(&profile, &reference);
-        if let Some(result) = self.managed_receipt(profile.clone(), reverse_key).await? {
+        if let Some(result) = self
+            .managed_receipt(profile.clone(), reference.clone())
+            .await?
+        {
             return Ok(result);
         }
-        let resolved = self.resolve_managed(profile.clone(), reference).await?;
+        let resolved = Box::pin(self.resolve_managed(profile.clone(), reference)).await?;
         let mut effect = resolved.effect;
         static OWNERS: std::sync::OnceLock<Repetitions> = std::sync::OnceLock::new();
         let slot = OWNERS
@@ -245,20 +271,15 @@ impl NativeTrials {
             return Err(StorageError::Cancelled);
         }
         if let Some(prior) = self
-            .managed_receipt(
-                profile.clone(),
-                Self::managed_reference_key(&profile, &effect.effect),
-            )
+            .managed_receipt(profile.clone(), effect.effect.clone())
             .await?
         {
             // Receipt recovery is independent of the current boot's local execution lease.
             return Ok(prior);
         }
-        let selected = profile.clone();
-        let request = effect.request.clone();
-        let reference = effect.effect.clone();
+        let selected = effect.clone();
         let number = store::write(&self.store, WriteOptions::host_state(), move |tx| {
-            recovery::current_reservation(&selected, tx, &request, &reference)
+            recovery::current_reservation(&selected, tx, false)
         })
         .await?;
         let unique = Arc::get_mut(&mut effect).ok_or(StorageError::Busy)?;
@@ -333,7 +354,7 @@ impl NativeTrials {
                         &material,
                         "application/vnd.devworks.provider-context+json",
                     )?;
-                    let (route, selection, capacity) = match path {
+                    let (route, selection, capacity, tools) = match path {
                         Path::Low { candidate } => {
                             let mut required_capabilities =
                                 vec![format!("context:{}", material.len() + 16)];
@@ -356,6 +377,7 @@ impl NativeTrials {
                                     required_capabilities,
                                 },
                                 16,
+                                Vec::new(),
                             )
                         }
                         Path::Conversation {
@@ -363,6 +385,7 @@ impl NativeTrials {
                             intent,
                             capabilities,
                             capacity,
+                            tools,
                             decision,
                         } => {
                             if let Some(a) = decision {
@@ -411,10 +434,12 @@ impl NativeTrials {
                                     pin: None,
                                 },
                                 capacity,
+                                tools,
                             )
                         }
                         _ => unreachable!(),
                     };
+                    let effort = route.effective_effort.clone();
                     let sampler = McpSampling::for_evaluation(
                         self.store.clone(),
                         self.artifacts.clone(),
@@ -427,6 +452,24 @@ impl NativeTrials {
                     let mut invocation = sampler
                         .managed_invocation(&grant, capacity, input, classifier)
                         .map_err(|_| StorageError::ScopeDenied)?;
+                    if !classifier {
+                        if let devworks_core::protocol::provider::InferenceInput::Generation {
+                            tools: selected,
+                            ..
+                        } = &mut invocation.request.input
+                        {
+                            *selected = tools;
+                        }
+                        if effort != "Default" {
+                            invocation.request.options.effort =
+                                Some(devworks_core::protocol::provider::EffortOption {
+                                    value: Id::new(effort)
+                                        .map_err(|_| StorageError::ScopeDenied)?,
+                                    required: true,
+                                });
+                        }
+                        invocation.request.options.deadline_ms = 120000;
+                    }
                     invocation.attempt.selection = selection;
                     if images {
                         invocation.attempt.query.required_modalities =

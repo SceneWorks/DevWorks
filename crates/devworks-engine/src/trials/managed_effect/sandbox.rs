@@ -21,20 +21,6 @@ pub struct ManagedSandboxTurn {
     pub reference: ManagedEffectRef,
     pub context: ProviderContext,
 }
-pub(super) fn with_scenario(
-    mut material: ProviderContext,
-    public_prompt: String,
-) -> ProviderContext {
-    material.messages.push(Message {
-        role: MessageRole::User,
-        content: vec![ContentBlock::Text {
-            text: public_prompt,
-            cache: None,
-        }],
-    });
-    material
-}
-
 impl TrialTurn {
     pub async fn attest_managed(
         &self,
@@ -63,26 +49,42 @@ impl TrialTurn {
         })?;
         let turn = u16::from(self.turn);
         let stage = Stage::Conversation(turn);
-        let row_key = format!(
-            "managed/effect/{}/sandbox",
-            Effect::request(&profile, &stage).as_str()
-        );
         let result = ManagedEffectRef::Conversation {
             local_session: local_session.clone(),
             pin_id: pin.pin_id.clone(),
             turn,
         };
-        let (actor, phase) = profile.current_task_context().await?;
-        let context = with_scenario(actor, self.prompt.clone());
+        let row_key = format!(
+            "managed/effect/{}/sandbox/{}",
+            Effect::request(&profile, &stage).as_str(),
+            digest(&result).as_str()
+        );
+        let (outbound, phase) = Box::pin(profile.outbound_sandbox_task(
+            super::managed_assignment::ManagedSandboxInput {
+                campaign: &self.campaign,
+                case_identity: &self.case_identity,
+                snapshot: &self.snapshot,
+                repetition: self.repetition,
+                turn: self.turn,
+                prompt: &self.prompt,
+            },
+        ))
+        .await?;
+        if outbound.pin != pin.pin_id {
+            return Err(StorageError::ScopeDenied);
+        }
+        let context = outbound.context;
+        let capacity = outbound.response_headroom;
         let prompt = self.prompt.clone();
         let parent = profile.parent_store().clone();
         store::write(&parent, WriteOptions::host_state(), move |tx| {
-            profile.authorize_task_context(tx, &phase)?;
+            profile.authorize_outbound_task(tx, &phase)?;
             profile.authorize_measurement(tx)?;
             let key = profile.key();
             let manifest = saved_manifest(tx.evals(), &key.project, &key.campaign)?
                 .ok_or(StorageError::ScopeDenied)?;
-            if manifest.owner != *profile.parent_person().principal()
+            if capacity > i64::from(manifest.arm.max_tokens)
+                || manifest.owner != *profile.parent_person().principal()
                 || manifest.snapshot != key.snapshot
                 || manifest.project != key.project
                 || key.repetition > manifest.repetitions
