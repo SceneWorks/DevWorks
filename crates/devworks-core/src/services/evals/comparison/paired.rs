@@ -3,7 +3,7 @@ use super::{
     EvidenceLabel, MAX_RUNS_PER_ARM, SubjectComparison, SubjectRevision, TrialSettings, digest,
     invalid,
 };
-use crate::ports::storage::{ReadSnapshot, SessionRead, StorageError};
+use crate::ports::storage::{ReadSnapshot, SessionRead, StorageError, StoredEntry};
 use crate::protocol::provider::Digest;
 use crate::protocol::records::EvalStepSource;
 use crate::protocol::support::{Check, Text};
@@ -87,37 +87,37 @@ impl PairedContrastDefinition {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContrastClaim {
+pub struct ContrastClaim<S = EvalStepSource> {
     pub statement: Text,
-    pub baseline: Option<EvalStepSource>,
-    pub candidate: Option<EvalStepSource>,
+    pub baseline: Option<S>,
+    pub candidate: Option<S>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContrastClaimResult {
+pub struct ContrastClaimResult<S = EvalStepSource> {
     pub statement: Text,
-    pub baseline: Option<EvalStepSource>,
-    pub candidate: Option<EvalStepSource>,
+    pub baseline: Option<S>,
+    pub candidate: Option<S>,
     /// Both links resolve. The reader decides whether the steps demonstrate the claim.
     pub supported: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PairedContrast {
+pub struct PairedContrast<S = EvalStepSource, R = TranscriptBoundary> {
     binding: Digest,
     evidence_digest: Digest,
     definition: PairedContrastDefinition,
-    baseline: Vec<TranscriptBoundary>,
-    candidate: Vec<TranscriptBoundary>,
+    baseline: Vec<R>,
+    candidate: Vec<R>,
     baseline_run_count: usize,
     candidate_run_count: usize,
-    claims: Vec<ContrastClaimResult>,
+    claims: Vec<ContrastClaimResult<S>>,
     label: EvidenceLabel,
 }
 
-impl PairedContrast {
+impl<S, R> PairedContrast<S, R> {
     pub fn is_stale(&self, current: &PairedContrastDefinition) -> Result<bool, StorageError> {
         Ok(self.binding != current.binding()?)
     }
@@ -130,7 +130,7 @@ impl PairedContrast {
         (self.baseline_run_count, self.candidate_run_count)
     }
 
-    pub fn claims(&self) -> &[ContrastClaimResult] {
+    pub fn claims(&self) -> &[ContrastClaimResult<S>] {
         &self.claims
     }
 
@@ -149,12 +149,7 @@ pub fn paired_contrast(
     claims: &[ContrastClaim],
 ) -> Result<PairedContrast, StorageError> {
     let binding = definition.binding()?;
-    if baseline.len() > MAX_RUNS_PER_ARM
-        || candidate.len() > MAX_RUNS_PER_ARM
-        || claims.len() > MAX_CLAIMS
-    {
-        return Err(invalid("paired contrast exceeds its run or claim limit"));
-    }
+    check_bounds(baseline.len(), candidate.len(), claims.len())?;
     let mut seen = HashSet::new();
     let mut capture = |runs: &[TrialRun], candidate: bool| {
         runs.iter().map(|run| {
@@ -175,9 +170,51 @@ pub fn paired_contrast(
     };
     let baseline = capture(baseline, false)?;
     let candidate = capture(candidate, true)?;
-    let claims = resolve_claims(&baseline, &candidate, claims, |link| {
-        transcript_step(read.sessions(), link)
+    let index = |runs: &[TranscriptBoundary]| {
+        runs.iter()
+            .map(|run| (run.session_id.clone(), run.sequence.get()))
+            .collect::<HashMap<_, _>>()
+    };
+    let baseline_steps = index(&baseline);
+    let candidate_steps = index(&candidate);
+    let claims = resolve_claims(claims, |link, candidate| {
+        let boundaries = if candidate {
+            &candidate_steps
+        } else {
+            &baseline_steps
+        };
+        link.check().map_err(StorageError::InvalidRecord)?;
+        let sequence = link.sequence.get();
+        if sequence <= 0
+            || boundaries
+                .get(&link.session_id)
+                .is_none_or(|end| sequence > *end)
+        {
+            return Ok(false);
+        }
+        transcript_step(read.sessions(), link).map(|step| step.is_some())
     })?;
+    build_contrast(binding, definition, baseline, candidate, claims)
+}
+
+pub(super) fn check_bounds(
+    baseline: usize,
+    candidate: usize,
+    claims: usize,
+) -> Result<(), StorageError> {
+    if baseline > MAX_RUNS_PER_ARM || candidate > MAX_RUNS_PER_ARM || claims > MAX_CLAIMS {
+        return Err(invalid("paired contrast exceeds its run or claim limit"));
+    }
+    Ok(())
+}
+
+pub(super) fn build_contrast<S: Serialize, R: Serialize>(
+    binding: Digest,
+    definition: PairedContrastDefinition,
+    baseline: Vec<R>,
+    candidate: Vec<R>,
+    claims: Vec<ContrastClaimResult<S>>,
+) -> Result<PairedContrast<S, R>, StorageError> {
     let evidence_digest = digest(
         "eval-paired-contrast-evidence-v1",
         &(&binding, &baseline, &candidate, &claims),
@@ -195,9 +232,15 @@ pub fn paired_contrast(
     })
 }
 
-fn transcript_step(read: &dyn SessionRead, link: &EvalStepSource) -> Result<bool, StorageError> {
+pub(super) fn transcript_step(
+    read: &dyn SessionRead,
+    link: &EvalStepSource,
+) -> Result<Option<StoredEntry>, StorageError> {
+    if link.sequence.get() == 0 {
+        return Ok(None);
+    }
     let entries = read.entries(&link.session_id, link.sequence.get() - 1, 1)?;
-    Ok(entries.first().is_some_and(|entry| {
+    Ok(entries.into_iter().next().filter(|entry| {
         entry.session_id == link.session_id
             && entry.sequence == link.sequence.get()
             && entry.entry_id == link.entry_id
@@ -205,31 +248,15 @@ fn transcript_step(read: &dyn SessionRead, link: &EvalStepSource) -> Result<bool
     }))
 }
 
-fn resolve_claims(
-    baseline: &[TranscriptBoundary],
-    candidate: &[TranscriptBoundary],
-    claims: &[ContrastClaim],
-    mut exists: impl FnMut(&EvalStepSource) -> Result<bool, StorageError>,
-) -> Result<Vec<ContrastClaimResult>, StorageError> {
-    let index = |runs: &[TranscriptBoundary]| {
-        runs.iter()
-            .map(|run| (run.session_id.clone(), run.sequence.get()))
-            .collect::<HashMap<_, _>>()
-    };
-    let baseline = index(baseline);
-    let candidate = index(candidate);
-    let mut resolve = |link: &Option<EvalStepSource>, boundaries: &HashMap<Id, i64>| {
+pub(super) fn resolve_claims<S: Clone>(
+    claims: &[ContrastClaim<S>],
+    mut exists: impl FnMut(&S, bool) -> Result<bool, StorageError>,
+) -> Result<Vec<ContrastClaimResult<S>>, StorageError> {
+    let mut resolve = |link: &Option<S>, candidate| -> Result<Option<S>, StorageError> {
         let Some(link) = link else {
             return Ok(None);
         };
-        link.check().map_err(StorageError::InvalidRecord)?;
-        let sequence = link.sequence.get();
-        if sequence > 0
-            && boundaries
-                .get(&link.session_id)
-                .is_some_and(|end| sequence <= *end)
-            && exists(link)?
-        {
+        if exists(link, candidate)? {
             Ok(Some(link.clone()))
         } else {
             Ok(None)
@@ -242,8 +269,8 @@ fn resolve_claims(
                 .statement
                 .check()
                 .map_err(StorageError::InvalidRecord)?;
-            let baseline = resolve(&claim.baseline, &baseline)?;
-            let candidate = resolve(&claim.candidate, &candidate)?;
+            let baseline = resolve(&claim.baseline, false)?;
+            let candidate = resolve(&claim.candidate, true)?;
             Ok(ContrastClaimResult {
                 statement: claim.statement.clone(),
                 supported: baseline.is_some() && candidate.is_some(),

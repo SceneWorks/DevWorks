@@ -1,9 +1,16 @@
 //! Compare immutable recorded evidence. The runtime supplies host-owned trial receipts and
 //! production cohort membership. No agent/tool input, inference, or proposal mutation enters
 //! this service.
+mod judged;
+mod native;
 mod paired;
 mod recorded;
 
+pub use judged::{JudgeObservation, RubricSelection};
+pub use native::{
+    NativeTrialPair, NativeTrialRunRef, NativeTrialStepRef, NativeTrialSummary,
+    paired_trial_contrast,
+};
 pub use paired::*;
 
 use super::{coverage, invalid};
@@ -32,12 +39,7 @@ pub struct SubjectComparison {
     pub candidate: SubjectRevision,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SubjectRevision {
-    pub revision: Revision,
-    pub content: Digest,
-}
+pub use super::trial::{SubjectRevision, TrialSettings};
 
 impl SubjectComparison {
     fn check(&self) -> Result<(), StorageError> {
@@ -48,16 +50,25 @@ impl SubjectComparison {
         Ok(())
     }
 
-    fn is_recorded_kind(&self, kind: &str) -> bool {
+    fn category(&self) -> &'static str {
         match self.subject.kind {
-            EvalSubjectKind::Skill => matches!(kind, "eval.skill" | "eval.override"),
-            EvalSubjectKind::Role => matches!(kind, "eval.role" | "eval.override"),
-            EvalSubjectKind::Convention => kind == "eval.convention",
-            EvalSubjectKind::LessonRule => kind == "eval.rule",
-            EvalSubjectKind::Routing => kind == "eval.routing",
-            EvalSubjectKind::Build => kind == "eval.app",
-            EvalSubjectKind::PackageContribution => false,
+            EvalSubjectKind::Skill => "eval.skill",
+            EvalSubjectKind::Role => "eval.role",
+            EvalSubjectKind::Convention => "eval.convention",
+            EvalSubjectKind::LessonRule => "eval.rule",
+            EvalSubjectKind::Routing => "eval.routing",
+            EvalSubjectKind::Build => "eval.app",
+            EvalSubjectKind::PackageContribution => "eval.package",
         }
+    }
+
+    fn is_recorded_kind(&self, kind: &str) -> bool {
+        kind == self.category()
+            || (kind == "eval.override"
+                && matches!(
+                    self.subject.kind,
+                    EvalSubjectKind::Skill | EvalSubjectKind::Role
+                ))
     }
 }
 
@@ -85,19 +96,6 @@ impl MeasurementRevision {
     }
 }
 
-/// Hash the complete resolved settings in each category, excluding only the specifically named
-/// subject, whose exact revision is recorded separately. For a model assignment, for example,
-/// the models digest still covers every other model assignment. The judge stays in measurement.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TrialSettings {
-    pub models: Digest,
-    pub tools: Digest,
-    pub budgets: Digest,
-    pub environment: Digest,
-    pub other: Digest,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaseOrigin {
@@ -112,6 +110,9 @@ pub struct FrozenCase {
     pub snapshot: Digest,
     pub fixture: Digest,
     pub origin: CaseOrigin,
+    /// Exact outcome grader digest recorded by the native trial runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_measurement: Option<Digest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,11 +153,23 @@ pub enum UncertaintyMethod {
     Hoeffding,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MetricSource {
+    #[default]
+    RecordedCheck,
+    CalibratedRubric {
+        configuration: Digest,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MetricDefinition {
     /// ID of the metric's recorded check in the immutable suite.
     pub check_id: Id,
+    #[serde(default)]
+    pub source: MetricSource,
     pub direction: MetricDirection,
     pub method: MetricMethod,
     pub uncertainty: UncertaintyMethod,
@@ -209,6 +222,8 @@ impl ComparisonDefinition {
             if !(0.0..1.0).contains(&metric.confidence.get())
                 || metric.confidence.get() == 0.0
                 || metric.minimum_sample == 0
+                || matches!(metric.source, MetricSource::CalibratedRubric { .. })
+                    && self.measurement.judge.is_none()
             {
                 return Err(invalid("invalid metric confidence or minimum sample"));
             }
@@ -244,6 +259,10 @@ pub enum WorkSource {
     McpCommand {
         project_id: ProjectId,
         command_id: Id,
+    },
+    NativeTrial {
+        project_id: ProjectId,
+        run_id: Id,
     },
 }
 
@@ -302,6 +321,10 @@ pub struct ProductionCohort {
 pub enum ComparisonCohorts {
     MatchedTrials {
         pairs: Vec<TrialPair>,
+    },
+    NativeTrials {
+        project_id: ProjectId,
+        pairs: Vec<NativeTrialPair>,
     },
     Production {
         baseline: ProductionCohort,
@@ -394,6 +417,10 @@ pub struct ReportProvenance {
     pub prior_report: Option<Id>,
     pub prior_measurement: Option<Digest>,
     pub prior_measurement_binding: Option<Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_trial: Option<NativeTrialSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<TranscriptBoundary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -425,6 +452,7 @@ pub struct ComparisonEvidence {
     overlapping_changes: Vec<Label>,
     recorded_revision_changes: Vec<RecordedRevisionChange>,
     label: EvidenceLabel,
+    judges: Vec<JudgeObservation>,
 }
 
 impl ComparisonEvidence {
@@ -438,6 +466,10 @@ impl ComparisonEvidence {
 
     pub fn evidence_digest(&self) -> &Digest {
         &self.evidence_digest
+    }
+
+    pub fn judges(&self) -> &[JudgeObservation] {
+        &self.judges
     }
 
     pub fn metrics(&self) -> &[MetricComparison] {
@@ -482,9 +514,20 @@ pub fn compare_recorded(
     definition: ComparisonDefinition,
     cohorts: &ComparisonCohorts,
 ) -> Result<ComparisonEvidence, StorageError> {
+    compare_with_rubrics(snapshot, definition, cohorts, &[])
+}
+
+/// Host-only comparison with additional immutable model-graded verdicts. Each selected
+/// output is verified against its producer before it can enter the metric.
+pub fn compare_with_rubrics(
+    snapshot: &dyn ReadSnapshot,
+    definition: ComparisonDefinition,
+    cohorts: &ComparisonCohorts,
+    rubrics: &[RubricSelection],
+) -> Result<ComparisonEvidence, StorageError> {
     let binding = definition.binding()?;
     let measurement = definition.measurement.binding()?;
-    let (baseline, candidate, case_ids, overlapping_changes, mut limitations) =
+    let (mut baseline, mut candidate, case_ids, overlapping_changes, mut limitations) =
         match (&definition.design, cohorts) {
             (
                 ComparisonDesign::MatchedTrials { settings, cases },
@@ -492,6 +535,31 @@ pub fn compare_recorded(
             ) => {
                 let trials =
                     collect_trial(snapshot, &definition, &measurement, settings, cases, pairs)?;
+                let limitations = if trials.mismatch {
+                    vec![ComparisonLimitation::TrialSetupMismatch]
+                } else {
+                    vec![]
+                };
+                (
+                    trials.baseline,
+                    trials.candidate,
+                    Some(trials.case_ids),
+                    vec![],
+                    limitations,
+                )
+            }
+            (
+                ComparisonDesign::MatchedTrials { settings, cases },
+                ComparisonCohorts::NativeTrials { project_id, pairs },
+            ) => {
+                let trials = native::collect_trial(
+                    snapshot,
+                    &definition,
+                    settings,
+                    cases,
+                    project_id,
+                    pairs,
+                )?;
                 let limitations = if trials.mismatch {
                     vec![ComparisonLimitation::TrialSetupMismatch]
                 } else {
@@ -546,6 +614,13 @@ pub fn compare_recorded(
             }
             _ => return Err(invalid("comparison design does not match its cohorts")),
         };
+    let judges = judged::apply(
+        snapshot,
+        &definition,
+        &mut baseline,
+        &mut candidate,
+        rubrics,
+    )?;
     let recorded_revision_changes = if case_ids.is_none() {
         recorded::revision_changes(&definition.subject, &baseline, &candidate)
     } else {
@@ -589,6 +664,7 @@ pub fn compare_recorded(
             &baseline.evidence,
             &candidate.evidence,
             &metrics,
+            &judges,
         ),
     )?;
     Ok(ComparisonEvidence {
@@ -601,6 +677,7 @@ pub fn compare_recorded(
         overlapping_changes,
         recorded_revision_changes,
         label,
+        judges,
     })
 }
 
@@ -614,6 +691,9 @@ fn compare_metric(
     let baseline = left.summary();
     let candidate = right.summary();
     let mut limitations = limitations.to_vec();
+    if left.incompatible_measurement || right.incompatible_measurement {
+        limitations.push(ComparisonLimitation::NonComparableMeasurement);
+    }
     let minimum_sample = (definition.minimum_sample as usize).max(2);
     let enough_coverage = [&baseline, &candidate].into_iter().all(|arm| {
         let eligible = arm.coverage.eligible.get();

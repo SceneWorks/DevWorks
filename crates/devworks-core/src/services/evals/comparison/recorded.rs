@@ -7,7 +7,7 @@ use crate::protocol::records::{
 use crate::protocol::support::BoundedText;
 
 type RevisionKey = (String, String);
-type Revisions = BTreeMap<RevisionKey, HashSet<i64>>;
+pub(super) type Revisions = BTreeMap<RevisionKey, HashSet<i64>>;
 type GroupKey = (Option<String>, bool, Vec<(String, String, i64, String)>);
 
 struct Group {
@@ -23,9 +23,33 @@ pub(super) struct MetricArm {
     counts: Counts,
     groups: BTreeMap<GroupKey, Group>,
     pub scores: Vec<Option<f64>>,
+    pub incompatible_measurement: bool,
 }
 
 impl MetricArm {
+    pub(super) fn observe(
+        &mut self,
+        counts: &Counts,
+        measurement: Option<&Digest>,
+        sources: &[EvalRevisionSource],
+        eligible: bool,
+    ) {
+        add_group(
+            self,
+            measurement,
+            sources,
+            sources.is_empty(),
+            counts,
+            &mut HashSet::new(),
+        );
+        let mut counts = counts.clone();
+        if !eligible {
+            mark_unavailable(&mut counts);
+        }
+        self.scores.push(counts.score());
+        self.counts.add(&counts);
+    }
+
     pub(super) fn summary(&self) -> ArmMetric {
         let usable_runs = self.scores.iter().flatten().count();
         ArmMetric {
@@ -53,11 +77,11 @@ pub(super) struct Arm {
     pub evidence: CohortEvidence,
     pub metrics: std::collections::HashMap<Id, MetricArm>,
     pub non_comparable: bool,
-    revisions: Revisions,
+    pub(super) revisions: Revisions,
 }
 
 impl Arm {
-    fn new(definition: &ComparisonDefinition) -> Self {
+    pub(super) fn new(definition: &ComparisonDefinition) -> Self {
         Self {
             evidence: CohortEvidence {
                 reports: vec![],
@@ -90,7 +114,7 @@ impl Arm {
             .is_none_or(|report| report.measured_under(definition, measurement));
         self.non_comparable |= !comparable;
         self.evidence.reports.push(ReportProvenance {
-            source,
+            source: source.clone(),
             report: report.as_ref().map(|report| report.id.clone()),
             evidence: report.as_ref().map(|report| report.evidence.clone()),
             measurement: report.as_ref().map(|report| report.measurement.clone()),
@@ -98,6 +122,21 @@ impl Arm {
             prior_report: prior.as_ref().map(|prior| prior.id.clone()),
             prior_measurement: prior.as_ref().map(|prior| prior.measurement.clone()),
             prior_measurement_binding: prior.map(|prior| prior.binding),
+            native_trial: None,
+            transcript: report
+                .as_ref()
+                .and_then(|report| match (&source, &report.boundary) {
+                    (WorkSource::Session { session_id }, Boundary::Session(revision, sequence)) => {
+                        Some(TranscriptBoundary {
+                            session_id: session_id.clone(),
+                            revision: Revision::new(*revision)
+                                .expect("validated recorded revision"),
+                            sequence: crate::protocol::Counter::new(*sequence)
+                                .expect("validated recorded sequence"),
+                        })
+                    }
+                    _ => None,
+                }),
         });
 
         let measurement = report.as_ref().map(|report| &report.measurement);
@@ -151,16 +190,20 @@ impl Arm {
                 run = Counts::single(EvalOutcome::EvidenceUnavailable, 1);
                 add_group(arm, measurement, &[], true, &run, &mut seen);
             } else if !(comparable && eligible && exact) {
-                let graded = run.passed + run.failed;
-                run.passed = 0;
-                run.failed = 0;
-                run.add_outcome(EvalOutcome::EvidenceUnavailable, graded);
+                mark_unavailable(&mut run);
             }
             arm.scores.push(run.score());
             arm.counts.add(&run);
         }
         Ok(())
     }
+}
+
+fn mark_unavailable(counts: &mut Counts) {
+    let graded = counts.passed + counts.failed;
+    counts.passed = 0;
+    counts.failed = 0;
+    counts.add_outcome(EvalOutcome::EvidenceUnavailable, graded);
 }
 
 fn add_group(
@@ -223,16 +266,20 @@ fn production_attribution(
                 && source.revision == revision.revision
                 && source.disposition.0 == "Included"
         });
-        for source in &sources.0 {
-            if source.disposition.0 == "Included" {
-                observed
-                    .entry((source.kind.0.clone(), source.source_id.as_str().into()))
-                    .or_default()
-                    .insert(source.revision.get());
-            }
-        }
+        record_revisions(observed, &sources.0);
     }
     found && matched
+}
+
+pub(super) fn record_revisions(observed: &mut Revisions, sources: &[EvalRevisionSource]) {
+    for source in sources {
+        if source.disposition.0 == "Included" {
+            observed
+                .entry((source.kind.0.clone(), source.source_id.as_str().into()))
+                .or_default()
+                .insert(source.revision.get());
+        }
+    }
 }
 
 pub(super) fn revision_changes(
@@ -356,6 +403,11 @@ pub(super) fn collect_trial(
                 matched,
                 false,
             )?;
+            arm.evidence
+                .reports
+                .last_mut()
+                .expect("just appended")
+                .transcript = Some(run.transcript.clone());
         }
     }
     Ok(trials)
@@ -458,6 +510,9 @@ fn source_details(
             .sessions()
             .session(session_id)?
             .map(|session| (session.project_id, session.created_at_ms)),
+        WorkSource::NativeTrial { .. } => {
+            return Err(invalid("native trials are not production records"));
+        }
         WorkSource::McpCommand {
             project_id,
             command_id,
@@ -497,14 +552,18 @@ impl Report {
             && expected == Some(&self.measurement)
             && measurement.suite_id == self.suite.id
             && measurement.suite_revision == self.suite.revision
-            && definition.metrics.len() == self.suite.checks.0.len()
-            && definition.metrics.iter().all(|metric| {
-                self.suite
-                    .checks
-                    .0
-                    .iter()
-                    .any(|check| check.id == metric.check_id)
+            && self.suite.checks.0.iter().all(|check| {
+                definition.metrics.iter().any(|metric| {
+                    check.id == metric.check_id
+                        && matches!(metric.source, MetricSource::RecordedCheck)
+                })
             })
+            && definition
+                .metrics
+                .iter()
+                .filter(|metric| matches!(metric.source, MetricSource::RecordedCheck))
+                .count()
+                == self.suite.checks.0.len()
     }
 }
 
@@ -550,6 +609,9 @@ fn load(
                 boundary: Boundary::Session(row.session_revision, row.session_sequence),
                 finalized: true,
             })
+        }
+        WorkSource::NativeTrial { .. } => {
+            Err(invalid("native trials are not recorded session reports"))
         }
         WorkSource::McpCommand {
             project_id,

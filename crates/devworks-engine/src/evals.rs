@@ -16,7 +16,8 @@ use devworks_core::services::evals::{
 };
 use devworks_core::services::evals::comparison::{
     self, ComparisonCohorts, ComparisonDefinition, ComparisonEvidence, ContrastClaim,
-    PairedContrast, PairedContrastDefinition, TrialRun,
+    NativeTrialRunRef, NativeTrialStepRef, PairedContrast, PairedContrastDefinition,
+    RubricSelection, TrialRun,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -96,6 +97,36 @@ impl EvalSupervisor {
     ) -> Result<ComparisonEvidence, StorageError> {
         store::read(&self.store, move |snapshot| {
             comparison::compare_recorded(snapshot, definition, &cohorts)
+        })
+        .await
+    }
+
+    /// Compare recorded cohorts with calibrated model verdicts that belong to the exact run.
+    pub async fn compare_with_rubrics(
+        &self,
+        definition: ComparisonDefinition,
+        cohorts: ComparisonCohorts,
+        rubrics: Vec<RubricSelection>,
+    ) -> Result<ComparisonEvidence, StorageError> {
+        store::read(&self.store, move |snapshot| {
+            comparison::compare_with_rubrics(snapshot, definition, &cohorts, &rubrics)
+        })
+        .await
+    }
+
+    /// Read claim links and receipts directly from the native trial runner's durable evidence.
+    pub async fn paired_trial_contrast(
+        &self,
+        project: ProjectId,
+        definition: PairedContrastDefinition,
+        baseline: Vec<Id>,
+        candidate: Vec<Id>,
+        claims: Vec<ContrastClaim<NativeTrialStepRef>>,
+    ) -> Result<PairedContrast<NativeTrialStepRef, NativeTrialRunRef>, StorageError> {
+        store::read(&self.store, move |snapshot| {
+            comparison::paired_trial_contrast(
+                snapshot, &project, definition, &baseline, &candidate, &claims,
+            )
         })
         .await
     }

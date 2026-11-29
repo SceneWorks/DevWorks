@@ -1,0 +1,273 @@
+//! Comparison adapters for the trial runner's immutable receipts and recorded steps.
+use super::paired::{build_contrast, resolve_claims};
+use super::recorded::{Arm, Trials};
+use super::*;
+use crate::protocol::support::BoundedText;
+use crate::services::evals::trial::{TrialReceipt, load_receipt, load_step};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeTrialPair {
+    pub case_id: Id,
+    pub baseline_run: Id,
+    pub candidate_run: Id,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTrialSummary {
+    pub check_id: Id,
+    pub score: Option<f64>,
+    pub passed: Option<bool>,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeTrialStepRef {
+    pub run_id: Id,
+    pub step_id: Id,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTrialRunRef {
+    pub project_id: ProjectId,
+    pub run_id: Id,
+    pub receipt: Digest,
+}
+
+/// Host-only query over one project. Each run ID must name a unique isolated execution of the
+/// same frozen snapshot. Only links resolved against the recorded step rows become supported.
+pub fn paired_trial_contrast(
+    read: &dyn ReadSnapshot,
+    project: &ProjectId,
+    definition: PairedContrastDefinition,
+    baseline: &[Id],
+    candidate: &[Id],
+    claims: &[ContrastClaim<NativeTrialStepRef>],
+) -> Result<PairedContrast<NativeTrialStepRef, NativeTrialRunRef>, StorageError> {
+    let binding = definition.binding()?;
+    paired::check_bounds(baseline.len(), candidate.len(), claims.len())?;
+    let mut seen = HashSet::new();
+    let mut capture = |runs: &[Id], candidate| {
+        runs.iter()
+            .map(|run| {
+                if !seen.insert(run.clone()) {
+                    return Err(invalid("a trial run appears more than once"));
+                }
+                let receipt = load(read, project, run)?;
+                if !receipt.isolation_verified
+                    || !setup_matches(
+                        &receipt,
+                        &definition.subject,
+                        candidate,
+                        &definition.snapshot,
+                        definition.fixture.as_ref(),
+                        &definition.settings,
+                    )
+                {
+                    return Err(invalid("paired contrast requires isolated native runs under matched settings on the frozen snapshot"));
+                }
+                Ok(receipt)
+            })
+            .collect::<Result<Vec<_>, StorageError>>()
+    };
+    let baseline = capture(baseline, false)?;
+    let candidate = capture(candidate, true)?;
+    let steps = |receipts: &[TrialReceipt]| {
+        receipts
+            .iter()
+            .map(|receipt| {
+                (
+                    receipt.id.clone(),
+                    receipt.steps.iter().cloned().collect::<HashSet<_>>(),
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let baseline_steps = steps(&baseline);
+    let candidate_steps = steps(&candidate);
+    let claims = resolve_claims(claims, |link, candidate| {
+        let arm = if candidate {
+            &candidate_steps
+        } else {
+            &baseline_steps
+        };
+        if !arm
+            .get(&link.run_id)
+            .is_some_and(|steps| steps.contains(&link.step_id))
+        {
+            return Ok(false);
+        }
+        Ok(
+            load_step(read.evals(), project, &link.run_id, &link.step_id)?
+                .is_some_and(|step| step.run == link.run_id && step.id == link.step_id),
+        )
+    })?;
+    let run_refs = |receipts: Vec<TrialReceipt>| {
+        receipts
+            .into_iter()
+            .map(|receipt| {
+                let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
+                Ok(NativeTrialRunRef {
+                    run_id: receipt.id,
+                    project_id: receipt.project,
+                    receipt: evidence,
+                })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()
+    };
+    build_contrast(
+        binding,
+        definition,
+        run_refs(baseline)?,
+        run_refs(candidate)?,
+        claims,
+    )
+}
+
+pub(super) fn collect_trial(
+    read: &dyn ReadSnapshot,
+    definition: &ComparisonDefinition,
+    settings: &TrialSettings,
+    cases: &[FrozenCase],
+    project: &ProjectId,
+    pairs: &[NativeTrialPair],
+) -> Result<Trials, StorageError> {
+    if pairs.len() > MAX_RUNS_PER_ARM {
+        return Err(invalid("too many native trial runs"));
+    }
+    let mut trials = Trials {
+        baseline: Arm::new(definition),
+        candidate: Arm::new(definition),
+        case_ids: Vec::with_capacity(pairs.len()),
+        mismatch: false,
+    };
+    let cases: HashMap<_, _> = cases.iter().map(|case| (&case.id, case)).collect();
+    let mut seen = HashSet::new();
+    for pair in pairs {
+        let case = cases
+            .get(&pair.case_id)
+            .ok_or_else(|| invalid("native trial case was not frozen"))?;
+        trials.case_ids.push(pair.case_id.clone());
+        for (candidate, arm, run) in [
+            (false, &mut trials.baseline, &pair.baseline_run),
+            (true, &mut trials.candidate, &pair.candidate_run),
+        ] {
+            if !seen.insert(run) {
+                return Err(invalid("a native trial run appears more than once"));
+            }
+            let receipt = load(read, project, run)?;
+            let matched = setup_matches(
+                &receipt,
+                &definition.subject,
+                candidate,
+                &case.snapshot,
+                Some(&case.fixture),
+                settings,
+            );
+            trials.mismatch |= !matched;
+            let compatible = Some(&receipt.measurement) == case.trial_measurement.as_ref();
+            arm.non_comparable |= !compatible;
+            observe_trial(arm, definition, receipt, matched && compatible)?;
+        }
+    }
+    Ok(trials)
+}
+
+pub(super) fn load(
+    read: &dyn ReadSnapshot,
+    project: &ProjectId,
+    run: &Id,
+) -> Result<TrialReceipt, StorageError> {
+    let receipt = load_receipt(read.evals(), project, run)?
+        .ok_or_else(|| invalid("unknown native trial receipt"))?;
+    if receipt.id != *run || receipt.project != *project {
+        return Err(invalid(
+            "native trial receipt scope or identity does not match",
+        ));
+    }
+    Ok(receipt)
+}
+
+fn setup_matches(
+    receipt: &TrialReceipt,
+    subject: &SubjectComparison,
+    candidate: bool,
+    snapshot: &Digest,
+    fixture: Option<&Digest>,
+    settings: &TrialSettings,
+) -> bool {
+    let expected = if candidate {
+        &subject.candidate
+    } else {
+        &subject.baseline
+    };
+    receipt.subject == subject.source_id
+        && &receipt.subject_revision == expected
+        && &receipt.snapshot == snapshot
+        && Some(&receipt.fixture) == fixture
+        && &receipt.settings == settings
+}
+
+fn observe_trial(
+    arm: &mut Arm,
+    definition: &ComparisonDefinition,
+    receipt: TrialReceipt,
+    eligible: bool,
+) -> Result<(), StorageError> {
+    let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
+    let outcome = if !receipt.isolation_verified {
+        EvalOutcome::EvidenceUnavailable
+    } else {
+        match (receipt.passed, receipt.unavailable.as_deref()) {
+            (Some(true), None) => EvalOutcome::Passed,
+            (Some(false), None) => EvalOutcome::Failed,
+            (_, Some("cancelled")) => EvalOutcome::Cancelled,
+            (_, Some("budget_exhausted" | "budget exhausted")) => EvalOutcome::BudgetExhausted,
+            _ => EvalOutcome::EvidenceUnavailable,
+        }
+    };
+    let revision = EvalRevisionSource {
+        source_id: receipt.subject.clone(),
+        kind: BoundedText(definition.subject.category().to_owned()),
+        revision: receipt.subject_revision.revision.clone(),
+        disposition: BoundedText("Included".into()),
+    };
+    for (check, metric) in &mut arm.metrics {
+        let outcome = if check == &receipt.check_id {
+            outcome.clone()
+        } else {
+            EvalOutcome::EvidenceUnavailable
+        };
+        metric.observe(
+            &Counts::single(outcome, 1),
+            Some(&receipt.measurement),
+            std::slice::from_ref(&revision),
+            eligible,
+        );
+    }
+    arm.evidence.reports.push(ReportProvenance {
+        source: WorkSource::NativeTrial {
+            project_id: receipt.project,
+            run_id: receipt.id,
+        },
+        report: None,
+        evidence: Some(evidence),
+        measurement: Some(receipt.measurement),
+        measurement_binding: None,
+        prior_report: None,
+        prior_measurement: None,
+        prior_measurement_binding: None,
+        transcript: None,
+        native_trial: Some(NativeTrialSummary {
+            check_id: receipt.check_id,
+            score: receipt.score,
+            passed: receipt.passed,
+            unavailable: receipt.unavailable,
+        }),
+    });
+    Ok(())
+}

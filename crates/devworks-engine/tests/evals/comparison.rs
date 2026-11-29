@@ -65,6 +65,7 @@ fn definition(suite: &EvalSuiteSnapshot, design: ComparisonDesign) -> Comparison
         target_metric: id("check"),
         metrics: vec![MetricDefinition {
             check_id: id("check"),
+            source: MetricSource::RecordedCheck,
             direction: MetricDirection::HigherIsBetter,
             method: MetricMethod::DifferenceInMeanRunPassRates,
             uncertainty: UncertaintyMethod::Hoeffding,
@@ -202,6 +203,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
                 } else {
                     CaseOrigin::Independent
                 },
+                trial_measurement: None,
             })
             .collect();
         let mut pairs = vec![];
@@ -644,3 +646,6 @@ fn comparison_paired_contrast_resolves_actual_arm_steps_and_stays_unvalidated() 
         );
     });
 }
+
+#[path = "native_sources.rs"]
+mod native_sources;

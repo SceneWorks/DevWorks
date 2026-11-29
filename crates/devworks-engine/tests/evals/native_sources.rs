@@ -1,0 +1,407 @@
+use super::*;
+use devworks_core::protocol::records::EvalMeasurementKind;
+use devworks_core::services::evals::{rubric, trial::*};
+
+fn insert(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    run: &Id,
+    key: String,
+    body: impl serde::Serialize,
+    calibration: Option<(String, bool, bool)>,
+) -> Result<(), StorageError> {
+    tx.evals().insert_eval_evidence(&EvalEvidence {
+        run_id: run.clone(),
+        project_id: project.clone(),
+        key,
+        body: serde_json::to_value(body).unwrap(),
+        calibration,
+    })
+}
+
+fn native_receipts(
+    store: &dyn ApplicationStore,
+    project: &ProjectId,
+    cases: &[FrozenCase],
+) -> Vec<NativeTrialPair> {
+    let project = project.clone();
+    let cases = cases.to_vec();
+    write(store, move |tx| {
+        let mut pairs = Vec::new();
+        for (index, case) in cases.iter().enumerate() {
+            let baseline_run = id(&format!("runner-base-{index}"));
+            let candidate_run = id(&format!("runner-cand-{index}"));
+            for (run, candidate) in [(&baseline_run, false), (&candidate_run, true)] {
+                let step = TrialStepEvidence {
+                    id: id("recorded-step"),
+                    run: run.clone(),
+                    turn: 1,
+                    action: json!({"answer": text(candidate)}),
+                    observation: json!({"finished": true}),
+                    resolved: vec![],
+                    inference: None,
+                };
+                let receipt = TrialReceipt {
+                    id: run.clone(),
+                    project: project.clone(),
+                    owner: ActorId(id("host")),
+                    repetition: 1,
+                    subject: subject().source_id,
+                    subject_revision: if candidate {
+                        subject().candidate
+                    } else {
+                        subject().baseline
+                    },
+                    snapshot: case.snapshot.clone(),
+                    fixture: case.fixture.clone(),
+                    settings: settings(),
+                    isolation_verified: true,
+                    check_id: id("check"),
+                    measurement: case.trial_measurement.clone().unwrap(),
+                    score: Some(if candidate { 1.0 } else { 0.0 }),
+                    passed: Some(candidate),
+                    unavailable: None,
+                    detection_limit: "Only recorded accesses were checked.".into(),
+                    steps: vec![step.id.clone()],
+                };
+                insert(tx, &project, run, "trial/receipt".into(), receipt, None)?;
+                insert(
+                    tx,
+                    &project,
+                    run,
+                    format!("trial/step/{}", step.id.as_str()),
+                    step,
+                    None,
+                )?;
+            }
+            pairs.push(NativeTrialPair {
+                case_id: case.id.clone(),
+                baseline_run,
+                candidate_run,
+            });
+        }
+        Ok(pairs)
+    })
+    .unwrap()
+}
+
+fn text(candidate: bool) -> &'static str {
+    if candidate {
+        "Record meets the criterion."
+    } else {
+        "Record contains a defect."
+    }
+}
+
+fn cases(n: usize) -> Vec<FrozenCase> {
+    (0..n)
+        .map(|index| FrozenCase {
+            id: id(&format!("native-case-{index}")),
+            snapshot: digest(&format!("runner snapshot {index}")),
+            fixture: digest("runner fixtures"),
+            origin: CaseOrigin::Independent,
+            trial_measurement: Some(digest(&format!("scorer for case {index}"))),
+        })
+        .collect()
+}
+
+#[test]
+fn comparison_uses_native_trial_receipts_and_real_step_rows() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        let service = supervisor(&h, store.clone());
+        seed_work(&*store);
+        let project = ProjectId(id("project"));
+        let cases = cases(8);
+        let pairs = native_receipts(&*store, &project, &cases);
+        let definition = definition(
+            &suite(),
+            ComparisonDesign::MatchedTrials {
+                settings: settings(),
+                cases: cases.clone(),
+            },
+        );
+        let cohorts = ComparisonCohorts::NativeTrials {
+            project_id: project.clone(),
+            pairs: pairs.clone(),
+        };
+        let evidence = service
+            .compare_recorded(definition.clone(), cohorts.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            evidence.label_for(&definition).unwrap(),
+            EvidenceLabel::Improved
+        );
+        assert_eq!(evidence.metrics()[0].measured_cases, Some(8));
+        assert_eq!(
+            evidence.baseline().reports[0]
+                .native_trial
+                .as_ref()
+                .unwrap()
+                .passed,
+            Some(false)
+        );
+
+        let mut wrong = definition;
+        let ComparisonDesign::MatchedTrials {
+            cases: wrong_cases, ..
+        } = &mut wrong.design
+        else {
+            unreachable!()
+        };
+        wrong_cases[0].trial_measurement = Some(digest("different scorer"));
+        let evidence = service.compare_recorded(wrong, cohorts).await.unwrap();
+        assert!(
+            evidence.metrics()[0]
+                .limitations
+                .contains(&ComparisonLimitation::NonComparableMeasurement)
+        );
+
+        let definition = PairedContrastDefinition {
+            subject: subject(),
+            snapshot: cases[0].snapshot.clone(),
+            fixture: Some(cases[0].fixture.clone()),
+            settings: settings(),
+        };
+        let baseline = pairs[0].baseline_run.clone();
+        let candidate = pairs[0].candidate_run.clone();
+        let source = |id: &Id| NativeTrialStepRef {
+            run_id: id.clone(),
+            step_id: super::id("recorded-step"),
+        };
+        let contrast = service
+            .paired_trial_contrast(
+                project,
+                definition,
+                vec![baseline.clone()],
+                vec![candidate.clone()],
+                vec![
+                    ContrastClaim {
+                        statement: BoundedText("The final answers differ.".into()),
+                        baseline: Some(source(&baseline)),
+                        candidate: Some(source(&candidate)),
+                    },
+                    ContrastClaim {
+                        statement: BoundedText("A step reference crosses to the other arm.".into()),
+                        baseline: Some(source(&candidate)),
+                        candidate: Some(source(&candidate)),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(contrast.label(), EvidenceLabel::Unvalidated);
+        assert_eq!(contrast.run_counts(), (1, 1));
+        assert!(contrast.claims()[0].supported);
+        assert!(!contrast.claims()[1].supported);
+    });
+}
+
+fn judge_evidence(
+    store: &dyn ApplicationStore,
+    project: &ProjectId,
+    pairs: &[NativeTrialPair],
+) -> (Id, Digest, Vec<RubricSelection>) {
+    let project = project.clone();
+    let run_id = id("comparison-rubric-run");
+    let metric_id = id("comparison-rubric");
+    let mut sample = Vec::new();
+    let mut selections = Vec::new();
+    for (index, pair) in pairs.iter().enumerate() {
+        let mut outputs = Vec::new();
+        for (run, candidate) in [(&pair.baseline_run, false), (&pair.candidate_run, true)] {
+            let arm = if candidate { "candidate" } else { "baseline" };
+            let output = id(&format!("output-{index}-{arm}"));
+            let revision = if candidate {
+                subject().candidate
+            } else {
+                subject().baseline
+            };
+            outputs.push(rubric::Output {
+                id: output.clone(),
+                arm: Some(arm.into()),
+                revision: Some(revision.revision.get().to_string()),
+                // The last candidate verdict cites an existing step but misquotes it.
+                text: if candidate && index == pairs.len() - 1 {
+                    "Invented answer."
+                } else {
+                    text(candidate)
+                }
+                .into(),
+                subject_digest: Some(revision.content),
+                source: Some(rubric::OutputSource::Trial {
+                    run: run.clone(),
+                    step: id("recorded-step"),
+                }),
+            });
+            selections.push(RubricSelection {
+                source: WorkSource::NativeTrial {
+                    project_id: project.clone(),
+                    run_id: run.clone(),
+                },
+                metric_id: metric_id.clone(),
+                project_id: project.clone(),
+                rubric_run: run_id.clone(),
+                sample_index: index,
+                output_id: output,
+            });
+        }
+        sample.push(rubric::Instance {
+            id: id(&format!("instance-{index}")),
+            source_blind: true,
+            outputs,
+        });
+    }
+    let manifest = rubric::Manifest {
+        owner: ActorId(id("host")),
+        reversed: vec![false; sample.len()],
+        run: rubric::Run {
+            id: run_id.clone(),
+            project: project.clone(),
+            suite_run: id("suite-campaign"),
+            proposal: None,
+            rubric: rubric::Rubric {
+                id: metric_id.clone(),
+                revision: revision(1),
+                rule_reference: "Record format".into(),
+                measurement: EvalMeasurementKind::EnforcedRule,
+                instructions: "Evaluate the output for the specified criterion.".into(),
+                judge: rubric::Judge {
+                    model: id("judge"),
+                    max_tokens: 624,
+                    temperature: None,
+                    votes: 3,
+                },
+            },
+            population: "Frozen trial outputs".into(),
+            population_size: sample.len() as u32,
+            sample,
+        },
+    };
+    let configuration = write(store, move |tx| {
+        let project = &manifest.run.project;
+        let run = &manifest.run.id;
+        insert(tx, project, run, "manifest".into(), &manifest, None)?;
+        for index in 0..manifest.run.sample.len() {
+            for ordinal in 0..3 {
+                let vote = rubric::Vote {
+                    blind: true,
+                    request: id(&format!("request-{index}-{ordinal}")),
+                    attempt: id(&format!("attempt-{index}-{ordinal}")),
+                    binding: serde_json::from_value(json!({
+                        "catalog_model":"judge", "upstream_model":"actual-judge", "reported_model":null,
+                        "connection":"connection", "account_revision":"1", "endpoint_profile":"test",
+                        "effective_effort":null,
+                    })).unwrap(),
+                    judgments: vec![
+                        rubric::Judgment { verdict: rubric::Verdict::Fail, reason: "Criterion absent.".into() },
+                        rubric::Judgment { verdict: rubric::Verdict::Pass, reason: "Criterion met.".into() },
+                    ],
+                    grader_error: None,
+                };
+                insert(tx, project, run, rubric::vote_key(index, ordinal), vote, None)?;
+            }
+        }
+        Ok(rubric::report(tx.evals(), project, run, 0)?.configuration.unwrap())
+    }).unwrap();
+    (
+        metric_id,
+        Digest::try_from(configuration).unwrap(),
+        selections,
+    )
+}
+
+#[test]
+fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        let service = supervisor(&h, store.clone());
+        seed_work(&*store);
+        let project = ProjectId(id("project"));
+        let cases = cases(10);
+        let pairs = native_receipts(&*store, &project, &cases);
+        let (rubric_id, configuration, selections) = judge_evidence(&*store, &project, &pairs);
+        let cohorts = ComparisonCohorts::NativeTrials {
+            project_id: project.clone(),
+            pairs,
+        };
+
+        let mut definition = definition(
+            &suite(),
+            ComparisonDesign::MatchedTrials {
+                settings: settings(),
+                cases,
+            },
+        );
+        let mut judged = definition.metrics[0].clone();
+        judged.check_id = rubric_id.clone();
+        judged.source = MetricSource::CalibratedRubric {
+            configuration: configuration.clone(),
+        };
+        definition.metrics.push(judged);
+        definition.measurement.judge = Some(configuration.clone());
+        let actual = service
+            .compare_with_rubrics(definition.clone(), cohorts.clone(), selections.clone())
+            .await
+            .unwrap();
+        assert_eq!(actual.metrics()[0].label, EvidenceLabel::Improved);
+        assert_eq!(actual.metrics()[1].label, EvidenceLabel::Unvalidated);
+        assert_eq!(actual.metrics()[1].candidate.coverage.graded.get(), 0);
+        assert!(
+            actual
+                .judges()
+                .iter()
+                .all(|observation| !observation.eligible)
+        );
+
+        let run = selections[0].rubric_run.clone();
+        write(&*store, {
+            let configuration = configuration.clone();
+            let project = project.clone();
+            move |tx| {
+                insert(
+                    tx,
+                    &project,
+                    &run,
+                    "human/0/0".into(),
+                    json!({"label":"fail"}),
+                    Some((configuration.as_str().into(), true, true)),
+                )
+            }
+        })
+        .unwrap();
+        let actual = service
+            .compare_with_rubrics(definition.clone(), cohorts.clone(), selections.clone())
+            .await
+            .unwrap();
+        assert_eq!(actual.metrics()[1].candidate.coverage.graded.get(), 9);
+        assert_eq!(actual.metrics()[1].baseline.coverage.graded.get(), 10);
+        assert_eq!(
+            actual.label_for(&definition).unwrap(),
+            EvidenceLabel::Improved
+        );
+        let report = actual.judges().last().unwrap();
+        assert_eq!(report.split.passed, 3);
+        assert_eq!(report.calibration.agreement_rate, Some(1.0));
+        assert!(!report.source_verified);
+        assert!(!report.eligible);
+
+        definition.metrics[1].source = MetricSource::CalibratedRubric {
+            configuration: digest("different configured judge"),
+        };
+        let actual = service
+            .compare_with_rubrics(definition, cohorts, selections)
+            .await
+            .unwrap();
+        assert_eq!(actual.metrics()[0].label, EvidenceLabel::Improved);
+        assert!(
+            actual.metrics()[1]
+                .limitations
+                .contains(&ComparisonLimitation::NonComparableMeasurement)
+        );
+        assert!(actual.metrics()[1].estimate.is_none());
+    });
+}
