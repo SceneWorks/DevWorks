@@ -200,6 +200,11 @@ pub(super) fn run(
                 break;
             }
         }
+        if let Some(reason) = unavailable {
+            // Both receipts are already durable. An unexecuted trial cannot become
+            // adoption evidence, and the review must retain its exact diagnostic.
+            return Err(reason);
+        }
         let settings = settings.ok_or("No native trials were selected.")?;
         if let Some(suite) = suite {
             let definition = suite.definition(stage.change(), settings)?;
@@ -217,7 +222,7 @@ pub(super) fn run(
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-        } else if unavailable.is_none() {
+        } else {
             let case = &cases[0].1;
             let definition = PairedContrastDefinition {
                 subject,
@@ -245,6 +250,6 @@ pub(super) fn run(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        unavailable.map_or(Ok(()), Err)
+        Ok(())
     })
 }

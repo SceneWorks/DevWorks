@@ -329,6 +329,27 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     ];
     drop(baseline);
     assert!(updater.pending_approval().unwrap().is_none());
+    let trusted_owner = executor().with_builds(BuildTrials::native(
+        update_authority.clone(),
+        Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
+    ));
+    let mut unapproved = case.private_snapshot().clone();
+    unapproved.grade.expected_answer = "changed grader".into();
+    let unapproved = FrozenTrial::freeze(unapproved).unwrap();
+    assert!(
+        trusted_owner
+            .begin_build_pair(&owner, arm.clone(), images.clone(), &unapproved, 1)
+            .await
+            .is_err()
+    );
+    let mut changed_check = arm.clone();
+    changed_check.check_id = id("outside-approved-check");
+    assert!(
+        trusted_owner
+            .begin_build_pair(&owner, changed_check, images.clone(), &case, 1)
+            .await
+            .is_err()
+    );
     let replacement = || {
         let (updater, other) =
             build_update_stage::select(&f, &workspace, &candidate, &grant, &proposal, true);
