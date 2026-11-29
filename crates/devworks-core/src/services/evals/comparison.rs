@@ -219,43 +219,54 @@ pub struct ComparisonDefinition {
     pub design: ComparisonDesign,
 }
 
+pub(super) fn validate_metrics(
+    metrics: &[MetricDefinition],
+    target_metric: &Id,
+    has_judge: bool,
+) -> Result<(), StorageError> {
+    if metrics.is_empty()
+        || metrics.len() > MAX_METRICS
+        || !distinct(metrics.iter().map(|metric| &metric.check_id))
+        || !metrics
+            .iter()
+            .any(|metric| &metric.check_id == target_metric)
+    {
+        return Err(invalid(
+            "comparison must declare a unique target and suite metrics",
+        ));
+    }
+    for metric in metrics {
+        metric
+            .minimum_effect
+            .check()
+            .map_err(StorageError::InvalidRecord)?;
+        metric
+            .minimum_coverage
+            .check()
+            .map_err(StorageError::InvalidRecord)?;
+        metric
+            .confidence
+            .check()
+            .map_err(StorageError::InvalidRecord)?;
+        if !(0.0..1.0).contains(&metric.confidence.get())
+            || metric.confidence.get() == 0.0
+            || metric.minimum_sample == 0
+            || matches!(metric.source, MetricSource::CalibratedRubric { .. }) && !has_judge
+        {
+            return Err(invalid("invalid metric confidence or minimum sample"));
+        }
+    }
+    Ok(())
+}
+
 impl ComparisonDefinition {
     pub fn binding(&self) -> Result<Digest, StorageError> {
         self.subject.check()?;
-        if self.metrics.is_empty()
-            || self.metrics.len() > MAX_METRICS
-            || !distinct(self.metrics.iter().map(|metric| &metric.check_id))
-            || !self
-                .metrics
-                .iter()
-                .any(|metric| metric.check_id == self.target_metric)
-        {
-            return Err(invalid(
-                "comparison must declare a unique target and suite metrics",
-            ));
-        }
-        for metric in &self.metrics {
-            metric
-                .minimum_effect
-                .check()
-                .map_err(StorageError::InvalidRecord)?;
-            metric
-                .minimum_coverage
-                .check()
-                .map_err(StorageError::InvalidRecord)?;
-            metric
-                .confidence
-                .check()
-                .map_err(StorageError::InvalidRecord)?;
-            if !(0.0..1.0).contains(&metric.confidence.get())
-                || metric.confidence.get() == 0.0
-                || metric.minimum_sample == 0
-                || matches!(metric.source, MetricSource::CalibratedRubric { .. })
-                    && self.measurement.judge.is_none()
-            {
-                return Err(invalid("invalid metric confidence or minimum sample"));
-            }
-        }
+        validate_metrics(
+            &self.metrics,
+            &self.target_metric,
+            self.measurement.judge.is_some(),
+        )?;
         if let ComparisonDesign::MatchedTrials { cases, .. } = &self.design {
             let snapshots: HashSet<_> = cases
                 .iter()
