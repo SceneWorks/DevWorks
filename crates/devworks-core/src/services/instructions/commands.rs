@@ -413,10 +413,20 @@ impl InstructionService {
                 result: result(kind, Op::SetEnabled, record(&item, &revision, None)?),
             });
         }
+        let before = crate::services::evals::adoption::instructions::effective_skill(
+            tx.instructions(),
+            &item,
+        )?;
         item.enabled = enabled;
         item.version += 1;
         item.updated_at_ms = tx.now_ms();
         tx.instructions().update_instruction_item(&item)?;
+        crate::services::evals::adoption::instructions::enabled(
+            tx,
+            ctx.principal(),
+            &item,
+            before,
+        )?;
         event(
             tx,
             ctx.principal(),

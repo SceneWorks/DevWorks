@@ -61,6 +61,8 @@ pub struct TrialReceipt {
     /// raw instruction/model experiments remain readable without this attestation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_preparation: Option<String>,
     pub subject_revision: SubjectRevision,
     pub snapshot: Digest,
     pub fixture: Digest,

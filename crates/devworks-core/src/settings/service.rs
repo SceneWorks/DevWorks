@@ -262,7 +262,8 @@ fn commit(
     if origin["kind"] != "RoleInstruction" {
         use crate::services::evals::adoption::{self, Reader};
         for change in adoption::settings::changes(tx.configuration(), current, plan)? {
-            let evidence = adoption::evaluate(&mut Reader::Write(tx), scope, &change)?;
+            let mut evidence = adoption::evaluate(&mut Reader::Write(tx), scope, &change)?;
+            evidence["owner"] = json!("settings");
             adoption::adopted(
                 tx,
                 ctx.principal(),
@@ -282,6 +283,7 @@ fn commit(
         model::BODY_SCHEMA_VERSION,
         doc,
     )?;
+    crate::services::evals::adoption::settings_changed(tx, scope, plan, saved.revision)?;
     let changes: Vec<Value> = plan
         .changed
         .iter()

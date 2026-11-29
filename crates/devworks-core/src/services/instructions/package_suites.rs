@@ -117,6 +117,20 @@ pub(super) fn require_current(
     ))
 }
 
+pub(crate) fn active_for_scope(
+    read: &dyn PackageRegistryRead,
+    scope: &ConfigScope,
+    revision: &StoredInstructionRevision,
+) -> Result<bool, StorageError> {
+    let source = origin(revision)?;
+    Ok(read.package(source.package_id.as_str())?.is_some_and(|p| {
+        current(&p, source.manifest_digest.as_str())
+            && scope
+                .project_id()
+                .is_none_or(|project| !policy::project_disabled(&p, project.0.as_str()))
+    }))
+}
+
 fn current(package: &StoredPackage, digest: &str) -> bool {
     package.installed && package.enabled && package.active_digest.as_deref() == Some(digest)
 }
