@@ -356,6 +356,28 @@ impl ManagedAssignments {
         })
     }
 
+    pub(super) async fn prepare_pair(
+        &self,
+        person: &InvocationContext,
+        campaign: &Id,
+        proposal: &Id,
+        assignment: &AssignmentId,
+        case: &FrozenTrial,
+        check: &Id,
+    ) -> Result<(Digest, Digest, Digest), StorageError> {
+        let input = self
+            .inputs(&Request {
+                person: person.clone(),
+                campaign: campaign.clone(),
+                proposal: proposal.clone(),
+                assignment: assignment.clone(),
+                case: case.clone(),
+                check: check.clone(),
+            })
+            .await?;
+        Ok((input.source, input.routing.digest, input.preparation))
+    }
+
     pub async fn open(
         &self,
         person: &InvocationContext,
@@ -434,6 +456,7 @@ impl ManagedAssignments {
             "sourceEnabled":matches!(&input.assignment.independent_review,Some(IndependentReview::Plan{attempt,..}) if attempt.source_phase)});
         let source = input.source.clone();
         let route = input.routing.digest.clone();
+        let (bound_key, bound_source, bound_route) = (key.clone(), source.clone(), route.clone());
         let frozen_at = input.routing.captured_at;
         let (person, campaign, project) = (person.clone(), r.campaign.clone(), project.clone());
         let expected_input = json!([
@@ -455,6 +478,14 @@ impl ManagedAssignments {
             store::write(&self.parent, WriteOptions::host_state(), move |tx| {
                 authorize(tx, &person, &project)?;
                 let producer = tx.running_image().ok_or(StorageError::ViewUnavailable)?;
+                if let Some(bound) = super::saved_managed_manifest(tx.evals(), &bound_key)?
+                    .and_then(|manifest| manifest.managed_trial)
+                    && (bound.source != bound_source
+                        || bound.routing != bound_route
+                        || bound.evaluator != producer)
+                {
+                    return Err(StorageError::ViewUnavailable);
+                }
                 let binding = json!([expected_input, producer]);
                 let at = if let Some(row) =
                     tx.evals().eval_evidence(&project, &campaign, &source_key)?
@@ -1454,13 +1485,25 @@ impl ManagedProfile {
         tx: &mut dyn WriteTransaction,
     ) -> Result<(), StorageError> {
         let k = self.key();
-        let manifest = super::saved_manifest(tx.evals(), &k.project, &k.campaign)?
-            .ok_or(StorageError::ScopeDenied)?;
+        let manifest =
+            super::saved_managed_manifest(tx.evals(), k)?.ok_or(StorageError::ScopeDenied)?;
+        let scorer = self.request.case.measurement_digest(&self.request.check);
+        let paired = match &manifest.managed_trial {
+            Some(binding)
+                if binding.assignment == self.request.assignment
+                    && binding.evaluator == self.producer
+                    && binding.source == self.source
+                    && binding.routing == self.routing.digest =>
+            {
+                Some((&scorer, &binding.task))
+            }
+            None if manifest.managed == Some(k.arm) => None,
+            _ => return Err(StorageError::ScopeDenied),
+        };
         if manifest.owner != *self.parent_person().principal()
             || manifest.snapshot != k.snapshot
             || manifest.project != k.project
             || k.repetition > manifest.repetitions
-            || manifest.managed != Some(k.arm)
             || manifest.arm.subject != k.proposal
             || manifest.arm.check_id != self.request.check
             || !(1..=crate::agent_turns::output_headroom(None) as u32)
@@ -1478,6 +1521,7 @@ impl ManagedProfile {
             &self.request.check,
             k,
             &self.request.case.fixture_digest(),
+            paired,
         )
     }
 }

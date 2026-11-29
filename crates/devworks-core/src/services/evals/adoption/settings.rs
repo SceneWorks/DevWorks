@@ -204,7 +204,17 @@ pub fn validate_managed_measurement(
     check: &Id,
     key: &crate::services::evals::managed_profile::ProfileKey,
     fixture: &Digest,
+    paired: Option<(&Digest, &super::super::trial::BuildEvidence)>,
 ) -> Result<(), StorageError> {
+    if let Some((_, task)) = paired
+        && !super::super::managed_profile::evidence::task_is_current(
+            tx.artifacts(),
+            &key.project,
+            task,
+        )?
+    {
+        return Err(StorageError::ViewUnavailable);
+    }
     let subject = EvalSubjectRef {
         kind: EvalSubjectKind::Routing,
         name: BoundedText(crate::settings::catalog::MANAGED_AUTO_KEY.into()),
@@ -216,10 +226,13 @@ pub fn validate_managed_measurement(
         if suite.measurement.binding()? == *expected
             && suite.metrics.iter().any(|m| m.check_id == *check)
             && suite.case_projects.values().any(|c| {
-                c.project == key.project
-                    && c.case_identity == key.case_identity
+                c.case_identity == key.case_identity
                     && c.snapshot.as_ref() == Some(&key.snapshot)
                     && c.fixture.as_ref() == Some(fixture)
+                    && match paired {
+                        Some((scorer, _)) => c.permits(check, scorer),
+                        None => c.project == key.project,
+                    }
             })
         {
             return Ok(());

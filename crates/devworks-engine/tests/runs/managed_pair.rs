@@ -101,9 +101,7 @@ async fn attach(
     owner: &InvocationContext,
     proposal: &Id,
     project: &ProjectId,
-    case: &FrozenTrial,
-    baseline: &TrialReceipt,
-    candidate: &TrialReceipt,
+    trials: &[(FrozenTrial, TrialReceipt, TrialReceipt)],
 ) {
     let (scope, change, suite) = read(app.store().as_ref(), |snapshot| {
         let key = devworks_core::settings::catalog::MANAGED_AUTO_KEY;
@@ -120,7 +118,25 @@ async fn attach(
         let measured = measurement::resolve(&item, &revision)?.unwrap();
         Ok((scope, change, measured))
     });
-    let case_id = id("managed-case");
+    let mut cases = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, (case, baseline, candidate)) in trials.iter().enumerate() {
+        let case_id = id(&format!("managed-case-{index}"));
+        cases.push(FrozenCase {
+            id: case_id.clone(),
+            snapshot: Digest::try_from(case.identity().to_owned()).unwrap(),
+            fixture: case.fixture_digest(),
+            origin: CaseOrigin::Independent,
+            trial_measurement: Some(case.measurement_digest(&id("check"))),
+            case_identity: Some(case.case_identity()),
+        });
+        pairs.push(NativeTrialPair {
+            case_id,
+            baseline_run: baseline.id.clone(),
+            candidate_run: candidate.id.clone(),
+        });
+    }
+    let baseline = &trials[0].1;
     let definition = ComparisonDefinition {
         subject: SubjectComparison {
             subject: change.subject.clone(),
@@ -133,14 +149,7 @@ async fn attach(
         metrics: suite.metrics,
         design: ComparisonDesign::MatchedTrials {
             settings: baseline.settings.clone(),
-            cases: vec![FrozenCase {
-                id: case_id.clone(),
-                snapshot: Digest::try_from(case.identity().to_owned()).unwrap(),
-                fixture: case.fixture_digest(),
-                origin: CaseOrigin::Independent,
-                trial_measurement: Some(case.measurement_digest(&id("check"))),
-                case_identity: Some(case.case_identity()),
-            }],
+            cases,
         },
     };
     let prepared = baseline.proposal_preparation.clone().unwrap();
@@ -152,11 +161,7 @@ async fn attach(
             prepared,
             project.clone(),
             definition,
-            vec![NativeTrialPair {
-                case_id,
-                baseline_run: baseline.id.clone(),
-                candidate_run: candidate.id.clone(),
-            }],
+            pairs,
             vec![],
         )
         .await
@@ -357,39 +362,35 @@ async fn qualify(directory: &Path, worker: bool) {
         s.runs().agent_assignment_context(&assignment)
     })
     .unwrap();
-    let case = FrozenTrial::freeze(TrialCase {
-        source: "recorded native assignment".into(),
-        captured_at_ms: 1,
-        task: source.brief,
-        files: Default::default(),
-        source_files: Default::default(),
-        new_paths: Default::default(),
-        read_only: true,
-        checks_pass: true,
-        review_approved: false,
-        grade: Grade {
-            expected_answer: "private expected answer".into(),
-            accepted_answers: vec!["observed result".into()],
-            expected_files: Default::default(),
-            require_delivery: false,
-            private_resources: Default::default(),
-        },
-    })
-    .unwrap();
-    let measurement = approved_suite(&f, &case);
-    let proposal = stage(&f, &app, &agent);
+    let cases = ["stale redirect", "latest redirect"].map(|contents| {
+        FrozenTrial::freeze(TrialCase {
+            source: "recorded native assignment".into(),
+            captured_at_ms: 1,
+            task: source.brief.clone(),
+            files: [("recorded-state.txt".into(), contents.into())].into(),
+            source_files: Default::default(),
+            new_paths: Default::default(),
+            read_only: true,
+            checks_pass: true,
+            review_approved: false,
+            grade: Grade {
+                expected_answer: "private expected answer".into(),
+                accepted_answers: vec!["observed result".into()],
+                expected_files: Default::default(),
+                require_delivery: false,
+                private_resources: Default::default(),
+            },
+        })
+        .unwrap()
+    });
+    let measurement = approved_suite_cases(&f, &cases, "held-out-origin");
+    let proposal = stage(&f, &app, &f.agent);
     let untested = preview(&f, &app, &f.user, &proposal);
     assert_eq!(
         untested["reviewedContent"]["evaluation"]["overrideRequired"],
         true
     );
-    let (builds, task) = native_task(
-        &app,
-        &owner,
-        &project,
-        directory,
-        std::slice::from_ref(&case),
-    );
+    let (builds, task) = native_task(&app, &owner, &project, directory, &cases);
     let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join("git"))
         .find(|p| p.is_file())
@@ -401,108 +402,110 @@ async fn qualify(directory: &Path, worker: bool) {
         )
         .unwrap()
         .with_builds(builds);
-    let arms = trials
-        .begin_managed_pair(
-            &owner,
-            TrialArm {
-                id: id("managed-policy-pair"),
-                subject: proposal.clone(),
-                revision: Revision::new(1).unwrap(),
-                subject_field: SubjectField::Model,
-                instructions: String::new(),
-                model: id("watch-model"),
-                max_tokens: 8192,
-                temperature: None,
-                check_id: id("check"),
-                measurement_binding: Some(measurement),
-            },
-            assignment.clone(),
-            (BuildArm::Candidate, task.clone()),
-            &case,
-            1,
-        )
-        .await
-        .unwrap();
-    let baseline = trials
-        .repetition(&owner, &arms[0], 1, Cancellation::new())
-        .await
-        .unwrap();
-    assert_eq!(wire.requests.lock().unwrap().len(), 1);
-    let candidate_run = || trials.repetition(&owner, &arms[1], 1, Cancellation::new());
-    let (candidate, duplicate) = tokio::join!(candidate_run(), candidate_run());
-    let candidate = candidate.unwrap();
-    assert_eq!(json!(duplicate.unwrap()), json!(candidate));
-    for receipt in [&baseline, &candidate] {
-        assert!(receipt.isolation_verified, "{receipt:?}");
-        assert_eq!(receipt.passed, Some(true));
-        let evidence = receipt.managed.as_ref().unwrap();
-        assert_eq!(evidence.source_assignment, assignment);
-        assert_eq!(evidence.task.artifact, task);
-        assert_eq!(evidence.evaluation_producer, evaluator);
-        assert_eq!(evidence.assignment_producer, evaluator);
-        assert_ne!(evidence.evaluation_producer, task.sha256);
-    }
-    assert_eq!(baseline.fixture, candidate.fixture);
-    assert_eq!(
-        baseline.managed.as_ref().unwrap().routing,
-        candidate.managed.as_ref().unwrap().routing
-    );
-    let candidate_evidence = candidate.managed.as_ref().unwrap();
-    assert!(baseline.managed.as_ref().unwrap().classifier.is_none());
-    assert_eq!(
-        json!(candidate_evidence.classifier)["classifier"],
-        if worker { "Low" } else { "SystemOne" },
-    );
-    assert_eq!(
-        json!(candidate_evidence.tier),
-        if worker { "Low" } else { "High" }
-    );
-    let requests = wire
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|r| r["model"].as_str().unwrap().to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(candidate_evidence.effects.len(), requests.len() - 1);
-    let amounts = read(&*f.store, |s| {
-        candidate_evidence
-            .effects
+    let mut observed = Vec::new();
+    for (index, case) in cases.into_iter().enumerate() {
+        let previous_requests = wire.requests.lock().unwrap().len();
+        let arms = trials
+            .begin_managed_pair(
+                &owner,
+                TrialArm {
+                    id: id(&format!("managed-policy-pair-{index}")),
+                    subject: proposal.clone(),
+                    revision: Revision::new(1).unwrap(),
+                    subject_field: SubjectField::Model,
+                    instructions: String::new(),
+                    model: id("watch-model"),
+                    max_tokens: 8192,
+                    temperature: None,
+                    check_id: id("check"),
+                    measurement_binding: Some(measurement.clone()),
+                },
+                assignment.clone(),
+                (BuildArm::Candidate, task.clone()),
+                &case,
+                1,
+            )
+            .await
+            .unwrap();
+        let baseline = trials
+            .repetition(&owner, &arms[0], 1, Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(wire.requests.lock().unwrap().len() - previous_requests, 1);
+        let candidate_run = || trials.repetition(&owner, &arms[1], 1, Cancellation::new());
+        let (candidate, duplicate) = tokio::join!(candidate_run(), candidate_run());
+        let candidate = candidate.unwrap();
+        assert_eq!(json!(duplicate.unwrap()), json!(candidate));
+        for receipt in [&baseline, &candidate] {
+            assert!(receipt.isolation_verified, "{receipt:?}");
+            assert_eq!(receipt.passed, Some(true));
+            let evidence = receipt.managed.as_ref().unwrap();
+            assert_eq!(evidence.source_assignment, assignment);
+            assert_eq!(evidence.task.artifact, task);
+            assert_eq!(evidence.evaluation_producer, evaluator);
+            assert_eq!(evidence.assignment_producer, evaluator);
+            assert_ne!(evidence.evaluation_producer, task.sha256);
+        }
+        assert_eq!(baseline.fixture, candidate.fixture);
+        assert_eq!(
+            baseline.managed.as_ref().unwrap().routing,
+            candidate.managed.as_ref().unwrap().routing
+        );
+        let candidate_evidence = candidate.managed.as_ref().unwrap();
+        assert!(baseline.managed.as_ref().unwrap().classifier.is_none());
+        assert_eq!(
+            json!(candidate_evidence.classifier)["classifier"],
+            if worker { "Low" } else { "SystemOne" },
+        );
+        assert_eq!(
+            json!(candidate_evidence.tier),
+            if worker { "Low" } else { "High" }
+        );
+        let requests = wire.requests.lock().unwrap()[previous_requests..]
             .iter()
-            .map(|stage| {
-                let result = s
-                    .evals()
-                    .eval_evidence(
-                        &project,
-                        &candidate_evidence.profile.campaign,
-                        &format!("managed/effect/{}/result", stage.request.as_str()),
-                    )?
-                    .unwrap();
-                assert_eq!(result["attempt"], json!(stage.attempt));
-                Ok(result["pricedMicroUsd"].as_i64().unwrap())
-            })
-            .collect::<Result<Vec<_>, _>>()
-    });
-    assert!(amounts.iter().sum::<i64>() > 0);
-    assert!(
-        requests.iter().any(|model| model == "decision-b-upstream"),
-        "{requests:?}"
-    );
-    assert_eq!(
-        requests.iter().any(|model| model == "low-a-upstream"),
-        worker,
-        "{requests:?}"
-    );
-    let replay = trials
-        .repetition(&owner, &arms[1], 1, Cancellation::new())
-        .await
-        .unwrap();
-    assert_eq!(json!(replay), json!(candidate));
-    assert_eq!(wire.requests.lock().unwrap().len(), requests.len());
-    attach(
-        &app, &f.user, &proposal, &project, &case, &baseline, &candidate,
-    )
-    .await;
+            .map(|r| r["model"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(candidate_evidence.effects.len(), requests.len() - 1);
+        let amounts = read(&*f.store, |s| {
+            candidate_evidence
+                .effects
+                .iter()
+                .map(|stage| {
+                    let result = s
+                        .evals()
+                        .eval_evidence(
+                            &project,
+                            &candidate_evidence.profile.campaign,
+                            &format!("managed/effect/{}/result", stage.request.as_str()),
+                        )?
+                        .unwrap();
+                    assert_eq!(result["attempt"], json!(stage.attempt));
+                    Ok(result["pricedMicroUsd"].as_i64().unwrap())
+                })
+                .collect::<Result<Vec<_>, _>>()
+        });
+        assert!(amounts.iter().sum::<i64>() > 0);
+        assert!(
+            requests.iter().any(|model| model == "decision-b-upstream"),
+            "{requests:?}"
+        );
+        assert_eq!(
+            requests.iter().any(|model| model == "low-a-upstream"),
+            worker,
+            "{requests:?}"
+        );
+        let replay = trials
+            .repetition(&owner, &arms[1], 1, Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(json!(replay), json!(candidate));
+        assert_eq!(
+            wire.requests.lock().unwrap().len(),
+            previous_requests + requests.len()
+        );
+        observed.push((case, baseline, candidate));
+    }
+    attach(&app, &f.user, &proposal, &project, &observed).await;
     let reviewed = preview(&f, &app, &f.user, &proposal);
     let review = &reviewed["reviewedContent"]["evaluation"];
     assert_eq!(review["subjects"][0]["label"], "inconclusive", "{reviewed}");
@@ -524,8 +527,8 @@ async fn qualify(directory: &Path, worker: bool) {
             tx.instructions().update_instruction_item(&suite)
         });
         assert!(matches!(
-            decide(&f, &app, &f.user, &reviewed, &rationale),
-            DomainCommandReply::Rejected { .. }
+            decision(&decide(&f, &app, &f.user, &reviewed, &rationale)),
+            DomainDecision::Refused { .. }
         ));
         let refreshed = preview(&f, &app, &f.user, &proposal);
         let review = &refreshed["reviewedContent"]["evaluation"];
@@ -546,9 +549,13 @@ async fn qualify(directory: &Path, worker: bool) {
     h.wait_released();
     let config = sqlite_config(&h);
     let store = SqliteStore::open(config).unwrap();
-    let reopened = read(&store, |snapshot| {
-        load_receipt(snapshot.evals(), &project, &candidate.id)
-    })
-    .unwrap();
-    assert_eq!(json!(reopened), json!(candidate));
+    for (_, baseline, candidate) in observed {
+        for receipt in [baseline, candidate] {
+            let reopened = read(&store, |snapshot| {
+                load_receipt(snapshot.evals(), &project, &receipt.id)
+            })
+            .unwrap();
+            assert_eq!(json!(reopened), json!(receipt));
+        }
+    }
 }

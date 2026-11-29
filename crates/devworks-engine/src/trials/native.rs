@@ -81,6 +81,8 @@ struct ManagedBinding {
     subject: Id,
     setting: SubjectRevision,
     preparation: Digest,
+    source: Digest,
+    routing: Digest,
     evaluator: Digest,
     task: BuildEvidence,
 }
@@ -459,6 +461,22 @@ impl NativeTrials {
         })
         .await?;
         let campaign = campaign(ctx, &controls.id);
+        let (source, routing, current_preparation) = self
+            .managed_assignments
+            .as_ref()
+            .ok_or(StorageError::ViewUnavailable)?
+            .prepare_pair(
+                ctx,
+                &campaign,
+                &controls.subject,
+                &assignment,
+                case,
+                &controls.check_id,
+            )
+            .await?;
+        if current_preparation != preparation {
+            return Err(StorageError::ViewUnavailable);
+        }
         let policies = [Arm::Baseline, Arm::Candidate];
         let ids = policies.map(|policy| opaque("managed-arm", &(&controls.id, policy)));
         let arms = policies
@@ -477,6 +495,8 @@ impl NativeTrials {
                     subject: subject.clone(),
                     setting,
                     preparation: preparation.clone(),
+                    source: source.clone(),
+                    routing: routing.clone(),
                     evaluator: evaluator.clone(),
                     task: task.clone(),
                 };

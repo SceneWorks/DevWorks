@@ -1479,11 +1479,25 @@ fn pin(
 }
 
 fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
+    approved_suite_cases(f, std::slice::from_ref(case), "project-a")
+}
+
+fn approved_suite_cases(f: &Fx, cases: &[FrozenTrial], origin: &str) -> Digest {
     use devworks_core::services::evals::measurement;
-    let case_identity = case.case_identity();
-    let scorer = case.measurement_digest(&id("check"));
-    let snapshot = case.identity().to_owned();
-    let fixture = case.fixture_digest();
+    let mut catalog = serde_json::Map::new();
+    let resources = cases
+        .iter()
+        .enumerate()
+        .map(|(index, case)| {
+            let path = format!("cases/managed-{index}.jsonl");
+            catalog.insert(path.clone(), json!({
+            "project": origin, "caseIdentity": case.case_identity(), "snapshot": case.identity(),
+            "fixture": case.fixture_digest(), "checkId": "check",
+            "scorerDigest": case.measurement_digest(&id("check"))
+        }));
+            json!({"path": path, "sha256": case.identity()})
+        })
+        .collect::<Vec<_>>();
     f.tx(move|_,tx|{
         let mut item=StoredInstructionItem {
             id:id("managed-suite"),kind:InstructionKind::Suite,name:"Managed suite".into(),scope:ConfigScope::Workspace,
@@ -1498,8 +1512,8 @@ fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
              "measures":[{"kind":"Routing","name":"routing.managedAuto"}],"exceptions":[],
              "comparison":{"targetMetric":"check","metrics":[{"checkId":"check","direction":"higher_is_better","method":"difference_in_mean_run_pass_rates",
              "uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.05,"minimumSample":1,"minimumCoverage":1.0,"provisional":false}],
-             "caseProjects":{"cases/managed.jsonl":{"project":"project-a","caseIdentity":case_identity,"snapshot":snapshot,"fixture":fixture,"checkId":"check","scorerDigest":scorer}}}
-            }}),resources:json!([{"path":"cases/managed.jsonl","sha256":snapshot}]),applicability:vec![],approval_id:None,
+             "caseProjects":catalog}
+            }}),resources:json!(resources),applicability:vec![],approval_id:None,
             created_at_ms:1,decided_at_ms:Some(1),confined_project:None};
         tx.instructions().insert_instruction_revision(&revision)?;
         item.latest_revision=1;

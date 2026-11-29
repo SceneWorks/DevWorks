@@ -19,6 +19,10 @@ pub(super) struct Proof {
 }
 
 impl Proof {
+    pub(super) fn proposal(&self) -> &Id {
+        &self.proposal
+    }
+
     pub(super) fn displayed_provenance(&self) -> Value {
         json!({
             "assignmentProducer": self.evaluator,

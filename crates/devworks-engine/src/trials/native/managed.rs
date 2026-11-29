@@ -41,6 +41,7 @@ pub(super) struct ManagedExecution {
 struct ManagedAgent<'a> {
     next_turn: std::sync::atomic::AtomicU16,
     review: std::sync::Mutex<Option<(u8, String)>>,
+    retry: std::sync::Mutex<Option<StorageError>>,
     trials: &'a NativeTrials,
     parent: Arc<Runtime>,
     profile: Arc<ManagedProfile>,
@@ -101,6 +102,7 @@ impl NativeTrials {
         let agent = ManagedAgent {
             next_turn: 1.into(),
             review: Default::default(),
+            retry: Default::default(),
             trials: self,
             parent,
             profile: profile.clone(),
@@ -162,12 +164,20 @@ impl NativeTrials {
                         ))
                         .await
                     }
+                    Err(TurnError::Store(
+                        error @ (StorageError::Busy | StorageError::CommitUnknown),
+                    )) => {
+                        return Err(error);
+                    }
                     Err(err) => {
                         unavailable(&format!("managed assignment routing unavailable: {err:?}"))
                     }
                 }
             }
         };
+        if let Some(error) = agent.retry.into_inner().expect("managed trial retry lock") {
+            return Err(error);
+        }
         if run.score.is_some() {
             profile.end_execution_turn().await?;
         }
@@ -652,12 +662,14 @@ impl ManagedAgent<'_> {
             let reference =
                 Box::pin(turn.managed_reference(self.trials, self.profile.clone(), sandbox_turn))
                     .await
-                    .map_err(|_| "managed sandbox admission unavailable")?;
+                    .map_err(|error| {
+                        self.record_retry(error, "managed sandbox admission unavailable")
+                    })?;
             let row = self
                 .trials
                 .managed_effect(self.profile.clone(), reference, cancel.clone())
                 .await
-                .map_err(|_| "managed provider unavailable")?;
+                .map_err(|error| self.record_retry(error, "managed provider unavailable"))?;
             let inference = self.inference_evidence(&row)?;
             match row.response {
                 ManagedResponse::Text { .. } | ManagedResponse::Turn { .. } => {}
@@ -678,7 +690,8 @@ impl ManagedAgent<'_> {
             }
             let (text, tools) = match Box::pin(transcript::consume(self, &row)).await {
                 Ok(output) => output,
-                Err(_) => {
+                Err(error) => {
+                    self.record_retry(error, "managed transcript delivery unavailable");
                     return Ok(TrialResponse {
                         terminal: Some("managed transcript delivery unavailable"),
                         text: String::new(),
@@ -745,6 +758,13 @@ impl ManagedAgent<'_> {
                 inference,
             });
         }
+    }
+
+    fn record_retry(&self, error: StorageError, diagnostic: &'static str) -> &'static str {
+        if matches!(error, StorageError::Busy | StorageError::CommitUnknown) {
+            *self.retry.lock().expect("managed trial retry lock") = Some(error);
+        }
+        diagnostic
     }
 }
 

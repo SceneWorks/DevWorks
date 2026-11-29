@@ -56,6 +56,12 @@ impl Reader<'_> {
             Self::Write(t) => t.running_image(),
         }
     }
+    fn price_revision(&mut self) -> Result<i64, StorageError> {
+        match self {
+            Self::Snapshot(s) => s.usage().price_revision(),
+            Self::Write(t) => t.usage().price_revision(),
+        }
+    }
     fn artifacts(&mut self) -> &dyn ArtifactRead {
         match self {
             Self::Snapshot(s) => s.artifacts(),
@@ -115,6 +121,12 @@ impl Reader<'_> {
 
 fn namespace(change: &Change, suite: Option<&Id>) -> String {
     format!("eval.proposal.{}", digest(&json!([change, suite])))
+}
+fn managed_namespace(change: &Change, suite: &Id, proposal: &Id) -> String {
+    format!(
+        "eval.proposal.{}",
+        digest(&json!([change, suite, proposal]))
+    )
 }
 
 // Only public active measurement revisions can contribute to approval. A draft or a
@@ -290,9 +302,10 @@ fn fingerprint(
     ]));
     if super::managed_profile::measures_managed_auto(&change.subject) {
         return Ok(digest(&json!([
-            "eval-adoption-managed-auto-v1",
+            "eval-adoption-managed-auto-v2",
             preparation,
-            read.running_image()
+            read.running_image(),
+            read.price_revision()?
         ])));
     }
     Ok(preparation)
@@ -441,11 +454,15 @@ pub fn attach_comparison(
     let mut body = json!({"preparation":prepared,
         "binding":definition.binding()?,"evidenceDigest":evidence.evidence_digest(),"measurement": definition.measurement,
         "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label});
-    if let Some(proof) = managed {
+    let namespace = if let Some(proof) = managed {
+        let key = managed_namespace(change, &item.id, proof.proposal());
         body["managedTrialProvenance"] = proof.displayed_provenance();
         body["managedProof"] = json!(proof);
-    }
-    save(tx, scope, &namespace(change, Some(&item.id)), body)
+        key
+    } else {
+        namespace(change, Some(&item.id))
+    };
+    save(tx, scope, &namespace, body)
 }
 
 fn measurement_matches(
@@ -632,9 +649,11 @@ pub(crate) fn evaluate_for(
     let managed_subject = super::managed_profile::measures_managed_auto(&change.subject);
     let mut results = Vec::new();
     for (item, rev) in &suites {
-        let stored = read
-            .config()
-            .current(scope, &namespace(change, Some(&item.id)))?;
+        let key = match reviewed {
+            Some((_, proposal)) if managed_subject => managed_namespace(change, &item.id, proposal),
+            _ => namespace(change, Some(&item.id)),
+        };
+        let stored = read.config().current(scope, &key)?;
         let mut result = stored
             .filter(|r| r.body["preparation"] == prepared)
             .map(|r| r.body);
@@ -687,9 +706,15 @@ pub(crate) fn review(results: Vec<Value>, agent_authored: bool) -> Option<Value>
         && results
             .iter()
             .any(|r| matches!(r["label"].as_str(), Some("regressed" | "unvalidated")));
-    Some(
-        json!({"binding":digest(&json!([agent_authored,results])),"overrideRequired":blocked,"agentAuthored":agent_authored,"subjects":results}),
-    )
+    let exact = results.iter().any(|result| {
+        result["subject"]["subject"]["kind"] == "Routing"
+            && result["subject"]["subject"]["name"] == crate::settings::catalog::MANAGED_AUTO_KEY
+    });
+    let mut review = json!({"binding":digest(&json!([agent_authored,results])),"overrideRequired":blocked,"agentAuthored":agent_authored,"subjects":results});
+    if exact {
+        review["exactComparison"] = json!(true);
+    }
+    Some(review)
 }
 
 /// The native decision ingress authenticates the entire rationale. Bind explicit override
@@ -698,7 +723,7 @@ pub fn decision_reason(review: &Value, reason: &str, accept_override: bool) -> O
     if reason.trim().is_empty() || (review["overrideRequired"] == true) != accept_override {
         return None;
     }
-    if review["agentAuthored"] == false {
+    if review["agentAuthored"] == false && review["exactComparison"] != true {
         // Human-authored proposals keep the normal decision rationale and an observation.
         return Some(reason.to_owned());
     }
@@ -714,7 +739,7 @@ pub fn decision_reason(review: &Value, reason: &str, accept_override: bool) -> O
     ))
 }
 pub(crate) fn accepts(review: &Value, reason: &str) -> bool {
-    if review["agentAuthored"] == false {
+    if review["agentAuthored"] == false && review["exactComparison"] != true {
         return !reason.trim().is_empty();
     }
     let Some((_, text)) = reason.split_once('\n') else {
