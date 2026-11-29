@@ -46,6 +46,17 @@ impl Reader<'_> {
             Self::Write(t) => t.packages(),
         }
     }
+    fn routing_environment(&mut self) -> Result<String, StorageError> {
+        match self {
+            Self::Snapshot(s) => {
+                crate::services::router::trial_environment(s.router(), s.stamp().now_ms)
+            }
+            Self::Write(t) => {
+                let now = t.now_ms();
+                crate::services::router::trial_environment(t.router(), now)
+            }
+        }
+    }
     fn config(&mut self) -> &dyn ConfigurationRead {
         match self {
             Self::Snapshot(s) => s.configuration(),
@@ -216,6 +227,7 @@ fn fingerprint(
         change,
         baseline_id,
         settings_digest(read.config(), scope)?,
+        read.routing_environment()?,
         suites
             .iter()
             .map(|(i, r)| (&i.id, i.active_revision, &r.content_digest))
