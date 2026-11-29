@@ -14,6 +14,7 @@ use devworks_core::{
 use devworks_engine::trials::{
     FrozenTrial, Grade, TrialCase, native::managed_effect::ManagedResponse,
 };
+pub(super) use execution::execute_code_reviewer;
 
 #[test]
 fn managed_classifier_dispatch_and_replay_share_the_native_parent_charge() {
@@ -196,12 +197,15 @@ impl StreamingHttp for ObservedWire {
                 });
             }
         }
-        if self.scenario == Scenario::ExecutePlan {
+        if matches!(
+            self.scenario,
+            Scenario::ExecutePlan | Scenario::ExecutePlanDenied
+        ) {
             let request: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
             let frame = if request.to_string().contains("captured_rebuild_contract") {
                 json!({"choices":[{"index":0,"delta":{"content":r#"{"needsSource":false,"findings":[]}"#},"finish_reason":"stop"}]})
             } else if request["tools"].as_array().is_some_and(|t| !t.is_empty()) {
-                let args = json!({"scope":{"kind":"Project","projectId":"project-a"},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":"lib.rs","startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}});
+                let args = json!({"scope":{"kind":"Project","projectId":"project-a"},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":if self.scenario==Scenario::ExecutePlanDenied{"internal.rs"}else{"lib.rs"},"startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}});
                 json!({"choices":[{"index":0,"delta":{"reasoning_content":"inspect the authorized source","tool_calls":[{"index":0,"id":"read-exact-source","type":"function","function":{"name":"code_source_query","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
             } else {
                 json!({"choices":[{"index":0,"delta":{"content":r#"{"needsSource":true,"findings":[]}"#},"finish_reason":"stop"}]})
@@ -282,6 +286,7 @@ impl StreamingHttp for ObservedWire {
 enum Scenario {
     ExecuteHigh,
     ExecutePlan,
+    ExecutePlanDenied,
     ExecuteLow,
     ExecuteTyped,
     ExecuteTypedUnpriced,
@@ -327,6 +332,11 @@ fn managed_execution_retains_unpriced_systemone_charge() {
 fn managed_execution_plan_reviewer_consumes_real_source_and_exact_tool_reply() {
     exercise(Scenario::ExecutePlan)
 }
+#[test]
+fn managed_execution_denied_reviewer_source_records_the_actual_failed_call() {
+    exercise(Scenario::ExecutePlanDenied)
+}
+
 fn exercise(scenario: Scenario) {
     let typed = matches!(
         scenario,
@@ -382,7 +392,10 @@ fn exercise(scenario: Scenario) {
     ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
     if matches!(
         scenario,
-        Scenario::ToolReply | Scenario::PlanRestart | Scenario::ExecutePlan
+        Scenario::ToolReply
+            | Scenario::PlanRestart
+            | Scenario::ExecutePlan
+            | Scenario::ExecutePlanDenied
     ) {
         super::plan_review_tests::enable_source_index(&mut ports);
     }
@@ -409,6 +422,7 @@ async fn run_case(
         scenario,
         Scenario::ExecuteHigh
             | Scenario::ExecutePlan
+            | Scenario::ExecutePlanDenied
             | Scenario::Disabled
             | Scenario::ToolReply
             | Scenario::PlanRestart
@@ -444,7 +458,10 @@ async fn run_case(
         });
     let (plan, primary, case) = if matches!(
         scenario,
-        Scenario::ToolReply | Scenario::PlanRestart | Scenario::ExecutePlan
+        Scenario::ToolReply
+            | Scenario::PlanRestart
+            | Scenario::ExecutePlan
+            | Scenario::ExecutePlanDenied
     ) {
         let host = principal(&*f.store, "host", PrincipalKind::Host);
         let (actor, case, _, _) = super::managed_profiles::plan_source_case(
@@ -578,8 +595,12 @@ async fn run_case(
             | Scenario::ExecuteTyped
             | Scenario::ExecuteTypedUnpriced
             | Scenario::ExecutePlan
+            | Scenario::ExecutePlanDenied
     ) {
-        if scenario == Scenario::ExecutePlan {
+        if matches!(
+            scenario,
+            Scenario::ExecutePlan | Scenario::ExecutePlanDenied
+        ) {
             super::managed_profiles::allow_plan_source(&f, &primary.assignment_id);
         }
         execution::verify(
@@ -591,6 +612,8 @@ async fn run_case(
             &human,
             &case,
             &wire,
+            &profiles,
+            &primary.assignment_id,
         )
         .await;
         return;

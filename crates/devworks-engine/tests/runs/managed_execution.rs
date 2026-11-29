@@ -19,11 +19,14 @@ type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, &'static str>> + Send 
 fn sum(bytes: &[u8]) -> Digest {
     sha256_hex(bytes).try_into().unwrap()
 }
-struct Boundary;
+struct Boundary(Arc<std::sync::atomic::AtomicBool>);
 struct Channel(u8);
 impl BuildBoundary for Boundary {
     fn launch(&self, bytes: Box<[u8]>, _: Cancellation) -> Reply<'_, OpenedWorker> {
         Box::pin(async move {
+            if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("unsupported test executable confinement");
+            }
             Ok(OpenedWorker {
                 executable: sum(&bytes),
                 profile: sum(b"test profile"),
@@ -65,15 +68,15 @@ impl BuildWorker for Channel {
         Box::pin(async { Ok(()) })
     }
 }
-pub(super) async fn verify(
-    scenario: Scenario,
+fn signed_task(
     f: &Fx,
-    app: Arc<devworks_engine::Runtime>,
-    owner: Arc<NativeTrials>,
-    profile: Arc<ManagedProfile>,
+    app: &devworks_engine::Runtime,
     human: &InvocationContext,
     case: &FrozenTrial,
-    wire: &AutoWire,
+    unsupported: Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    BuildTrials,
+    devworks_core::services::evals::trial::BuildEvidence,
 ) {
     let project = human.project_id().unwrap();
     let image = |b: &[u8], commit: &str| ReleaseImage {
@@ -119,18 +122,85 @@ pub(super) async fn verify(
     let evidence = auth
         .bind(project, &grant.subject, BuildArm::Baseline, reference)
         .unwrap();
-    let owner = Arc::try_unwrap(owner)
-        .ok()
-        .unwrap()
-        .with_builds(BuildTrials::scripted(
-            auth,
-            sum(b"test profile"),
-            Arc::new(Boundary),
-        ));
+    let builds = BuildTrials::scripted(auth, sum(b"test profile"), Arc::new(Boundary(unsupported)));
+    (builds, evidence)
+}
+
+pub(super) async fn verify(
+    scenario: Scenario,
+    f: &Fx,
+    app: Arc<devworks_engine::Runtime>,
+    owner: Arc<NativeTrials>,
+    profile: Arc<ManagedProfile>,
+    human: &InvocationContext,
+    case: &FrozenTrial,
+    wire: &AutoWire,
+    profiles: &devworks_engine::trials::native::managed_assignment::ManagedAssignments,
+    source_assignment: &devworks_core::protocol::AssignmentId,
+) {
+    let unsupported = Arc::new(std::sync::atomic::AtomicBool::new(
+        scenario == Scenario::ExecuteHigh,
+    ));
+    let (builds, evidence) = signed_task(f, &app, human, case, unsupported.clone());
+    let owner = Arc::try_unwrap(owner).ok().unwrap().with_builds(builds);
+    if scenario == Scenario::ExecuteHigh {
+        let (denied, effects, observed) = owner
+            .scripted_managed_execution(app.clone(), profile.clone(), case, &evidence)
+            .await
+            .unwrap();
+        assert_eq!(
+            denied.unavailable.as_deref(),
+            Some("unsupported test executable confinement")
+        );
+        assert!(effects.is_empty() && observed["launch"].is_null() && observed["pin"].is_null());
+        assert!(wire.requests.lock().unwrap().is_empty());
+        unsupported.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     let (run, stages, route) = owner
         .scripted_managed_execution(app.clone(), profile.clone(), case, &evidence)
         .await
         .unwrap();
+    if scenario == Scenario::ExecutePlanDenied {
+        assert_eq!(
+            run.unavailable.as_deref(),
+            Some("managed transcript delivery unavailable"),
+            "{run:?}"
+        );
+        assert_eq!(stages.len(), 2);
+        assert!(
+            run.steps
+                .last()
+                .and_then(|s| s.inference.as_ref())
+                .is_some()
+        );
+        let last = run
+            .steps
+            .last()
+            .unwrap()
+            .inference
+            .as_ref()
+            .unwrap()
+            .attempt
+            .clone();
+        let recorded = read(profile.store().as_ref(), |s| {
+            s.sessions().tool_call(
+                profile.actor().session_id().unwrap(),
+                &last,
+                "read-exact-source",
+            )
+        })
+        .unwrap();
+        assert_eq!(recorded.outcome.as_deref(), Some("Failed"));
+        assert!(
+            wire.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| !r.to_string().contains("captured_rebuild_contract"))
+        );
+        app.shutdown().await;
+        return;
+    }
     assert_eq!(
         run.passed,
         Some(scenario != Scenario::ExecutePlan),
@@ -227,5 +297,116 @@ pub(super) async fn verify(
             .session_pin(profile.actor().session_id().unwrap()))
         .is_none()
     );
+    let original = profile.store().info();
+    let k = profile.key().clone();
+    drop(profile);
+    let reopened = Arc::new(
+        profiles
+            .open(
+                human,
+                k.campaign.clone(),
+                k.proposal.clone(),
+                source_assignment.clone(),
+                case,
+                id("check"),
+                k.arm,
+                k.repetition,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(reopened.store().info().store_id, original.store_id);
+    assert_ne!(reopened.store().info().boot_id, original.boot_id);
+    assert!(reopened.revalidate().await.is_err());
+    let (replayed, restored, observed) = owner
+        .scripted_managed_execution(app.clone(), reopened, case, &evidence)
+        .await
+        .unwrap();
+    assert_eq!(json!(replayed), json!(run));
+    assert_eq!(json!(restored), json!(stages));
+    assert_eq!(observed, route);
+    assert_eq!(wire.requests.lock().unwrap().len(), sends);
     app.shutdown().await;
+}
+
+pub(crate) async fn execute_code_reviewer(
+    f: &Fx,
+    app: Arc<devworks_engine::Runtime>,
+    human: &InvocationContext,
+    case: &FrozenTrial,
+    proposal: Id,
+    assignment: devworks_core::protocol::AssignmentId,
+) {
+    use devworks_engine::trials::native::{SubjectField, TrialArm, campaign};
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
+        .find(|p| p.is_file())
+        .unwrap();
+    let (builds, task) = signed_task(f, &app, human, case, Arc::default());
+    let native = app
+        .trial_executor(
+            git,
+            Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
+        )
+        .unwrap()
+        .with_builds(builds);
+    let arm = TrialArm {
+        id: id("code-review-policy-arm"),
+        subject: proposal.clone(),
+        revision: Revision::new(1).unwrap(),
+        subject_field: SubjectField::Model,
+        instructions: String::new(),
+        model: id("watch-model"),
+        max_tokens: 8192,
+        temperature: None,
+        check_id: id("check"),
+        measurement_binding: Some(approved_suite(f, case)),
+    };
+    let campaign_id = campaign(human, &arm.id);
+    native
+        .begin_managed(human, arm, case, 1, Arm::Baseline)
+        .await
+        .unwrap();
+    let profiles = native.managed_assignments(
+        Arc::new(SqliteManagedProfiles::new(
+            f.h.root.clone(),
+            f.h.clock(),
+            f.h.ids.clone(),
+        )),
+        f.h.ids.clone(),
+    );
+    let profile = Arc::new(
+        profiles
+            .open(
+                human,
+                campaign_id,
+                proposal,
+                assignment,
+                case,
+                id("check"),
+                Arm::Baseline,
+                1,
+            )
+            .await
+            .unwrap(),
+    );
+    let (run, ledger, route) = native
+        .scripted_managed_execution(app, profile.clone(), case, &task)
+        .await
+        .unwrap();
+    assert_eq!(run.passed, Some(false), "{run:?} {ledger:?}");
+    assert_eq!(run.steps.len(), 1);
+    assert_eq!(run.steps[0].action, json!({"findings":[]}));
+    assert_eq!(route["tier"], "High");
+    let [ManagedRecovery::ReceiptOnly { result, .. }] = ledger.as_slice() else {
+        panic!("expected one charged reviewer turn: {ledger:?}")
+    };
+    assert!(matches!(
+        result.effect,
+        ManagedEffectRef::Conversation { .. }
+    ));
+    assert_eq!(
+        run.steps[0].inference.as_ref().unwrap().attempt,
+        result.attempt
+    );
 }

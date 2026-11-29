@@ -38,6 +38,13 @@ struct Reservation {
     reference: Option<ManagedEffectRef>,
     attempt: Option<StoredInferenceAttempt>,
 }
+pub(super) fn latest_reference(
+    profile: &ManagedProfile,
+    tx: &mut dyn WriteTransaction,
+    request: &Id,
+) -> Result<Option<ManagedEffectRef>, StorageError> {
+    Ok(latest(profile, tx, request)?.reference)
+}
 fn latest(
     profile: &ManagedProfile,
     tx: &mut dyn WriteTransaction,

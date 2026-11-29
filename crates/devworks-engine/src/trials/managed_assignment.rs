@@ -1393,6 +1393,37 @@ impl ManagedProfile {
         .await
     }
 
+    pub(super) async fn end_execution_turn(&self) -> Result<(), StorageError> {
+        let p = self.actor.clone();
+        let key = self.key.digest()?;
+        let control = ControlService::new(self.opened.ids.clone());
+        store::write(self.store(), WriteOptions::host_state(), move |tx| {
+            let session = p.session_id().ok_or(StorageError::ScopeDenied)?;
+            let Some(turn) = tx.runs().session_turn(session)? else {
+                return Ok(());
+            };
+            let tag = format!(
+                "eval.managed.turn.{}.{}.{}",
+                key.as_str(),
+                turn.execution_id.as_str(),
+                turn.owner_epoch
+            );
+            let owner = tx
+                .configuration()
+                .current(&ConfigScope::Workspace, &tag)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if owner.body != json!({"turn":turn.turn_id})
+                || p.assignment_id() != Some(&turn.assignment_id)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            control
+                .end_turn(tx, session, &turn.turn_id, true)?
+                .map_err(|_| StorageError::ScopeDenied)
+        })
+        .await
+    }
+
     pub fn local_router(&self) -> InferenceRouter {
         self.owner
             .router
