@@ -1065,6 +1065,12 @@ impl EmbeddingRepository for Unmodelled {
     }
 }
 impl EvalRead for Unmodelled {
+    fn eval_evidence(&self, _: &ProjectId, _: &Id, _: &str) -> Result<Option<Value>, StorageError> {
+        unmodelled()
+    }
+    fn rubric_agreement(&self, _: &ProjectId, _: &str) -> Result<(i64, i64, i64), StorageError> {
+        unmodelled()
+    }
     fn mcp_command_event(
         &self,
         _: &ProjectId,
@@ -1109,6 +1115,9 @@ impl EvalRead for Unmodelled {
     }
 }
 impl EvalRepository for Unmodelled {
+    fn insert_eval_evidence(&mut self, _: &EvalEvidence) -> Result<(), StorageError> {
+        unmodelled()
+    }
     fn insert_eval_run(&mut self, _: &StoredEvalRun) -> Result<(), StorageError> {
         unmodelled()
     }

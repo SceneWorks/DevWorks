@@ -2773,6 +2773,20 @@ impl Runtime {
     pub fn evals(&self) -> &Arc<EvalSupervisor> {
         &self.evals
     }
+    /// Scoped human calibration and results remain available with providers offline.
+    pub fn rubric_reviews(&self) -> crate::evals::rubric::RubricReviews {
+        crate::evals::rubric::RubricReviews::new(self.store.clone())
+    }
+
+    /// Explicit live model grading. The recorded grading supervisor never calls this service.
+    pub fn rubric_judges(&self) -> Option<crate::evals::rubric::RubricJudges> {
+        Some(crate::evals::rubric::RubricJudges::new(
+            self.store.clone(),
+            self.artifacts.clone(),
+            self.providers.clone()?,
+            self.turn.inference_router.clone()?,
+        ))
+    }
     /// How far shutdown has progressed (AD20: the progress surface stays responsive).
     pub fn shutdown_stage(&self) -> ShutdownStage {
         ShutdownStage::from_u8(self.stage.load(Ordering::SeqCst))

@@ -77,8 +77,10 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// Migration 73 adds immutable MCP command reports, which follow their recorded project
 /// (schema73 extension). The partial source and completion indexes change no ownership. Report deletion
 /// uses the same reviewed project-purge permit as native session reports.
+/// Migration 74 stores rubric manifests, votes and human calibration labels, all owned by the
+/// recorded project. The calibration index adds no ownership edge.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "a6f59790475e4ca5fd073c3f9aa5a1a07522417c8b43fc9f00c8fbb8b541d8cc";
+    "2eadf16b23cc55278b07d3d71be5a57a8cabf947f324da36ff99277a49b6fa97";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

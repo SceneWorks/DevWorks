@@ -102,6 +102,7 @@
     "knowledge_write_targets": "write_id IN(SELECT id FROM ownedKnowledgeWrites)",
     "knowledge_writes": "scope_key='project:'||?1",
     "mcp_eval_runs": "project_id=?1",
+    "eval_evidence": "project_id=?1",
     "notifications": "project_id=?1",
     "operation_attempts": "operation_id IN(SELECT id FROM ownedOperations)",
     "owned_processes": "project_id=?1",

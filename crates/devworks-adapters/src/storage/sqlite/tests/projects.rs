@@ -153,6 +153,12 @@ fn purge_preparation_and_permit_bind_native_rows_client_and_exact_human_confirma
             )
             .unwrap();
     }
+    for project in [&deleted.id, &survivor.id] {
+        fx.h.raw().execute(
+            "INSERT INTO eval_evidence(project_id,run_id,evidence_key,body) VALUES (?1,'run','manifest','{}')",
+            [project.0.as_str()],
+        ).unwrap();
+    }
     // This fixture has no publisher/dispatcher. Cancel its never-started deliveries;
     // production composition acceptance exercises real publication before preparation.
     fx.store
@@ -335,6 +341,15 @@ fn purge_preparation_and_permit_bind_native_rows_client_and_exact_human_confirma
             .unwrap(),
         "surviving-eval",
     );
+    let surviving_evidence: Vec<String> =
+        fx.h.raw()
+            .prepare("SELECT project_id FROM eval_evidence")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+    assert_eq!(surviving_evidence, [survivor.id.0.as_str()]);
     assert_eq!(
         fx.get(&user, &deleted.id).unwrap().name.0,
         "Deleted project"

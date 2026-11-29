@@ -817,6 +817,14 @@ pub const MIGRATIONS: &[Migration] = &[
         expected_sha256: "bcfc46e0c54be259302c0e186e0a4e6a1f3f813bef447bceb05b623ef3ecf3ff",
         rebuilds_tables: false,
     },
+    Migration {
+        version: 74,
+        minimum_reader: 72,
+        minimum_writer: 74,
+        sql: include_str!("migrations/0074_eval_evidence.sql"),
+        expected_sha256: "728a83d8d38b58f8edd5faff10b8a3dc2ce9be72f68391229bf7bea01e9cfbec",
+        rebuilds_tables: false,
+    },
 ];
 /// Recorded checksum of migration 17; a test fails if the shipped text changes.
 pub const MIGRATION_0017_SHA256: &str =

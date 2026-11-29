@@ -39,7 +39,30 @@ pub struct StoredMcpEvalRun {
     pub report: Value,
 }
 
+/// One immutable part of an evaluation run. Each owner assigns keys to its manifest, source and results.
+#[derive(Clone, Debug)]
+pub struct EvalEvidence {
+    pub run_id: Id,
+    pub project_id: ProjectId,
+    pub key: String,
+    pub body: Value,
+    /// Only calibration records populate these fields, after comparing with recorded votes.
+    pub calibration: Option<(String, bool, bool)>,
+}
+
 pub trait EvalRead {
+    fn eval_evidence(
+        &self,
+        project: &ProjectId,
+        run: &Id,
+        key: &str,
+    ) -> Result<Option<Value>, StorageError>;
+    /// Matching human labels, total labels and labels given blind for this measurement.
+    fn rubric_agreement(
+        &self,
+        project: &ProjectId,
+        configuration: &str,
+    ) -> Result<(i64, i64, i64), StorageError>;
     /// A decided command of a registered historical MCP client in the exact project.
     fn mcp_command_event(
         &self,
@@ -78,6 +101,7 @@ pub trait EvalRead {
 }
 
 pub trait EvalRepository: EvalRead {
+    fn insert_eval_evidence(&mut self, row: &EvalEvidence) -> Result<(), StorageError>;
     /// Inserts once; duplicate identities never replace or amend a report.
     fn insert_eval_run(&mut self, run: &StoredEvalRun) -> Result<(), StorageError>;
     fn insert_mcp_eval_run(&mut self, run: &StoredMcpEvalRun) -> Result<(), StorageError>;
