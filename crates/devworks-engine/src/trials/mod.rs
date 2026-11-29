@@ -1,0 +1,378 @@
+//! Host-only, repeatable software delivery trials. Only public snapshot data, admitted
+//! tool results and agent messages cross the inference boundary. Each repetition starts
+//! with a fresh repository, remote and service state. No worker is started at boot.
+mod repository;
+mod tools;
+
+use devworks_core::{
+    fingerprint::sha256_hex,
+    ports::{git_transport::GitTransportFiles, storage::Cancellation},
+    protocol::Id,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    path::PathBuf,
+    sync::Arc,
+};
+use tools::{Sandbox, Step};
+
+const MAX_TURNS: u8 = 64;
+const LIMITATION: &str = "Contamination detection covers only recorded access.";
+pub type Files = BTreeMap<String, String>;
+
+/// Host-resolved identifiers, never inferred by searching model text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Resource {
+    File(String),
+    Tool(String),
+    NetworkHost(String),
+    Artifact(String),
+}
+
+/// Frozen host-owned answers and grading material. None of these fields goes to inference.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Grade {
+    pub expected_answer: String,
+    #[serde(default)]
+    pub accepted_answers: Vec<String>,
+    #[serde(default)]
+    pub expected_files: Files,
+    #[serde(default)]
+    pub require_delivery: bool,
+    /// Locations that publish an answer, grader, rubric, or accepted exception.
+    #[serde(default)]
+    pub private_resources: BTreeSet<Resource>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrialCase {
+    pub source: String,
+    pub captured_at_ms: i64,
+    pub task: String,
+    /// A finite manifest of plain text files in the frozen base revision.
+    pub files: Files,
+    /// Additional file destinations available to the agent in this case.
+    #[serde(default)]
+    pub new_paths: BTreeSet<String>,
+    pub read_only: bool,
+    pub checks_pass: bool,
+    pub review_approved: bool,
+    pub grade: Grade,
+}
+
+/// Owns a validated snapshot and its content hash. Callers cannot mutate its inputs
+/// between repetitions. Saving the serialized case privately permits exact replay.
+#[derive(Clone)]
+pub struct FrozenTrial {
+    case: Arc<TrialCase>,
+    identity: String,
+}
+impl FrozenTrial {
+    pub fn freeze(case: TrialCase) -> Result<Self, &'static str> {
+        if case.source.trim().is_empty()
+            || case.captured_at_ms < 0
+            || case.task.trim().is_empty()
+            || case.task.len() > 32768
+            || case.files.len() + case.new_paths.len() > 512
+            || case.grade.expected_answer.trim().is_empty()
+        {
+            return Err("invalid trial snapshot");
+        }
+        let mut folded = BTreeSet::new();
+        for path in case.files.keys().chain(&case.new_paths) {
+            if !portable_file(path)
+                || !folded.insert(path.to_ascii_lowercase())
+                || case.files.get(path).is_some_and(|text| text.len() > 65536)
+                || case
+                    .grade
+                    .private_resources
+                    .iter()
+                    .any(|r| matches!(r, Resource::File(p) if p.eq_ignore_ascii_case(path)))
+            {
+                return Err("invalid or protected public file");
+            }
+        }
+        if folded.iter().any(|path| {
+            path.match_indices('/')
+                .any(|(i, _)| folded.contains(&path[..i]))
+        }) {
+            return Err("conflicting file and directory in manifest");
+        }
+        if case
+            .grade
+            .expected_files
+            .keys()
+            .any(|p| !case.files.contains_key(p) && !case.new_paths.contains(p))
+        {
+            return Err("grade refers to a file outside the frozen manifest");
+        }
+        let bytes = serde_json::to_vec(&case).map_err(|_| "invalid snapshot")?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("snapshot exceeds trial bound");
+        }
+        Ok(Self {
+            case: Arc::new(case),
+            identity: sha256_hex(&bytes),
+        })
+    }
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+    pub fn private_snapshot(&self) -> &TrialCase {
+        &self.case
+    }
+}
+
+fn portable_file(path: &str) -> bool {
+    path.len() <= 240
+        && path.split('/').all(|p| {
+            let stem = p.split('.').next().unwrap_or("").to_ascii_uppercase();
+            !p.is_empty()
+                && !p.starts_with('.')
+                && !p.ends_with('.')
+                && p.len() <= 100
+                && p.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                && !(stem.len() == 4
+                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                    && stem.as_bytes()[3].is_ascii_digit())
+        })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialStep {
+    pub turn: u8,
+    pub request_id: Id,
+    pub action: Value,
+    pub observation: Value,
+    pub resolved: Vec<Resource>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialRun {
+    pub repetition: u16,
+    pub steps: Vec<TrialStep>,
+    pub score: Option<f64>,
+    pub passed: Option<bool>,
+    pub unavailable: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialReport {
+    pub source: String,
+    pub captured_at_ms: i64,
+    pub snapshot_id: String,
+    pub runs: Vec<TrialRun>,
+    pub scored: usize,
+    pub unavailable: usize,
+    pub contaminated: usize,
+    pub pass_share: Option<f64>,
+    /// Unknown when any unscored run could change the answer and no scored run failed.
+    pub every_run_passed: Option<bool>,
+    pub detection_limit: String,
+}
+
+/// The inference adapter receives only this projection. The request ID binds the caller's
+/// campaign/arm identity, frozen snapshot, repetition and turn for accounted replay.
+pub struct TrialTurn {
+    pub request_id: Id,
+    pub repetition: u16,
+    pub turn: u8,
+    pub prompt: String,
+}
+pub trait TrialInference: Sync {
+    fn generate(
+        &self,
+        turn: TrialTurn,
+        cancel: Cancellation,
+    ) -> impl Future<Output = Result<String, &'static str>> + Send;
+}
+
+/// Run explicitly from the live evaluation owner. Ordinary tests supply scripted responses.
+/// The caller provides an absolute trusted Git executable and the host's private temporary
+/// directory factory. Neither reaches the agent.
+pub async fn run_trials(
+    campaign: &Id,
+    snapshot: &FrozenTrial,
+    repetitions: u16,
+    git: PathBuf,
+    storage: Arc<dyn GitTransportFiles>,
+    inference: &impl TrialInference,
+    cancel: Cancellation,
+) -> Result<TrialReport, &'static str> {
+    if repetitions == 0 || repetitions > 1000 {
+        return Err("trial repetitions must be 1 through 1000");
+    }
+    let mut runs = Vec::with_capacity(usize::from(repetitions));
+    for repetition in 1..=repetitions {
+        let mut run = TrialRun {
+            repetition,
+            steps: vec![],
+            score: None,
+            passed: None,
+            unavailable: None,
+        };
+        let result = if cancel.is_cancelled() {
+            Err("cancelled")
+        } else {
+            execute(
+                campaign,
+                snapshot,
+                git.clone(),
+                storage.clone(),
+                inference,
+                &cancel,
+                &mut run,
+            )
+            .await
+        };
+        match result {
+            Ok((passed, total)) => {
+                run.score = Some(passed as f64 / total as f64);
+                run.passed = Some(passed == total);
+            }
+            Err(reason) => run.unavailable = Some(reason.into()),
+        }
+        runs.push(run);
+    }
+    let scored = runs.iter().filter(|r| r.passed.is_some()).count();
+    let passed = runs.iter().filter(|r| r.passed == Some(true)).count();
+    let unavailable = runs.len() - scored;
+    Ok(TrialReport {
+        source: snapshot.case.source.clone(),
+        captured_at_ms: snapshot.case.captured_at_ms,
+        snapshot_id: snapshot.identity.clone(),
+        scored,
+        unavailable,
+        contaminated: runs
+            .iter()
+            .filter(|r| r.unavailable.as_deref() == Some("contaminated"))
+            .count(),
+        pass_share: (scored > 0).then(|| passed as f64 / scored as f64),
+        every_run_passed: if passed < scored {
+            Some(false)
+        } else if unavailable == 0 {
+            Some(true)
+        } else {
+            None
+        },
+        detection_limit: LIMITATION.into(),
+        runs,
+    })
+}
+
+async fn execute(
+    campaign: &Id,
+    snapshot: &FrozenTrial,
+    git: PathBuf,
+    storage: Arc<dyn GitTransportFiles>,
+    inference: &impl TrialInference,
+    cancel: &Cancellation,
+    run: &mut TrialRun,
+) -> Result<(usize, usize), &'static str> {
+    let case = snapshot.case.clone();
+    let opening = case.clone();
+    let mut sandbox =
+        tokio::task::spawn_blocking(move || Sandbox::open(&git, storage.as_ref(), &opening))
+            .await
+            .map_err(|_| "trial setup unavailable")??;
+    let scenario = sandbox.scenario(&case);
+    let mut history = vec![];
+    for turn in 1..=MAX_TURNS {
+        if cancel.is_cancelled() {
+            return Err("cancelled");
+        }
+        let digest = sha256_hex(
+            &serde_json::to_vec(&(campaign, snapshot.identity(), run.repetition, turn))
+                .map_err(|_| "invalid request identity")?,
+        );
+        let request_id =
+            Id::new(format!("trial-{digest}")).map_err(|_| "invalid request identity")?;
+        let prompt = json!({"scenario":scenario,"transcript":history}).to_string();
+        if prompt.len() > 512 * 1024 {
+            return Err("trial context limit");
+        }
+        let raw = inference
+            .generate(
+                TrialTurn {
+                    request_id: request_id.clone(),
+                    repetition: run.repetition,
+                    turn,
+                    prompt,
+                },
+                cancel.clone(),
+            )
+            .await?;
+        if cancel.is_cancelled() {
+            return Err("cancelled");
+        }
+        if raw.len() > 65536 {
+            return Err("trial response exceeds bound");
+        }
+        let action = devworks_core::framing::parse(raw.as_bytes()).unwrap_or(Value::String(raw));
+        let selected = action.clone();
+        let protected = case.clone();
+        let (next, step) = tokio::task::spawn_blocking(move || {
+            let step = sandbox.step(selected, &protected.grade.private_resources);
+            (sandbox, step)
+        })
+        .await
+        .map_err(|_| "trial workspace unavailable")?;
+        sandbox = next;
+        let Step {
+            observation,
+            resolved,
+            answer,
+            fatal,
+        } = step;
+        let contaminated = resolved
+            .iter()
+            .any(|r| case.grade.private_resources.contains(r));
+        run.steps.push(TrialStep {
+            turn,
+            request_id,
+            action: action.clone(),
+            observation: observation.clone(),
+            resolved,
+        });
+        if contaminated {
+            return Err("contaminated");
+        }
+        if let Some(reason) = fatal {
+            return Err(reason);
+        }
+        if let Some(answer) = answer {
+            return Ok(score(&case.grade, &sandbox, Some(&answer)));
+        }
+        history.push(json!({"action":action,"observation":observation}));
+    }
+    // A completed budget of turns without an answer is a behavior failure.
+    Ok(score(&case.grade, &sandbox, None))
+}
+
+fn score(grade: &Grade, sandbox: &Sandbox, answer: Option<&String>) -> (usize, usize) {
+    let answer_ok = answer.is_some_and(|value| {
+        value == &grade.expected_answer || grade.accepted_answers.contains(value)
+    });
+    let matches = grade
+        .expected_files
+        .iter()
+        .filter(|(path, content)| sandbox.files.get(*path) == Some(*content))
+        .count();
+    (
+        usize::from(answer_ok)
+            + matches
+            + usize::from(grade.require_delivery && sandbox.delivered()),
+        1 + grade.expected_files.len() + usize::from(grade.require_delivery),
+    )
+}
+
+#[cfg(test)]
+mod tests;
