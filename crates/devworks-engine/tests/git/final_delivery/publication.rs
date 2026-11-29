@@ -405,7 +405,7 @@ pub(super) fn exercise(
         &gateway,
         store,
         &scoped_user,
-        make_service(),
+        (make_service(), artifacts.clone()),
         &deploy_id,
         json!({"action":"Deploy","repositoryId":"second","expectedRevision":{"format":"Sha1","hex":revision},
             "version":VERSION,"destinationId":"staging","artifact":reference,"expectedPolicyRevision":"1"}),
@@ -574,11 +574,12 @@ fn approve_deployment(
     gateway: &Gateway<'_>,
     store: &Arc<dyn ApplicationStore>,
     human: &InvocationContext,
-    service: Arc<DeliveryService>,
+    release_services: (Arc<DeliveryService>, Arc<ArtifactService>),
     release_id: &Id,
     input: Value,
 ) -> OperationId {
     use devworks_core::context::HostIngress;
+    use devworks_core::providers::materialize::SchemaDocuments;
     use devworks_core::services::{
         UseCases,
         approvals::{
@@ -587,6 +588,7 @@ fn approve_deployment(
         runs::ControlService,
     };
     const OP: &str = "releases.deploy";
+    let (service, artifacts) = release_services;
     let store_ref = store.as_ref();
     let project = human.project_id().unwrap().clone();
     let agent = principal(store_ref, "release-agent", PrincipalKind::Agent).with_lineage(
@@ -616,6 +618,89 @@ fn approve_deployment(
         }
     })
     .unwrap();
+    let cases = UseCases::new().with_releases(service.clone());
+    let schemas = devworks_engine::providers::schemas::RegisteredSchemas::new(
+        store.clone(),
+        cases.clone(),
+        None,
+        artifacts,
+    );
+    let tools = schemas.selected_agent_tools(&agent).unwrap();
+    for (name, capability) in [
+        ("releases_inspect_query", "devworks-query/releases.inspect"),
+        (
+            "releases_prepare_command",
+            "devworks-command/releases.prepare",
+        ),
+        (
+            "releases_publish_command",
+            "devworks-command/releases.publish",
+        ),
+        (
+            "releases_deploy_command",
+            "devworks-command/releases.deploy",
+        ),
+    ] {
+        let tool = tools.iter().find(|tool| tool.wire_name == name).unwrap();
+        assert_eq!(tool.capability_id.as_str(), capability);
+        schemas.tool(&agent, tool).unwrap();
+    }
+    let query = json!({"mode":"Query","protocol":"1.0-draft.1","queryId":"agent-release-inspect",
+        "body":{"kind":"releases.inspect","releaseId":release_id}});
+    assert!(matches!(
+        cases.query(gateway, &agent, "releases.inspect", query.to_string().as_bytes()).unwrap(),
+        DomainQueryReply::Result { result: OperationResult::ReleasesInspect { value }, .. }
+          if value.id == *release_id
+    ));
+    let mut prepare = input.clone();
+    prepare["action"] = json!("Prepare");
+    let prepare = devworks_core::services::approvals::requests::frame(
+        "releases.prepare",
+        1,
+        &prepare,
+        "agent-release-prepare",
+    )
+    .unwrap();
+    let reply = cases
+        .command(
+            gateway,
+            &agent,
+            "releases.prepare",
+            prepare.to_string().as_bytes(),
+        )
+        .unwrap();
+    assert!(
+        matches!(&reply, CommandReply::Recorded { receipt, .. }
+        if matches!(&receipt.decision, DomainDecision::Applied { result: OperationResult::ReleasesPrepare { value } }
+            if value.id == *release_id)),
+        "{reply:?}"
+    );
+
+    let mut publish = input.clone();
+    publish["action"] = json!("Publish");
+    publish["destinationId"] = publish["repositoryId"].clone();
+    let publish = devworks_core::services::approvals::requests::frame(
+        "releases.publish",
+        1,
+        &publish,
+        "publish-without-consent",
+    )
+    .unwrap();
+    let reply = cases
+        .command(
+            gateway,
+            &agent,
+            "releases.publish",
+            publish.to_string().as_bytes(),
+        )
+        .unwrap();
+    assert!(
+        matches!(&reply, CommandReply::Recorded { receipt, .. }
+        if matches!(&receipt.decision, DomainDecision::Refused { fault }
+            if fault.code == DomainErrorCode::ApprovalRequired)),
+        "{reply:?}"
+    );
+
     let raw = devworks_core::services::approvals::requests::frame(
         OP,
         1,
@@ -623,14 +708,15 @@ fn approve_deployment(
         "deploy-without-consent",
     )
     .unwrap();
-    let reply = gateway
-        .command(&agent, OP, raw.to_string().as_bytes(), service.clone())
+    let reply = cases
+        .command(gateway, &agent, OP, raw.to_string().as_bytes())
         .unwrap();
     assert!(
-        !matches!(&reply,CommandReply::Recorded {receipt,..} if matches!(receipt.decision,DomainDecision::Accepted {..})),
+        matches!(&reply,CommandReply::Recorded {receipt,..}
+            if matches!(&receipt.decision,DomainDecision::Refused { fault }
+                if fault.code == DomainErrorCode::ApprovalRequired)),
         "{reply:?}"
     );
-    let cases = UseCases::new().with_releases(service.clone());
     let approvals = Arc::new(
         ApprovalService::new(
             h.ids.clone(),
