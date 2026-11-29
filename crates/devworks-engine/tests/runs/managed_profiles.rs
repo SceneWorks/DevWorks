@@ -94,6 +94,15 @@ fn profile_owner(f: &Fx, files: &Arc<ArtifactService>) -> ManagedAssignments {
 
 #[test]
 fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
+    check_managed_assignment(false);
+}
+
+#[test]
+fn deleting_the_original_redirect_version_invalidates_even_with_a_live_successor() {
+    check_managed_assignment(true);
+}
+
+fn check_managed_assignment(delete_original: bool) {
     let (f, files, host, person) = profile_fixture();
     let b = b"bounded, independently entitled invoice attachment";
     let stage = Arc::new(
@@ -257,6 +266,7 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
             task: source.brief.clone(),
             captured_at_ms: 1,
             files: Default::default(),
+            source_files: Default::default(),
             new_paths: Default::default(),
             read_only: true,
             checks_pass: true,
@@ -324,6 +334,29 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
                     .0,
                 b
             );
+            if delete_original {
+                let profile = Arc::new(profile);
+                let initial = profile.clone();
+                f.tx(move |_, tx| initial.authorize_parent(tx));
+                let reference = original.clone();
+                f.tx(move |_, tx| {
+                    let mut successor = tx.artifacts().version(&reference.version_id)?.unwrap();
+                    successor.id = id("live-invoice-v2");
+                    successor.version_no += 1;
+                    tx.artifacts().insert_version(&successor)?;
+                    let now = tx.now_ms();
+                    tx.artifacts()
+                        .tombstone_version(&reference.version_id, now)?;
+                    assert!(tx.artifacts().version(&successor.id)?.unwrap().live());
+                    Ok(())
+                });
+                assert!(run.block_on(profile.revalidate()).is_err());
+                f.tx(move |_, tx| {
+                    assert!(profile.authorize_parent(tx).is_err());
+                    Ok(())
+                });
+                return;
+            }
             if i == 2 {
                 let check = read(&**profile.store(), |s| {
                     let leaf = s
@@ -430,6 +463,19 @@ fn check_plan_profile(change: PlanChange) {
     let run = runtime();
     let app = Arc::new(run.block_on(super::plan_review_tests::source_runtime(&f)));
     super::plan_review_tests::seed_source(&f, &app);
+    // Native review permits a partial set of published views across a multi-repository plan.
+    f.tx(|_, tx| {
+        let first = id("review-repository");
+        let mut second = tx.projects().repository(&first)?.unwrap();
+        second.id = id("repository-without-index");
+        second.location.push_str("-unindexed");
+        second.primary = false;
+        tx.projects().insert_repository(&second)?;
+        let both = [first, second.id];
+        tx.projects()
+            .set_members(&ProjectId(id("project-a")), &both)?;
+        tx.work().set_work_repositories(&id("root-f"), &both)
+    });
     let reference = files
         .publish_evidence(
             &*f.store,
@@ -451,7 +497,7 @@ fn check_plan_profile(change: PlanChange) {
         .unwrap()
         .0;
     let plan_artifact = reference.artifact_id.clone();
-    let draft=serde_json::from_value(json!({"content":reference,"repositoryIds":["review-repository"],"acceptance":[],"goals":[],"acceptanceTests":[],"requirements":[{"id":"E1","statement":"Recover the invoice after restart","status":"Confirmed","coveredByTaskIds":[]}]})).unwrap();
+    let draft=serde_json::from_value(json!({"content":reference,"repositoryIds":["review-repository","repository-without-index"],"acceptance":[],"goals":[],"acceptanceTests":[],"requirements":[{"id":"E1","statement":"Recover the invoice after restart","status":"Confirmed","coveredByTaskIds":[]}]})).unwrap();
     let digest = plan_digest(&draft);
     let pending = serde_json::to_value(PendingPlan {
         digest: digest.clone(),
@@ -527,7 +573,8 @@ fn check_plan_profile(change: PlanChange) {
         source: "Real independent review".into(),
         task: source.brief,
         captured_at_ms: 1,
-        files: Default::default(),
+        files: [("lib.rs".into(), "fn captured_rebuild_contract() {}".into())].into(),
+        source_files: [("review-repository".into(), ["lib.rs".into()].into())].into(),
         new_paths: Default::default(),
         read_only: true,
         checks_pass: true,
@@ -680,6 +727,14 @@ fn check_plan_profile(change: PlanChange) {
                 .contains("Preserve the committed invoice.")
         );
         let query=serde_json::from_value(json!({"protocol":PROTOCOL,"queryId":"managed-review-source","scope":{"kind":"Project","projectId":p.actor().project_id()},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":"lib.rs","startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}})).unwrap();
+        let mut unrelated = serde_json::to_value(&query).unwrap();
+        unrelated["query"]["selection"]["path"] = json!("internal.rs");
+        assert!(
+            run.block_on(
+                p.read_plan_source(app.clone(), serde_json::from_value(unrelated).unwrap())
+            )
+            .is_err()
+        );
         let value = run
             .block_on(p.read_plan_source(app.clone(), query))
             .unwrap();

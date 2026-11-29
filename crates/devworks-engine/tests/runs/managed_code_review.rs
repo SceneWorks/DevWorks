@@ -555,6 +555,7 @@ pub(super) async fn prove_projection(
         task: brief,
         captured_at_ms: 1,
         files: Default::default(),
+        source_files: Default::default(),
         new_paths: Default::default(),
         read_only: true,
         checks_pass: true,

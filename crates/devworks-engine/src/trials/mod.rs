@@ -58,6 +58,10 @@ pub struct TrialCase {
     pub task: String,
     /// A finite manifest of plain text files in the frozen base revision.
     pub files: Files,
+    /// Exact registered repository IDs and paths permitted through the native plan reviewer's
+    /// code.source reader. Each path names whole immutable UTF-8 bytes in files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_files: BTreeMap<String, BTreeSet<String>>,
     /// Additional file destinations available to the agent in this case.
     #[serde(default)]
     pub new_paths: BTreeSet<String>,
@@ -99,6 +103,16 @@ impl FrozenTrial {
                 return Err("invalid or protected public file");
             }
         }
+        if case.source_files.len() > 256
+            || case.source_files.values().map(|v| v.len()).sum::<usize>() > 512
+            || case.source_files.iter().any(|(repo, paths)| {
+                devworks_core::protocol::Id::new(repo.as_str()).is_err()
+                    || paths.is_empty()
+                    || paths.iter().any(|p| !case.files.contains_key(p))
+            })
+        {
+            return Err("source files must name exact public repository files");
+        }
         if folded.iter().any(|path| {
             path.match_indices('/')
                 .any(|(i, _)| folded.contains(&path[..i]))
@@ -128,13 +142,18 @@ impl FrozenTrial {
     /// Identity of the actual repository and external-service fixture, available before admission.
     pub fn fixture_digest(&self) -> Digest {
         let c = &self.case;
-        digest(&(
+        let base = digest(&(
             &c.files,
             &c.new_paths,
             c.read_only,
             c.checks_pass,
             c.review_approved,
-        ))
+        ));
+        if c.source_files.is_empty() {
+            base
+        } else {
+            digest(&("trial-source-files-v1", base, &c.source_files))
+        }
     }
     /// Substantive case identity. Recapturing the same task and fixture retains this identity.
     pub fn case_identity(&self) -> Digest {

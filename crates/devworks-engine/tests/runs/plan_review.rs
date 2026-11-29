@@ -234,7 +234,7 @@ pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
             byte_count: version.byte_count,
             created_at_ms: T0,
         };
-        tx.graph().insert_graph_source_capture(&capture)?;
+
         let mut generation = StoredGeneration {
             id: id("review-generation"),
             repository_id: repo.clone(),
@@ -245,7 +245,12 @@ pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
             manifest: json!({}),
         };
         tx.indexing().insert_generation(&generation)?;
-        tx.indexing().put_unit(
+        let mut unrelated = capture.clone();
+        unrelated.id = id("private-review-capture");
+        unrelated.unit_key = "internal.rs".into();
+        for capture in [capture, unrelated] {
+            tx.graph().insert_graph_source_capture(&capture)?;
+            tx.indexing().put_unit(
             &StoredUnit {
                 generation_id: generation.id.clone(),
                 unit_key: capture.unit_key,
@@ -257,6 +262,7 @@ pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
             &[],
             &[],
         )?;
+        }
         generation.state = GEN_SEALED.into();
         generation.watermark = 1;
         tx.indexing().update_generation(&generation)?;

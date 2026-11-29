@@ -100,7 +100,7 @@ fn main() -> eframe::Result {
         ),
         Some(root) => {
             let started = Instant::now();
-            match Engine::start(DesktopConfig::new(root)) {
+            match Engine::start(DesktopConfig::production(root)) {
                 Ok(engine) => {
                     let r = engine.host().report();
                     eprintln!(

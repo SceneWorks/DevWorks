@@ -372,13 +372,6 @@ impl FrozenAssignment {
                             Ok::<_, StorageError>((head.view_id, head.revision, view.view_digest))
                         })
                         .transpose()?;
-                    if review.source_phase
-                        && !published
-                            .as_ref()
-                            .is_some_and(|(id, _, _)| review.source_views.contains(id))
-                    {
-                        return Err(StorageError::ScopeDenied);
-                    }
                     repositories.push((repo.clone(), registered.revision, published));
                 }
                 let mut current_views = repositories

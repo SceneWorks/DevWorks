@@ -1,6 +1,8 @@
 //! The native parent owns admission, the immutable paired source and the exact private store.
 #[path = "managed_plan_review.rs"]
 mod managed_plan_review;
+#[path = "managed_plan_source.rs"]
+mod managed_plan_source;
 use super::*;
 use crate::agent_supervisor::AgentLauncher;
 use devworks_core::protocol::provider::ArtifactRef;
@@ -615,8 +617,38 @@ impl ManagedProfile {
         self.owner
             .router
             .validate_managed_selection(tx, &self.routing.digest)?;
-        if !FrozenAssignment::capture_in(tx, &self.request.person, &self.request.assignment)?
-            .current_for(&self.original_assignment)?
+        let source =
+            FrozenAssignment::capture_in(tx, &self.request.person, &self.request.assignment)?;
+        if !source.current_for(&self.original_assignment)? {
+            return Err(StorageError::ScopeDenied);
+        }
+        let session = tx
+            .sessions()
+            .session(&source.session)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let reviewer = AgentLauncher::turn_context(
+            &*self.owner.parent,
+            &*self.owner.ids,
+            session,
+            source.assignment.clone(),
+            source.activation.clone(),
+            source.activation_epoch,
+        );
+        use devworks_core::services::artifacts::exact_reference_readable_in;
+        for reference in source.redirects.iter().flat_map(|r| &r.attachments).chain(
+            source
+                .ancestors
+                .iter()
+                .filter_map(|a| a.checkpoint.as_ref().map(|c| &c.record.content)),
+        ) {
+            if !exact_reference_readable_in(tx, &reviewer, reference)?
+                || !exact_reference_readable_in(tx, &self.request.person, reference)?
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
+        if let Some(IndependentReview::Plan { draft, .. }) = &source.independent_review
+            && !exact_reference_readable_in(tx, &reviewer, &draft.content)?
         {
             return Err(StorageError::ScopeDenied);
         }
