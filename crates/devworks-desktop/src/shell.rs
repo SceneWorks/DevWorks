@@ -673,6 +673,11 @@ impl Shell {
                     self.with_typed(|s: &mut SettingsScreen, cx| s.show_connections_topic(cx))
                 }
                 Effect::OpenHelp(screen) => self.open_help_context(&screen),
+                Effect::ReviewEvalBuildRollback(id) => {
+                    if let Some(client) = &mut self.client {
+                        self.updates.review_eval_build_rollback(client, id);
+                    }
+                }
                 Effect::InspectApproval(id) => {
                     self.with_typed(|d: &mut decisions::DecisionsUi, cx| d.inspect_approval(cx, id))
                 }

@@ -509,6 +509,7 @@ pub(crate) enum Action {
         Box<devworks_engine::evals::failures::ImprovementDrafts>,
     ),
     ConfirmEvalRollback(String, serde_json::Value),
+    ReviewEvalBuildRollback(String),
     Reload,
     Inspect(String),
     Decide(bool),

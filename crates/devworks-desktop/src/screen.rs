@@ -131,6 +131,8 @@ pub enum Effect {
     /// Work for the Indexing screen.
     Index(IndexAction),
     ConfirmOutcomes,
+    /// Opens the signed installer review from an evaluation regression notification.
+    ReviewEvalBuildRollback(devworks_core::protocol::Id),
     /// Opens Settings on the embedding setup.
     OpenEmbeddingSetup,
     /// Opens Settings on the Instructions category.

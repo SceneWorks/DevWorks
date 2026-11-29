@@ -3,6 +3,7 @@ mod common;
 #[path = "app_updates/signed_stage.rs"]
 mod signed_stage;
 use common::*;
+use devworks_adapters::app_updates::NativeReleaseSource;
 use devworks_core::ports::storage::{Cancellation, FileDigest};
 use devworks_core::ports::update::{
     InstallOwner, Release, ReleaseAsset, ReleaseError, ReleaseFile, ReleaseManifest, ReleasePage,
@@ -24,6 +25,7 @@ struct Feed {
     checks: AtomicUsize,
     downloads: AtomicUsize,
     asset_offline: AtomicBool,
+    rollback_source: Option<NativeReleaseSource>,
     manifest: ReleaseManifest,
     release: Release,
 }
@@ -85,6 +87,7 @@ impl Feed {
                 checks: AtomicUsize::default(),
                 downloads: AtomicUsize::default(),
                 asset_offline: AtomicBool::default(),
+                rollback_source: None,
                 manifest,
                 release,
             }),
@@ -126,19 +129,31 @@ impl ReleaseSource for Feed {
             manifest_digest: "d".repeat(64),
         })
     }
-    fn verify(&self, _: &StagedRelease, _: &Cancellation) -> Result<(), ReleaseError> {
-        Ok(())
+    fn retain(&self, stages: &[&str]) {
+        if let Some(source) = &self.rollback_source {
+            source.retain(stages);
+        }
+    }
+    fn verify(&self, stage: &StagedRelease, cancel: &Cancellation) -> Result<(), ReleaseError> {
+        self.rollback_source
+            .as_ref()
+            .map_or(Ok(()), |source| source.verify(stage, cancel))
     }
 }
 
 fn frame(backend: &dyn Backend) -> (Vec<u8>, devworks_core::protocol::Id) {
     let status = backend.update_status().unwrap();
     let selected = status.current.unwrap();
-    let evaluation = backend
-        .review_app_update(&selected.proposal_id)
-        .unwrap()
-        .evaluation
-        .unwrap();
+    let status = backend.review_app_update(&selected.proposal_id).unwrap();
+    frame_for(backend, status)
+}
+
+fn frame_for(
+    backend: &dyn Backend,
+    status: devworks_core::services::update::UpdateStatus,
+) -> (Vec<u8>, devworks_core::protocol::Id) {
+    let selected = status.current.unwrap();
+    let evaluation = status.evaluation.unwrap();
     let reason = devworks_core::services::evals::adoption::decision_reason(
         &evaluation,
         "Reviewed the signed test build",
@@ -364,6 +379,273 @@ fn asset_failure_keeps_the_verified_stage_and_cancellation_settles_before_dispat
         OperationState::CancelledBeforeDispatch
     );
     assert!(reopened.shutdown().is_some());
+}
+
+#[test]
+fn eval_regression_stages_only_compatible_retained_signed_predecessor_for_human_review() {
+    use devworks_core::{
+        fingerprint::sha256_hex,
+        ports::storage::{ConfigScope, NewEvent, WriteOptions, run_write},
+        protocol::{EventId, Id},
+        services::{
+            evals::monitor::{Adoption, RollbackProposal, rollback_proposal},
+            notifications::{self, NotificationDraft},
+        },
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    let _case = native_runtime_case();
+    let root = Root::new("eval-rollback-owner");
+    let (mut feed, mut running) = Feed::new();
+    let mut installed = StagedRelease {
+        manifest: feed.manifest.clone(),
+        manifest_digest: "e".repeat(64),
+    };
+    installed.manifest.tag = "v1.1.0".into();
+    installed.manifest.build = "e".repeat(40);
+    installed.manifest.files[0].content.sha256 = "c".repeat(64);
+    running.build = installed.manifest.build.clone();
+    running.version = "1.1.0".parse().unwrap();
+    running.installed_binary_digest = Some(installed.manifest.entrypoint().content.sha256.clone());
+
+    let key = SigningKey::from_bytes(&[31; 32]);
+    Arc::get_mut(&mut feed).unwrap().rollback_source = Some(NativeReleaseSource::new(
+        root.0.clone(),
+        vec![key.verifying_key()],
+    ));
+    let mut manifest = installed.manifest.clone();
+    manifest.tag = "v1.0.0".into();
+    manifest.build = "f".repeat(40);
+    let payload = b"fixture signed predecessor";
+    let digest = FileDigest {
+        bytes: payload.len().try_into().unwrap(),
+        sha256: sha256_hex(payload),
+    };
+    manifest.archive = digest.clone();
+    manifest.files[0].content = digest;
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let signature = key.sign(&manifest_bytes);
+    let previous = StagedRelease {
+        manifest,
+        manifest_digest: sha256_hex(&manifest_bytes),
+    };
+    let stage = root
+        .0
+        .join("app-update-stages")
+        .join(&previous.manifest_digest);
+    let mut dirs = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    dirs.recursive(true).create(&stage).unwrap();
+    std::fs::write(stage.join("manifest.json"), manifest_bytes).unwrap();
+    std::fs::write(stage.join("manifest.sig"), signature.to_bytes()).unwrap();
+    std::fs::write(stage.join("app.bundle"), payload).unwrap();
+
+    let mut settings = config(&root.0);
+    settings.update_fixture = Some((feed.clone(), running));
+    let engine = Engine::start(settings.clone()).unwrap();
+    let regression = Id::new("app-regression").unwrap();
+    let recorded_regression = regression.clone();
+    let retained = previous.clone();
+    let proposal = run_write(
+        engine.host().runtime().store().as_ref(),
+        WriteOptions::observed(),
+        move |tx| {
+            let id = EventId(Id::new("app-adoption").unwrap());
+            let actor = tx.store().host_actor.clone();
+            tx.history().append(NewEvent {
+                id: id.clone(),
+                actor: actor.clone(),
+                project_id: None,
+                root_id: None,
+                operation_id: None,
+                aggregate_kind: "eval_adoption".into(),
+                aggregate_id: "devworks-app".into(),
+                aggregate_revision: 1,
+                kind: "EvalSubjectAdopted".into(),
+                payload: json!({
+                    "scope": ConfigScope::Workspace.key(),
+                    "subject": {
+                        "subject": {"kind": "Build", "name": "DevWorks"},
+                        "sourceId": "devworks-app",
+                        "baseline": {"revision": "1", "content": retained.manifest.entrypoint().content.sha256},
+                        "candidate": {"revision": "1", "content": installed.manifest.entrypoint().content.sha256},
+                    }
+                }),
+            })?;
+            let adoption = Adoption::from_event(tx.history().event(&id)?.unwrap())?.unwrap();
+            assert!(matches!(
+                rollback_proposal(tx, &adoption)?,
+                RollbackProposal::NotRollbackCapable { .. }
+            ));
+            let mut state = tx.updates()?.update_state()?;
+            state.installed_stage = Some(installed.clone());
+            let mut incompatible = retained.clone();
+            incompatible.manifest.migrations.pop();
+            state.previous_stage = Some(incompatible);
+            tx.updates()?.save_update_state(&state)?;
+            assert!(matches!(
+                rollback_proposal(tx, &adoption)?,
+                RollbackProposal::NotRollbackCapable { .. }
+            ));
+            state.previous_stage = Some(retained);
+            tx.updates()?.save_update_state(&state)?;
+            let proposal = rollback_proposal(tx, &adoption)?;
+            tx.history().append(NewEvent {
+                id: EventId(recorded_regression.clone()),
+                actor,
+                project_id: None,
+                root_id: None,
+                operation_id: None,
+                aggregate_kind: "eval_regression".into(),
+                aggregate_id: "devworks-app".into(),
+                aggregate_revision: 1,
+                kind: "EvalRegressionObserved".into(),
+                payload: json!({"adoption": id, "rollback": proposal}),
+            })?;
+            notifications::publish(tx, &NotificationDraft {
+                source: format!("eval-regression-{}", recorded_regression.as_str()),
+                category: "Failure".into(),
+                decision_id: None,
+                project_id: None,
+                root_id: None,
+                title: "Build regression".into(),
+                body: "Review the predecessor.".into(),
+                links: vec![],
+                requires_input: true,
+                priority: 1,
+            })?;
+            Ok(proposal)
+        },
+    )
+    .unwrap();
+    let RollbackProposal::Review {
+        operation,
+        arguments,
+    } = proposal
+    else {
+        panic!("Expected a reviewable signed predecessor: {proposal:?}");
+    };
+    assert_eq!(operation, APPROVE);
+    let backend = engine.backend();
+    assert!(backend.update_status().unwrap().current.is_none());
+    assert!(
+        engine
+            .host()
+            .updates()
+            .pending_approval()
+            .unwrap()
+            .is_none()
+    );
+    backend.poll_updates(true).unwrap();
+    assert_eq!(feed.checks.load(Ordering::SeqCst), 1);
+    assert_eq!(feed.downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend
+            .update_status()
+            .unwrap()
+            .current
+            .unwrap()
+            .stage
+            .manifest,
+        feed.manifest,
+    );
+    drop(backend);
+    assert!(engine.shutdown().is_some());
+
+    let engine = Engine::start(settings).unwrap();
+    let backend = engine.backend();
+    let review = || backend.review_eval_build_rollback(&regression, backend.control_epoch());
+    let check_profile = |previous: StagedRelease| {
+        run_write(
+            engine.host().runtime().store().as_ref(),
+            WriteOptions::observed(),
+            |tx| {
+                let mut state = tx.updates()?.update_state()?;
+                state.previous_stage = Some(previous);
+                tx.updates()?.save_update_state(&state)
+            },
+        )
+        .unwrap();
+    };
+    let mut changed = previous.clone();
+    changed.manifest_digest = "0".repeat(64);
+    check_profile(changed);
+    assert!(
+        review().is_err(),
+        "a different predecessor manifest is refused"
+    );
+    let mut incompatible = previous.clone();
+    incompatible.manifest.migrations.pop();
+    check_profile(incompatible);
+    assert!(
+        review().is_err(),
+        "a predecessor missing migrations is refused"
+    );
+    check_profile(previous.clone());
+    std::fs::write(stage.join("app.bundle"), b"changed bundle").unwrap();
+    assert!(
+        review().is_err(),
+        "changed retained bytes are refused by native verification"
+    );
+    std::fs::write(stage.join("app.bundle"), payload).unwrap();
+
+    let reviewed = review().unwrap();
+    let offer = reviewed.current.as_ref().unwrap();
+    assert_eq!(offer.stage, previous);
+    assert_eq!(json!(offer.proposal_id), arguments["proposalId"]);
+    assert_eq!(json!(offer.record.id), arguments["updateId"]);
+    assert!(
+        engine
+            .host()
+            .updates()
+            .pending_approval()
+            .unwrap()
+            .is_none()
+    );
+    run_write(
+        engine.host().runtime().store().as_ref(),
+        WriteOptions::observed(),
+        |tx| {
+            let mut state = tx.updates()?.update_state()?;
+            state.checked_at_ms = Some(0);
+            tx.updates()?.save_update_state(&state)
+        },
+    )
+    .unwrap();
+    backend.poll_updates(false).unwrap();
+    assert_eq!(feed.checks.load(Ordering::SeqCst), 2);
+    assert_eq!(feed.downloads.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        backend
+            .update_status()
+            .unwrap()
+            .current
+            .unwrap()
+            .stage
+            .manifest,
+        feed.manifest,
+    );
+    let (generic, _) = frame_for(&*backend, reviewed.clone());
+    assert!(
+        !matches!(backend.command(APPROVE,&generic).unwrap(),CommandReply::Recorded{receipt,..} if matches!(receipt.decision,DomainDecision::Accepted{..}))
+    );
+    let (approved, selected) = frame_for(&*backend, reviewed);
+    backend
+        .approve_app_update(&approved, &selected, backend.control_epoch())
+        .unwrap();
+    let approval = engine.host().updates().pending_approval().unwrap().unwrap();
+    assert_eq!(approval.stage, previous);
+    engine
+        .host()
+        .updates()
+        .finish(
+            &approval,
+            devworks_core::services::update::InstallOutcome::Cancelled,
+            "scripted cancellation",
+        )
+        .unwrap();
+    drop(backend);
+    assert!(engine.shutdown().is_some());
 }
 
 #[test]
@@ -660,89 +942,5 @@ fn desktop_build_evaluation_refuses_unsupported_host_and_keeps_both_receipts() {
             .unwrap()
             .is_none()
     );
-    assert!(engine.shutdown().is_some());
-}
-
-#[test]
-fn eval_regression_stages_only_compatible_retained_signed_predecessor_for_human_review() {
-    use devworks_core::{
-        ports::storage::{ConfigScope, NewEvent, WriteOptions, run_write},
-        protocol::{EventId, Id},
-        services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal},
-    };
-    let _case = native_runtime_case();
-    let root = Root::new("eval-rollback-owner");
-    let (feed, mut running) = Feed::new();
-    let installed = StagedRelease {
-        manifest: feed.manifest.clone(),
-        manifest_digest: "d".repeat(64),
-    };
-    let mut previous = installed.clone();
-    previous.manifest.tag = "v1.1.0".into();
-    previous.manifest.build = "e".repeat(40);
-    previous.manifest.files[0].content.sha256 = "a".repeat(64);
-    previous.manifest_digest = "f".repeat(64);
-    running.build = installed.manifest.build.clone();
-    running.version = feed.release.version().unwrap();
-    running.installed_binary_digest = Some(installed.manifest.entrypoint().content.sha256.clone());
-    let mut config = config(&root.0);
-    config.update_fixture = Some((feed.clone(), running));
-    let engine = Engine::start(config).unwrap();
-    let store = engine.host().runtime().store().clone();
-    let proposal=run_write(&*store,WriteOptions::observed(),move|tx|{
-        let id=EventId(Id::new("app-adoption").unwrap());
-        let actor=tx.store().host_actor.clone();
-        tx.history().append(NewEvent{id:id.clone(),actor,project_id:None,root_id:None,operation_id:None,aggregate_kind:"eval_adoption".into(),aggregate_id:"devworks-app".into(),aggregate_revision:1,kind:"EvalSubjectAdopted".into(),payload:json!({"scope":ConfigScope::Workspace.key(),"subject":{"subject":{"kind":"Build","name":"DevWorks"},"sourceId":"devworks-app","baseline":{"revision":"1","content":"a".repeat(64)},"candidate":{"revision":"1","content":"b".repeat(64)}}})})?;
-        let adoption=Adoption::from_event(tx.history().event(&id)?.unwrap())?.unwrap();
-        assert!(matches!(rollback_proposal(tx,&adoption)?,RollbackProposal::NotRollbackCapable{..}));
-        let mut state=tx.updates()?.update_state()?;
-        state.installed_stage=Some(installed);
-        let mut unsafe_prior=previous.clone();
-        unsafe_prior.manifest.migrations.pop();
-        state.previous_stage=Some(unsafe_prior);
-        tx.updates()?.save_update_state(&state)?;
-        assert!(matches!(rollback_proposal(tx,&adoption)?,RollbackProposal::NotRollbackCapable{..}));
-        state.previous_stage=Some(previous);
-        tx.updates()?.save_update_state(&state)?;
-        Ok(rollback_proposal(tx,&adoption)?)
-    }).unwrap();
-    assert!(matches!(proposal,RollbackProposal::Review{ref operation,..} if operation==APPROVE));
-    assert!(
-        engine
-            .host()
-            .updates()
-            .pending_approval()
-            .unwrap()
-            .is_none()
-    );
-    let backend = engine.backend();
-    assert!(backend.update_status().unwrap().can_install);
-    let (generic, _) = frame(&*backend);
-    assert!(
-        !matches!(backend.command(APPROVE,&generic).unwrap(),CommandReply::Recorded{receipt,..} if matches!(receipt.decision,DomainDecision::Accepted{..}))
-    );
-    let (approved, selected) = frame(&*backend);
-    backend
-        .approve_app_update(&approved, &selected, backend.control_epoch())
-        .unwrap();
-    assert!(
-        engine
-            .host()
-            .updates()
-            .pending_approval()
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(feed.downloads.load(Ordering::SeqCst), 0);
-    engine
-        .host()
-        .updates()
-        .finish(
-            &engine.host().updates().pending_approval().unwrap().unwrap(),
-            devworks_core::services::update::InstallOutcome::Cancelled,
-            "scripted cancellation",
-        )
-        .unwrap();
-    drop(backend);
     assert!(engine.shutdown().is_some());
 }

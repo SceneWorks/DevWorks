@@ -1465,6 +1465,23 @@ impl Backend for DesktopBackend {
             .map_err(|error| error.to_string())
     }
 
+    fn review_eval_build_rollback(
+        &self,
+        regression: &Id,
+        received: ControlEpoch,
+    ) -> Result<UpdateStatus, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this rollback again.".into());
+        }
+        let payload = self.eval_regression(regression)?;
+        let adoption = serde_json::from_value(payload["adoption"].clone())
+            .map_err(|_| "The build rollback recommendation is unavailable.")?;
+        self.host
+            .updates
+            .review_eval_rollback(&self.host.ctx, &adoption, &payload["rollback"])
+            .map_err(|error| error.to_string())
+    }
+
     fn poll_updates(&self, manual: bool) -> Result<(), String> {
         self.host
             .updates

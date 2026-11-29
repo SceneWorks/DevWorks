@@ -87,6 +87,26 @@ impl Panel {
         }
     }
 
+    pub fn review_eval_build_rollback(
+        &mut self,
+        client: &mut Client,
+        regression: devworks_core::protocol::Id,
+    ) {
+        let received = client.control_epoch();
+        self.open = true;
+        self.confirm = None;
+        self.error = None;
+        client.task(
+            UpdateSlot::ReviewAppUpdate.into(),
+            "Reviewing the signed predecessor",
+            move |backend| {
+                backend
+                    .review_eval_build_rollback(&regression, received)
+                    .map(|status| TaskOutput::AppUpdateStatus(Box::new(status)))
+            },
+        );
+    }
+
     fn check(&mut self, client: &mut Client, manual: bool) {
         let slot = UpdateSlot::DiscoverAppUpdate;
         if client.is_pending(&Slot::Updates(slot.clone())) {

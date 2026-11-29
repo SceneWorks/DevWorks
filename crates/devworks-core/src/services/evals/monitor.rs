@@ -448,12 +448,12 @@ pub fn rollback_proposal(
             convention_proposal(tx, &scope, subject, &old, &current)?
         }
         EvalSubjectKind::LessonRule => lesson_proposal(tx, &scope, subject)?,
-        EvalSubjectKind::Build if a.scope == ConfigScope::Workspace => {
-            crate::services::update::propose_eval_rollback(
-                tx,
-                &a.subject.baseline.content,
-                &a.subject.candidate.content,
-            )?
+        EvalSubjectKind::Build
+            if a.scope == ConfigScope::Workspace
+                && id.as_str() == "devworks-app"
+                && subject.subject.name.0 == "DevWorks" =>
+        {
+            crate::services::update::propose_eval_rollback(tx, a)?
         }
         EvalSubjectKind::Build => {
             unavailable("Only the workspace installer owns application rollback")

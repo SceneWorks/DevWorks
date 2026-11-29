@@ -9,19 +9,20 @@ use crate::ports::storage::{
 };
 use crate::ports::update::{
     DownloadedUpdate, InstallApproval, Release, ReleaseError, ReleaseSource, RunningApplication,
-    StagedRelease, UpdateState, asset_name,
+    StagedRelease, UpdateProfile, UpdateState, asset_name,
 };
 use crate::ports::{
     Clock, CommandHandler, Decided, HandlerFailure, IdKind, QueryAnswer, QueryHandler,
 };
 use crate::protocol::provider::Digest;
-use crate::protocol::records::{UpdateChannel, UpdateRecord};
+use crate::protocol::records::{EvalSubjectKind, UpdateChannel, UpdateRecord};
 use crate::protocol::results::{DomainDecision, OperationResult};
 use crate::protocol::support::{BoundedList, Page};
 use crate::protocol::{
-    CorrelationId, DomainErrorCode, DomainFault, Id, OperationState, RetryAdvice,
+    CorrelationId, DomainErrorCode, DomainFault, EventId, Id, OperationState, RetryAdvice,
 };
 use crate::services::evals::adoption::{self, Reader};
+use crate::services::evals::monitor::{Adoption, RollbackProposal};
 use crate::services::kernel::{Failure, Refusal, decided, label, rev};
 use semver::Version;
 use serde_json::json;
@@ -91,6 +92,9 @@ pub struct UpdateService {
     running: RunningApplication,
     clock: Arc<dyn Clock>,
     poll: Mutex<ActivePoll>,
+    // The notification owns the durable recommendation. Only this boot's explicitly opened
+    // review can use it as an installer offer.
+    reviewed_rollback: Mutex<Option<DownloadedUpdate>>,
 }
 
 impl UpdateService {
@@ -106,6 +110,7 @@ impl UpdateService {
             running,
             clock,
             poll: Mutex::default(),
+            reviewed_rollback: Mutex::default(),
         }
     }
 
@@ -151,6 +156,67 @@ impl UpdateService {
         self.read_status(ctx, Some(proposal))
     }
 
+    /// Open the exact rollback named by an authenticated regression notification.
+    pub fn review_eval_rollback(
+        &self,
+        ctx: &InvocationContext,
+        event: &EventId,
+        recommendation: &serde_json::Value,
+    ) -> Result<UpdateStatus, StorageError> {
+        let select = |read: &dyn ReadSnapshot| {
+            update_reader(read, ctx)?;
+            let adoption = Adoption::from_event(
+                read.history()
+                    .event(event)?
+                    .ok_or(StorageError::ViewUnavailable)?,
+            )?
+            .ok_or(StorageError::ViewUnavailable)?;
+            let repo = read.updates()?;
+            let state = repo.update_state()?;
+            if state.approval.is_some()
+                || state.profile.as_ref()
+                    != Some(&(read.stamp().store_id.clone(), read.stamp().restore_epoch))
+            {
+                return Err(StorageError::ViewUnavailable);
+            }
+            let offer = retained_rollback(&state, &repo.update_profile()?, &adoption)
+                .map_err(|_| StorageError::ViewUnavailable)?;
+            if !self.eligible_rollback(&state, &offer.stage)
+                || json!(rollback_review(&offer)) != *recommendation
+            {
+                return Err(StorageError::ViewUnavailable);
+            }
+            Ok((state, offer))
+        };
+        let (_, verified) = read_snapshot(&*self.store, &ReadOptions::default(), select)?;
+        self.source
+            .verify(&verified.stage, &Cancellation::default())
+            .map_err(|_| StorageError::ViewUnavailable)?;
+        let (mut state, offer, evaluation) =
+            read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+                let (state, offer) = select(read)?;
+                if offer.proposal_id != verified.proposal_id || offer.stage != verified.stage {
+                    return Err(StorageError::ViewUnavailable);
+                }
+                let installed = self
+                    .running
+                    .installed_binary_digest
+                    .as_ref()
+                    .ok_or(StorageError::ViewUnavailable)?;
+                let evaluation = build_review(
+                    &mut Reader::Snapshot(read),
+                    &read.stamp().store_id,
+                    ctx.principal(),
+                    installed,
+                    &offer.stage,
+                )?;
+                Ok((state, offer, evaluation))
+            })?;
+        *self.reviewed_rollback.locked() = Some(offer.clone());
+        state.update = Some(offer);
+        Ok(self.status_from(state, Some(evaluation), true))
+    }
+
     fn read_status(
         &self,
         ctx: &InvocationContext,
@@ -186,7 +252,16 @@ impl UpdateService {
             Ok((state, evaluation))
         })?;
         let can_install = self.qualifies(&state, self.clock.now_ms().get());
-        Ok(UpdateStatus {
+        Ok(self.status_from(state, evaluation, can_install))
+    }
+
+    fn status_from(
+        &self,
+        state: UpdateState,
+        evaluation: Option<serde_json::Value>,
+        can_install: bool,
+    ) -> UpdateStatus {
+        UpdateStatus {
             channel: state.channel,
             checked_at_ms: state.checked_at_ms,
             issue: state.issue,
@@ -197,7 +272,7 @@ impl UpdateService {
             progress: self.poll.locked().progress.clone(),
             can_install,
             build: self.running.build.clone(),
-        })
+        }
     }
 
     pub fn evaluation_candidate(
@@ -263,9 +338,10 @@ impl UpdateService {
             && state
                 .checked_at_ms
                 .is_some_and(|last| last <= now && now < last.saturating_add(HOUR))
-            && state.update.as_ref().is_some_and(|current| {
-                self.eligible_stage(&current.stage) || self.eligible_rollback(state, &current.stage)
-            })
+            && state
+                .update
+                .as_ref()
+                .is_some_and(|current| self.eligible_stage(&current.stage))
     }
 
     fn eligible_stage(&self, stage: &StagedRelease) -> bool {
@@ -293,6 +369,7 @@ impl UpdateService {
                 == Some(&installed.manifest.entrypoint().content.sha256)
             && installed.manifest.tag.trim_start_matches('v') == self.running.version.to_string()
             && stage.manifest.target == self.running.target
+            && stage.manifest.owner == installed.manifest.owner
             && !stage.manifest.destructive_migration
             && stage.manifest.entrypoint().content.sha256
                 != installed.manifest.entrypoint().content.sha256
@@ -695,20 +772,22 @@ impl UpdateService {
             .into());
         }
         let mut state = tx.updates()?.update_state()?;
-        if !self.qualifies(&state, tx.now_ms()) {
-            return Err(Refusal::new(
-                DomainErrorCode::SourceChanged,
-                "staged-update",
-                Some(input.update_id.clone()),
-            )
-            .into());
-        }
-        let profile = tx.updates()?.update_profile()?;
-        let current = state.update.as_mut().ok_or(StorageError::ViewUnavailable)?;
-        if current.record.id != input.update_id
-            || current.record.revision != input.expected_revision
-            || current.record.digest != input.binary_digest
-            || current.proposal_id != input.proposal_id
+        let matches_input = |offer: &DownloadedUpdate| {
+            offer.record.id == input.update_id
+                && offer.record.revision == input.expected_revision
+                && offer.record.digest == input.binary_digest
+                && offer.proposal_id == input.proposal_id
+        };
+        let rollback = self
+            .reviewed_rollback
+            .locked()
+            .as_ref()
+            .filter(|offer| matches_input(offer) && self.eligible_rollback(&state, &offer.stage))
+            .cloned();
+        if state.approval.is_some()
+            || (rollback.is_none()
+                && !(self.qualifies(&state, tx.now_ms())
+                    && state.update.as_ref().is_some_and(matches_input)))
         {
             return Err(Refusal::new(
                 DomainErrorCode::SourceChanged,
@@ -717,6 +796,20 @@ impl UpdateService {
             )
             .into());
         }
+        let profile = tx.updates()?.update_profile()?;
+        let mut expires_at_ms = tx.now_ms().saturating_add(APPROVAL_WINDOW);
+        if let Some(rollback) = rollback {
+            if state.profile.as_ref()
+                != Some(&(tx.store().store_id.clone(), tx.store().restore_epoch))
+            {
+                return Err(StorageError::ViewUnavailable.into());
+            }
+            state.update = Some(rollback);
+        } else {
+            expires_at_ms =
+                expires_at_ms.min(state.checked_at_ms.unwrap_or_default().saturating_add(HOUR));
+        }
+        let current = state.update.as_mut().ok_or(StorageError::ViewUnavailable)?;
         let approved_boot = tx
             .store()
             .boot_id
@@ -741,10 +834,7 @@ impl UpdateService {
             actor: ctx.principal().clone(),
             approved_boot,
             request_sha256: command.fingerprint().as_str().into(),
-            expires_at_ms: tx
-                .now_ms()
-                .saturating_add(APPROVAL_WINDOW)
-                .min(state.checked_at_ms.unwrap_or_default().saturating_add(HOUR)),
+            expires_at_ms,
             old_build: self.running.build.clone(),
             old_binary_digest: self
                 .running
@@ -919,35 +1009,71 @@ impl QueryHandler for UpdateService {
     }
 }
 
-/// Stage the retained signed predecessor for native SELF-03 review. Only the original
-/// update owner can authorize installation. The requested direction is bound to its
-/// receipt of two successive successful installations in this exact store epoch.
+/// Name the exact retained signed predecessor without changing the updater's normal offer.
 pub(crate) fn propose_eval_rollback(
     tx: &mut dyn WriteTransaction,
-    old: &Digest,
-    current: &Digest,
-) -> Result<crate::services::evals::monitor::RollbackProposal, StorageError> {
-    use crate::services::evals::monitor::RollbackProposal;
-    let unavailable = |reason: &str| RollbackProposal::NotRollbackCapable {
-        reason: reason.into(),
-    };
-    let mut state = tx.updates()?.update_state()?;
+    adoption: &Adoption,
+) -> Result<RollbackProposal, StorageError> {
+    let state = tx.updates()?.update_state()?;
     if state.profile.as_ref() != Some(&(tx.store().store_id.clone(), tx.store().restore_epoch)) {
-        return Ok(unavailable(
+        return Ok(rollback_unavailable(
             "The installer has no installation receipt for this profile epoch",
         ));
     }
+    Ok(
+        match retained_rollback(&state, &tx.updates()?.update_profile()?, adoption) {
+            Ok(offer) => rollback_review(&offer),
+            Err(proposal) => proposal,
+        },
+    )
+}
+
+fn rollback_unavailable(reason: &str) -> RollbackProposal {
+    RollbackProposal::NotRollbackCapable {
+        reason: reason.into(),
+    }
+}
+
+fn rollback_review(offer: &DownloadedUpdate) -> RollbackProposal {
+    RollbackProposal::Review {
+        operation: APPROVE.into(),
+        arguments: json!({
+            "updateId": offer.record.id,
+            "expectedRevision": offer.record.revision,
+            "binaryDigest": offer.record.digest,
+            "proposalId": offer.proposal_id,
+        }),
+    }
+}
+
+fn retained_rollback(
+    state: &UpdateState,
+    profile: &UpdateProfile,
+    adoption: &Adoption,
+) -> Result<DownloadedUpdate, RollbackProposal> {
+    let subject = &adoption.subject;
+    if adoption.scope != crate::ports::storage::ConfigScope::Workspace
+        || !matches!(subject.subject.kind, EvalSubjectKind::Build)
+        || subject.source_id.as_str() != "devworks-app"
+        || subject.subject.name.0 != "DevWorks"
+    {
+        return Err(rollback_unavailable(
+            "The recommendation is not for the DevWorks installer",
+        ));
+    }
     let Some(installed) = &state.installed_stage else {
-        return Ok(unavailable(
+        return Err(rollback_unavailable(
             "The installer has no verified signed installation receipt",
         ));
     };
+    let old = &subject.baseline.content;
+    let current = &subject.candidate.content;
     let Some(previous) = state
         .previous_stage
         .as_ref()
         .filter(|s| s.manifest.entrypoint().content.sha256 == old.as_str())
     else {
-        return Ok(unavailable(
+        return Err(rollback_unavailable(
             "The installer did not retain the exact signed prior build",
         ));
     };
@@ -955,35 +1081,32 @@ pub(crate) fn propose_eval_rollback(
         || installed.manifest.target != previous.manifest.target
         || installed.manifest.owner != previous.manifest.owner
     {
-        return Ok(RollbackProposal::Conflict {
+        return Err(RollbackProposal::Conflict {
             reason: "The installed owner or binary changed after adoption".into(),
         });
     }
-    let profile = tx.updates()?.update_profile()?;
     if previous.manifest.destructive_migration
         || profile
             .reviewed_prefix(&previous.manifest.migrations)
             .is_none()
     {
-        return Ok(unavailable(
+        return Err(rollback_unavailable(
             "The signed prior build cannot read and write the current stored data and migration history",
         ));
     }
-    if state.approval.is_some() || state.update.as_ref().is_some_and(|s| &s.stage != previous) {
-        return Ok(RollbackProposal::Conflict {
-            reason: "Another installer proposal or approval is active".into(),
-        });
-    }
-    let review = |update: &DownloadedUpdate| RollbackProposal::Review {
-        operation: APPROVE.into(),
-        arguments: json!({"updateId":update.record.id,"expectedRevision":update.record.revision,"binaryDigest":update.record.digest,"proposalId":update.proposal_id}),
+    // Bind the proposal published in the durable regression event to these two manifests.
+    let id = |kind| {
+        let identity = format!(
+            "eval-rollback/{kind}/{}/{}/{}",
+            adoption.event.id.0.as_str(),
+            installed.manifest_digest,
+            previous.manifest_digest,
+        );
+        Id::new(crate::fingerprint::sha256_hex(identity.as_bytes())).expect("SHA-256 is an ID")
     };
-    if let Some(update) = &state.update {
-        return Ok(review(update));
-    }
-    let update = DownloadedUpdate {
+    Ok(DownloadedUpdate {
         record: UpdateRecord {
-            id: tx.new_id(IdKind::Operation),
+            id: id("update"),
             revision: rev(1),
             version: label(previous.manifest.tag.trim_start_matches('v'), "DevWorks"),
             channel: if previous.manifest.tag.contains('-') {
@@ -997,15 +1120,8 @@ pub(crate) fn propose_eval_rollback(
             migration_required: previous.manifest.migrations.len() as i64 > profile.schema,
         },
         stage: previous.clone(),
-        proposal_id: tx.new_id(IdKind::Operation),
-    };
-    let proposal = review(&update);
-    state.update = Some(update);
-    state.checked_at_ms = Some(tx.now_ms());
-    state.issue = None;
-    state.generation = state.generation.saturating_add(1);
-    tx.updates()?.save_update_state(&state)?;
-    Ok(proposal)
+        proposal_id: id("proposal"),
+    })
 }
 
 struct PollResult {

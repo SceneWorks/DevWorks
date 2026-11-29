@@ -714,6 +714,11 @@ impl DecisionsCtl<'_, '_> {
                         );
                     }
                 }
+                Action::ReviewEvalBuildRollback(id) => {
+                    if let Ok(id) = devworks_core::protocol::Id::new(id) {
+                        self.cx.effects.push(Effect::ReviewEvalBuildRollback(id));
+                    }
+                }
                 Action::ConfirmEvalRollback(id, reviewed) => {
                     if let Ok(target) = devworks_core::protocol::Id::new(id.clone())
                         && let Some(c) = &mut self.client
@@ -1179,24 +1184,46 @@ impl DecisionsCtl<'_, '_> {
                     dreaming_rollback_result(ui, result);
                     ui.separator();
                 }
-                if let Some((id,evidence))=&d.regression && evidence.get("inspected").is_some(){d.failure_editor.draw(ui,id,evidence,&mut actions);}
-                if let Some((id,evidence))=&d.regression && evidence.get("comparison").is_some() {
+                if let Some((id, evidence)) = &d.regression
+                    && evidence.get("inspected").is_some()
+                {
+                    d.failure_editor.draw(ui, id, evidence, &mut actions);
+                }
+                if let Some((id, evidence)) = &d.regression
+                    && evidence.get("comparison").is_some()
+                {
                     ui.heading("Evaluation regression");
-                    let comparison=&evidence["comparison"];
-                    if let Some(name)=comparison.pointer("/definition/subject/subject/name").and_then(|v|v.as_str()){ui.label(name);}
-                    let rollback=&evidence["rollback"];
-                    if let Some(reason)=rollback["reason"].as_str(){ui.label(reason);}
-                    if let Some(operation)=rollback["operation"].as_str(){
+                    let comparison = &evidence["comparison"];
+                    if let Some(name) = comparison
+                        .pointer("/definition/subject/subject/name")
+                        .and_then(|v| v.as_str())
+                    {
+                        ui.label(name);
+                    }
+                    let rollback = &evidence["rollback"];
+                    if let Some(reason) = rollback["reason"].as_str() {
+                        ui.label(reason);
+                    }
+                    if let Some(operation) = rollback["operation"].as_str() {
                         ui.label(format!("Proposed operation: {operation}"));
-                        ui.monospace(serde_json::to_string_pretty(&rollback["arguments"]).unwrap_or_default());
-                        if operation=="workspace.approve_install" {
-                            ui.label("Open the signed installer in Settings to review this build and approve installation.");
-                        } else if ui.button("Confirm reviewed rollback").clicked(){
+                        ui.monospace(
+                            serde_json::to_string_pretty(&rollback["arguments"])
+                                .unwrap_or_default(),
+                        );
+                        if operation == "workspace.approve_install" {
+                            if ui.button("Review signed rollback").clicked() {
+                                actions.push(Action::ReviewEvalBuildRollback(id.clone()));
+                            }
+                        } else if ui.button("Confirm reviewed rollback").clicked() {
                             actions.push(Action::ConfirmEvalRollback(id.clone(), rollback.clone()));
                         }
                     }
-                    ui.collapsing("Comparison, reports and measured revisions",|ui|{
-                        egui::ScrollArea::both().max_height(240.).show(ui,|ui|{ui.monospace(serde_json::to_string_pretty(comparison).unwrap_or_default());});
+                    ui.collapsing("Comparison, reports and measured revisions", |ui| {
+                        egui::ScrollArea::both().max_height(240.).show(ui, |ui| {
+                            ui.monospace(
+                                serde_json::to_string_pretty(comparison).unwrap_or_default(),
+                            );
+                        });
                     });
                     ui.separator();
                 }

@@ -190,6 +190,13 @@ pub trait Backend: Send + Sync {
     ) -> Result<devworks_core::services::update::UpdateStatus, String> {
         Err("App updates are unavailable.".into())
     }
+    fn review_eval_build_rollback(
+        &self,
+        _regression: &Id,
+        _received: ControlEpoch,
+    ) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("App updates are unavailable.".into())
+    }
     fn poll_updates(&self, _manual: bool) -> Result<(), String> {
         Err("App updates are unavailable.".into())
     }
