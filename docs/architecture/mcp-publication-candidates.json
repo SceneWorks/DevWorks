@@ -3,14 +3,14 @@
   "architectureVersion": "1.1",
   "status": "Reviewed architecture publication candidates; actual MCP schema projection and client interoperability unimplemented",
   "source": "contracts/family-coverage.json",
-  "sourceSha256": "24b1b4fc520a6493748f30c38bdd94f6787cb89800823fe6cc080f71ea9915a3",
+  "sourceSha256": "ebdada832b412c14a9305a18d86dce6a322df5365bbc8a561d2f23c8f51e2793",
   "contract": "mcp-server-contracts.html",
   "argumentProjection": "Existing selected request schema and exact mode; adapter pins protocol and operation and derives authenticated actor/context. A JSON-RPC ID is not a command idempotency key.",
   "newRegistrationPolicy": "Disabled and no grants; human approval selects reads/scopes; commands remain separately opt-in.",
   "resourcePolicy": "Static safe devworks:// templates; object enumeration/read is an authenticated scoped tool/resource projection of these exact queries, preserving the query stamp and citations.",
   "counts": {
-    "catalogOperations": 391,
-    "modeDispositions": 396,
+    "catalogOperations": 408,
+    "modeDispositions": 413,
     "tools": 165,
     "readTools": 104,
     "commandTools": 61
@@ -5764,6 +5764,30 @@
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },
     {
+      "operation": "imports.settings",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "imports.history",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "imports.cancel",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "imports.sync",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
       "operation": "maintenance.prune_diagnostics",
       "mode": "Command",
       "disposition": "InternalOnly",
@@ -5783,6 +5807,24 @@
     },
     {
       "operation": "maintenance.prune_sessions",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "maintenance.inspect",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "maintenance.cancel",
       "mode": "Command",
       "disposition": "InternalOnly",
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
@@ -5825,6 +5867,66 @@
     },
     {
       "operation": "evals.results",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suites",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_history",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.draft_suite",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.propose_suite",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.activate_suite",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.accept_exception",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.grade_mcp_command",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.mcp_results",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.skill_delivery_report",
       "mode": "Query",
       "disposition": "InternalOnly",
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."

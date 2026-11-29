@@ -37,6 +37,7 @@ use devworks_core::protocol::Revision;
 use devworks_core::protocol::RootId;
 use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::DocumentTransferState;
+use devworks_core::protocol::records::IndexRunRecord;
 use devworks_core::protocol::records::SchemaObject;
 use devworks_core::protocol::records::SchemaRelation;
 use serde_json::Value;
@@ -1388,6 +1389,69 @@ impl EmbeddingRepository for Unmodelled {
     }
 }
 impl EvalRead for Unmodelled {
+    fn eval_evidence(&self, _: &ProjectId, _: &Id, _: &str) -> Result<Option<Value>, StorageError> {
+        unmodelled()
+    }
+    fn rubric_agreement(&self, _: &ProjectId, _: &str) -> Result<(i64, i64, i64), StorageError> {
+        unmodelled()
+    }
+    fn session_eval_events(
+        &self,
+        _: &Id,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn unlinked_package_skill_reads(
+        &self,
+        _: Option<&ProjectId>,
+        _: i64,
+        _: i64,
+    ) -> Result<bool, StorageError> {
+        unmodelled()
+    }
+    fn mcp_command_event(
+        &self,
+        _: &ProjectId,
+        _: &Id,
+    ) -> Result<Option<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_command_count(
+        &self,
+        _: Option<&ProjectId>,
+        _: i64,
+        _: i64,
+    ) -> Result<u64, StorageError> {
+        unmodelled()
+    }
+    fn mcp_command_events(
+        &self,
+        _: i64,
+        _: i64,
+        _: &str,
+        _: u16,
+    ) -> Result<Vec<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_index_receipt(&self, _: &EventRecord) -> Result<Option<IndexRunRecord>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_eval_run(&self, _: &Id) -> Result<Option<StoredMcpEvalRun>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_eval_runs(
+        &self,
+        _: &ProjectId,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredMcpEvalRun>, StorageError> {
+        unmodelled()
+    }
     fn eval_run(&self, _: &Id) -> Result<Option<StoredEvalRun>, StorageError> {
         unmodelled()
     }
@@ -1401,7 +1465,13 @@ impl EvalRead for Unmodelled {
     }
 }
 impl EvalRepository for Unmodelled {
+    fn insert_eval_evidence(&mut self, _: &EvalEvidence) -> Result<(), StorageError> {
+        unmodelled()
+    }
     fn insert_eval_run(&mut self, _: &StoredEvalRun) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn insert_mcp_eval_run(&mut self, _: &StoredMcpEvalRun) -> Result<(), StorageError> {
         unmodelled()
     }
 }
@@ -2310,6 +2380,7 @@ impl InstructionRepository for Unmodelled {
         _: &Id,
         _: i64,
         _: &Value,
+        _: Option<&Value>,
     ) -> Result<(), StorageError> {
         unmodelled()
     }
@@ -3944,6 +4015,28 @@ impl SessionRead for Unmodelled {
         unmodelled()
     }
     fn entries(&self, _: &Id, _: i64, _: u16) -> Result<Vec<StoredEntry>, StorageError> {
+        unmodelled()
+    }
+    fn eval_entries(
+        &self,
+        _: &Id,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<StoredEntry>, StorageError> {
+        unmodelled()
+    }
+    fn has_entry_in_period(&self, _: &Id, _: i64, _: i64) -> Result<bool, StorageError> {
+        unmodelled()
+    }
+    fn eval_context_boundary(
+        &self,
+        _: &Id,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<StoredContextSource>, StorageError> {
         unmodelled()
     }
     fn entry_exists(&self, _: &Id, _: &Id) -> Result<bool, StorageError> {

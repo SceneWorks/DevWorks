@@ -1400,7 +1400,15 @@
       "id": "DW-072",
       "type": "Feature",
       "title": "Manage versioned suites with separate measurement",
-      "operations": [],
+      "operations": [
+        "evals.suites",
+        "evals.suite",
+        "evals.suite_history",
+        "evals.draft_suite",
+        "evals.propose_suite",
+        "evals.activate_suite",
+        "evals.accept_exception"
+      ],
       "dependsOnKeys": [
         "approvals",
         "eval_recorded"
@@ -1413,7 +1421,7 @@
       "codegraphItem": "DW-72",
       "codegraphFeature": "DW-F13",
       "codegraphStateAtSync": "backlog",
-      "operationContractOwner": "DW-71 owns evals.grade/results; additional operation contracts are introduced with their owning implementation items"
+      "operationContractOwner": "DW-72 owns evals.suites/suite/suite_history/draft_suite/propose_suite/activate_suite/accept_exception"
     },
     {
       "key": "eval_judges",
@@ -1599,7 +1607,10 @@
       "id": "DW-081",
       "type": "Feature",
       "title": "Grade external MCP client activity",
-      "operations": [],
+      "operations": [
+        "evals.grade_mcp_command",
+        "evals.mcp_results"
+      ],
       "dependsOnKeys": [
         "mcp_server_access",
         "eval_recorded"
@@ -1612,14 +1623,16 @@
       "codegraphItem": "DW-81",
       "codegraphFeature": "DW-F13",
       "codegraphStateAtSync": "backlog",
-      "operationContractOwner": "DW-71 owns evals.grade/results; additional operation contracts are introduced with their owning implementation items"
+      "operationContractOwner": "DW-81 owns recorded incoming MCP command grading and report reads"
     },
     {
       "key": "eval_skill_delivery",
       "id": "DW-445",
       "type": "Feature",
       "title": "Measure skill delivery and always-on context size",
-      "operations": [],
+      "operations": [
+        "evals.skill_delivery_report"
+      ],
       "dependsOnKeys": [
         "instructions",
         "eval_recorded"

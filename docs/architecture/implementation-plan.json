@@ -10,26 +10,26 @@
     }
   ],
   "sourceSha256": {
-    "implementation-slices.json": "25c016b75a9c713127c3b9aeec0971bff221aca5509a0d69320bc76d8c31dce2",
-    "devworks-capability-catalog.json": "5961f5dcf366c1bfd169585c8e420cc34dc517ed0509aa35001be13bab59479d",
+    "implementation-slices.json": "e072bb75d2c56ec61529cefb1059a2cdaacca5a02532ec4dc2ac93a0d52cf0b4",
+    "devworks-capability-catalog.json": "c1fb8d8b9438743dcba064f016a59f18f064ae450a648fa873b1487c192fbf1f",
     "devworks-requirements-traceability.json": "85ab62c6e3282f2ba9eaf813aa80a8cd81dc96d614a924c17fae9943e3db232d",
     "codegraph-capability-inventory.json": "285cab4d95f162b118fd965be7c068208dad5fc493604495fcdd8e83298f5d01",
     "capability-validation-contracts.json": "9722c1fe17c9aaed5c65fc43f1f4f412cca2813276e5108c7daf15585ae2ed81",
     "validation-workloads.json": "62c76bba3f262331403a5a38fa3d1aa1c7dc649737e36369ca4736780cfc3dcf",
-    "contracts/family-coverage.json": "0445168609d2d04e1b5b419474aa3d2940740f857c66ac8d57e8d24faa6d941f",
-    "mcp-publication-candidates.json": "39f3f3495d050deaf46d1a5e5be94d95a371b4b3ab15941f2b4c3e5c09456901",
+    "contracts/family-coverage.json": "ebdada832b412c14a9305a18d86dce6a322df5365bbc8a561d2f23c8f51e2793",
+    "mcp-publication-candidates.json": "f32d517535881d5b4bf0f7ee692af207f649b71948575f955306956fae2984ae",
     "codegraph-work-map.json": "b0c85f12da4d7a6210e7590424ade8466d2f3ef05ace36fc27c4418aa1f0e83e"
   },
   "counts": {
     "slices": 81,
     "operationFamilies": 50,
-    "operations": 398,
+    "operations": 408,
     "requirements": 392,
     "requirementsByStatus": {
       "Confirmed": 243,
       "Proposed": 149
     },
-    "inputSchemaCandidates": 398,
+    "inputSchemaCandidates": 408,
     "inputSchemasPending": 0,
     "sourceEntries": 558,
     "retainedSourceEntries": 494,
@@ -4979,7 +4979,15 @@
       "id": "DW-072",
       "type": "Feature",
       "title": "Manage versioned suites with separate measurement",
-      "operations": [],
+      "operations": [
+        "evals.suites",
+        "evals.suite",
+        "evals.suite_history",
+        "evals.draft_suite",
+        "evals.propose_suite",
+        "evals.activate_suite",
+        "evals.accept_exception"
+      ],
       "dependsOnKeys": [
         "approvals",
         "eval_recorded"
@@ -4992,12 +5000,20 @@
       "codegraphItem": "DW-72",
       "codegraphFeature": "DW-F13",
       "codegraphStateAtSync": "backlog",
-      "operationContractOwner": "DW-71 owns evals.grade/results; additional operation contracts are introduced with their owning implementation items",
+      "operationContractOwner": "DW-72 owns evals.suites/suite/suite_history/draft_suite/propose_suite/activate_suite/accept_exception",
       "dependsOn": [
         "DW-014",
         "DW-071"
       ],
-      "ownedOperations": [],
+      "ownedOperations": [
+        "evals.suites",
+        "evals.suite",
+        "evals.suite_history",
+        "evals.draft_suite",
+        "evals.propose_suite",
+        "evals.activate_suite",
+        "evals.accept_exception"
+      ],
       "primaryRequirements": [
         "EVAL-01",
         "EVAL-06",
@@ -5334,7 +5350,10 @@
       "id": "DW-081",
       "type": "Feature",
       "title": "Grade external MCP client activity",
-      "operations": [],
+      "operations": [
+        "evals.grade_mcp_command",
+        "evals.mcp_results"
+      ],
       "dependsOnKeys": [
         "mcp_server_access",
         "eval_recorded"
@@ -5347,12 +5366,15 @@
       "codegraphItem": "DW-81",
       "codegraphFeature": "DW-F13",
       "codegraphStateAtSync": "backlog",
-      "operationContractOwner": "DW-71 owns evals.grade/results; additional operation contracts are introduced with their owning implementation items",
+      "operationContractOwner": "DW-81 owns recorded incoming MCP command grading and report reads",
       "dependsOn": [
         "DW-064",
         "DW-071"
       ],
-      "ownedOperations": [],
+      "ownedOperations": [
+        "evals.grade_mcp_command",
+        "evals.mcp_results"
+      ],
       "primaryRequirements": [],
       "supportingRequirements": [
         "EVAL-02",
@@ -5369,7 +5391,9 @@
       "id": "DW-445",
       "type": "Feature",
       "title": "Measure skill delivery and always-on context size",
-      "operations": [],
+      "operations": [
+        "evals.skill_delivery_report"
+      ],
       "dependsOnKeys": [
         "instructions",
         "eval_recorded"
@@ -5387,7 +5411,9 @@
         "DW-034",
         "DW-071"
       ],
-      "ownedOperations": [],
+      "ownedOperations": [
+        "evals.skill_delivery_report"
+      ],
       "primaryRequirements": [
         "EVAL-16"
       ],
@@ -18421,6 +18447,146 @@
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
       "resultValueType": "EvalReportPage",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.suites",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_suites",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSuitePage",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.suite",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_suites",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSuiteRecord",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.suite_history",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_suites",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSuitePage",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.draft_suite",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_suites",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSuiteRecord",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.propose_suite",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_suites",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ProposalRecord",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.activate_suite",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_suites",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSuiteRecord",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.accept_exception",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_suites",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSuiteRecord",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.grade_mcp_command",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_mcp_records",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalMcpCommandReport",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.mcp_results",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_mcp_records",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalMcpCommandPage",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.skill_delivery_report",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_skill_delivery",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSkillDeliveryPage",
       "requestModes": [
         "Query"
       ],
@@ -36859,8 +37025,8 @@
   ],
   "mcpPublication": {
     "counts": {
-      "catalogOperations": 391,
-      "modeDispositions": 396,
+      "catalogOperations": 408,
+      "modeDispositions": 413,
       "tools": 165,
       "readTools": 104,
       "commandTools": 61

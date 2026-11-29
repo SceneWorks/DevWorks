@@ -1,6 +1,8 @@
 //! Native recorded grading: terminal conversations and stopped coordinator/worker activations
 //! are independently eligible; keyset catch-up survives restart and never evaluates live work.
 mod common;
+#[path = "evals/comparison.rs"]
+mod comparison;
 use common::*;
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_adapters::fs::artifacts::NativeArtifactFiles;
@@ -391,3 +393,6 @@ fn boot_grades_open_sessions_after_recovering_their_interrupted_activation() {
         app.shutdown().await;
     });
 }
+
+#[path = "evals/mcp.rs"]
+mod mcp;

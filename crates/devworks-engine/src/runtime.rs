@@ -411,6 +411,8 @@ pub struct InstructionComposition {
     pub source: Arc<dyn devworks_core::ports::indexing::SourceTree>,
     pub files: Arc<dyn devworks_core::ports::skill_files::SkillFiles>,
     pub roots: devworks_core::services::instructions::SkillRoots,
+    /// The eval suite folders (`None`: the host keeps no suites).
+    pub suites: Option<devworks_core::services::instructions::SuiteFolders>,
 }
 impl std::fmt::Debug for InstructionComposition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1014,7 +1016,9 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             p.client.clone(),
         ))
     });
-    let eval_service = Arc::new(EvalService::new(ids.clone(), clock.clone()));
+    let eval_service = Arc::new(
+        EvalService::new(ids.clone(), clock.clone()).with_recorded_artifacts(artifacts.clone()),
+    );
     let use_cases = use_cases
         .with_evals(eval_service.clone())
         .with_projects(Arc::new(projects))
@@ -1434,13 +1438,15 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
                     source: c.source,
                     files: c.files,
                     roots: c.roots,
+                    suites: c.suites,
                 },
                 ids.clone(),
                 Arc::new(devworks_core::authority::HostRoles {
                     store: store.clone(),
                 }),
                 clock.clone(),
-            ),
+            )
+            .with_packages(package_service.clone()),
         )
     });
     let use_cases = match &instructions {
@@ -3031,6 +3037,20 @@ impl Runtime {
     /// Host automatic grading supervisor (suite activation is supplied at composition).
     pub fn evals(&self) -> &Arc<EvalSupervisor> {
         &self.evals
+    }
+    /// Scoped human calibration and results remain available with providers offline.
+    pub fn rubric_reviews(&self) -> crate::evals::rubric::RubricReviews {
+        crate::evals::rubric::RubricReviews::new(self.store.clone())
+    }
+
+    /// Explicit live model grading. The recorded grading supervisor never calls this service.
+    pub fn rubric_judges(&self) -> Option<crate::evals::rubric::RubricJudges> {
+        Some(crate::evals::rubric::RubricJudges::new(
+            self.store.clone(),
+            self.artifacts.clone(),
+            self.providers.clone()?,
+            self.turn.inference_router.clone()?,
+        ))
     }
     /// How far shutdown has progressed (AD20: the progress surface stays responsive).
     pub fn shutdown_stage(&self) -> ShutdownStage {

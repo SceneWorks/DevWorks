@@ -30,6 +30,7 @@ use devworks_core::{
         documents::evidence::{
             CONTEXT_SOURCE_KIND, DocumentEvidence, DocumentSearchWitness, MEDIA_TYPE,
         },
+        evals::skill_delivery::{RecordedSkillRead, SKILL_READ_FIELD, opened_skill},
         sessions::{
             transcript::{
                 BatchOutcome, ContextSourceInput, SessionBatch, SessionWriter, SourceDisposition,
@@ -1782,6 +1783,16 @@ pub(crate) fn frame_as(
     revision: SchemaRevision,
     arguments: Value,
 ) -> Result<Vec<u8>, &'static str> {
+    admit_frame(identity, descriptor, mode, revision, arguments).map(|(frame, _)| frame)
+}
+
+pub(crate) fn admit_frame(
+    identity: String,
+    descriptor: &'static OperationDescriptor,
+    mode: Mode,
+    revision: SchemaRevision,
+    arguments: Value,
+) -> Result<(Vec<u8>, admission::DecodedRequest), &'static str> {
     if !descriptor.supports(revision) || descriptor.binding(mode).is_none() {
         return Err("unsupported selected tool binding");
     }
@@ -1818,7 +1829,7 @@ pub(crate) fn frame_as(
         }
     };
     let bytes = serde_json::to_vec(&value).map_err(|_| "invalid tool frame")?;
-    admission::decode(
+    let admitted = admission::decode(
         Selection {
             operation: descriptor.name,
             mode,
@@ -1826,7 +1837,7 @@ pub(crate) fn frame_as(
         &bytes,
     )
     .map_err(|_| "tool arguments failed selected-operation admission")?;
-    Ok(bytes)
+    Ok((bytes, admitted))
 }
 
 /// Where a dispatch stands after its synchronous part.
@@ -1879,6 +1890,7 @@ impl ParkedReceive {
                 ResponsePayload {
                     bytes,
                     document: None,
+                    skill_read: None,
                     coordinator,
                 },
             )
@@ -2016,6 +2028,7 @@ pub(crate) fn dispatch_step(
     }
     let mut document = None;
     let mut coordinator = None;
+    let mut skill_read = None;
     let (outcome, bytes) = if call.capability_id.as_str().starts_with("mcp/") {
         let alias = schemas
             .selected_mcp_tools(ctx)?
@@ -2152,6 +2165,7 @@ pub(crate) fn dispatch_step(
                     },
                 ) {
                     Ok(reply @ DomainQueryReply::Result { .. }) => {
+                        skill_read = opened_skill(&reply);
                         document = DocumentToolOutput::from_query(descriptor, search, &reply)?;
                         if document.is_none() {
                             coordinator = CoordinatorObservation::new(
@@ -2241,6 +2255,7 @@ pub(crate) fn dispatch_step(
         ResponsePayload {
             bytes,
             document,
+            skill_read,
             coordinator,
         },
     )
@@ -2250,6 +2265,7 @@ pub(crate) fn dispatch_step(
 struct ResponsePayload {
     bytes: Option<Vec<u8>>,
     document: Option<DocumentToolOutput>,
+    skill_read: Option<RecordedSkillRead>,
     coordinator: Option<CoordinatorObservation>,
 }
 
@@ -2504,7 +2520,7 @@ fn record_response(
             .document
             .as_ref()
             .map_or(Ok(None), |document| document.record(tx, &ctx, &session));
-        let mut provenance = json!({"kind":"ToolResult","sessionId":session_id,"call":key});
+        let mut provenance = json!({"kind":"ToolResult","sessionId":session_id,"call":key, (SKILL_READ_FIELD): payload.skill_read});
         let mut document_source = None;
         let document_result = matches!(&recheck, Ok(Some(_)));
         let can_publish = match recheck {

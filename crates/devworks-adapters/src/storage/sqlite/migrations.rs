@@ -890,6 +890,41 @@ pub const MIGRATIONS: &[Migration] = &[
         expected_sha256: "d1ebef486a64086c5867aee1e1e62bdda234bfc91a5306b0565e01cb9401a945",
         rebuilds_tables: false,
     },
+    // Eval suite items (DW-72). An earlier build cannot parse the Suite kind, so neither reads
+    // nor writes a store that may hold one.
+    Migration {
+        version: 83,
+        minimum_reader: 83,
+        minimum_writer: 83,
+        sql: include_str!("migrations/0083_eval_suites.sql"),
+        expected_sha256: "320f11e42691e478c63819c81ec73bf1717e2ef39bcc1f585242870b6e85e6c9",
+        rebuilds_tables: true,
+    },
+    // A previous reader cannot decode the Package instruction origin.
+    Migration {
+        version: 84,
+        minimum_reader: 84,
+        minimum_writer: 84,
+        sql: include_str!("migrations/0084_package_eval_suites.sql"),
+        expected_sha256: "be0892801bb876b5f6f3108c432be356ffe75e676a1c51dd72b0048ce257e7db",
+        rebuilds_tables: true,
+    },
+    Migration {
+        version: 85,
+        minimum_reader: 84,
+        minimum_writer: 85,
+        sql: include_str!("migrations/0085_mcp_eval_runs.sql"),
+        expected_sha256: "bcfc46e0c54be259302c0e186e0a4e6a1f3f813bef447bceb05b623ef3ecf3ff",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 86,
+        minimum_reader: 84,
+        minimum_writer: 86,
+        sql: include_str!("migrations/0086_eval_evidence.sql"),
+        expected_sha256: "728a83d8d38b58f8edd5faff10b8a3dc2ce9be72f68391229bf7bea01e9cfbec",
+        rebuilds_tables: false,
+    },
 ];
 /// Recorded checksum of migration 17; a test fails if the shipped text changes.
 pub const MIGRATION_0017_SHA256: &str =

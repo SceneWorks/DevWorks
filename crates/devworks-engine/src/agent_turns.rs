@@ -2376,12 +2376,7 @@ fn initial_assignment_context(
     Ok(context)
 }
 
-/// Host guidance after the role text when the selected tools span several windows. It is not
-/// part of the role: adopting a changed role keeps it.
-pub(crate) const TOOL_WINDOW_NOTICE: &str = "Selected tools are presented in successive windows. A completed \
-    response may be followed by another turn with the remaining tools \
-    before the assignment closes. If a needed tool is absent, state the \
-    intended operation and continue when the next window appears.";
+pub(crate) use devworks_core::providers::instructions::TOOL_WINDOW_NOTICE;
 
 /// A membership handoff advances the session epoch in the same transaction as its root change.
 /// Rebuild the provider root before the destination child sends another native request.

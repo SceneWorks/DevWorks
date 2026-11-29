@@ -2119,7 +2119,7 @@ fn interrupted_dw62_upgrade_preserves_the_exact_transfer_prefix_before_analysis(
         &after,
         &[79, 80, 81, 82, 71, 72, 73, 74, 75, 76, 77],
     );
-    assert_eq!(version_and_ledger(&h, "analysis_runs"), (1, 82, 82));
+    assert_eq!(version_and_ledger(&h, "analysis_runs"), (1, 86, 86));
     let retained: String = h.raw().query_row(
         "SELECT json_extract(proposal_json,'$.retained') FROM document_transfers WHERE id='dw62-transfer'",
         [], |r| r.get(0),
@@ -2347,7 +2347,7 @@ fn combined_installer_reconciliation_rolls_back_after_schema_and_ledger_writes()
     drop(conn);
     let upgraded = h.store();
     assert!(upgraded.integrity_check().unwrap().problems.is_empty());
-    assert_eq!(upgraded.compatibility().unwrap().store_schema_version, 82);
+    assert_eq!(upgraded.compatibility().unwrap().store_schema_version, 86);
 }
 
 #[test]

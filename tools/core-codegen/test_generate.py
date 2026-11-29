@@ -127,6 +127,9 @@ class SchemaRevisionRules(unittest.TestCase):
             'imports.preview', 'imports.configure', 'imports.apply', 'imports.runs', 'imports.inspect',
             'imports.settings', 'imports.sync', 'imports.history', 'imports.cancel',
             'maintenance.inspect', 'maintenance.cancel', 'maintenance.scheduled_prune',
+            'evals.suites', 'evals.suite', 'evals.suite_history', 'evals.draft_suite',
+            'evals.propose_suite', 'evals.activate_suite', 'evals.accept_exception',
+            'evals.grade_mcp_command', 'evals.mcp_results','evals.skill_delivery_report',
             'repository_docs.generate'})
         self.assertEqual(carried['repository_docs.generate'], {35})
 

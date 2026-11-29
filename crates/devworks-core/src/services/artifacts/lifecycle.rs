@@ -513,10 +513,56 @@ impl ArtifactService {
         let Some((generation, provenance)) = found else {
             return Err(ExactReadRefusal::NotFound);
         };
+        let bytes = self.read_verified_blob(&digest, &generation, length, max, check)?;
+        drop(hold);
+        Ok((bytes, provenance))
+    }
+
+    /// Read a reference taken from a validated host history record in this same snapshot.
+    /// Retention can remove the exact version or its blob, in which case evidence is missing.
+    pub(crate) fn read_recorded_evidence(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+        reference: &ArtifactRef,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let digest = reference.sha256.as_str();
+        let length = reference.byte_length.get() as u64;
+        if length > max {
+            return Ok(None);
+        }
+        let _hold = self.readers.acquire(digest);
+        let Some(version) =
+            snapshot
+                .artifacts()
+                .version(&reference.version_id)?
+                .filter(|version| {
+                    version.live()
+                        && version.artifact_id == reference.artifact_id
+                        && version.blob_digest == digest
+                        && version.byte_count as u64 == length
+                        && version.media_type == reference.media_type
+                })
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_verified_blob(digest, &version.blob_generation, length, max, || Ok(()))
+            .ok())
+    }
+
+    fn read_verified_blob(
+        &self,
+        digest: &str,
+        generation: &str,
+        length: u64,
+        max: u64,
+        check: impl Fn() -> Result<(), ExactReadRefusal>,
+    ) -> Result<Vec<u8>, ExactReadRefusal> {
         check()?;
         let reader = self
             .files
-            .open(&digest, &generation, length)
+            .open(digest, generation, length)
             .map_err(|_| ExactReadRefusal::Unreadable)?;
         let mut reader = reader.take(max.saturating_add(1));
         let mut bytes = Vec::with_capacity(length as usize);
@@ -531,11 +577,10 @@ impl ArtifactService {
             }
         }
         check()?;
-        drop(hold);
         if bytes.len() as u64 != length || sha256_hex(&bytes) != digest {
             return Err(ExactReadRefusal::Unreadable);
         }
-        Ok((bytes, provenance))
+        Ok(bytes)
     }
 
     /// Reads a private effect input whose reference and provenance came from the operation

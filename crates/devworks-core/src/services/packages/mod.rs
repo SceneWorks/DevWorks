@@ -157,6 +157,7 @@ use std::time::Duration;
 
 pub mod approval;
 mod content;
+pub(crate) use content::subject_files;
 pub mod index;
 pub mod invoke;
 pub mod policy;

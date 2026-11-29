@@ -3,9 +3,9 @@ use devworks_core::ports::{
     AuthorityDenial, AuthorityPort, AuthorityRequest, Authorization, Clock,
 };
 
-struct RealAuthority {
-    store: Arc<dyn ApplicationStore>,
-    clock: Arc<dyn Clock>,
+pub(super) struct RealAuthority {
+    pub(super) store: Arc<dyn ApplicationStore>,
+    pub(super) clock: Arc<dyn Clock>,
 }
 impl AuthorityPort for RealAuthority {
     fn authorize(

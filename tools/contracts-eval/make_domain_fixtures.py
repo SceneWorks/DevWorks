@@ -1747,5 +1747,31 @@ early_settings['body']['proposal'] = import_config
 case('reject-signed-r1-import-settings-delta','domain-request.compat1to1',early_settings,False,False)
 early_doc = {**reextract,'schemaRevision':10}
 case('reject-document-reextract-r10','domain-request.compat10to25',early_doc,False,False)
+# DW-80 keeps package provenance and exact owned subjects in revision 34.
+package_suite = {
+ **sample('EvalSuiteRecord'), 'origin':'Package', 'name':'fixture/tool-quality',
+ 'packageOrigin':{'packageId':'fixture','version':'1.2.3','manifestDigest':'a'*64,
+                  'contributionId':'fixture/tool-quality','directory':'evals/tool-quality'},
+ 'measures':[{'kind':'PackageContribution','name':'fixture/echo'}],
+}
+package_suite_result = {'kind':'evals.suite','value':package_suite}
+case('dw80-r34-package-suite','operation-result.compat34to38',package_suite_result)
+case('dw80-package-suite-refused-at-r23','operation-result.compat23to37',package_suite_result,False,False)
+bad_package_suite = copy.deepcopy(package_suite_result)
+bad_package_suite['value']['packageOrigin']['manifestDigest']='invalid'
+case('dw80-invalid-package-suite-digest','operation-result.compat34to38',bad_package_suite,False,False)
+for operation in ('evals.suites','evals.suite','evals.suite_history','evals.draft_suite',
+                  'evals.propose_suite','evals.activate_suite','evals.accept_exception'):
+ case('dw80-r34-input-'+operation,'domain-request.compat34to38',
+      {**request(operation,OPS[operation]['mode']),'schemaRevision':34})
+# Keep both the original F13 wire bindings and their canonical replacements in the fixture set.
+for name, aliases in ALIASES.items():
+ if not name.startswith('evals.'):
+  continue
+ for wire, shape in aliases.items():
+  frame=request(name,OPS[name]['mode'])
+  for revision,entry in ((wire,alias_entry('domain-request',wire,shape)),(shape,f'domain-request.r{shape}')):
+   if not any(c['typedValid'] and c['entry']==entry and json.loads(c['raw']).get('body',{}).get('kind')==name for c in CASES):
+    case(f'eval-r{revision}-input-{name}',entry,{**frame,'schemaRevision':revision})
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

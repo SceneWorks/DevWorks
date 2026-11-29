@@ -161,6 +161,10 @@ const NEWLY_NATIVE: [&str; 10] = [
 
 /// DW-37 gives only a human administrator control of database sensitive-column policy.
 const HUMAN_DATABASE_POLICY: &str = "database.edit_sensitive_column_rules";
+/// DW-72: an agent's suite activation needs the exact human approval, and only a person accepts
+/// an eval exception.
+const SUITE_ACTIVATION: &str = "evals.activate_suite";
+const SUITE_EXCEPTION: &str = "evals.accept_exception";
 
 /// DW-F12 lets only a human administrator approve a signed application update install.
 const HUMAN_UPDATE_APPROVAL: &str = "workspace.approve_install";
@@ -205,14 +209,17 @@ fn descriptor_attributes_reproduce_the_former_name_lists() {
         assert_eq!(d.native_execution, native, "{op} native execution");
         assert_eq!(
             d.approval_required,
-            OLD_APPROVAL_REQUIRED.contains(&op) || op == HUMAN_UPDATE_APPROVAL,
+            OLD_APPROVAL_REQUIRED.contains(&op)
+                || op == HUMAN_UPDATE_APPROVAL
+                || op == SUITE_ACTIVATION,
             "{op} approval required"
         );
         assert_eq!(
             d.human_only,
             OLD_HUMAN_ONLY.contains(&op)
                 || op == HUMAN_DATABASE_POLICY
-                || F12_HUMAN_ONLY.contains(&op),
+                || F12_HUMAN_ONLY.contains(&op)
+                || op == SUITE_EXCEPTION,
             "{op} human only"
         );
         let scope = d.assignment_scope;

@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 398] = [
+pub(super) static CATALOG: [OperationDescriptor; 408] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -11034,6 +11034,311 @@ pub(super) static CATALOG: [OperationDescriptor; 398] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "evals.suites",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suites",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suites",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuitesInput",
+            decode: decode_evals_suites_query,
+            input_schema: schema_of::<ops::evals::SuitesInput>,
+        }],
+        result_type: "EvalSuitePage",
+        result_schema: schema_of::<EvalSuitePage>,
+        completion: false,
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.suite",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteInput",
+            decode: decode_evals_suite_query,
+            input_schema: schema_of::<ops::evals::SuiteInput>,
+        }],
+        result_type: "EvalSuiteRecord",
+        result_schema: schema_of::<EvalSuiteRecord>,
+        completion: false,
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.suite_history",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_history",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_history",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteHistoryInput",
+            decode: decode_evals_suite_history_query,
+            input_schema: schema_of::<ops::evals::SuiteHistoryInput>,
+        }],
+        result_type: "EvalSuitePage",
+        result_schema: schema_of::<EvalSuitePage>,
+        completion: false,
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.draft_suite",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.draft_suite",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.draft_suite",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "evals::DraftSuiteInput",
+            decode: decode_evals_draft_suite_command,
+            input_schema: schema_of::<ops::evals::DraftSuiteInput>,
+        }],
+        result_type: "EvalSuiteRecord",
+        result_schema: schema_of::<EvalSuiteRecord>,
+        completion: true,
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.propose_suite",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.propose_suite",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.propose_suite",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "evals::ProposeSuiteInput",
+            decode: decode_evals_propose_suite_command,
+            input_schema: schema_of::<ops::evals::ProposeSuiteInput>,
+        }],
+        result_type: "ProposalRecord",
+        result_schema: schema_of::<ProposalRecord>,
+        completion: true,
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.activate_suite",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.activate_suite",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.activate_suite",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "evals::ActivateSuiteInput",
+            decode: decode_evals_activate_suite_command,
+            input_schema: schema_of::<ops::evals::ActivateSuiteInput>,
+        }],
+        result_type: "EvalSuiteRecord",
+        result_schema: schema_of::<EvalSuiteRecord>,
+        completion: true,
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
+        native_execution: false,
+        approval_required: true,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.accept_exception",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.accept_exception",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.accept_exception",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "evals::AcceptExceptionInput",
+            decode: decode_evals_accept_exception_command,
+            input_schema: schema_of::<ops::evals::AcceptExceptionInput>,
+        }],
+        result_type: "EvalSuiteRecord",
+        result_schema: schema_of::<EvalSuiteRecord>,
+        completion: true,
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.grade_mcp_command",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.grade_mcp_command",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.grade_mcp_command",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "evals::GradeMcpCommandInput",
+            decode: decode_evals_grade_mcp_command_command,
+            input_schema: schema_of::<ops::evals::GradeMcpCommandInput>,
+        }],
+        result_type: "EvalMcpCommandReport",
+        result_schema: schema_of::<EvalMcpCommandReport>,
+        completion: true,
+        revisions: &[SchemaRevision(35), SchemaRevision(39)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.mcp_results",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.mcp_results",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.mcp_results",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::McpResultsInput",
+            decode: decode_evals_mcp_results_query,
+            input_schema: schema_of::<ops::evals::McpResultsInput>,
+        }],
+        result_type: "EvalMcpCommandPage",
+        result_schema: schema_of::<EvalMcpCommandPage>,
+        completion: false,
+        revisions: &[SchemaRevision(35), SchemaRevision(39)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.skill_delivery_report",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.skill_delivery_report",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.skill_delivery_report",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SkillDeliveryReportInput",
+            decode: decode_evals_skill_delivery_report_query,
+            input_schema: schema_of::<ops::evals::SkillDeliveryReportInput>,
+        }],
+        result_type: "EvalSkillDeliveryPage",
+        result_schema: schema_of::<EvalSkillDeliveryPage>,
+        completion: false,
+        revisions: &[SchemaRevision(36)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
         name: "watch.create",
         family: "watch",
         owner: "WatchService",
@@ -11145,6 +11450,15 @@ pub(super) static CATALOG: [OperationDescriptor; 398] = [
 
 pub(super) fn schema_aliases(operation: &str) -> &'static [(u32, u32)] {
     match operation {
+        "evals.accept_exception" => &[(23, 37), (34, 38)],
+        "evals.activate_suite" => &[(23, 37), (34, 38)],
+        "evals.propose_suite" => &[(23, 37), (34, 38)],
+        "evals.draft_suite" => &[(23, 37), (34, 38)],
+        "evals.suite_history" => &[(23, 37), (34, 38)],
+        "evals.suite" => &[(23, 37), (34, 38)],
+        "evals.suites" => &[(23, 37), (34, 38)],
+        "evals.mcp_results" => &[(35, 39)],
+        "evals.grade_mcp_command" => &[(35, 39)],
         "dreaming.run" => &[(9, 24)],
         "dreaming.runs" => &[(9, 24)],
         "dreaming.report" => &[(9, 24)],
@@ -11578,10 +11892,20 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "mcp_server.set_client_access" => Some(391),
         "evals.grade" => Some(392),
         "evals.results" => Some(393),
-        "watch.create" => Some(394),
-        "watch.list" => Some(395),
-        "watch.inspect" => Some(396),
-        "watch.cancel" => Some(397),
+        "evals.suites" => Some(394),
+        "evals.suite" => Some(395),
+        "evals.suite_history" => Some(396),
+        "evals.draft_suite" => Some(397),
+        "evals.propose_suite" => Some(398),
+        "evals.activate_suite" => Some(399),
+        "evals.accept_exception" => Some(400),
+        "evals.grade_mcp_command" => Some(401),
+        "evals.mcp_results" => Some(402),
+        "evals.skill_delivery_report" => Some(403),
+        "watch.create" => Some(404),
+        "watch.list" => Some(405),
+        "watch.inspect" => Some(406),
+        "watch.cancel" => Some(407),
         _ => None,
     }
 }
@@ -15804,6 +16128,115 @@ fn decode_evals_results_query(
     decode_domain_body::<ops::evals::ResultsInput>("evals.results", Mode::Query, revision, v, |i| {
         OperationInput::Evals(ops::evals::Input::Results(i))
     })
+}
+fn decode_evals_suites_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuitesInput>("evals.suites", Mode::Query, revision, v, |i| {
+        OperationInput::Evals(ops::evals::Input::Suites(i))
+    })
+}
+fn decode_evals_suite_query(v: Value, revision: SchemaRevision) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteInput>("evals.suite", Mode::Query, revision, v, |i| {
+        OperationInput::Evals(ops::evals::Input::Suite(i))
+    })
+}
+fn decode_evals_suite_history_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteHistoryInput>(
+        "evals.suite_history",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteHistory(i)),
+    )
+}
+fn decode_evals_draft_suite_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::DraftSuiteInput>(
+        "evals.draft_suite",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::DraftSuite(i)),
+    )
+}
+fn decode_evals_propose_suite_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::ProposeSuiteInput>(
+        "evals.propose_suite",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::ProposeSuite(i)),
+    )
+}
+fn decode_evals_activate_suite_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::ActivateSuiteInput>(
+        "evals.activate_suite",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::ActivateSuite(i)),
+    )
+}
+fn decode_evals_accept_exception_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::AcceptExceptionInput>(
+        "evals.accept_exception",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::AcceptException(i)),
+    )
+}
+fn decode_evals_grade_mcp_command_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::GradeMcpCommandInput>(
+        "evals.grade_mcp_command",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::GradeMcpCommand(i)),
+    )
+}
+fn decode_evals_mcp_results_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::McpResultsInput>(
+        "evals.mcp_results",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::McpResults(i)),
+    )
+}
+fn decode_evals_skill_delivery_report_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SkillDeliveryReportInput>(
+        "evals.skill_delivery_report",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SkillDeliveryReport(i)),
+    )
 }
 fn decode_watch_create_command(
     v: Value,

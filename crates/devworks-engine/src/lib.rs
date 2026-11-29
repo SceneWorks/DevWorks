@@ -249,6 +249,7 @@ pub mod runtime;
 mod scheduled_inference;
 mod store;
 mod tool_turn;
+pub mod trials;
 pub mod turn_engine;
 pub mod turn_error;
 pub use tool_turn::ResolvedToolCall;
