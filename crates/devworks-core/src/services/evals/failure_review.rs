@@ -342,6 +342,55 @@ pub struct CandidateDraft {
     pub rationale: String,
 }
 
+/// Bind the written project edit to the exact revision and bytes exercised by its trial.
+pub fn local_edit_matches(
+    read: &dyn ReadSnapshot,
+    project: &ProjectId,
+    draft: &CandidateDraft,
+    source: &Id,
+    revision: &SubjectRevision,
+) -> Result<bool, StorageError> {
+    use super::adoption::knowledge::{convention_revision, rule_content};
+    let scope = KnowledgeScope::Project(project.clone());
+    match draft.subject.kind {
+        EvalSubjectKind::Convention => {
+            let Some(row) =
+                read.conventions()
+                    .convention(source, Some(revision.revision.get()), &[scope])?
+            else {
+                return Ok(false);
+            };
+            Ok(row.slug == draft.subject.name.0
+                && convention_revision(read.conventions(), &row)? == *revision
+                && row.content_ref.as_ref().and_then(|r| r["sha256"].as_str())
+                    == Some(crate::fingerprint::sha256_hex(draft.edit.as_bytes()).as_str()))
+        }
+        EvalSubjectKind::LessonRule => {
+            let Some(row) = read
+                .knowledge()
+                .knowledge_history_at(source, revision.revision.get())?
+            else {
+                return Ok(false);
+            };
+            let snapshot = &row.snapshot;
+            let actual_scope = serde_json::from_value::<crate::protocol::data::DataScope>(
+                snapshot["scope"].clone(),
+            )
+            .map_err(|_| invalid("lesson revision scope"))?;
+            Ok(KnowledgeScope::from(&actual_scope) == scope
+                && source.as_str() == draft.subject.name.0
+                && snapshot["id"] == json!(source)
+                && snapshot["lesson"].is_object()
+                && rule_content(snapshot) == revision.content.as_str()
+                && snapshot["value"]
+                    .as_str()
+                    .or_else(|| snapshot["normalizedText"].as_str())
+                    == Some(&draft.edit))
+        }
+        _ => Ok(false),
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaseValidation {

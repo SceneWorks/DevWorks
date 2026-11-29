@@ -715,14 +715,20 @@ impl EvalService {
             if evidence.live {
                 return Ok(None);
             }
-            let report = report(evidence, suite, self.clock.now_ms().get(), None)?;
+            let binding = super::measurement::automatic_binding(
+                super::adoption::Reader::Snapshot(snapshot),
+                Some(project),
+                None,
+                suite,
+            )?;
+            let report = report(evidence, suite, self.clock.now_ms().get(), binding.as_ref())?;
             Ok(snapshot
                 .evals()
                 .mcp_eval_run(&report.id)?
                 .is_none()
-                .then_some(report))
+                .then_some((report, binding)))
         })?;
-        let Some(report) = prepared.filter(|_| !stopped()) else {
+        let Some((report, binding)) = prepared.filter(|_| !stopped()) else {
             return Ok(false);
         };
         run_write(store, WriteOptions::observed(), move |tx| {
@@ -735,7 +741,16 @@ impl EvalService {
             if tx.evals().mcp_eval_run(&report.id)?.is_some() {
                 return Ok(false);
             }
-            persist(tx, &report, &event, true, None)?;
+            if super::measurement::automatic_binding(
+                super::adoption::Reader::Write(tx),
+                Some(&report.source.project_id),
+                None,
+                &report.suite,
+            )? != binding
+            {
+                return Err(StorageError::Busy);
+            }
+            persist(tx, &report, &event, true, binding.as_ref())?;
             Ok(true)
         })
     }

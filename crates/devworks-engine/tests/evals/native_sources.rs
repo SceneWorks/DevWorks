@@ -392,7 +392,7 @@ fn judge_evidence(
     store: &dyn ApplicationStore,
     project: &ProjectId,
     pairs: &[NativeTrialPair],
-    session_inputs: bool,
+    session_kind: Option<&str>,
 ) -> (Id, Digest, Vec<RubricSelection>) {
     let project = project.clone();
     let run_id = id("comparison-rubric-run");
@@ -414,7 +414,7 @@ fn judge_evidence(
                 arm: Some(arm.into()),
                 revision: Some(revision.revision.get().to_string()),
                 // The last candidate verdict cites an existing step but misquotes it.
-                text: if session_inputs {
+                text: if session_kind.is_some() {
                     if candidate { "goodbye" } else { "hello" }
                 } else if candidate && index == pairs.len() - 1 {
                     "Invented answer."
@@ -423,13 +423,13 @@ fn judge_evidence(
                 }
                 .into(),
                 subject_digest: Some(revision.content),
-                source: Some(if session_inputs {
+                source: Some(if session_kind.is_some() {
                     rubric::OutputSource::Session {
                         step: EvalStepSource {
                             session_id: run.clone(),
                             sequence: bounded(1),
                             entry_id: id(&format!("entry-{}", run.as_str())),
-                            kind: BoundedText("UserMessage".into()),
+                            kind: BoundedText(session_kind.unwrap().into()),
                         },
                     }
                 } else {
@@ -440,7 +440,7 @@ fn judge_evidence(
                 }),
             });
             selections.push(RubricSelection {
-                source: if session_inputs {
+                source: if session_kind.is_some() {
                     WorkSource::Session {
                         session_id: run.clone(),
                     }
@@ -489,6 +489,7 @@ fn judge_evidence(
             sample,
         },
     };
+    let regression = session_kind == Some("AssistantAttempt");
     let configuration = write(store, move |tx| {
         let project = &manifest.run.project;
         let run = &manifest.run.id;
@@ -505,8 +506,8 @@ fn judge_evidence(
                         "effective_effort":null,
                     })).unwrap(),
                     judgments: vec![
-                        rubric::Judgment { verdict: rubric::Verdict::Fail, reason: "Criterion absent.".into() },
-                        rubric::Judgment { verdict: rubric::Verdict::Pass, reason: "Criterion met.".into() },
+                        rubric::Judgment { verdict: if regression {rubric::Verdict::Pass} else {rubric::Verdict::Fail}, reason: "Observed first output.".into() },
+                        rubric::Judgment { verdict: if regression {rubric::Verdict::Fail} else {rubric::Verdict::Pass}, reason: "Observed second output.".into() },
                     ],
                     grader_error: None,
                 };
@@ -542,7 +543,7 @@ fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
             })
             .collect();
         let (rubric_id, configuration, selections) =
-            judge_evidence(&*store, &project, &rubric_pairs, false);
+            judge_evidence(&*store, &project, &rubric_pairs, None);
         let mut measured = measurement(&suite());
         measured.judge = Some(configuration.clone());
         let pairs = native_receipts(&*store, &project, &cases, measured.binding().unwrap());
@@ -655,7 +656,7 @@ fn rubric_cannot_qualify_user_input_even_when_the_text_and_revision_match() {
             candidate_run: candidate.id.clone(),
         }];
         let (rubric_id, configuration, selections) =
-            judge_evidence(&*store, &project, &sources, true);
+            judge_evidence(&*store, &project, &sources, Some("UserMessage"));
         let suite = suite();
         let mut definition = definition(&suite, ComparisonDesign::Production);
         let mut metric = definition.metrics[0].clone();
@@ -1135,5 +1136,52 @@ fn shared_paired_contrast_keeps_claims_and_step_references_in_the_originating_pr
             full.body["claims"][0]["statement"],
             "Project private observation."
         );
+    });
+}
+
+#[test]
+fn monitor_resolves_durable_calibrated_outputs_and_revisits_an_unlabeled_population() {
+    use super::monitor::seed_revisions;
+    use devworks_core::protocol::EventId;
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store=h.open();seed_work(&*store);
+        let ctx=comparison_context(&*store);
+        let project=ProjectId(id("project"));
+        let mut pairs=Vec::new();
+        for i in 0..12 {
+            let make=|arm:&str,n,good|recorded_session_with_skill(&*store,&format!("{arm}-{i}"),good,n,1,true,"skill",true,"AssistantAttempt").id;
+            pairs.push(NativeTrialPair{case_id:id(&format!("case-{i}")),baseline_run:make("old",1,true),candidate_run:make("new",2,false)});
+        }
+        let (metric,config,runs)=judge_evidence(&*store,&project,&pairs,Some("AssistantAttempt"));
+        h.advance(2);
+        let anchor=ctx.principal().clone();
+        let snapshot=serde_json::from_value::<EvalSuiteSnapshot>(json!({"id":"measured-rubric","name":"Approved judge","revision":"2","checks":[{"id":"check","ruleRef":"ordinary transcript","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"AssistantAttempt","text":"e"}}]})).unwrap();
+        let project_copy=project.clone(); let config_copy=config.clone();
+        write(&*store,move|tx|{
+            let base=definition(&snapshot,ComparisonDesign::Production);
+            let mut judged=base.metrics[0].clone();judged.check_id=metric.clone();judged.source=MetricSource::CalibratedRubric{configuration:config_copy};
+            let origin=json!({"suite":{"comparison":{"metrics":[base.metrics[0],judged],"targetMetric":metric},"measures":[subject().subject],"checks":snapshot.checks,"exceptions":[]}});
+            seed_revisions(tx,InstructionKind::Suite,snapshot.id.as_str(),&snapshot.name.0,ConfigScope::Workspace,vec![(digest("earlier suite"),origin)])?;
+            let mut rev=tx.instructions().instruction_revision(&snapshot.id,1)?.unwrap();
+            rev.revision=2;rev.content_digest=digest("versioned judged suite").as_str().into();rev.resources=json!([{"path":"rubrics/check","sha256":digest("rubric bytes")}]);
+            tx.instructions().insert_instruction_revision(&rev)?;
+            let mut item=tx.instructions().instruction_item(&snapshot.id)?.unwrap();item.latest_revision=2;item.active_revision=Some(2);item.version+=1;tx.instructions().update_instruction_item(&item)?;
+            seed_revisions(tx,InstructionKind::Skill,"skill","Example skill",ConfigScope::Project(project_copy.clone()),vec![(subject().baseline.content,json!({})),(subject().candidate.content,json!({}))])?;
+            tx.decisions().bind_notification_user(&anchor)?;
+            tx.history().append(NewEvent{id:EventId(id("judge-adoption")),actor:anchor,project_id:Some(project_copy),root_id:None,operation_id:None,aggregate_kind:"eval_adoption".into(),aggregate_id:"skill".into(),aggregate_revision:2,kind:"EvalSubjectAdopted".into(),payload:json!({"scope":"project:project","subject":subject()})})?;
+            Ok(())
+        }).unwrap();
+        h.advance(6);
+        let evals=EvalSupervisor::new(store.clone(),Arc::new(EvalService::new(h.ids.clone(),h.clock())),vec![]);
+        let alerts=||read(&*store,|r|Ok(r.history().page(&EventFilter::Aggregate{kind:"eval_regression".into(),id:"skill".into()},0,10)?.events));
+        evals.tick().await.unwrap();assert!(alerts().is_empty());
+        write(&*store,move|tx|insert(tx,&project,&runs[0].rubric_run,"human/0/0".into(),json!({"label":"pass"}),Some((config.as_str().into(),true,true)))).unwrap();
+        evals.tick().await.unwrap();
+        let published=alerts();assert_eq!(published.len(),1);
+        let report=&published[0].payload["comparison"];
+        assert_eq!(report["judges"].as_array().unwrap().len(),24);
+        assert!(report["judges"].as_array().unwrap().iter().all(|j|j["eligible"]==true));
+        evals.drain().await;
     });
 }

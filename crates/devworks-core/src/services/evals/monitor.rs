@@ -125,7 +125,10 @@ fn review(operation: &str, arguments: Value) -> RollbackProposal {
 /// admission and verifies this evidence in the same writer transaction as the owning service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalWriteFence {
-    Rollback(EventId),
+    Rollback {
+        notification: EventId,
+        reviewed: Value,
+    },
     Draft {
         project: crate::protocol::ProjectId,
         assessments: Vec<(String, Id)>,
@@ -176,7 +179,10 @@ impl EvalWriteFence {
         let human =
             ctx.principal_kind() == crate::context::PrincipalKind::Human && ctx.root_id().is_none();
         match self {
-            Self::Rollback(id) => {
+            Self::Rollback {
+                notification: id,
+                reviewed,
+            } => {
                 if !human {
                     return Ok(false);
                 }
@@ -191,23 +197,8 @@ impl EvalWriteFence {
                 {
                     return Ok(false);
                 }
-                let adopted = serde_json::from_value(event.payload["adoption"].clone())
-                    .map_err(|_| invalid("regression adoption"))?;
-                let Some(journal) = tx.history().event(&adopted)? else {
-                    return Ok(false);
-                };
-                let Some(change) = Adoption::from_event(journal)? else {
-                    return Ok(false);
-                };
-                if tx
-                    .evals()
-                    .current_eval_adoption(&change.subject.source_id, &change.scope)?
-                    .is_none_or(|current| current.id != change.event.id)
-                {
-                    return Ok(false);
-                }
-                Ok(event.payload["rollback"]["operation"] == operation
-                    && json!(rollback_proposal(tx, &change)?) == event.payload["rollback"])
+                Ok(reviewed["operation"] == operation
+                    && json!(reviewed_rollback(tx, &event.payload)?) == *reviewed)
             }
             Self::Draft {
                 project,
@@ -258,6 +249,28 @@ impl EvalWriteFence {
             }
         }
     }
+}
+
+/// Re-present the inverse from the current owner. The original recommendation remains in history.
+pub fn reviewed_rollback(
+    tx: &mut dyn WriteTransaction,
+    payload: &Value,
+) -> Result<RollbackProposal, StorageError> {
+    let adoption = serde_json::from_value(payload["adoption"].clone())
+        .map_err(|_| invalid("regression adoption"))?;
+    let Some(journal) = tx.history().event(&adoption)? else {
+        return Ok(unavailable("Adoption record is unavailable"));
+    };
+    let change =
+        Adoption::from_event(journal)?.ok_or_else(|| invalid("invalid monitored adoption"))?;
+    if tx
+        .evals()
+        .current_eval_adoption(&change.subject.source_id, &change.scope)?
+        .is_none_or(|current| current.id != change.event.id)
+    {
+        return Ok(conflict("A later change superseded the adopted subject"));
+    }
+    rollback_proposal(tx, &change)
 }
 
 pub fn rollback_proposal(
@@ -910,6 +923,85 @@ pub struct MonitorCohorts {
     pub ungraded: Vec<Id>,
 }
 
+/// Decisions about cohort membership use the recorded attributions before reading scores.
+/// A missing or truncated boundary cannot establish ineligibility and stays in coverage.
+fn could_exercise(
+    read: &dyn ReadSnapshot,
+    a: &Adoption,
+    session: &StoredSession,
+    report_id: Option<&Id>,
+    prior: bool,
+) -> Result<bool, StorageError> {
+    use crate::protocol::records::EvalRevisionContext;
+    let role = matches!(a.subject.subject.kind, EvalSubjectKind::Role);
+    if role {
+        let filter = UsageAttemptFilter {
+            session_id: Some(session.id.clone()),
+            ..Default::default()
+        };
+        let mut after = None;
+        let mut any = false;
+        let mut known_other = true;
+        loop {
+            let rows = read
+                .usage()
+                .inference_attempts(&filter, after.as_ref(), MAX_PAGE)?;
+            for attempt in &rows {
+                any = true;
+                known_other &= super::skill_delivery::provider_role(&attempt.role)
+                    .is_some_and(|r| r.as_str() != a.subject.subject.name.0);
+            }
+            if rows.len() < MAX_PAGE as usize {
+                break;
+            }
+            after = rows.last().map(|r| r.attempt_id.clone());
+        }
+        if any && known_other {
+            return Ok(false);
+        }
+    }
+    let Some(report_id) = report_id else {
+        return Ok(true);
+    };
+    let Some(row) = read.evals().eval_run(report_id)? else {
+        return Ok(true);
+    };
+    if row.session_id != session.id {
+        return Err(invalid("cohort report session mismatch"));
+    }
+    let report = super::stored_report(row.report)?;
+    let mut any = false;
+    for instance in report.runs.0.iter().flat_map(|r| &r.instances.0) {
+        let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
+            return Ok(true);
+        };
+        if instance.source.is_none() {
+            return Ok(true);
+        }
+        any = true;
+        if sources.0.iter().any(|s| {
+            a.subject.is_recorded_kind(&s.kind.0)
+                && (s.source_id == a.subject.source_id
+                    || (prior
+                        && a.event.payload["evidence"]["previousInstruction"].as_str()
+                            == Some(s.source_id.as_str())))
+        }) {
+            return Ok(true);
+        }
+        if prior
+            && matches!(a.subject.subject.kind, EvalSubjectKind::Skill)
+            && a.event.payload["evidence"]
+                .get("previousInstruction")
+                .is_some_and(|v| v.is_null())
+            && let Some(item) = read.instructions().instruction_item(&a.subject.source_id)?
+            && super::adoption::absent_skill_revision(&item)? == a.subject.baseline
+        {
+            return Ok(true);
+        }
+    }
+    Ok(!any)
+}
+
 /// Equal before/after windows use actual session start times. DW-75 further checks the
 /// effective revision at each graded step, handling sessions that cross a safe-step boundary.
 pub fn cohorts(
@@ -973,6 +1065,9 @@ pub fn cohorts(
                     {
                         continue;
                     }
+                }
+                if !could_exercise(snapshot, a, &session, row.report.as_ref(), until == adopted)? {
+                    continue;
                 }
                 if row.report.is_none() {
                     ungraded.push(row.session.clone())

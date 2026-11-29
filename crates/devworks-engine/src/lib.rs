@@ -207,7 +207,6 @@
 pub mod agent_inbox;
 pub mod agent_supervisor;
 pub mod agent_turns;
-mod analysis_tools;
 pub mod approvals;
 mod auto_routing;
 pub mod browser;
@@ -230,6 +229,7 @@ pub mod indexing;
 mod instruction_guard;
 pub mod jobs;
 mod keep_working;
+mod native_aliases;
 pub use keep_working::KeepWorkingStatus;
 pub mod knowledge;
 pub mod mcp;

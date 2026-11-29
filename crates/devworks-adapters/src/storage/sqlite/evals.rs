@@ -94,6 +94,8 @@ fn mcp_pending(
     after: i64,
     through: i64,
     measurement_digest: &str,
+    binding: Option<&str>,
+    excluded: &[String],
     limit: u16,
 ) -> Result<Vec<EventRecord>, StorageError> {
     let mut statement = db(conn.prepare_cached(&format!(
@@ -104,11 +106,20 @@ fn mcp_pending(
            AND NOT EXISTS (
              SELECT 1 FROM mcp_eval_runs WHERE measurement_digest=?3
                AND source_sequence=events.seq AND source_final=1
+               AND (?5 IS NULL OR project_id IN (SELECT value FROM json_each(?6))
+                 OR json_extract(report_json,'$.nativeGradingReceipt')=?5)
            )
          ORDER BY seq LIMIT ?4"
     )))?;
     let rows = db(statement.query_map(
-        params![after, through, measurement_digest, limit],
+        params![
+            after,
+            through,
+            measurement_digest,
+            limit,
+            binding,
+            serde_json::to_string(excluded).map_err(|_| corrupt("MCP suite exclusions"))?
+        ],
         event_row,
     ))?;
     db(rows.collect::<rusqlite::Result<Vec<_>>>())?
@@ -214,6 +225,13 @@ macro_rules! eval_reads {
                     .transpose()
             }
 
+            fn rubric_runs(&self, project: &ProjectId, metric: &Id, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
+                page_limit(limit)?;
+                let mut query = db(self.conn.prepare_cached("SELECT run_id FROM eval_evidence WHERE project_id=?1 AND run_id>?2 AND evidence_key='manifest' AND json_extract(body,'$.run.rubric.id')=?3 ORDER BY run_id LIMIT ?4"))?;
+                let rows = db(query.query_map(params![project.0.as_str(),after.map_or("",Id::as_str),metric.as_str(),limit], |r|r.get::<_,String>(0)))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
+            }
+
             fn rubric_agreement(
                 &self,
                 project: &ProjectId,
@@ -287,10 +305,12 @@ macro_rules! eval_reads {
                 after: i64,
                 through: i64,
                 measurement_digest: &str,
+                binding: Option<&str>,
+                excluded_projects: &[String],
                 limit: u16,
             ) -> Result<Vec<EventRecord>, StorageError> {
                 page_limit(limit)?;
-                mcp_pending(self.conn, after, through, measurement_digest, limit)
+                mcp_pending(self.conn, after, through, measurement_digest, binding, excluded_projects, limit)
             }
 
             fn mcp_index_receipt(

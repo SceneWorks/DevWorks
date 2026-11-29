@@ -49,7 +49,12 @@ pub trait Backend: Send + Sync {
     fn eval_regression(&self, _id: &Id) -> Result<serde_json::Value, String> {
         Err("Evaluation monitor unavailable".into())
     }
-    fn confirm_eval_rollback(&self, _id: &Id, _received: ControlEpoch) -> Result<(), String> {
+    fn confirm_eval_rollback(
+        &self,
+        _id: &Id,
+        _reviewed: &serde_json::Value,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
         Err("Evaluation monitor unavailable".into())
     }
 

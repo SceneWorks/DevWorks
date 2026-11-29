@@ -4,7 +4,7 @@ use devworks_core::services::evals::failure_review::{Assessment, FailureSelectio
 use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
 use serde_json::Value;
 
-fn seed_revisions(
+pub(super) fn seed_revisions(
     tx: &mut dyn WriteTransaction,
     kind: InstructionKind,
     key: &str,
@@ -306,13 +306,16 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         let limited=bind(vec!["knowledge".into()],None);
         assert!(app.draft_eval_improvements(&agent,make(reviews[..2].to_vec())).is_err());
         bind(vec!["knowledge".into(),"evals".into()],Some(limited.revision));
-        let mut agent_drafts=make(reviews[..2].to_vec());
-        agent_drafts.general.rationale="The same evidence supports a cross-project instruction.".into();
-        agent_drafts.local.rationale="This wording belongs to the reviewed project.".into();
-        for command in app.draft_eval_improvements(&agent,agent_drafts).unwrap(){
-            let reply=command.unwrap();
-            assert!(matches!(&reply,devworks_core::protocol::CommandReply::Recorded{receipt,..} if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
-        }
+        let cases=UseCases::new().with_knowledge(app.knowledge().clone()).with_evals(Arc::new(EvalService::new(h.ids.clone(),h.clock())));
+        let schemas=devworks_engine::providers::schemas::RegisteredSchemas::new(store.clone(),cases,None,app.artifacts().clone());
+        let alias=schemas.selected_builtins(&agent).unwrap().into_iter().find(|t|t.wire_name=="draft_eval_improvements").expect("scoped native draft tool");
+        let args=json!({"reviews":reviews[..2],"general":{"kind":"Skill","name":"Example skill","edit":"Verify the greeting agreement before accepting it.","rationale":"The same evidence supports a cross-project instruction."},"local":{"kind":"Convention","name":"greeting","edit":"This project accepts hello.","rationale":"This wording belongs to the reviewed project."}});
+        let outputs=schemas.dispatch_native_alias(app.turn_engine(),&agent,&alias.capability_id,&alias.input_schema,&Default::default(),&args).unwrap();
+        for key in ["general","local"] {assert_eq!(outputs[key]["receipt"]["decision"]["kind"],"Applied","{outputs}");}
+        let denied=bind(vec!["knowledge".into()],Some(read(&*store,|s|Ok(s.authority().principal(agent.principal())?.unwrap().revision))));
+        assert!(schemas.selected_builtins(&agent).unwrap().iter().all(|t|t.wire_name!="draft_eval_improvements"));
+        assert!(schemas.dispatch_native_alias(app.turn_engine(),&agent,&alias.capability_id,&alias.input_schema,&Default::default(),&args).is_err());
+        bind(vec!["knowledge".into(),"evals".into()],Some(denied.revision));
         // A newly active suite actually holds a case from a different project. Validate
         // the general edit there under the exact current suite and preserve the case origin.
         let cases=super::native_sources::cases(1);
@@ -413,7 +416,6 @@ fn monitor_confirmed_role_rollback_preserves_later_settings_through_the_native_o
             assert!(matches!(&reply,devworks_core::protocol::CommandReply::Recorded{receipt,..} if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
         };
         save(AgentRole::Worker,"Adopt the candidate worker instructions.","worker");
-        save(AgentRole::CodeReviewer,"Keep this independently edited review policy.","reviewer");
         let stage=|key:&str|{
             let event=EventId(id(key));let copy=event.clone();
             write(&*store,move|tx|{
@@ -430,15 +432,251 @@ fn monitor_confirmed_role_rollback_preserves_later_settings_through_the_native_o
             event
         };
         let recommendation=stage("reviewed-worker-regression");
-        let reply=app.confirm_eval_rollback(&ctx,&recommendation.0).unwrap().unwrap();
+        let first = app.eval_regression(&ctx,&recommendation.0).unwrap()["rollback"].clone();
+        save(AgentRole::CodeReviewer,"Keep this independently edited review policy.","reviewer");
+        assert!(app.confirm_eval_rollback(&ctx,&recommendation.0,&first).is_err());
+        let current = app.eval_regression(&ctx,&recommendation.0).unwrap()["rollback"].clone();
+        assert_ne!(first,current);
+        let reply=app.confirm_eval_rollback(&ctx,&recommendation.0,&current).unwrap().unwrap();
         assert!(matches!(&reply,devworks_core::protocol::CommandReply::Recorded{receipt,..} if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
         let after=read(&*store,|r|Ok(model::effective_values(&model::current_chain(r.configuration(),&owned)?)));
         assert_eq!(after[AgentRole::Worker.instructions_key()],before[AgentRole::Worker.instructions_key()]);
         assert_eq!(after[AgentRole::CodeReviewer.instructions_key()],json!("Keep this independently edited review policy."));
         save(AgentRole::Worker,"Second adopted worker policy.","worker-second");
         let stale=stage("stale-reviewed-worker");
+        let old = app.eval_regression(&ctx,&stale.0).unwrap()["rollback"].clone();
         save(AgentRole::Worker,"Keep this later worker edit.","worker-later");
-        assert!(app.confirm_eval_rollback(&ctx,&stale.0).is_err());
+        assert_eq!(app.eval_regression(&ctx,&stale.0).unwrap()["rollback"]["state"],"conflict");
+        assert!(app.confirm_eval_rollback(&ctx,&stale.0,&old).is_err());
         app.shutdown().await;
     });
+}
+
+pub(crate) fn activate_automatic_suite(
+    tx: &mut dyn WriteTransaction,
+    snapshot: &EvalSuiteSnapshot,
+) -> Result<Digest, StorageError> {
+    let check = &snapshot.checks.0[0].id;
+    let mut def = definition(snapshot, ComparisonDesign::Production);
+    def.metrics[0].check_id = check.clone();
+    seed_revisions(
+        tx,
+        InstructionKind::Suite,
+        snapshot.id.as_str(),
+        &snapshot.name.0,
+        ConfigScope::Workspace,
+        vec![(
+            digest("active suite"),
+            json!({"suite":{"comparison":{"metrics":def.metrics,"targetMetric":check},"measures":[subject().subject],"checks":snapshot.checks,"exceptions":[]}}),
+        )],
+    )?;
+    let item = tx.instructions().instruction_item(&snapshot.id)?.unwrap();
+    let rev = tx
+        .instructions()
+        .instruction_revision(&item.id, 1)?
+        .unwrap();
+    devworks_core::services::evals::measurement::resolve(&item, &rev)?
+        .unwrap()
+        .measurement
+        .binding()
+}
+
+#[test]
+fn opted_in_automatic_failures_enter_spot_check_before_any_adoption() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
+        let snapshot = suite();
+        let subject = subject().subject;
+        let check = snapshot.checks.0[0].id.clone();
+        let project = ProjectId(id("project"));
+        let binding = {
+            let ctx = ctx.clone();
+            write(&*store, move |tx| {
+                tx.decisions().bind_notification_user(ctx.principal())?;
+                activate_automatic_suite(tx, &snapshot)
+            })
+            .unwrap()
+        };
+        for name in ["ordinary-a", "ordinary-b"] {
+            recorded_session(&*store, name, false, 1, 1);
+        }
+        let disabled = EvalSupervisor::new(
+            store.clone(),
+            Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+            vec![],
+        );
+        disabled.tick().await.unwrap();
+        assert!(reports(&*store, "ordinary-a").is_empty());
+        disabled.drain().await;
+        let enabled = supervisor(&h, store.clone());
+        enabled.tick().await.unwrap();
+        let sources = reports(&*store, "ordinary-a");
+        assert_eq!(sources[0].report["nativeGradingReceipt"], json!(binding));
+        let key = devworks_core::fingerprint::canonical_digest(&json!([
+            "recurring-eval-failure",
+            project,
+            binding,
+            check
+        ]))
+        .unwrap();
+        let event = read(&*store, |s| s.history().event(&EventId(id(&key)))).unwrap();
+        assert_eq!(event.kind, "RecurringEvalFailuresObserved");
+        let chosen = serde_json::from_value(event.payload["samples"][0].clone()).unwrap();
+        let inspected = enabled
+            .inspect_failing_instance(&ctx, project, subject, chosen)
+            .await
+            .unwrap();
+        assert_eq!(inspected.source["content"][0]["text"], "goodbye");
+        enabled.drain().await;
+    });
+}
+
+#[test]
+fn a_local_validation_receipt_requires_the_same_project_rule_edit() {
+    use devworks_core::services::evals::{
+        adoption::knowledge::rule_content,
+        failure_review::{CandidateDraft, local_edit_matches},
+    };
+    let h = Harness::new();
+    let store = h.open();
+    seed_work(&*store);
+    let project = ProjectId(id("project"));
+    let snapshot = json!({"id":"rule","scope":{"kind":"Project","projectId":"project"},"value":"Use the project test target.","lesson":{"ruleState":"Effective"},"lifecycle":"Active"});
+    let candidate = SubjectRevision {
+        revision: revision(1),
+        content: Digest::try_from(rule_content(&snapshot)).unwrap(),
+    };
+    write(&*store, move |tx| {
+        tx.knowledge().put_knowledge_history(&StoredHistory {
+            target_id: id("rule"),
+            revision: 1,
+            target_kind: "Claim".into(),
+            change: "Recorded".into(),
+            author: ActorId(id("host")),
+            at_ms: T0,
+            write_id: id("test-rule-write"),
+            lifecycle: "Active".into(),
+            snapshot,
+        })
+    })
+    .unwrap();
+    let mut draft = CandidateDraft {
+        subject: EvalSubjectRef {
+            kind: EvalSubjectKind::LessonRule,
+            name: BoundedText("rule".into()),
+        },
+        source_id: Some(id("rule")),
+        candidate: Some(candidate.clone()),
+        edit: "Use the project test target.".into(),
+        rationale: "Project rule".into(),
+    };
+    assert!(read(&*store, |s| local_edit_matches(
+        s,
+        &project,
+        &draft,
+        &id("rule"),
+        &candidate
+    )));
+    draft.edit = "Substituted after validation.".into();
+    assert!(!read(&*store, |s| local_edit_matches(
+        s,
+        &project,
+        &draft,
+        &id("rule"),
+        &candidate
+    )));
+}
+
+#[test]
+fn official_native_tool_outcomes_bind_empty_provenance_to_the_exact_call() {
+    use devworks_core::{
+        protocol::provider::{CompleteToolCall, ToolOutcome},
+        services::evals::production_tools,
+    };
+    let h = Harness::new();
+    let store = h.open();
+    seed_work(&*store);
+    let session = recorded_session(&*store, "tool-provenance", true, 1, 1);
+    write(&*store,move|tx|{
+        let argument=json!({"artifactId":"arguments","versionId":"version","sha256":digest("args"),"byteLength":"5","mediaType":"application/json"});
+        for (index,(capability,operation,failure)) in [
+            ("devworks-query/history.events","history.events",false),
+            ("devworks-query/issues.list","issues.list",false),
+            ("devworks-command/issues.edit","issues.edit",true),
+            ("mcp/unverified","history.events",false),
+            ("devworks-query/issues.list","history.events",false),
+        ].into_iter().enumerate(){
+            let n=index as i64+2;
+            let native=format!("call-{n}");
+            let key=json!({"attemptId":"attempt","nativeCallId":native,"ordinal":n.to_string()});
+            let call:CompleteToolCall=serde_json::from_value(json!({"call":key,"capabilityId":capability,"inputSchema":{"schemaId":"native/schema","revision":"1","sha256":digest("schema")},"arguments":argument,"nativeItem":argument})).unwrap();
+            tx.sessions().insert_entry(&StoredEntry{session_id:session.id.clone(),sequence:n,entry_id:id(&native),batch_id:id("batch"),context_epoch:0,actor:session.agent_id.clone(),kind:"ToolCallRecorded".into(),created_at_ms:T0,body:json!({"kind":"ToolCallRecorded","toolCall":call})})?;
+            tx.sessions().insert_tool_call(&StoredToolCall{session_id:session.id.clone(),attempt_id:id("attempt"),native_call_id:native.clone(),ordinal:n,capability_id:capability.into(),call_sequence:n,response_sequence:None,outcome:None,operation_id:None})?;
+            let answer=json!({"kind":"Result","protocol":"1.0-draft.1","queryId":"q","stamp":{"storeId":"store","restoreEpoch":"1","sequence":"1","policyRevision":"1","scopeRevision":"1"},"result":{"kind":operation,"value":{"items":[],"hasMore":false}}});
+            let outcome=if failure {ToolOutcome::Failed{code:id("domain_InvalidArgument")}}else{ToolOutcome::Completed{artifacts:vec![]}};
+            let bytes=if failure{serde_json::to_vec(&outcome).unwrap()}else{serde_json::to_vec(&answer).unwrap()};
+            production_tools::record(tx,&session.id,&call.call,&outcome,(!failure).then_some(bytes.as_slice()))?;
+            let binding=canonical_digest(&json!(["native-tool-call-arguments",native,argument])).unwrap();
+            let actual=tx.history().event(&production_tools::event_id(&session.id,&binding,&sha256_hex(&bytes)))?;
+            assert_eq!(actual.as_ref().map(|e|e.payload["sources"].clone()),(index<3).then(||json!([])),"{capability}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn unrelated_complete_work_is_excluded_but_missing_eligible_evidence_stays_visible() {
+    for missing in [false, true] {
+        let h = Harness::new();
+        runtime().block_on(async {
+            let store = h.open();
+            setup(&h, &*store, false);
+            for n in [1, 2] {
+                recorded_session_with_skill(
+                    &*store,
+                    &format!("unrelated-{n}"),
+                    n == 1,
+                    n,
+                    1,
+                    true,
+                    "another-skill",
+                    true,
+                    "UserMessage",
+                );
+            }
+            if missing {
+                recorded_session_with_skill(
+                    &*store,
+                    "eligible-unknown",
+                    false,
+                    2,
+                    1,
+                    true,
+                    "skill",
+                    false,
+                    "UserMessage",
+                );
+            }
+            let monitor = EvalSupervisor::new(
+                store.clone(),
+                Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+                vec![],
+            );
+            monitor.tick().await.unwrap();
+            let alerts = regressions(&*store);
+            assert_eq!(alerts.len(), usize::from(!missing));
+            if !missing {
+                let result = &alerts[0].payload["comparison"];
+                for arm in ["baseline", "candidate"] {
+                    let rows = result[arm]["reports"].as_array().unwrap();
+                    assert_eq!(rows.len(), 12);
+                    assert!(rows.iter().all(|r| !r.to_string().contains("unrelated-")));
+                }
+            }
+            monitor.drain().await;
+        });
+    }
 }

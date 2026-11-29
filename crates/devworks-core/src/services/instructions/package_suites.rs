@@ -54,7 +54,7 @@ impl From<StorageError> for CaptureFailure {
     }
 }
 
-pub(super) fn origin(
+pub(crate) fn origin(
     revision: &StoredInstructionRevision,
 ) -> Result<EvalSuitePackage, StorageError> {
     serde_json::from_value(revision.origin["packageOrigin"].clone())

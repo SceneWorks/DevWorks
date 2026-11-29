@@ -133,6 +133,31 @@ fn recorded_session_at_boundary(
     route_revision: i64,
     terminal: bool,
 ) -> StoredSession {
+    recorded_session_with_skill(
+        store,
+        name,
+        passed,
+        subject_revision,
+        route_revision,
+        terminal,
+        "skill",
+        true,
+        "UserMessage",
+    )
+}
+fn recorded_session_with_skill(
+    store: &dyn ApplicationStore,
+    name: &str,
+    passed: bool,
+    subject_revision: i64,
+    route_revision: i64,
+    terminal: bool,
+    skill: &str,
+    complete: bool,
+    entry_kind: &str,
+) -> StoredSession {
+    let skill = id(skill);
+    let entry_kind = entry_kind.to_owned();
     let session = StoredSession {
         id: id(name),
         conversation_id: id(&format!("conversation-{name}")),
@@ -159,13 +184,13 @@ fn recorded_session_at_boundary(
             batch_id: id("batch"),
             context_epoch: 0,
             actor: session.agent_id,
-            kind: "UserMessage".into(),
+            kind: entry_kind.clone(),
             created_at_ms: session.created_at_ms,
-            body: json!({"kind": "UserMessage", "content": [{"kind": "Text", "text": if passed { "hello" } else { "goodbye" }}]}),
+            body: if entry_kind=="AssistantAttempt" {json!({"kind":"AssistantAttempt","requestId":"native-request","attemptId":"native-attempt","visibleText":if passed{"hello"}else{"goodbye"},"interrupted":false})} else {json!({"kind": "UserMessage", "content": [{"kind": "Text", "text": if passed { "hello" } else { "goodbye" }}]})},
         })?;
         let mut sources: Vec<_> = REVISION_CATEGORIES.iter().map(|kind| {
             let (source, revision, tokens) = match *kind {
-                "eval.skill" => (id("skill"), subject_revision, 1),
+                "eval.skill" => (skill.clone(), subject_revision, 1),
                 "eval.routing" => (id("router-setting"), route_revision, 1),
                 _ => (id(&format!("none-{}", kind.replace('.', "-"))), 1, 0),
             };
@@ -190,7 +215,7 @@ fn recorded_session_at_boundary(
                 artifact: None, token_estimate: 1, disposition: SourceDisposition::Included,
             });
         }
-        sources.push(revision_manifest(&sources)?);
+        if complete {sources.push(revision_manifest(&sources)?);}
         for (index, source) in sources.into_iter().enumerate() {
             tx.sessions().insert_context_source(&StoredContextSource {
                 session_id: session.id.clone(),
@@ -852,4 +877,4 @@ fn live_manual_grade_is_readable_and_lacks_a_terminal_grading_receipt() {
 mod native_sources;
 
 #[path = "monitor.rs"]
-mod monitor;
+pub(super) mod monitor;

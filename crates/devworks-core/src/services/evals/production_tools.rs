@@ -7,9 +7,9 @@ use crate::{
     ports::storage::*,
     protocol::{
         EventId, Id,
-        provider::ToolCallKey,
+        provider::{ToolCallKey, ToolOutcome},
         records::*,
-        results::{DomainQueryReply, OperationResult},
+        results::{DomainCommandReply, DomainDecision, DomainQueryReply, OperationResult},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,10 @@ pub struct LoadedRevision {
     pub category: String,
     pub id: Id,
     pub revision: SubjectRevision,
+}
+pub(super) fn call_binding(call: &str, args: &crate::protocol::provider::ArtifactRef) -> String {
+    canonical_digest(&json!(["native-tool-call-arguments", call, args]))
+        .expect("native tool binding")
 }
 pub fn event_id(session: &Id, call: &str, digest: &str) -> EventId {
     EventId(
@@ -34,7 +38,8 @@ pub fn record(
     tx: &mut dyn WriteTransaction,
     session: &Id,
     key: &ToolCallKey,
-    bytes: &[u8],
+    outcome: &ToolOutcome,
+    bytes: Option<&[u8]>,
 ) -> Result<(), StorageError> {
     let Some(call) = tx
         .sessions()
@@ -42,81 +47,130 @@ pub fn record(
     else {
         return Ok(());
     };
-    let Some(operation) = call.capability_id.strip_prefix("devworks-query/") else {
+    use crate::registry::{self, Mode};
+    let (operation, mode) = if let Some(op) = call.capability_id.strip_prefix("devworks-query/") {
+        (op, Mode::Query)
+    } else if let Some(op) = call.capability_id.strip_prefix("devworks-command/") {
+        (op, Mode::Command)
+    } else {
         return Ok(());
     };
-    if !operation.starts_with("conventions.")
-        && !operation.starts_with("knowledge.")
-        && !operation.starts_with("skills.")
-    {
-        return Ok(());
-    }
-    let Ok(DomainQueryReply::Result { result, .. }) =
-        serde_json::from_slice::<DomainQueryReply>(bytes)
+    let Some(desc) = registry::find(operation).filter(|d| d.modes.iter().any(|b| b.mode == mode))
     else {
         return Ok(());
     };
-    if operation != result.operation() {
+    let terminal;
+    let (result, bytes) = match (mode, outcome, bytes) {
+        (Mode::Query, ToolOutcome::Completed { .. }, Some(bytes)) => {
+            let Ok(DomainQueryReply::Result { result, .. }) = serde_json::from_slice(bytes) else {
+                return Ok(());
+            };
+            (Some(result), bytes)
+        }
+        (
+            Mode::Command,
+            ToolOutcome::Completed { .. } | ToolOutcome::OperationAccepted { .. },
+            Some(bytes),
+        ) => {
+            let Ok(DomainCommandReply::Recorded { receipt, .. }) = serde_json::from_slice(bytes)
+            else {
+                return Ok(());
+            };
+            let result = match (&outcome, receipt.decision) {
+                (
+                    ToolOutcome::Completed { .. },
+                    DomainDecision::Applied { result } | DomainDecision::NoChange { result },
+                ) => Some(result),
+                (
+                    ToolOutcome::OperationAccepted { operation_id, .. },
+                    DomainDecision::Accepted {
+                        operation_id: actual,
+                    },
+                ) if desc.completion && operation_id == &actual => None,
+                _ => return Ok(()),
+            };
+            (result, bytes)
+        }
+        (
+            _,
+            ToolOutcome::Failed { .. }
+            | ToolOutcome::ApprovalRequired { .. }
+            | ToolOutcome::DependencyBlocked { .. }
+            | ToolOutcome::CancelledBeforeDispatch
+            | ToolOutcome::OutcomeUnknown { .. },
+            None,
+        ) => {
+            // The host renders precisely this typed terminal status into the provider context.
+            terminal =
+                serde_json::to_vec(outcome).map_err(|_| super::invalid("native tool outcome"))?;
+            (None, terminal.as_slice())
+        }
+        _ => return Ok(()),
+    };
+    if result.as_ref().is_some_and(|r| r.operation() != operation) {
         return Ok(());
     }
     let mut loaded = Vec::new();
     let mut claims: Vec<&KnowledgeClaim> = vec![];
-    match &result {
-        OperationResult::KnowledgeRead { value }
-        | OperationResult::KnowledgeQuery { value }
-        | OperationResult::KnowledgeSubgraph { value }
-        | OperationResult::KnowledgeEntityBundle { value }
-        | OperationResult::KnowledgeEntityGraph { value }
-        | OperationResult::KnowledgeClaimBundle { value }
-        | OperationResult::KnowledgeExpandFrontier { value } => {
-            if value.truncated {
-                return Ok(());
+    if let Some(result) = &result {
+        match result {
+            OperationResult::KnowledgeRead { value }
+            | OperationResult::KnowledgeQuery { value }
+            | OperationResult::KnowledgeSubgraph { value }
+            | OperationResult::KnowledgeEntityBundle { value }
+            | OperationResult::KnowledgeEntityGraph { value }
+            | OperationResult::KnowledgeClaimBundle { value }
+            | OperationResult::KnowledgeExpandFrontier { value } => {
+                if value.truncated {
+                    return Ok(());
+                }
+                claims.extend(&value.claims.0);
             }
-            claims.extend(&value.claims.0);
-        }
-        OperationResult::KnowledgeSearch { value }
-        | OperationResult::KnowledgeTaggedLessons { value } => {
-            claims.extend(&value.items.0);
-        }
-        OperationResult::ConventionsRead {
-            value: ConventionReadResult::Current(outcome),
-        } => {
-            let row = match outcome {
-                ConventionReadOutcome::Document { view } => &view.convention,
-                ConventionReadOutcome::Resource { convention, .. } => convention,
-                _ => return Ok(()),
-            };
-            let Some(actual) = tx.conventions().convention(
-                &row.id,
-                Some(row.revision.get()),
-                &[KnowledgeScope::from(&row.scope)],
-            )?
-            else {
-                return Ok(());
-            };
-            loaded.push(LoadedRevision {
-                category: "eval.convention".into(),
-                id: actual.id.clone(),
-                revision: knowledge::convention_revision(tx.conventions(), &actual)?,
-            });
-        }
-        OperationResult::SkillsRead { value } => {
-            let Some(row) = tx
-                .instructions()
-                .instruction_revision(&value.id, value.revision.get())?
-            else {
-                return Ok(());
-            };
-            if row.content != json!(value.content) {
-                return Ok(());
+            OperationResult::KnowledgeSearch { value }
+            | OperationResult::KnowledgeTaggedLessons { value } => {
+                claims.extend(&value.items.0);
             }
-            loaded.push(LoadedRevision {
-                category: "eval.skill".into(),
-                id: value.id.clone(),
-                revision: super::adoption::revision(row.revision, &row.content_digest)?,
-            });
+            OperationResult::ConventionsRead {
+                value: ConventionReadResult::Current(outcome),
+            } => {
+                let row = match outcome {
+                    ConventionReadOutcome::Document { view } => &view.convention,
+                    ConventionReadOutcome::Resource { convention, .. } => convention,
+                    _ => return Ok(()),
+                };
+                let Some(actual) = tx.conventions().convention(
+                    &row.id,
+                    Some(row.revision.get()),
+                    &[KnowledgeScope::from(&row.scope)],
+                )?
+                else {
+                    return Ok(());
+                };
+                loaded.push(LoadedRevision {
+                    category: "eval.convention".into(),
+                    id: actual.id.clone(),
+                    revision: knowledge::convention_revision(tx.conventions(), &actual)?,
+                });
+            }
+            OperationResult::SkillsRead { value } => {
+                let Some(row) = tx
+                    .instructions()
+                    .instruction_revision(&value.id, value.revision.get())?
+                else {
+                    return Ok(());
+                };
+                if row.content != json!(value.content) {
+                    return Ok(());
+                }
+                loaded.push(LoadedRevision {
+                    category: "eval.skill".into(),
+                    id: value.id.clone(),
+                    revision: super::adoption::revision(row.revision, &row.content_digest)?,
+                });
+            }
+            _ if known_without_instruction_sources(operation, desc.result_type) => {}
+            _ => return Ok(()),
         }
-        _ => return Ok(()),
     }
     for row in claims {
         if let Some(lesson) = &row.lesson
@@ -143,7 +197,29 @@ pub fn record(
     if loaded.len() > 64 {
         return Ok(());
     }
-    let id = event_id(session, &key.native_call_id, &sha256_hex(bytes));
+    let Some(entry) = tx
+        .sessions()
+        .entries(session, call.call_sequence - 1, 1)?
+        .into_iter()
+        .next()
+        .filter(|e| e.sequence == call.call_sequence)
+    else {
+        return Ok(());
+    };
+    let Ok(crate::protocol::provider::TranscriptBody::ToolCallRecorded { tool_call }) =
+        serde_json::from_value(entry.body)
+    else {
+        return Ok(());
+    };
+    if tool_call.call.attempt_id != key.attempt_id
+        || tool_call.call.ordinal != key.ordinal
+        || tool_call.call.native_call_id != key.native_call_id
+        || tool_call.capability_id.as_str() != call.capability_id
+    {
+        return Ok(());
+    }
+    let binding = call_binding(&key.native_call_id, &tool_call.arguments);
+    let id = event_id(session, &binding, &sha256_hex(bytes));
     if tx.history().event(&id)?.is_some() {
         return Ok(());
     }
@@ -165,4 +241,64 @@ pub fn record(
         payload: json!({"sources":loaded,"call":key}),
     })?;
     Ok(())
+}
+
+// Only instruction owners convey an official loaded revision. Other recognized native
+// work and history results can quote text without installing it as a role, skill or rule.
+fn known_without_instruction_sources(operation: &str, result: &str) -> bool {
+    let family = operation.split('.').next().unwrap_or_default();
+    matches!(
+        family,
+        "addons"
+            | "containers"
+            | "desktop"
+            | "documents"
+            | "github"
+            | "help"
+            | "imports"
+            | "jobs"
+            | "maintenance"
+            | "mcp_server"
+            | "next_work"
+            | "process"
+            | "queue"
+            | "releases"
+            | "resources"
+            | "reviews"
+            | "router"
+            | "schemas"
+            | "ui"
+            | "watch"
+            | "web"
+            | "workflows"
+            | "workspace"
+            | "projects"
+            | "repositories"
+            | "features"
+            | "issues"
+            | "tasks"
+            | "work"
+            | "history"
+            | "plans"
+            | "approvals"
+            | "notifications"
+            | "sessions"
+            | "runs"
+            | "operations"
+            | "usage"
+            | "code"
+            | "analysis"
+            | "indexing"
+            | "git"
+            | "artifacts"
+            | "database"
+            | "terminal"
+            | "filesystem"
+            | "browser"
+            | "connections"
+            | "models"
+            | "scheduler"
+            | "agents"
+            | "evals"
+    ) || matches!(result, "KnowledgeWriteReceipt" | "ConventionWriteReceipt")
 }

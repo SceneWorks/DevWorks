@@ -4098,6 +4098,12 @@ fn eval_rollback_reopens_the_router_owner_and_preserves_independent_tier_members
         summary(cx.command_keyed(&cx.user(), operation, key, args, Some(revision)));
     };
 
+    cx.add(
+        "retained-route",
+        "CompatibleChat",
+        "http://localhost:11435/v1",
+        None,
+    );
     let model = json!({
         "id":"monitored-model","displayName":"Prior name","endpointProfile":"CompatibleChat",
         "upstreamModelId":"provider-model","enabled":true,"tierMemberships":[],"efforts":[],
@@ -4122,6 +4128,31 @@ fn eval_rollback_reopens_the_router_owner_and_preserves_independent_tier_members
         })
         .revision;
     summary(cx.configure(json!({"kind":"Tier","tier":"High","expectedRevision":revision.to_string(),"memberIds":["monitored-model"]})));
+    let tier_id = id(&devworks_core::fingerprint::canonical_digest(&json!([
+        "workspace",
+        "routing.tierHigh.members"
+    ]))
+    .unwrap());
+    let first_tier = cx
+        .read(|r| {
+            r.evals()
+                .current_eval_adoption(&tier_id, &ConfigScope::Workspace)
+        })
+        .unwrap();
+    let expected = devworks_core::services::evals::production::route_digest(
+        &id("monitored-model"),
+        &id("retained-route"),
+        1,
+        "CompatibleChat",
+        "provider-model",
+    )
+    .unwrap();
+    let captured = first_tier.payload["evidence"]["derivedRoutes"]["candidate"]
+        .as_array()
+        .unwrap();
+    assert!(captured.iter().any(|r| r["model"] == "monitored-model"
+        && r["connection"] == "retained-route"
+        && r["digest"] == json!(expected)));
     let change = Adoption::from_event(prior_change).unwrap().unwrap();
     let original_change = change.clone();
     let proposal = cx.write(move |tx| rollback_proposal(tx, &change));

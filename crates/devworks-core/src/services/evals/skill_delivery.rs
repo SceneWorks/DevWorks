@@ -153,6 +153,32 @@ impl RecordedProviderContext {
             .collect();
         let role_instruction_digest =
             crate::fingerprint::sha256_hex(prefix.join("\n\n").as_bytes());
+        use crate::providers::context::{ContentBlock, ResultBlock};
+        let mut calls = std::collections::HashMap::new();
+        let mut tool_results = Vec::new();
+        let mut complete = true;
+        for block in context.messages.iter().flat_map(|m| &m.content) {
+            match block {
+                ContentBlock::Native { .. } => complete = false,
+                ContentBlock::ToolCall {
+                    call_id, arguments, ..
+                } => {
+                    if calls.insert(call_id, arguments).is_some() {
+                        complete = false;
+                    }
+                }
+                ContentBlock::ToolResult {
+                    call_id, content, ..
+                } => match (calls.remove(call_id), content.as_slice()) {
+                    (Some(args), [ResultBlock::Text { text }]) => tool_results.push((
+                        super::production_tools::call_binding(call_id, args),
+                        crate::fingerprint::sha256_hex(text.as_bytes()),
+                    )),
+                    _ => complete = false,
+                },
+                _ => {}
+            }
+        }
         Self {
             sources: context
                 .skill_stamp
@@ -174,46 +200,8 @@ impl RecordedProviderContext {
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
             role_instruction_digest,
-            instruction_sources_complete: context.messages.iter().flat_map(|m| &m.content).all(
-                |c| match c {
-                    crate::providers::context::ContentBlock::Native { .. } => false,
-                    crate::providers::context::ContentBlock::ToolResult {
-                        operation_id,
-                        content,
-                        is_error,
-                        ..
-                    } => {
-                        !*is_error
-                            && operation_id.is_none()
-                            && matches!(
-                                content.as_slice(),
-                                [crate::providers::context::ResultBlock::Text { .. }]
-                            )
-                    }
-                    _ => true,
-                },
-            ),
-            tool_results: context
-                .messages
-                .iter()
-                .flat_map(|m| &m.content)
-                .filter_map(|c| {
-                    if let crate::providers::context::ContentBlock::ToolResult {
-                        call_id,
-                        content,
-                        ..
-                    } = c
-                        && let [crate::providers::context::ResultBlock::Text { text }] =
-                            content.as_slice()
-                    {
-                        return Some((
-                            call_id.clone(),
-                            crate::fingerprint::sha256_hex(text.as_bytes()),
-                        ));
-                    }
-                    None
-                })
-                .collect(),
+            instruction_sources_complete: complete,
+            tool_results,
             repository_revisions: context
                 .instruction_stamps
                 .iter()

@@ -1087,6 +1087,15 @@ impl EvalRead for Unmodelled {
     fn eval_evidence(&self, _: &ProjectId, _: &Id, _: &str) -> Result<Option<Value>, StorageError> {
         unmodelled()
     }
+    fn rubric_runs(
+        &self,
+        _: &ProjectId,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
+        unmodelled()
+    }
     fn rubric_agreement(&self, _: &ProjectId, _: &str) -> Result<(i64, i64, i64), StorageError> {
         unmodelled()
     }
@@ -1128,6 +1137,8 @@ impl EvalRead for Unmodelled {
         _: i64,
         _: i64,
         _: &str,
+        _: Option<&str>,
+        _: &[String],
         _: u16,
     ) -> Result<Vec<EventRecord>, StorageError> {
         unmodelled()

@@ -91,15 +91,45 @@ impl EvalSupervisor {
                         let Some(cohorts) = monitor::cohorts(read, &adoption, &suite)? else {
                             return Ok(None);
                         };
-                        let observation = monitor::comparison_id(&adoption, &cohorts)?;
-                        if read.history().event(&observation)?.is_some() {
+                        let mut observation = monitor::comparison_id(&adoption, &cohorts)?;
+                        let judged = cohorts.definition.metrics.iter().any(|m| {
+                            matches!(m.source, comparison::MetricSource::CalibratedRubric { .. })
+                        });
+                        if !judged && read.history().event(&observation)?.is_some() {
                             return Ok(None);
                         }
-                        let evidence = comparison::compare_recorded(
+                        let selections = comparison::recorded_selections(
                             read,
-                            cohorts.definition,
+                            &cohorts.definition,
                             &cohorts.cohorts,
                         )?;
+                        let evidence = comparison::compare_adopted(
+                            read,
+                            &adoption.event.id,
+                            cohorts.definition,
+                            &cohorts.cohorts,
+                            &selections,
+                        )?;
+                        if judged {
+                            // New ballots or calibration labels may qualify an unchanged population.
+                            let key =
+                                devworks_core::fingerprint::canonical_digest(&serde_json::json!([
+                                    observation,
+                                    evidence.judges()
+                                ]))
+                                .map_err(|_| {
+                                    StorageError::InvalidRecord(
+                                        "judged observation identity".into(),
+                                    )
+                                })?;
+                            observation = devworks_core::protocol::EventId(
+                                devworks_core::protocol::Id::new(key)
+                                    .map_err(|e| StorageError::InvalidRecord(e.into()))?,
+                            );
+                            if read.history().event(&observation)?.is_some() {
+                                return Ok(None);
+                            }
+                        }
                         Ok(Some((
                             evidence,
                             observation,
@@ -136,7 +166,7 @@ impl crate::Runtime {
         id: &devworks_core::protocol::Id,
     ) -> Result<serde_json::Value, StorageError> {
         use devworks_core::{ports::storage::read_snapshot, protocol::EventId};
-        read_snapshot(&**self.store(), &Default::default(), |read| {
+        let mut payload = read_snapshot(&**self.store(), &Default::default(), |read| {
             super::scope::authorize(read, ctx)?;
             let event = read
                 .history()
@@ -187,7 +217,18 @@ impl crate::Runtime {
                 payload["inspected"] = serde_json::json!(inspected);
             }
             Ok(payload)
-        })
+        })?;
+        if payload.get("adoption").is_some() {
+            let adoption = serde_json::json!({"adoption":payload["adoption"]});
+            let current = devworks_core::ports::storage::run_write(
+                &**self.store(),
+                WriteOptions::observed(),
+                move |tx| monitor::reviewed_rollback(tx, &adoption),
+            )?;
+            payload["originalRollback"] = payload["rollback"].clone();
+            payload["rollback"] = serde_json::json!(current);
+        }
+        Ok(payload)
     }
 
     /// Only the native Human review action calls this. The owner receives the exact
@@ -196,43 +237,37 @@ impl crate::Runtime {
         &self,
         ctx: &devworks_core::context::InvocationContext,
         id: &devworks_core::protocol::Id,
+        reviewed: &serde_json::Value,
     ) -> Result<devworks_core::gateway::CommandOutcome, StorageError> {
-        use devworks_core::{
-            ports::storage::run_write, protocol::EventId, services::approvals::requests,
-        };
+        use devworks_core::{protocol::EventId, services::approvals::requests};
         let payload = self.eval_regression(ctx, id)?;
-        let adoption: EventId = serde_json::from_value(payload["adoption"].clone())
-            .map_err(|_| StorageError::ScopeDenied)?;
-        let (op, args) = run_write(&**self.store(), WriteOptions::observed(), move |tx| {
-            let event = tx
-                .history()
-                .event(&adoption)?
-                .ok_or(StorageError::ScopeDenied)?;
-            let adopted = Adoption::from_event(event)?.ok_or(StorageError::ScopeDenied)?;
-            let proposal = monitor::rollback_proposal(tx, &adopted)?;
-            if serde_json::json!(proposal) != payload["rollback"] {
+        if &payload["rollback"] != reviewed {
+            return Err(StorageError::InvalidRecord("The rollback recommendation changed. Reopen the notification to review the current subject.".into()));
+        }
+        let proposal =
+            serde_json::from_value(reviewed.clone()).map_err(|_| StorageError::ScopeDenied)?;
+        let (op, args) = match proposal {
+            monitor::RollbackProposal::Review {
+                operation,
+                arguments,
+            } if operation != "workspace.approve_install" => (operation, arguments),
+            _ => {
                 return Err(StorageError::InvalidRecord(
-                    "The rollback recommendation changed. Review the current subject revision."
-                        .into(),
+                    "This rollback requires its owning review flow".into(),
                 ));
             }
-            match proposal {
-                monitor::RollbackProposal::Review {
-                    operation,
-                    arguments,
-                } if operation != "workspace.approve_install" => Ok((operation, arguments)),
-                _ => Err(StorageError::InvalidRecord(
-                    "This rollback requires its owning review flow".into(),
-                )),
-            }
-        })?;
+        };
         let revision = devworks_core::registry::find(&op)
             .and_then(|r| r.revisions.iter().max())
             .ok_or(StorageError::ScopeDenied)?;
-        let request = requests::frame(&op, revision.0, &args, id.as_str())
+        let key = devworks_core::fingerprint::canonical_digest(&serde_json::json!([id, reviewed]))
             .map_err(|_| StorageError::ScopeDenied)?;
-        let reviewed =
-            ctx.with_eval_write_fence(monitor::EvalWriteFence::Rollback(EventId(id.clone())));
+        let request =
+            requests::frame(&op, revision.0, &args, &key).map_err(|_| StorageError::ScopeDenied)?;
+        let reviewed = ctx.with_eval_write_fence(monitor::EvalWriteFence::Rollback {
+            notification: EventId(id.clone()),
+            reviewed: reviewed.clone(),
+        });
         Ok(self.command(&reviewed, &op, request.to_string().as_bytes()))
     }
 }

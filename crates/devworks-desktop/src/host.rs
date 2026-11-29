@@ -1069,7 +1069,12 @@ impl Backend for DesktopBackend {
             .eval_regression(&self.host.ctx, id)
             .map_err(|e| e.to_string())
     }
-    fn confirm_eval_rollback(&self, id: &Id, received: ControlEpoch) -> Result<(), String> {
+    fn confirm_eval_rollback(
+        &self,
+        id: &Id,
+        reviewed: &serde_json::Value,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
         if !self.host.runtime.control_quiet_since(received) {
             return Err("Release desktop control and review this rollback again.".into());
         }
@@ -1077,7 +1082,7 @@ impl Backend for DesktopBackend {
         let result = self
             .host
             .runtime
-            .confirm_eval_rollback(&self.host.ctx, id)
+            .confirm_eval_rollback(&self.host.ctx, id, reviewed)
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("{e:?}"))?;
         match result {

@@ -513,17 +513,17 @@ impl NativeProviders {
                     .then_with(|| a.wire_name.cmp(&b.wire_name))
             });
             let mut selected_aliases = Vec::new();
-            let is_analysis =
-                |id: &str| crate::analysis_tools::Alias::from_capability(id).is_some();
+            let is_native_alias =
+                |id: &str| crate::native_aliases::Alias::from_capability(id).is_some();
             if tools
                 .iter()
-                .any(|tool| is_analysis(tool.capability_id.as_str()))
+                .any(|tool| is_native_alias(tool.capability_id.as_str()))
             {
                 selected_aliases.extend(
                     self.schemas
                         .selected_builtins(&context)?
                         .into_iter()
-                        .filter(|tool| is_analysis(tool.capability_id.as_str())),
+                        .filter(|tool| is_native_alias(tool.capability_id.as_str())),
                 );
             }
             if tools
@@ -535,7 +535,7 @@ impl NativeProviders {
             if tools.iter().any(|tool| {
                 let id = tool.capability_id.as_str();
                 !id.starts_with("mcp/")
-                    && !is_analysis(id)
+                    && !is_native_alias(id)
                     && super::schemas::builtin_operation(id).is_none()
             }) {
                 selected_aliases.extend(self.schemas.selected_package_tools(&context)?);
@@ -1369,14 +1369,13 @@ impl NativeProviders {
                     "accountRevision": connection.account_revision, "selection": bound.selection,
                 }))
                 .map_err(|_| invalid("admitted routing revision"))?;
-            let route = devworks_core::fingerprint::canonical_digest(&serde_json::json!([
-                attempt.catalog_model_id,
-                connection.id,
+            let route = devworks_core::services::evals::production::route_digest(
+                &attempt.catalog_model_id,
+                &connection.id,
                 connection.account_revision,
-                prepared.identity.binding.endpoint_profile,
-                prepared.identity.upstream_model
-            ]))
-            .map_err(|_| invalid("admitted provider route"))?;
+                &connection.profile,
+                &prepared.identity.upstream_model,
+            )?;
             let tools_digest = devworks_core::fingerprint::canonical_digest(&serde_json::json!(
                 prepared
                     .tools
@@ -1399,7 +1398,7 @@ impl NativeProviders {
                         role,
                         delivery,
                         skill_eligibility.as_ref(),
-                        &route,
+                        route.as_str(),
                         &tools_digest,
                         &persistent_routes,
                         &bound.selection,

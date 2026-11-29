@@ -6,7 +6,7 @@ mod native;
 mod paired;
 mod recorded;
 
-pub use judged::{JudgeObservation, RubricSelection};
+pub use judged::{JudgeObservation, RubricSelection, recorded_selections};
 pub use native::{
     NativeTrialPair, NativeTrialRunRef, NativeTrialStepRef, NativeTrialSummary,
     paired_trial_contrast,
@@ -51,7 +51,7 @@ impl SubjectComparison {
         Ok(())
     }
 
-    fn category(&self) -> &'static str {
+    pub(super) fn category(&self) -> &'static str {
         match self.subject.kind {
             EvalSubjectKind::Skill => "eval.skill",
             EvalSubjectKind::Role => "eval.role",
@@ -63,7 +63,7 @@ impl SubjectComparison {
         }
     }
 
-    fn is_recorded_kind(&self, kind: &str) -> bool {
+    pub(super) fn is_recorded_kind(&self, kind: &str) -> bool {
         kind == self.category()
             || (kind == "eval.override"
                 && matches!(
@@ -614,6 +614,34 @@ pub fn compare_with_rubrics(
     cohorts: &ComparisonCohorts,
     rubrics: &[RubricSelection],
 ) -> Result<ComparisonEvidence, StorageError> {
+    compare_owned(snapshot, definition, cohorts, rubrics, None)
+}
+
+/// Only the native adoption event supplies evidence of a treatment's derived route effects.
+pub fn compare_adopted(
+    snapshot: &dyn ReadSnapshot,
+    adoption: &crate::protocol::EventId,
+    definition: ComparisonDefinition,
+    cohorts: &ComparisonCohorts,
+    rubrics: &[RubricSelection],
+) -> Result<ComparisonEvidence, StorageError> {
+    let event = snapshot
+        .history()
+        .event(adoption)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let change = super::monitor::Adoption::from_event(event)?.ok_or(StorageError::ScopeDenied)?;
+    if serde_json::json!(change.subject) != serde_json::json!(definition.subject) {
+        return Err(StorageError::ScopeDenied);
+    }
+    compare_owned(snapshot, definition, cohorts, rubrics, Some(&change))
+}
+fn compare_owned(
+    snapshot: &dyn ReadSnapshot,
+    definition: ComparisonDefinition,
+    cohorts: &ComparisonCohorts,
+    rubrics: &[RubricSelection],
+    adoption: Option<&super::monitor::Adoption>,
+) -> Result<ComparisonEvidence, StorageError> {
     let binding = definition.binding()?;
     let measurement = definition.measurement.binding()?;
     let (mut baseline, mut candidate, case_ids, overlapping_changes, mut limitations) =
@@ -712,7 +740,36 @@ pub fn compare_with_rubrics(
         rubrics,
     )?;
     let recorded_revision_changes = if case_ids.is_none() {
-        recorded::revision_changes(&definition.subject, &baseline, &candidate)
+        let mut changes = recorded::revision_changes(&definition.subject, &baseline, &candidate);
+        if let Some(adopted) = adoption {
+            let key = super::treatment::key(
+                &adopted.subject.source_id,
+                &adopted.subject.baseline,
+                &adopted.subject.candidate,
+            );
+            let proof = if let Some(v) = adopted.event.payload["evidence"].get("derivedRoutes") {
+                Some(v.clone())
+            } else if matches!(adopted.subject.subject.kind, EvalSubjectKind::Routing) {
+                snapshot.history().event(&key)?.and_then(|r| {
+                    r.payload
+                        .get("derivedRoutes")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                })
+            } else {
+                None
+            };
+            let routes = proof
+                .map(serde_json::from_value::<super::treatment::Routes>)
+                .transpose()
+                .map_err(|_| invalid("owner treatment routes"))?;
+            let empty = format!("none-{}", adopted.subject.category().replace('.', "-"));
+            changes.retain(|c| {
+                !(routes.as_ref().is_some_and(|r| r.explains(c))
+                    || (c.source_id.as_str() == empty && c.kind.0 == adopted.subject.category()))
+            });
+        }
+        changes
     } else {
         vec![]
     };

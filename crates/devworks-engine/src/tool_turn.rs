@@ -2010,12 +2010,7 @@ pub(crate) fn dispatch_step(
             Err(StorageError::InvalidRecord(_)) => failed("tool_invalid_arguments"),
             Err(error) => return Err(error),
         }
-    } else if let Some(alias) =
-        crate::analysis_tools::Alias::from_capability(call.capability_id.as_str())
-    {
-        schemas
-            .selected_analysis_alias(ctx, alias, &call.input_schema)
-            .map_err(|_| StorageError::ScopeDenied)?;
+    } else if crate::native_aliases::Alias::from_capability(call.capability_id.as_str()).is_some() {
         let raw = artifacts
             .read_exact(store, ctx, &call.arguments, 8 * 1024 * 1024)
             .map_err(artifact_read_fault)?
@@ -2023,9 +2018,11 @@ pub(crate) fn dispatch_step(
         let args = devworks_core::framing::parse(&raw)
             .map_err(|_| invalid("recorded analysis tool arguments are invalid"))?;
         mark_dispatch_started(store, ctx, session_id, key, cancellation)?;
-        match alias.dispatch(
+        match schemas.dispatch_native_alias(
             engine,
             ctx,
+            &call.capability_id,
+            &call.input_schema,
             &ReadOptions {
                 cancellation: cancellation.cloned(),
                 deadline_ms: None,
@@ -2223,14 +2220,6 @@ fn record_response(
                     owner: ctx_for_write.principal().clone(),
                 },
             )?;
-            if let Some(bytes) = &bytes {
-                devworks_core::services::evals::production_tools::record(
-                    tx,
-                    &session_for_write,
-                    &key_for_write,
-                    bytes,
-                )?;
-            }
             match &mut outcome {
                 ToolOutcome::Completed { artifacts }
                 | ToolOutcome::OperationAccepted { artifacts, .. } => {
@@ -2239,6 +2228,13 @@ fn record_response(
                 _ => return Err(invalid("tool result artifact without successful outcome")),
             }
         }
+        devworks_core::services::evals::production_tools::record(
+            tx,
+            &session_for_write,
+            &key_for_write,
+            &outcome,
+            bytes.as_deref(),
+        )?;
         let session = tx
             .sessions()
             .session(&session_for_write)?

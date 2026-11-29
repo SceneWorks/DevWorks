@@ -404,7 +404,7 @@ pub(crate) enum Action {
         String,
         Box<devworks_engine::evals::failures::ImprovementDrafts>,
     ),
-    ConfirmEvalRollback(String),
+    ConfirmEvalRollback(String, serde_json::Value),
     Reload,
     Inspect(String),
     Decide(bool),

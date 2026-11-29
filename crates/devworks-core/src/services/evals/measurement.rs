@@ -209,3 +209,91 @@ pub fn resolve(
         unknown_case_projects,
     }))
 }
+
+/// Match a suite explicitly selected for automatic grading to the active native revision
+/// at the source. Host-configured snapshots without that owner still grade normally.
+pub(super) fn automatic_binding(
+    mut read: super::adoption::Reader<'_>,
+    project: Option<&ProjectId>,
+    session: Option<&Id>,
+    selected: &EvalSuiteSnapshot,
+) -> Result<Option<Digest>, StorageError> {
+    use crate::ports::storage::{ConfigScope, InstructionOrigin};
+    let Some(item) = read.instructions().instruction_item(&selected.id)? else {
+        return Ok(None);
+    };
+    if item
+        .scope
+        .project_id()
+        .is_some_and(|owner| Some(owner) != project)
+    {
+        return Ok(None);
+    }
+    if let Some(repo) = item.scope.repository_id() {
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let repos = match &mut read {
+            super::adoption::Reader::Snapshot(s) => {
+                s.sessions().session_repository_scope(session)?
+            }
+            super::adoption::Reader::Write(tx) => {
+                tx.sessions().session_repository_scope(session)?
+            }
+        };
+        if !repos.contains(repo) {
+            return Ok(None);
+        }
+    }
+    let Some(revision) = read
+        .instructions()
+        .instruction_revision(&item.id, selected.revision.get())?
+    else {
+        return Ok(None);
+    };
+    let scope = project
+        .cloned()
+        .map_or(ConfigScope::Workspace, ConfigScope::Project);
+    if revision.confined_project.is_some()
+        || (item.origin == InstructionOrigin::Package
+            && !crate::services::instructions::package_suites::active_for_scope(
+                read.packages(),
+                &scope,
+                &revision,
+            )?)
+    {
+        return Ok(None);
+    }
+    let Some(suite) = resolve(&item, &revision)? else {
+        return Ok(None);
+    };
+    if serde_json::json!(suite.snapshot) != serde_json::json!(selected) {
+        return Ok(None);
+    }
+    suite.measurement.binding().map(Some)
+}
+
+/// A final, older unbound report must not hide newly approved measurement work. Package
+/// exclusions keep their ordinary grades and stay outside the active suite's intake.
+pub fn mcp_catchup(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    suite: &EvalSuiteSnapshot,
+) -> Result<(Option<Digest>, Vec<String>), StorageError> {
+    let binding = automatic_binding(super::adoption::Reader::Snapshot(read), None, None, suite)?;
+    let mut excluded = Vec::new();
+    if binding.is_some()
+        && let Some(item) = read.instructions().instruction_item(&suite.id)?
+        && item.origin == crate::ports::storage::InstructionOrigin::Package
+        && let Some(rev) = read
+            .instructions()
+            .instruction_revision(&item.id, suite.revision.get())?
+    {
+        let owner = crate::services::instructions::package_suites::origin(&rev)?;
+        if let Some(package) = read.packages().package(owner.package_id.as_str())? {
+            excluded.extend(
+                crate::services::packages::policy::disabled_projects(&package).map(str::to_owned),
+            );
+        }
+    }
+    Ok((binding, excluded))
+}

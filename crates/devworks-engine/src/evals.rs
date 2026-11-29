@@ -416,8 +416,18 @@ impl EvalSupervisor {
             let mut after = 0;
             while !self.ticker.is_stopped() {
                 let digest = measurement.clone();
+                let selected = suite.clone();
                 let page = match store::read(&self.store, move |s| {
-                    s.evals().mcp_command_events(after, through, &digest, PAGE)
+                    let (binding, excluded) =
+                        devworks_core::services::evals::measurement::mcp_catchup(s, &selected)?;
+                    s.evals().mcp_command_events(
+                        after,
+                        through,
+                        &digest,
+                        binding.as_ref().map(|v| v.as_str()),
+                        &excluded,
+                        PAGE,
+                    )
                 })
                 .await
                 {

@@ -51,6 +51,14 @@ pub(crate) fn model(
     next: &StoredRouteModel,
 ) -> Result<(), StorageError> {
     let prior_record = crate::services::router::route_model(prior, &Default::default())?;
+    let routes = super::treatment::model_change(tx.router(), prior, next)?;
+    super::treatment::record(
+        tx,
+        &next.id,
+        &routing::model_revision(prior)?,
+        &routing::model_revision(next)?,
+        routes,
+    )?;
     save(
         tx,
         &next.id,
@@ -90,6 +98,14 @@ pub(crate) fn connection(
     prior: &StoredConnection,
     next: &StoredConnection,
 ) -> Result<(), StorageError> {
+    let routes = super::treatment::connection_change(tx.router(), prior, next)?;
+    super::treatment::record(
+        tx,
+        &next.id,
+        &routing::connection_revision(prior)?,
+        &routing::connection_revision(next)?,
+        routes,
+    )?;
     if prior.credential_revision != next.credential_revision
         || prior.account_revision != next.account_revision
         || prior.risk != next.risk

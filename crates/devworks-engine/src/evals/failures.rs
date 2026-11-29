@@ -105,6 +105,16 @@ pub struct ImprovementDrafts {
 }
 
 impl Runtime {
+    pub fn draft_eval_improvements(
+        &self,
+        ctx: &InvocationContext,
+        drafts: ImprovementDrafts,
+    ) -> Result<[CommandOutcome; 2], StorageError> {
+        self.turn_engine().draft_eval_improvements(ctx, drafts)
+    }
+}
+
+impl crate::turn_engine::TurnEngine {
     /// Bound agents use their ordinary selected result queries for these particular sources.
     /// Knowledge still authorizes each resulting write as the same agent.
     fn authorize_drafting_agent(
@@ -167,7 +177,7 @@ impl Runtime {
                 .ok_or(StorageError::ScopeDenied)?;
             let query = json!({"protocol":"1.0-draft.1","schemaRevision":revision.0,"mode":"Query","queryId":"eval-failure-draft-source","body":body});
             if !matches!(
-                self.query(ctx, op, query.to_string().as_bytes()),
+                self.query_with(ctx, op, query.to_string().as_bytes(), &Default::default()),
                 Ok(DomainQueryReply::Result { .. })
             ) {
                 return Err(StorageError::ScopeDenied);
@@ -327,6 +337,16 @@ impl Runtime {
                                 "Validated general instruction bytes differ from the proposed edit",
                             ));
                         }
+                    } else if !failure_review::local_edit_matches(
+                        read,
+                        &drafts.project,
+                        &draft,
+                        &receipt.subject,
+                        &receipt.subject_revision,
+                    )? {
+                        return Err(bad(
+                            "Validated project instruction bytes differ from the proposed edit",
+                        ));
                     }
                 }
                 let (suites, unknown) = monitor::suites_and_unbound_cases(
@@ -403,4 +423,125 @@ impl Runtime {
             )
         }))
     }
+}
+
+pub(crate) fn draft_tool_schema() -> serde_json::Value {
+    let id = json!({"type":"string","minLength":1,"maxLength":128});
+    let text = json!({"type":"string","minLength":1,"maxLength":16384});
+    let candidate = |kinds: &[&str]| {
+        json!({
+            "type":"object","additionalProperties":false,"required":["kind","name","edit","rationale"],
+            "properties":{"kind":{"type":"string","enum":kinds},"name":text,"edit":text,"rationale":text}
+        })
+    };
+    let validations = json!({"type":"array","maxItems":128,"items":id});
+    json!({"title":"draft_eval_improvements",
+        "description":"Draft separate general and project improvement proposals for a reviewed recurring eval failure in this project. Use its notification ID, or the IDs of at least two confirmed sample reviews. Validation IDs identify native trial runs in this project.",
+        "type":"object","additionalProperties":false,"required":["general","local"],
+        "oneOf":[{"required":["failureGroup"]},{"required":["reviews"]}],
+        "properties":{"failureGroup":id,"reviews":{"type":"array","uniqueItems":true,"minItems":2,"maxItems":32,"items":id},
+            "general":candidate(&["Role","Skill"]),"local":candidate(&["Convention","LessonRule"]),
+            "generalValidation":validations,"localValidation":validations}})
+}
+
+pub(crate) fn dispatch_drafts(
+    engine: &crate::turn_engine::TurnEngine,
+    ctx: &InvocationContext,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, StorageError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Edit {
+        kind: EvalSubjectKind,
+        name: String,
+        edit: String,
+        rationale: String,
+    }
+    impl Edit {
+        fn draft(self) -> CandidateDraft {
+            CandidateDraft {
+                subject: EvalSubjectRef {
+                    kind: self.kind,
+                    name: devworks_core::protocol::support::BoundedText(self.name),
+                },
+                source_id: None,
+                candidate: None,
+                edit: self.edit,
+                rationale: self.rationale,
+            }
+        }
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Input {
+        failure_group: Option<Id>,
+        reviews: Option<Vec<Id>>,
+        general: Edit,
+        local: Edit,
+        #[serde(default)]
+        general_validation: Vec<Id>,
+        #[serde(default)]
+        local_validation: Vec<Id>,
+    }
+    if ctx.principal_kind() != PrincipalKind::Agent {
+        return Err(StorageError::ScopeDenied);
+    }
+    let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
+    let input: Input = serde_json::from_value(args.clone())
+        .map_err(|_| StorageError::InvalidRecord("Invalid eval improvement inputs".into()))?;
+    let reviews = match (input.failure_group, input.reviews) {
+        (None, Some(reviews)) => reviews,
+        (Some(group), None) => read_snapshot(&**engine.store(), &Default::default(), |read| {
+            let event = read
+                .history()
+                .event(&devworks_core::protocol::EventId(group))?
+                .filter(|e| {
+                    e.kind == "RecurringEvalFailuresObserved"
+                        && e.aggregate_kind == "eval_failure_review"
+                        && e.project_id.as_ref() == Some(project)
+                })
+                .ok_or(StorageError::ScopeDenied)?;
+            let samples: Vec<FailureSelection> =
+                serde_json::from_value(event.payload["samples"].clone())
+                    .map_err(|_| StorageError::ScopeDenied)?;
+            let subject = serde_json::from_value(event.payload["subjects"][0].clone())
+                .map_err(|_| StorageError::ScopeDenied)?;
+            samples
+                .into_iter()
+                .map(|s| {
+                    let sample = failure_review::inspect(read, project, &s, &subject)?;
+                    let pointer = read
+                        .configuration()
+                        .current(
+                            &ConfigScope::Project(project.clone()),
+                            &format!("eval.failure.assessment.{}", sample.fingerprint.as_str()),
+                        )?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    serde_json::from_value(pointer.body["review"].clone())
+                        .map_err(|_| StorageError::ScopeDenied)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?,
+        _ => {
+            return Err(StorageError::InvalidRecord(
+                "Provide a failure group or confirmed reviews".into(),
+            ));
+        }
+    };
+    let validation = |runs: Vec<Id>| runs.into_iter().map(|id| (project.clone(), id)).collect();
+    let outcomes = engine.draft_eval_improvements(
+        ctx,
+        ImprovementDrafts {
+            project: project.clone(),
+            reviews,
+            general: input.general.draft(),
+            local: input.local.draft(),
+            general_validation: validation(input.general_validation),
+            local_validation: validation(input.local_validation),
+        },
+    )?;
+    let [general, local] = outcomes;
+    Ok(
+        json!({"general": general.map_err(|_|StorageError::ScopeDenied)?, "local": local.map_err(|_|StorageError::ScopeDenied)?}),
+    )
 }

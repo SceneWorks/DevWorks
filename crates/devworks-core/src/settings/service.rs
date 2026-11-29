@@ -264,6 +264,11 @@ fn commit(
         for change in adoption::settings::changes(tx.configuration(), current, plan)? {
             let mut evidence = adoption::evaluate(&mut Reader::Write(tx), scope, &change)?;
             evidence["owner"] = json!("settings");
+            if let Some(routes) =
+                crate::services::evals::treatment::tier_change(tx.router(), current, plan, &change)?
+            {
+                evidence["derivedRoutes"] = routes;
+            }
             adoption::adopted(
                 tx,
                 ctx.principal(),

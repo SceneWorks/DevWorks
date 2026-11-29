@@ -15,6 +15,20 @@ use crate::{
     settings::{catalog::AgentRole, service::role_instructions},
 };
 
+pub fn route_digest(
+    model: &Id,
+    connection: &Id,
+    account: i64,
+    profile: &str,
+    upstream: &str,
+) -> Result<Digest, StorageError> {
+    canonical_digest(&serde_json::json!([
+        model, connection, account, profile, upstream
+    ]))
+    .map(Digest)
+    .map_err(|_| super::invalid("concrete provider route"))
+}
+
 fn source(kind: &str, id: Id, revision: i64) -> ContextSourceInput {
     ContextSourceInput {
         kind: kind.into(),

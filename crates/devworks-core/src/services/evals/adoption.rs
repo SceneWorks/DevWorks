@@ -55,7 +55,7 @@ impl Reader<'_> {
             Self::Write(t) => t.instructions(),
         }
     }
-    fn packages(&mut self) -> &dyn PackageRegistryRead {
+    pub(super) fn packages(&mut self) -> &dyn PackageRegistryRead {
         match self {
             Self::Snapshot(s) => s.packages(),
             Self::Write(t) => t.packages(),

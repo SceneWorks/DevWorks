@@ -1,5 +1,5 @@
 //! The current selected-operation and installed-package registry, never caller schema bytes.
-use crate::analysis_tools::{self, Alias};
+use crate::native_aliases::{self, Alias};
 use devworks_core::{
     authority::policy::{self, Verdict},
     context::InvocationContext,
@@ -154,7 +154,7 @@ impl RegisteredSchemas {
                 Ok(tool)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let aliases = analysis_tools::selected(&tools)
+        let aliases = native_aliases::selected(&tools)
             .map(|alias| {
                 alias
                     .tool()
@@ -406,7 +406,7 @@ impl RegisteredSchemas {
         }
         None
     }
-    pub(crate) fn selected_analysis_alias(
+    pub(crate) fn selected_native_alias(
         &self,
         ctx: &InvocationContext,
         alias: Alias,
@@ -416,20 +416,40 @@ impl RegisteredSchemas {
         if !equal(&expected.input_schema, reference) {
             return Err(ProviderError::MaterialUnavailable);
         }
-        // Use the same selection policy as the inventory, checking only this alias's query
+        // Use the same selection policy as the inventory, checking only this alias's operation
         // dependencies. Resolving or rechecking one alias must not rebuild unrelated schemas.
         let operations = alias.operations();
         let selected = self
             .selected_builtin_bindings(
                 ctx,
                 operations.iter().filter_map(|name| registry::find(name)),
-                Some(Mode::Query),
+                None,
             )
             .map_err(|_| ProviderError::MaterialUnavailable)?;
-        if selected.len() != operations.len() {
+        if !alias.selected(|op, mode| {
+            selected
+                .iter()
+                .any(|(name, active_mode, _)| *name == op && *active_mode == mode)
+        }) {
             return Err(ProviderError::MaterialUnavailable);
         }
         Ok(expected)
+    }
+    /// Execute a host-defined tool through its exact selected native operations. Agent tool
+    /// dispatch calls this after recording the dispatch marker and reading the bound arguments.
+    pub fn dispatch_native_alias(
+        &self,
+        engine: &crate::turn_engine::TurnEngine,
+        ctx: &InvocationContext,
+        capability: &QualifiedId,
+        reference: &SchemaRef,
+        options: &ReadOptions,
+        arguments: &Value,
+    ) -> Result<Value, StorageError> {
+        let alias = Alias::from_capability(capability.as_str()).ok_or(StorageError::ScopeDenied)?;
+        self.selected_native_alias(ctx, alias, reference)
+            .map_err(|_| StorageError::ScopeDenied)?;
+        alias.dispatch(engine, ctx, options, arguments)
     }
     fn registered(&self, op: &str, mode: Mode) -> bool {
         match mode {
@@ -760,7 +780,7 @@ impl SchemaDocuments for RegisteredSchemas {
         reference: &SchemaRef,
     ) -> Result<Value, ProviderError> {
         if let Some(alias) = Alias::from_schema(reference.schema_id.as_str()) {
-            self.selected_analysis_alias(ctx, alias, reference)?;
+            self.selected_native_alias(ctx, alias, reference)?;
             return Ok(alias.document());
         }
         let decision = devworks_core::providers::systemone::result_reference();
@@ -790,7 +810,7 @@ impl SchemaDocuments for RegisteredSchemas {
         alias: &ToolSchema,
     ) -> Result<PreparedTool, ProviderError> {
         if let Some(analysis) = Alias::from_capability(alias.capability_id.as_str()) {
-            let expected = self.selected_analysis_alias(ctx, analysis, &alias.input_schema)?;
+            let expected = self.selected_native_alias(ctx, analysis, &alias.input_schema)?;
             if expected.wire_name != alias.wire_name {
                 return Err(ProviderError::MaterialUnavailable);
             }

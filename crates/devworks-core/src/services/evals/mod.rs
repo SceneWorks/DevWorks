@@ -15,6 +15,7 @@ pub mod records;
 pub(crate) mod router_rollback;
 pub mod rubric;
 pub mod skill_delivery;
+pub(crate) mod treatment;
 pub mod trial;
 
 use crate::context::InvocationContext;
@@ -206,6 +207,16 @@ impl EvalService {
             }) {
                 return Ok(None);
             }
+            let binding = if let Some(binding) = binding {
+                Some(binding.clone())
+            } else {
+                measurement::automatic_binding(
+                    adoption::Reader::Snapshot(snapshot),
+                    session.project_id.as_ref(),
+                    Some(session_id),
+                    suite,
+                )?
+            };
             let report = build_report(
                 snapshot,
                 &session,
@@ -213,14 +224,14 @@ impl EvalService {
                 self.clock.now_ms().get(),
                 stopped,
                 true,
-                binding,
+                binding.as_ref(),
             )?;
             Ok(prior
                 .as_ref()
                 .is_none_or(|prior| prior.evidence_digest == report.evidence_digest)
-                .then_some(report))
+                .then_some((report, binding)))
         })?;
-        let Some(report) = report else {
+        let Some((report, selected)) = report else {
             return Ok(None);
         };
         // Interrupted automatic work remains retryable after restart. Persisting a cancelled
@@ -228,13 +239,23 @@ impl EvalService {
         if stopped() {
             return Err(invalid("automatic grading stopped"));
         }
-        let binding = binding.cloned();
+        let automatic = binding.is_none();
         let owner = owner.cloned();
         run_write(store, WriteOptions::observed(), move |tx| {
             if let Some(owner) = &owner {
                 authorize_regrade(tx, owner, report.project_id.as_ref())?;
             }
-            persist(tx, &report, true, binding.as_ref()).map(Some)
+            if automatic
+                && measurement::automatic_binding(
+                    adoption::Reader::Write(tx),
+                    report.project_id.as_ref(),
+                    Some(&report.session_id),
+                    &report.suite,
+                )? != selected
+            {
+                return Err(StorageError::Busy);
+            }
+            persist(tx, &report, true, selected.as_ref()).map(Some)
         })
     }
 }

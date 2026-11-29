@@ -692,7 +692,7 @@ impl DecisionsCtl<'_, '_> {
                         );
                     }
                 }
-                Action::ConfirmEvalRollback(id) => {
+                Action::ConfirmEvalRollback(id, reviewed) => {
                     if let Ok(target) = devworks_core::protocol::Id::new(id.clone())
                         && let Some(c) = &mut self.client
                     {
@@ -701,7 +701,7 @@ impl DecisionsCtl<'_, '_> {
                             DecisionsSlot::ConfirmEvalRollback(id).into(),
                             "Submitting your reviewed rollback",
                             move |b| {
-                                b.confirm_eval_rollback(&target, received)?;
+                                b.confirm_eval_rollback(&target, &reviewed, received)?;
                                 Ok(crate::backend::TaskOutput::Refreshed)
                             },
                         );
@@ -1144,7 +1144,7 @@ impl DecisionsCtl<'_, '_> {
                         if operation=="workspace.approve_install" {
                             ui.label("Open the signed installer in Settings to review this build and approve installation.");
                         } else if ui.button("Confirm reviewed rollback").clicked(){
-                            actions.push(Action::ConfirmEvalRollback(id.clone()));
+                            actions.push(Action::ConfirmEvalRollback(id.clone(), rollback.clone()));
                         }
                     }
                     ui.collapsing("Comparison, reports and measured revisions",|ui|{

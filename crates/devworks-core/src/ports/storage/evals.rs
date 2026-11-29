@@ -87,6 +87,14 @@ pub trait EvalRead {
         run: &Id,
         key: &str,
     ) -> Result<Option<Value>, StorageError>;
+    /// Native rubric manifests for a project and metric, in exclusive ascending run order.
+    fn rubric_runs(
+        &self,
+        project: &ProjectId,
+        metric: &Id,
+        after: Option<&Id>,
+        limit: u16,
+    ) -> Result<Vec<Id>, StorageError>;
     /// Matching human labels, total labels and labels given blind for this measurement.
     fn rubric_agreement(
         &self,
@@ -130,6 +138,8 @@ pub trait EvalRead {
         after: i64,
         through: i64,
         measurement_digest: &str,
+        binding: Option<&str>,
+        excluded_projects: &[String],
         limit: u16,
     ) -> Result<Vec<EventRecord>, StorageError>;
     /// The typed indexing result in the exact receipt for this decided command.
