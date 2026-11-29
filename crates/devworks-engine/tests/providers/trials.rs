@@ -180,6 +180,49 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
             let continuation=std::str::from_utf8(requests[1].body.as_deref().unwrap()).unwrap();
             assert!(continuation.contains("ObservedComplete"));
         }
+        // Only an owner-backed arm may claim it exercised the actual immutable skill.
+        assert!(first.verified_subject.is_none());
+        use devworks_core::services::instructions::{InstructionService,SkillAccess,SkillRoots};
+        let folder=f.h.root.join("instruction-eval");
+        std::fs::create_dir_all(folder.join("test-skill")).unwrap();
+        std::fs::write(folder.join("test-skill/SKILL.md"),"Read the local style guide.").unwrap();
+        let resource=folder.join("test-skill/guide.md");
+        std::fs::write(&resource,"Original resource.").unwrap();
+        let instructions=Arc::new(InstructionService::new(f.store.clone(),f.artifacts.clone(),SkillAccess{
+            source:Arc::new(NativeSourceTree::new()),files:Arc::new(devworks_adapters::fs::skills::NativeSkillFiles::new(&folder)),
+            roots:SkillRoots{shared:None,harness:folder},suites:None},f.h.ids.clone(),
+            Arc::new(devworks_core::authority::service::HostRoles{store:f.store.clone()}),f.h.clock()));
+        instructions.sync().unwrap();
+        let skill=read(&*f.store,|s|s.instructions().instruction_items(&InstructionFilter{kind:Some(InstructionKind::Skill),scopes:vec![],name:Some("test-skill".into())},None,2)).remove(0);
+        let bound=executor().with_instructions(instructions.clone());
+        let mut proven=arm.clone(); proven.subject=skill.id.clone(); proven.id=id("owned-skill");
+        proven.instructions="Untrusted caller prompt".into();
+        let run_bound=|a:TrialArm|{
+            let bound=&bound;let owner=&owner;let case=&case;let skill=skill.id.clone();
+            async move {
+                bound.begin_instruction(owner,a.clone(),skill,case,1,None).await.unwrap();
+                bound.repetition(owner,&a.id,1,Cancellation::new()).await.unwrap()
+            }
+        };
+        let old=run_bound(proven.clone()).await;
+        assert_eq!(old.verified_subject.as_ref().unwrap().name.0,"test-skill");
+        assert_eq!(old.subject_revision.content.as_str(),read(&*f.store,|s|s.instructions().instruction_revision(&skill.id,1)).unwrap().content_digest);
+        std::fs::write(&resource,"Updated resource, identical instructions.").unwrap();
+        instructions.sync().unwrap();
+        proven.id=id("owned-skill-revision-two");proven.revision=Revision::new(2).unwrap();
+        let new=run_bound(proven).await;
+        assert_ne!(old.subject_revision.content,new.subject_revision.content);
+        assert_eq!(old.configuration.instructions_digest,new.configuration.instructions_digest);
+        let retained=instructions.trial_instruction(&owner,&skill.id,&skill.id,1).unwrap();
+        assert_eq!(retained.resources[0].bytes,b"Original resource.");
+        let captured=instructions.trial_instruction(&owner,&skill.id,&skill.id,2).unwrap();
+        assert_eq!(captured.resources[0].bytes,b"Updated resource, identical instructions.");
+        let requests=f.http.lock().unwrap().requests.clone();
+        let inspect=requests.lock().unwrap();
+        let actual=std::str::from_utf8(inspect.last().unwrap().body.as_ref().unwrap()).unwrap();
+        assert!(actual.contains("Read the local style guide.") && actual.contains("instruction/guide.md"));
+        assert!(!actual.contains("Untrusted caller prompt"));
+        drop(inspect);
         let mut limited=arm;
         limited.id=id("limited");
         service.begin(&owner,limited.clone(),&case,1).await.unwrap();

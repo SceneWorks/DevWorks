@@ -3,7 +3,7 @@
 pub(crate) mod instructions;
 pub mod knowledge;
 pub mod routing;
-pub(crate) mod settings;
+pub mod settings;
 use super::comparison::{
     ComparisonDefinition, ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision,
 };
@@ -40,6 +40,12 @@ impl Reader<'_> {
             Self::Write(t) => t.instructions(),
         }
     }
+    fn packages(&mut self) -> &dyn PackageRegistryRead {
+        match self {
+            Self::Snapshot(s) => s.packages(),
+            Self::Write(t) => t.packages(),
+        }
+    }
     fn config(&mut self) -> &dyn ConfigurationRead {
         match self {
             Self::Snapshot(s) => s.configuration(),
@@ -66,7 +72,7 @@ fn namespace(change: &Change, suite: Option<&Id>) -> String {
 // Only public active measurement revisions can contribute to approval. A draft or a
 // project-confined grade must never become readable through a workspace proposal.
 fn applicable(
-    read: &dyn InstructionRead,
+    read: &mut Reader<'_>,
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
@@ -85,7 +91,9 @@ fn applicable(
     let mut after = None;
     let mut found = Vec::new();
     loop {
-        let page = read.instruction_items(&filter, after.as_ref(), MAX_PAGE)?;
+        let page = read
+            .instructions()
+            .instruction_items(&filter, after.as_ref(), MAX_PAGE)?;
         let done = page.len() < MAX_PAGE as usize;
         after = page.last().map(|r| r.id.clone());
         for item in page {
@@ -96,11 +104,21 @@ fn applicable(
                 continue;
             };
             let rev = read
+                .instructions()
                 .instruction_revision(&item.id, active)?
                 .ok_or_else(|| {
                     StorageError::InvalidRecord("missing active suite revision".into())
                 })?;
             if rev.state != InstructionRevisionState::Approved || rev.confined_project.is_some() {
+                continue;
+            }
+            if item.origin == InstructionOrigin::Package
+                && !crate::services::instructions::package_suites::active_for_scope(
+                    read.packages(),
+                    scope,
+                    &rev,
+                )?
+            {
                 continue;
             }
             let parsed = crate::services::instructions::suite::parsed_of(&rev)?;
@@ -119,21 +137,54 @@ fn applicable(
     Ok(found)
 }
 
+fn measured_setting(key: &str) -> bool {
+    ["routing.", "roles.", "evals.", "usage.", "providers."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+pub(crate) fn settings_changed(
+    tx: &mut dyn WriteTransaction,
+    scope: &ConfigScope,
+    plan: &crate::settings::model::Plan,
+    revision: i64,
+) -> Result<(), StorageError> {
+    if plan.changed.iter().any(|d| measured_setting(d.key)) {
+        save(
+            tx,
+            scope,
+            "eval.measurement.settings",
+            json!({"settingsRevision":revision}),
+        )?;
+    }
+    Ok(())
+}
+
 fn settings_digest(
     read: &dyn ConfigurationRead,
     scope: &ConfigScope,
 ) -> Result<String, StorageError> {
     let layers = crate::settings::model::current_chain(read, scope)?;
+    let mut inputs = Vec::new();
+    for layer in layers {
+        let values = layer
+            .values
+            .into_iter()
+            .filter(|(key, _)| measured_setting(key))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        inputs.push((
+            layer.scope.key(),
+            values,
+            read.current(&layer.scope, "eval.measurement.settings")?
+                .map(|r| r.revision),
+        ));
+    }
     Ok(digest(&json!([
-        layers
-            .iter()
-            .map(|l| (&l.values, l.scope.key()))
-            .collect::<Vec<_>>(),
+        inputs,
         read.current(&ConfigScope::Workspace, "eval.routing.inputs")?
             .map(|r| r.revision)
     ])))
 }
-
 /// Fingerprint taken before scheduling trial work. Publishing after a dependency changes
 /// cannot attach old evidence to the new proposal.
 pub fn preparation(
@@ -143,19 +194,42 @@ pub fn preparation(
 ) -> Result<String, StorageError> {
     preparation_in(&mut Reader::Snapshot(read), scope, change)
 }
-fn preparation_in(
+pub(crate) fn preparation_in(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<String, StorageError> {
-    let suites = applicable(read.instructions(), scope, change)?;
+    let suites = applicable(read, scope, change)?;
+    fingerprint(read, scope, change, &suites)
+}
+
+fn fingerprint(
+    read: &mut Reader<'_>,
+    scope: &ConfigScope,
+    change: &Change,
+    suites: &[(StoredInstructionItem, StoredInstructionRevision)],
+) -> Result<String, StorageError> {
+    let baseline_id = if matches!(
+        change.subject.kind,
+        crate::protocol::records::EvalSubjectKind::Skill
+    ) {
+        match read.instructions().instruction_item(&change.source_id)? {
+            Some(item) => {
+                instructions::effective_skill(read.instructions(), &item)?.map(|(id, _)| id)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(digest(&json!([
         scope.key(),
         change,
+        baseline_id,
         settings_digest(read.config(), scope)?,
         suites
             .iter()
-            .map(|(i, r)| (&i.id, r.revision, &r.content_digest))
+            .map(|(i, r)| (&i.id, i.active_revision, &r.content_digest))
             .collect::<Vec<_>>()
     ])))
 }
@@ -210,7 +284,7 @@ pub fn attach_comparison(
             "proposal comparison binding changed".into(),
         ));
     }
-    let suites = applicable(tx.instructions(), scope, change)?;
+    let suites = applicable(&mut Reader::Write(tx), scope, change)?;
     let measured = suites.iter().find(|(i, r)| {
         i.id == definition.measurement.suite_id
             && r.revision == definition.measurement.suite_revision.get()
@@ -221,9 +295,11 @@ pub fn attach_comparison(
             "proposal suite is no longer active".into(),
         ));
     };
-    let owner_verified=evidence.baseline().reports.iter().chain(&evidence.candidate().reports).all(|r| {
-        matches!(&r.source,super::comparison::WorkSource::NativeTrial{project_id,..} if project_id==trial_project)
-        && r.native_trial.as_ref().and_then(|r|r.verified_subject.as_ref()).is_some_and(|s|json!(s)==json!(change.subject))
+    let owner_verified=evidence.baseline().reports.iter().chain(&evidence.candidate().reports).all(|report| {
+        let Some(native)=report.native_trial.as_ref() else{return false;};
+        let Some(subject)=native.verified_subject.as_ref() else{return false;};
+        matches!(&report.source,super::comparison::WorkSource::NativeTrial{project_id,..} if project_id==trial_project)
+            && native.proposal_preparation.as_deref()==Some(prepared) && json!(subject)==json!(change.subject)
     });
     let eligible =
         owner_verified && measurement_matches(trial_project, item, revision, definition)?;
@@ -232,19 +308,33 @@ pub fn attach_comparison(
     } else {
         super::comparison::EvidenceLabel::Unvalidated
     };
-    let metrics: Vec<Value> = evidence.metrics().iter().map(|m| json!({
-        "metric":m.definition.check_id, "method":m.definition.method, "uncertainty":m.definition.uncertainty,
-        "confidence":m.definition.confidence, "baselineRuns":m.baseline.runs, "candidateRuns":m.candidate.runs,
-        "baselineCoverage":m.baseline.coverage, "candidateCoverage":m.candidate.coverage,
-        "estimate":m.estimate, "label":m.label, "limitations":m.limitations
-    })).collect();
+    let ComparisonDesign::MatchedTrials { settings, cases } = &definition.design else {
+        return Err(StorageError::ScopeDenied);
+    };
+    let metrics=evidence.metrics().iter().map(|metric|json!({
+        "metric": metric.definition.check_id,
+        "method": metric.definition.method,
+        "uncertainty": metric.definition.uncertainty,
+        "confidence": metric.definition.confidence,
+        "minimumSample": metric.definition.minimum_sample,
+        "minimumCoverage": metric.definition.minimum_coverage,
+        "baselineRuns": metric.baseline.runs,
+        "candidateRuns": metric.candidate.runs,
+        "baselineCoverage": metric.baseline.coverage,
+        "candidateCoverage": metric.candidate.coverage,
+        "baselineRate": metric.baseline.mean_run_pass_rate,
+        "candidateRate": metric.candidate.mean_run_pass_rate,
+        "estimate": metric.estimate,
+        "label": if eligible {metric.label} else {super::comparison::EvidenceLabel::Unvalidated},
+        "limitations":metric.limitations
+    })).collect::<Vec<_>>();
     save(
         tx,
         scope,
         &namespace(change, Some(&item.id)),
         json!({"preparation":prepared,
         "binding":definition.binding()?,"evidenceDigest":evidence.evidence_digest(),"measurement": definition.measurement,
-        "targetMetric":definition.target_metric,"metrics":metrics,"label":label}),
+        "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label}),
     )
 }
 
@@ -299,6 +389,7 @@ pub fn attach_contrast(
     authorize_publication(tx, owner, scope)?;
     if contrast.runs().any(|r| {
         Some(&r.project_id) != scope.project_id()
+            || r.proposal_preparation.as_deref() != Some(prepared)
             || r.verified_subject
                 .as_ref()
                 .is_none_or(|s| json!(s) != json!(change.subject))
@@ -306,7 +397,7 @@ pub fn attach_contrast(
         return Err(StorageError::ScopeDenied);
     }
     if json!(contrast.definition().subject) != json!(change)
-        || !applicable(tx.instructions(), scope, change)?.is_empty()
+        || !applicable(&mut Reader::Write(tx), scope, change)?.is_empty()
         || preparation_in(&mut Reader::Write(tx), scope, change)? != prepared
     {
         return Err(StorageError::InvalidRecord("paired contrast requires the same subject and frozen preparation without an applicable suite".into()));
@@ -319,22 +410,22 @@ pub fn attach_contrast(
     )
 }
 
+/// Read the evaluation an owner would display for this exact scope and subject.
+pub fn evidence(
+    snapshot: &dyn ReadSnapshot,
+    scope: &ConfigScope,
+    change: &Change,
+) -> Result<Value, StorageError> {
+    evaluate(&mut Reader::Snapshot(snapshot), scope, change)
+}
+
 pub(crate) fn evaluate(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<Value, StorageError> {
-    let suites = applicable(read.instructions(), scope, change)?;
-    let settings = settings_digest(read.config(), scope)?;
-    let prepared = digest(&json!([
-        scope.key(),
-        change,
-        settings,
-        suites
-            .iter()
-            .map(|(i, r)| (&i.id, r.revision, &r.content_digest))
-            .collect::<Vec<_>>()
-    ]));
+    let suites = applicable(read, scope, change)?;
+    let prepared = fingerprint(read, scope, change, &suites)?;
     let mut results = Vec::new();
     for (item, rev) in &suites {
         let stored = read

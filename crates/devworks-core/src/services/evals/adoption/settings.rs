@@ -63,6 +63,55 @@ pub(crate) fn changes(
     Ok(changes)
 }
 
+/// Resolve the exact effective prompt that a pending settings proposal would use. This
+/// covers inheritance and clearing an override using the same plan as the actual write.
+pub fn trial_role(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &crate::context::InvocationContext,
+    id: &Id,
+    role: AgentRole,
+    candidate: bool,
+) -> Result<(ConfigScope, Change, String), StorageError> {
+    let p = snapshot
+        .configuration()
+        .proposal(id)?
+        .filter(|p| {
+            p.namespace == "settings"
+                && p.state == ProposalState::Pending
+                && crate::services::instructions::visible(ctx, &p.scope)
+        })
+        .ok_or(StorageError::ScopeDenied)?;
+    if ctx.root_id().is_some()
+        || ctx.principal_kind() != crate::context::PrincipalKind::Human
+        || ctx.store_id() != &snapshot.stamp().store_id
+        || ctx.restore_epoch().get() != snapshot.stamp().restore_epoch
+        || snapshot.actors().actor_kind(ctx.principal())?
+            != Some(crate::context::PrincipalKind::Human)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let current = model::current_layer(snapshot.configuration(), &p.scope)?;
+    if current.revision != p.base_revision {
+        return Err(StorageError::ViewUnavailable);
+    }
+    let plan = model::plan(&current, &crate::settings::service::proposal_entries(&p)?);
+    let change = changes(snapshot.configuration(), &current, &plan)?
+        .into_iter()
+        .find(|c| {
+            matches!(c.subject.kind, EvalSubjectKind::Role) && c.subject.name.0 == role.as_str()
+        })
+        .ok_or(StorageError::ViewUnavailable)?;
+    let mut layers = model::current_chain(snapshot.configuration(), &p.scope)?;
+    if candidate {
+        layers[0].values = plan.values;
+    }
+    let text = model::effective_values(&layers)
+        .remove(role.instructions_key())
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or(StorageError::ViewUnavailable)?;
+    Ok((p.scope, change, text))
+}
+
 pub(crate) fn review_for(
     read: &mut Reader<'_>,
     p: &ProposalRecord,
