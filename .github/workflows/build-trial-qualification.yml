@@ -20,7 +20,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   native:
-    runs-on: ubuntu-24.04
+    # This image ships AppArmor’s Bubblewrap profile and supports disabled nested namespaces.
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"

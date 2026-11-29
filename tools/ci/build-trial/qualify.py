@@ -51,6 +51,9 @@ def host_preflight():
     if platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0:
         raise RuntimeError("native preflight requires unprivileged Linux x86-64")
     subprocess.run(["/usr/bin/bwrap", "--version"], check=True)  # dev-host: allow-path system sandbox utility
+    print("Ubuntu runtime packages", subprocess.check_output(
+        ["dpkg-query", "-W", "-f=${Package}=${Version} ", "apparmor", "bubblewrap", "libc6", "libseccomp2"],
+        text=True), flush=True)
     for key in ["kernel/apparmor_restrict_unprivileged_userns", "user/max_user_namespaces"]:
         value = Path("/proc/sys", key)  # dev-host: allow-path read-only Linux kernel capability metadata
         if value.exists():
