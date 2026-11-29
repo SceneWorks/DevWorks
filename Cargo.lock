@@ -1272,6 +1272,7 @@ dependencies = [
  "devworks-core",
  "devworks-extension-protocol",
  "devworks-test-support",
+ "ed25519-dalek",
  "jiff",
  "libc",
  "num-rational",
