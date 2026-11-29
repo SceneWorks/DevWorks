@@ -22,6 +22,7 @@ use devworks_core::{
 };
 
 pub(super) struct TaskLaunch {
+    pub(super) native: bool,
     pub(super) executable: Digest,
     pub(super) profile: Digest,
     pub(super) environment: Digest,
@@ -47,6 +48,33 @@ struct ManagedAgent<'a> {
 
 impl NativeTrials {
     pub(super) async fn execute_managed_case(
+        &self,
+        parent: Arc<Runtime>,
+        profile: Arc<ManagedProfile>,
+        case: &FrozenTrial,
+        repetition: u16,
+        task: &BuildEvidence,
+        cancel: Cancellation,
+    ) -> Result<ManagedExecution, StorageError> {
+        let owner = self.clone();
+        let case = case.clone();
+        let task = task.clone();
+        // Drive this bounded worker independently of the proposal/gateway call stack. Dropping
+        // the waiter aborts the worker; only the paid transport owns an already accepted result.
+        let mut worker = tokio::task::JoinSet::new();
+        worker.spawn(async move {
+            owner
+                .run_managed_case(parent, profile, &case, repetition, &task, cancel)
+                .await
+        });
+        worker
+            .join_next()
+            .await
+            .ok_or(StorageError::ViewUnavailable)?
+            .map_err(|_| StorageError::ViewUnavailable)?
+    }
+
+    async fn run_managed_case(
         &self,
         parent: Arc<Runtime>,
         profile: Arc<ManagedProfile>,
@@ -114,6 +142,7 @@ impl NativeTrials {
             Err(reason) => unavailable(reason),
             Ok(opened) => {
                 launch = Some(TaskLaunch {
+                    native: host.native,
                     executable: opened.executable,
                     profile: opened.profile,
                     environment: opened.environment,
@@ -139,6 +168,9 @@ impl NativeTrials {
                 }
             }
         };
+        if run.score.is_some() {
+            profile.end_execution_turn().await?;
+        }
         let sid = session.clone();
         let (decision, pin) = store::read(profile.store(), move |s| {
             let decision = s
@@ -181,25 +213,64 @@ impl NativeTrials {
 }
 impl ManagedAgent<'_> {
     async fn selected(&self, publish: bool) -> Result<bool, StorageError> {
-        let p = self.profile.clone();
-        store::write(p.parent_store(),WriteOptions::host_state(),{let p=p.clone();move|tx|{
-            p.authorize_effect(tx)?;
-            let k=p.key();let tag=format!("managed/route/{}",k.digest()?.as_str());
-            let prior=tx.evals().eval_evidence(&k.project,&k.campaign,&tag)?;
-            if !publish && prior.is_none(){return Ok(false)}
-            let session=p.actor().session_id().ok_or(StorageError::ScopeDenied)?;
-            let value=read_snapshot(p.store().as_ref(),&ReadOptions::default(),|s|{
-                let pin=s.router().session_pin(session)?.ok_or(StorageError::ScopeDenied)?;
-                let decision=s.router().auto_route(session)?.and_then(|a|a.decision);
-                Ok(json!({"child":p.store().info().store_id,"actor":p.actor().principal(),"session":session,"assignment":p.actor().assignment_id(),
-                    "source":p.source_digest(),"decision":decision,"pin":devworks_core::services::router::choice_of(&pin)?}))
-            })?;
-            match prior{
-                Some(v) if v==value=>Ok(true),
-                Some(_)=>Err(StorageError::ScopeDenied),
-                None=>{p.authorize_dispatch(tx)?;put(tx,&k.project,&k.campaign,tag,value)?;Ok(true)}
-            }
-        }}).await
+        let profile = self.profile.clone();
+        store::write(
+            self.profile.parent_store(),
+            WriteOptions::host_state(),
+            move |tx| {
+                profile.authorize_effect(tx)?;
+                let key = profile.key();
+                let session = profile
+                    .actor()
+                    .session_id()
+                    .ok_or(StorageError::ScopeDenied)?;
+                let tag = format!(
+                    "managed/route/{}/{}",
+                    key.digest()?.as_str(),
+                    session.as_str()
+                );
+                let prior = tx
+                    .evals()
+                    .eval_evidence(&key.project, &key.campaign, &tag)?;
+                if !publish && prior.is_none() {
+                    return Ok(false);
+                }
+                let session = profile
+                    .actor()
+                    .session_id()
+                    .ok_or(StorageError::ScopeDenied)?;
+                let observed =
+                    read_snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+                        let pin = s
+                            .router()
+                            .session_pin(session)?
+                            .ok_or(StorageError::ScopeDenied)?;
+                        let decision = s
+                            .router()
+                            .auto_route(session)?
+                            .and_then(|route| route.decision);
+                        Ok(json!({
+                            "child": profile.store().info().store_id,
+                            "actor": profile.actor().principal(),
+                            "session": session,
+                            "assignment": profile.actor().assignment_id(),
+                            "source": profile.source_digest(),
+                            "decision": decision,
+                            "pin": devworks_core::services::router::choice_of(&pin)?,
+                        }))
+                    })?;
+                match prior {
+                    Some(saved) if saved == observed => Ok(true),
+                    Some(_) => Err(StorageError::ScopeDenied),
+                    None => {
+                        profile.authorize_dispatch(tx)?;
+                        put(tx, &key.project, &key.campaign, tag, observed)?;
+                        Ok(true)
+                    }
+                }
+            },
+        )
+        .await
     }
     async fn select(&self, cancel: &Cancellation) -> Result<(), TurnError> {
         let p = &self.profile;
@@ -237,43 +308,52 @@ impl ManagedAgent<'_> {
             }
         }
         let context = p.agent_context().await?;
-        let router = Arc::new(p.local_router());
-        let ids = p.local_ids();
-        let auth = HostAuthority {
-            store: p.store().as_ref(),
-            clock: self.parent.turn_engine().clock.as_ref(),
-            protected_branches: &[],
-        };
-        let gate = Gateway {
-            authority: &auth,
-            store: p.store().as_ref(),
-            ids: ids.as_ref(),
-        };
-        let uses = UseCases::new().with_router(router.clone());
-        let tools = p.agent().role_id.as_str()
-            == devworks_core::settings::catalog::AgentRole::PlanReviewer.as_str()
-            && !crate::providers::schemas::managed_plan_tools(p.store().as_ref(), actor)?
-                .is_empty();
-        let route = || {
-            crate::agent_turns::route_session_head(
-                p.store().as_ref(),
-                Some(&router),
-                actor,
-                session,
-                0,
-                None,
-                tools,
-                crate::agent_turns::context_has_images(&context),
-                |route_actor, frame| uses.command(&gate, route_actor, "router.route", frame),
-            )
-        };
+        let needs_images = crate::agent_turns::context_has_images(&context);
         loop {
-            match route() {
+            let p = p.clone();
+            let clock = self.parent.turn_engine().clock.clone();
+            let route = tokio::task::spawn_blocking(move || {
+                let actor = p.actor();
+                let session = actor.session_id().ok_or(StorageError::ScopeDenied)?;
+                let router = Arc::new(p.local_router());
+                let ids = p.local_ids();
+                let authority = HostAuthority {
+                    store: p.store().as_ref(),
+                    clock: clock.as_ref(),
+                    protected_branches: &[],
+                };
+                let gateway = Gateway {
+                    authority: &authority,
+                    store: p.store().as_ref(),
+                    ids: ids.as_ref(),
+                };
+                let cases = UseCases::new().with_router(router.clone());
+                let tools = p.agent().role_id.as_str()
+                    == devworks_core::settings::catalog::AgentRole::PlanReviewer.as_str()
+                    && !crate::providers::schemas::managed_plan_tools(p.store().as_ref(), actor)?
+                        .is_empty();
+                crate::agent_turns::route_session_head(
+                    p.store().as_ref(),
+                    Some(&router),
+                    actor,
+                    session,
+                    0,
+                    None,
+                    tools,
+                    needs_images,
+                    |route_actor, frame| {
+                        cases.command(&gateway, route_actor, "router.route", frame)
+                    },
+                )
+            })
+            .await
+            .map_err(|_| StorageError::ViewUnavailable)?;
+            match route {
+                Ok(_) => break,
                 Err(TurnError::Cooling { until_ms }) => {
                     auto_routing::wait_until(self.parent.turn_engine(), until_ms, cancel).await?
                 }
-                Ok(_) => break,
-                Err(e) => return Err(e),
+                Err(error) => return Err(error),
             }
         }
         self.selected(true).await?;
@@ -345,6 +425,16 @@ impl ManagedAgent<'_> {
             .await?;
         let mut choice = None;
         for reference in candidates {
+            let claim = delivery.clone();
+            store::write(p.store(), WriteOptions::settlement(), move |tx| {
+                let fence = claim.fence().ok_or(StorageError::ScopeDenied)?;
+                let renewed = tx.queue().renew(&claim.id, &fence, 180000)?;
+                if renewed.cancel_requested {
+                    return Err(StorageError::Cancelled);
+                }
+                Ok(())
+            })
+            .await?;
             let receipt = self
                 .trials
                 .managed_effect(p.clone(), reference.clone(), cancel.clone())
@@ -373,7 +463,7 @@ impl ManagedAgent<'_> {
         let actor = p.actor().clone();
         let source = source.clone();
         let stop = cancel.clone();
-        store::write(p.store(), WriteOptions::settlement(), move |tx| {
+        let settle = move |tx: &mut dyn WriteTransaction| {
             let op = tx
                 .operations()
                 .operation(&operation)?
@@ -388,18 +478,30 @@ impl ManagedAgent<'_> {
             if attempt.binding.owner_generation != Some(active.generation) {
                 return Err(StorageError::ScopeDenied);
             }
-            let (state,note)=if let Some(choice)=choice{
-                auto_routing::commit_assignment_in(tx,&actor,&source,&choice,&stop)?;
-                (OperationState::ObservedComplete,json!({"managedAssignment":choice}))
-            }else{
-                (OperationState::Failed,json!({"managedPoolExhausted":true,"effect":{"cause":"No eligible candidate returned a validated tier"}}))
+            let (state, note) = if let Some(choice) = choice {
+                auto_routing::commit_assignment_in(tx, &actor, &source, &choice, &stop)?;
+                (
+                    OperationState::ObservedComplete,
+                    json!({"managedAssignment":choice}),
+                )
+            } else {
+                (
+                    OperationState::Failed,
+                    json!({"managedPoolExhausted":true,"effect":{"cause":"No eligible candidate returned a validated tier"}}),
+                )
             };
-            tx.operations().transition(&operation,op.revision,Some(&attempt.fence()),state,Some(note))?;
+            tx.operations().transition(
+                &operation,
+                op.revision,
+                Some(&attempt.fence()),
+                state,
+                Some(note),
+            )?;
             tx.queue()
                 .settle(&delivery.id, &claim, Settlement::Completed)?;
             Ok(())
-        })
-        .await?;
+        };
+        store::write(p.store(), WriteOptions::settlement(), settle).await?;
         Ok(assigned)
     }
 }
@@ -489,6 +591,47 @@ impl TrialInference for ManagedAgent<'_> {
 }
 
 impl ManagedAgent<'_> {
+    fn inference_evidence(
+        &self,
+        row: &ManagedResult,
+    ) -> Result<Option<TrialInferenceEvidence>, &'static str> {
+        let Some(upstream) = &row.upstream else {
+            return Ok(None);
+        };
+        let effective_effort = if row.transcript.is_some() {
+            let ManagedEffectRef::Conversation { pin_id, .. } = &row.effect else {
+                return Err("invalid managed conversation receipt");
+            };
+            let pin = read_snapshot(
+                self.profile.store().as_ref(),
+                &ReadOptions::default(),
+                |store| store.router().session_pin(&row.session),
+            )
+            .map_err(|_| "managed pin unavailable")?
+            .filter(|pin| {
+                &pin.pin_id == pin_id
+                    && pin.model_id == row.model
+                    && pin.connection_id == row.connection
+            })
+            .ok_or("managed receipt pin changed")?;
+            Some(pin.effective_effort)
+        } else {
+            None
+        };
+        Ok(Some(TrialInferenceEvidence {
+            request: row.request.clone(),
+            attempt: row.attempt.clone(),
+            model: row.model.clone(),
+            upstream: upstream.clone(),
+            reported_model: row.reported_upstream.clone(),
+            connection: row.connection.clone(),
+            account_revision: Revision::new(row.account_revision)
+                .map_err(|_| "invalid managed account revision")?,
+            endpoint_profile: row.endpoint_profile.clone(),
+            effective_effort,
+        }))
+    }
+
     async fn run_turn(
         &self,
         mut turn: TrialTurn,
@@ -515,31 +658,7 @@ impl ManagedAgent<'_> {
                 .managed_effect(self.profile.clone(), reference, cancel.clone())
                 .await
                 .map_err(|_| "managed provider unavailable")?;
-            let inference = row.upstream.as_ref().and_then(|upstream| {
-                Some(TrialInferenceEvidence {
-                    request: row.request.clone(),
-                    attempt: row.attempt.clone(),
-                    model: row.model.clone(),
-                    upstream: upstream.clone(),
-                    reported_model: row.reported_upstream.clone(),
-                    connection: row.connection.clone(),
-                    account_revision: Revision::new(row.account_revision).ok()?,
-                    endpoint_profile: row.endpoint_profile.clone(),
-                    effective_effort: row.transcript.as_ref().and_then(|_| {
-                        read_snapshot(
-                            self.profile.store().as_ref(),
-                            &ReadOptions::default(),
-                            |s| {
-                                Ok(s.router()
-                                    .session_pin(&row.session)?
-                                    .map(|p| p.effective_effort))
-                            },
-                        )
-                        .ok()
-                        .flatten()
-                    }),
-                })
-            });
+            let inference = self.inference_evidence(&row)?;
             match row.response {
                 ManagedResponse::Text { .. } | ManagedResponse::Turn { .. } => {}
                 ManagedResponse::Uncertain => {
@@ -557,9 +676,16 @@ impl ManagedAgent<'_> {
                     });
                 }
             }
-            let (text, tools) = Box::pin(transcript::consume(self, &row))
-                .await
-                .map_err(|_| "managed transcript delivery unavailable")?;
+            let (text, tools) = match Box::pin(transcript::consume(self, &row)).await {
+                Ok(output) => output,
+                Err(_) => {
+                    return Ok(TrialResponse {
+                        terminal: Some("managed transcript delivery unavailable"),
+                        text: String::new(),
+                        inference,
+                    });
+                }
+            };
             if tools {
                 continue;
             }
@@ -569,10 +695,18 @@ impl ManagedAgent<'_> {
                     let report = devworks_core::services::work::plan_review::parse_report(&text)
                         .map_err(|_| "invalid native plan review report")?;
                     if report.needs_source {
-                        self.profile
-                            .enable_plan_sources()
-                            .await
-                            .map_err(|_| "native plan source unavailable")?;
+                        let enabled = read_snapshot(
+                            self.profile.store().as_ref(),
+                            &ReadOptions::default(),
+                            |s| crate::plan_review::source_enabled(s.work(), self.profile.actor()),
+                        )
+                        .map_err(|_| "native source phase unavailable")?;
+                        if !enabled {
+                            self.profile
+                                .enable_plan_sources()
+                                .await
+                                .map_err(|_| "native plan source unavailable")?;
+                        }
                         continue;
                     }
                     true
@@ -628,7 +762,7 @@ impl NativeTrials {
             .execute_managed_case(parent, profile, case, 1, task, Cancellation::new())
             .await?;
         let route = json!({"session":observed.session,"pin":observed.pin.as_ref().map(|p|&p.pin_id),"tier":observed.tier,"decision":observed.decision,
-            "launch":observed.launch.as_ref().map(|l|json!({"executable":l.executable,"profile":l.profile,"environment":l.environment,"authorization":l.authorization,"protocol":l.protocol}))});
+            "launch":observed.launch.as_ref().map(|l|json!({"native":l.native,"executable":l.executable,"profile":l.profile,"environment":l.environment,"authorization":l.authorization,"protocol":l.protocol}))});
         Ok((observed.run, observed.stages, route))
     }
 }

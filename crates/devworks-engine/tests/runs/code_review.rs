@@ -9,6 +9,7 @@ mod managed_code_review;
 
 #[derive(Clone, Copy, Debug)]
 enum ProjectionChange {
+    Execute,
     Superseded,
     Misattributed,
     PullChanged,
@@ -297,8 +298,15 @@ fn local_review_routing(
         applied(&app.command(&fx.user, "runs.start", json!({"protocol":PROTOCOL,"requestKey":"start-code-review","command":{"kind":"runs.start","rootId":"root-f","expectedWorkRevision":"1","expectedControlRevision":"1"}}).to_string().as_bytes()).unwrap());
         if let Some((fallback, change)) = projection {
             managed_code_review::activate_native_reviewer(&fx, app.agents());
-            managed_code_review::prove_projection(&fx, app.artifacts(), fallback, change).await;
-            assert!(wire.requests.lock().unwrap().is_empty(), "profile preparation sends no effects");
+            managed_code_review::prove_projection(&fx, &app, fallback, change).await;
+            if matches!(change, Some(ProjectionChange::Execute)) {
+                let requests = wire.reviews.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                assert!(requests[0].to_string().contains("+fn second_review_source() {}"));
+                assert_eq!(wire.requests.lock().unwrap().len(), 1);
+            } else {
+                assert!(wire.requests.lock().unwrap().is_empty(), "profile preparation sends no effects");
+            }
             app.shutdown().await;
             return;
         }

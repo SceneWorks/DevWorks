@@ -150,24 +150,16 @@ impl TrialTurn {
                 Some(body) if body == witness => {}
                 Some(_) => return Err(StorageError::ScopeDenied),
             }
-            let prefix = format!("managed/effect/{}", request.as_str());
-            Ok(read_evidence(
-                tx.evals(),
-                &k.project,
-                &k.campaign,
-                &format!("{prefix}/claim"),
-            )?
-            .and_then(|v| v.get("effect").cloned()))
+            super::recovery::latest_reference(&p, tx, &request)
         })
         .await?;
-        if let Some(saved) = saved {
-            let reference: ManagedEffectRef = decoded(saved)?;
-            if matches!(&reference,ManagedEffectRef::Conversation{local_session,turn,..} if Some(local_session)==profile.actor().session_id() && *turn==u16::from(self.turn))
-            {
-                return Ok(reference);
-            }
-            return Err(StorageError::ScopeDenied);
+        if let Some(reference) = saved
+            && matches!(&reference,ManagedEffectRef::Conversation{local_session,turn,..} if Some(local_session)==profile.actor().session_id() && *turn==u16::from(self.turn))
+        {
+            return Ok(reference);
         }
+        // A legitimately replaced plan reviewer has a new session. Only the bridge's
+        // authenticated human restart lineage can remap its provably unsent reservation.
         Ok(self.attest_managed(profile).await?.reference)
     }
 }
