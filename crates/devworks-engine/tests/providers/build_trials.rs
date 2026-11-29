@@ -191,6 +191,24 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         byte_length: image.len() as u64,
         media_type: "application/octet-stream".into(),
     };
+    let case = FrozenTrial::freeze(TrialCase {
+        source: "hidden-canary-source".into(),
+        captured_at_ms: 100,
+        task: "Inspect the public fixture.".into(),
+        files: Default::default(),
+        new_paths: Default::default(),
+        read_only: true,
+        checks_pass: true,
+        review_approved: false,
+        grade: Grade {
+            expected_answer: "hidden-canary-answer".into(),
+            accepted_answers: vec![],
+            expected_files: Default::default(),
+            require_delivery: false,
+            private_resources: Default::default(),
+        },
+    })
+    .unwrap();
     let grant = ReleasePair {
         schema: "devworks-build-trial-pair/v1".into(),
         repository: "SceneWorks/DevWorks".into(),
@@ -199,6 +217,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         operating_system: std::env::consts::OS.into(),
         architecture: std::env::consts::ARCH.into(),
         worker_protocol: 1,
+        public_cases: vec![case.case_identity()],
         baseline: pin(&baseline, &baseline_source),
         candidate: pin(&candidate, &candidate_source),
     };
@@ -265,6 +284,10 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             Err(EvidenceFailure::Refused(fault)) if fault.target_kind == "artifact_file_limit")
         );
     }
+    let mut legacy = json!(grant);
+    legacy.as_object_mut().unwrap().remove("publicCases");
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    assert!(verify(&sum(&legacy), &legacy, &key.sign(&legacy).to_bytes()).is_err());
     let policy = read(f.store.as_ref(), |s| {
         Ok(f.artifacts
             .storage_status(s, &ArtifactScope::Project(project.clone()))
@@ -311,24 +334,6 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             }),
         ))
     };
-    let case = FrozenTrial::freeze(TrialCase {
-        source: "hidden-canary-source".into(),
-        captured_at_ms: 100,
-        task: "Inspect the public fixture.".into(),
-        files: Default::default(),
-        new_paths: Default::default(),
-        read_only: true,
-        checks_pass: true,
-        review_approved: false,
-        grade: Grade {
-            expected_answer: "hidden-canary-answer".into(),
-            accepted_answers: vec![],
-            expected_files: Default::default(),
-            require_delivery: false,
-            private_resources: Default::default(),
-        },
-    })
-    .unwrap();
     use devworks_core::services::evals::comparison::*;
     let measurement = MeasurementRevision {
         suite_id: id("development-suite"),
@@ -384,6 +389,14 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     missing[1].version_id = id("unknown-version");
     assert!(
         srv.begin_build_pair(&owner, arm.clone(), missing, &case, 1)
+            .await
+            .is_err()
+    );
+    let mut private = case.private_snapshot().clone();
+    private.task = "Private project text, never sent to the worker".into();
+    let private = FrozenTrial::freeze(private).unwrap();
+    assert!(
+        srv.begin_build_pair(&owner, arm.clone(), images.clone(), &private, 1)
             .await
             .is_err()
     );
