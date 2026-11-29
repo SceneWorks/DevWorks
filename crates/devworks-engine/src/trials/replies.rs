@@ -44,7 +44,9 @@ impl Reply<'_> {
                     "unknown process" | "file unavailable" | "artifact unavailable" => {
                         DomainErrorCode::NotFound
                     }
-                    "invalid lease" | "invalid idempotency key" => DomainErrorCode::InvalidArgument,
+                    "invalid lease" | "invalid idempotency key" | "invalid artifact cursor" => {
+                        DomainErrorCode::InvalidArgument
+                    }
                     "unknown page cursor" => DomainErrorCode::CursorExpired,
                     _ => DomainErrorCode::Conflict,
                 },

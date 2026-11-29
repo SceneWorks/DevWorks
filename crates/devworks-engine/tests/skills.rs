@@ -799,6 +799,57 @@ fn shared_skills_are_discovered_in_place_and_harness_skills_take_precedence() {
 }
 
 #[test]
+fn an_agent_reading_a_binary_skill_resource_receives_a_handle() {
+    use devworks_core::{
+        protocol::records::ArtifactReadContent, protocol::results::OperationResult,
+        services::artifacts::lifecycle::StreamRefusal,
+    };
+    use std::io::Read;
+
+    let fx = Fx::new();
+    let bytes = b"binary skill fixture sentinel\x00\xff";
+    write_skill(
+        &fx.shared,
+        "binary-skill",
+        &[("SKILL.md", "A skill with a binary resource.")],
+    );
+    std::fs::write(fx.shared.join("binary-skill/payload.bin"), bytes).unwrap();
+    runtime().block_on(async {
+        let (user, _, reviewer) = fx.principals();
+        let app = boot(fx.composition()).await.unwrap();
+        confirm_observed(&fx, &app, &user).await;
+        let page = discover(&fx, &app, &reviewer);
+        let skill = find(&page, "binary-skill", "shared");
+        let listed = fx.query_at(&app, &reviewer, "skills.resources", 3, json!({
+            "instructionId":skill["id"],"revision":skill["revision"],"page":{"limit":10}
+        })).unwrap();
+        assert_eq!(listed["items"][0]["path"], "payload.bin");
+        let reference = &listed["items"][0]["artifact"];
+        let frame = serde_json::to_vec(&json!({
+            "protocol":"1.0-draft.1","queryId":"read-binary-skill",
+            "query":{"kind":"Read","artifactId":reference["artifactId"],"versionId":reference["versionId"]},"limit":1
+        })).unwrap();
+        let reply = app.query(&reviewer, "artifacts.read", &frame).unwrap();
+        assert!(!serde_json::to_string(&reply).unwrap().contains("binary skill fixture sentinel"));
+        let DomainQueryReply::Result { result: OperationResult::ArtifactsRead {
+            value: ArtifactReadContent::Binary { artifact, stream_id, first_byte, byte_length, .. },
+        }, .. } = reply else { panic!("expected a principal-bound binary result"); };
+        assert_eq!(&json!(artifact), reference);
+        assert_eq!(artifact.sha256.as_str(), devworks_core::fingerprint::sha256_hex(bytes));
+        assert_eq!(first_byte.get(), 0);
+        assert_eq!(byte_length.get(), bytes.len() as i64);
+        let authority = NativeAuthority { store: fx.store.clone(), clock: fx.h.clock() };
+        let mut captured = Vec::new();
+        app.artifacts().open_stream(&authority, &*fx.store, &reviewer, &stream_id)
+            .unwrap().read_to_end(&mut captured).unwrap();
+        assert_eq!(captured, bytes);
+        assert!(matches!(app.artifacts().open_stream(&authority, &*fx.store, &user, &stream_id), Err(StreamRefusal::NotFound)));
+        assert!(devworks_core::registry::find("artifacts.read_stream").is_none());
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn a_person_disables_and_re_enables_a_skill_without_losing_it() {
     let fx = Fx::new();
     write_skill(&fx.shared, "alpha", &[("SKILL.md", "shared alpha")]);

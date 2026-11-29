@@ -2,7 +2,7 @@ use super::{Files, Resource, TrialCase, repository::Repository};
 use crate::tool_turn::admit_frame;
 use devworks_core::{
     fingerprint::sha256_hex,
-    protocol::Id,
+    protocol::{DomainErrorCode, Id, records::ArtifactReadContent},
     registry::{self, Mode, OperationDescriptor},
     services::instructions::adoption::TrialSkillSet,
 };
@@ -63,6 +63,7 @@ pub(super) struct Sandbox {
     instruction_resources: std::sync::Arc<BTreeMap<String, Vec<u8>>>,
     skills: Option<std::sync::Arc<TrialSkillSet>>,
     exposed_artifacts: BTreeMap<String, Id>,
+    stream_namespace: String,
     skill_pages: BTreeMap<String, (Id, i64, usize)>,
     repo: Repository,
     pub files: Files,
@@ -94,6 +95,7 @@ impl Sandbox {
         workspace: super::Workspace,
         cancel: devworks_core::ports::storage::Cancellation,
         case: &TrialCase,
+        stream_namespace: String,
     ) -> Result<Self, &'static str> {
         let instruction_resources = workspace.instruction_resources.clone();
         if instruction_resources.keys().any(|p| {
@@ -110,6 +112,7 @@ impl Sandbox {
             instruction_resources,
             skills: workspace.skills.clone(),
             exposed_artifacts: Default::default(),
+            stream_namespace,
             skill_pages: Default::default(),
             repo: Repository::open(workspace, cancel, &case.files)?,
             files: case.files.clone(),
@@ -512,19 +515,28 @@ impl Sandbox {
         if !step.resolve(Resource::Artifact(artifact.into()), private) {
             return Err("resource unavailable");
         }
-        let first = match args["cursor"].as_str() {
-            Some(value) => value.parse::<u64>().map_err(|_| "unknown page cursor")?,
-            None => 0,
-        };
-        let total = reference.byte_length.get() as u64;
+        let digest =
+            sha256_hex(format!("{}/{version}/{}", self.stream_namespace, self.sequence).as_bytes());
+        let stream_id = Id::new(format!("trial-st-{}", &digest[..48])).expect("stream identity");
+        let (descriptor, _) = binding("artifacts.read").expect("registered artifact read");
+        let revision = *descriptor.revisions.last().expect("registered revision");
         let content = catalog
-            .read_text(reference, first)
-            .map_err(|_| "artifact unavailable")?;
-        if content.is_empty() && first != total {
-            return Err("artifact unavailable");
-        }
-        let end = first + content.len() as u64;
-        if !content.is_empty()
+            .read_artifact(
+                reference,
+                args["cursor"].as_str(),
+                revision,
+                stream_id,
+                self.time,
+            )
+            .map_err(|failure| match failure {
+                devworks_core::services::artifacts::Failure::Refused(refused)
+                    if refused.code == DomainErrorCode::InvalidArgument =>
+                {
+                    "invalid artifact cursor"
+                }
+                _ => "artifact unavailable",
+            })?;
+        if matches!(&content, ArtifactReadContent::Text { content, .. } if !content.0.is_empty())
             && !step.resolve(
                 Resource::Skill(skill.record.id.as_str().to_owned()),
                 private,
@@ -532,10 +544,7 @@ impl Sandbox {
         {
             return Err("resource unavailable");
         }
-        Ok(json!({
-            "kind":"Text","artifact":reference,"firstByte":first.to_string(),
-            "nextByte":end.to_string(),"truncated":end < total,"content":content
-        }))
+        serde_json::to_value(content).map_err(|_| "artifact unavailable")
     }
 
     fn claim(&mut self, args: &Value, no_change: &mut bool) -> Result<Value, &'static str> {

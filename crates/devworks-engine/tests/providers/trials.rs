@@ -3,7 +3,7 @@
 use super::*;
 use devworks_core::{
     fingerprint::sha256_hex,
-    protocol::ProjectId,
+    protocol::{DomainErrorCode, ProjectId},
     services::evals::trial::{load_receipt, load_step},
 };
 use devworks_engine::trials::{
@@ -189,6 +189,8 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         std::fs::write(folder.join("test-skill/SKILL.md"),"Read the local style guide.").unwrap();
         let resource=folder.join("test-skill/guide.md");
         std::fs::write(&resource,"Original resource.").unwrap();
+        let binary = b"binary skill fixture sentinel\x00\xff";
+        std::fs::write(folder.join("test-skill/payload.bin"), binary).unwrap();
         let instructions=Arc::new(InstructionService::new(f.store.clone(),f.artifacts.clone(),SkillAccess{
             source:Arc::new(NativeSourceTree::new()),files:Arc::new(devworks_adapters::fs::skills::NativeSkillFiles::new(&folder)),
             roots:SkillRoots{shared:None,harness:folder},suites:None},f.h.ids.clone(),
@@ -243,6 +245,60 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
 
         assert!(!actual.contains("Untrusted caller prompt"));
         drop(inspect);
+
+        let mut binary_arm = arm.clone();
+        binary_arm.id = id("owned-skill-binary");
+        binary_arm.subject = skill.id.clone();
+        binary_arm.revision = Revision::new(2).unwrap();
+        let current = read(&*f.store, |read| read.instructions().instruction_revision(&skill.id, 2)).unwrap();
+        let approved = current.resources.as_array().unwrap().iter().find(|resource| resource["path"] == "payload.bin").unwrap();
+        let reference: ArtifactRef = serde_json::from_value(approved["artifact"].clone()).unwrap();
+        assert_eq!(reference.sha256.as_str(), sha256_hex(binary));
+        let read_binary = json!({"operation":"artifacts.read","arguments":{"query":{"kind":"Read","artifactId":reference.artifact_id,"versionId":reference.version_id},"limit":1}});
+        f.http.lock().unwrap().responses = VecDeque::from([
+            stream(read_binary.clone(), "stop"),
+            stream(json!({"operation":"skills.resources","arguments":{"instructionId":skill.id,"revision":binary_arm.revision,"page":{"limit":10}}}), "stop"),
+            stream(read_binary, "stop"),
+            stream(json!({"operation":"artifacts.read_stream","arguments":{}}), "stop"),
+            stream(answer.clone(), "stop"),
+        ]);
+        bound.begin_instruction(&owner,binary_arm.clone(),skill.id.clone(),&case,1,None).await.unwrap();
+        let receipt = bound.repetition(&owner,&binary_arm.id,1,Cancellation::new()).await.unwrap();
+        let step = |index: usize| read(&*f.store, |snapshot| load_step(snapshot.evals(), &project, &receipt.id, &receipt.steps[index])).unwrap();
+        use devworks_core::protocol::{records::ArtifactReadContent, results::{DomainQueryReply, OperationResult}};
+        let denied: DomainQueryReply = serde_json::from_value(step(0).observation).unwrap();
+        assert!(matches!(denied, DomainQueryReply::Rejected { fault, .. } if fault.code == DomainErrorCode::NotFound));
+        let advertised = step(1).observation;
+        assert!(advertised["result"]["value"]["items"].as_array().unwrap().iter().any(|resource| resource["artifact"] == json!(reference)));
+        let access = step(2);
+        let reply: DomainQueryReply = serde_json::from_value(access.observation).unwrap();
+        let DomainQueryReply::Result { result: OperationResult::ArtifactsRead {
+            value: ArtifactReadContent::Binary { artifact, stream_id, first_byte, byte_length, expires_at_ms, .. },
+        }, .. } = reply else { panic!("expected a native binary handle"); };
+        assert_eq!(artifact, reference);
+        assert_eq!(first_byte.get(), 0);
+        assert_eq!(byte_length.get(), binary.len() as i64);
+        assert_eq!(expires_at_ms.get(), 123 + devworks_core::services::artifacts::lifecycle::STREAM_LIFETIME_MS);
+        assert!(access.resolved.contains(&json!({"artifact":reference.artifact_id})));
+        assert_eq!(step(3).observation["error"], "tool unavailable");
+        assert_eq!(receipt.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Unread { instruction_id: skill.id.clone() }));
+        assert!(receipt.passed.is_none());
+        // The recorded provider sees the typed handle and no bytes. Trial handles cannot
+        // be redeemed against the live store, even by the human who authorized the trial.
+        {
+            let requests = requests.lock().unwrap();
+            let continuation = std::str::from_utf8(requests.last().unwrap().body.as_deref().unwrap()).unwrap();
+            assert!(continuation.contains("Binary") && continuation.contains(stream_id.as_str()));
+            assert!(!continuation.contains("binary skill fixture sentinel"));
+        }
+        let authority = devworks_core::authority::HostAuthority {
+            store: &*f.store, clock: &*f.h.clock(), protected_branches: &[],
+        };
+        assert!(matches!(
+            f.artifacts.open_stream(&authority, &*f.store, &owner, &stream_id),
+            Err(devworks_core::services::artifacts::lifecycle::StreamRefusal::NotFound)
+        ));
+
         let logical = skill.id.clone();
         let live_folder = resource.parent().unwrap();
         std::fs::rename(live_folder, live_folder.with_file_name(".captured-skill-fixture")).unwrap();

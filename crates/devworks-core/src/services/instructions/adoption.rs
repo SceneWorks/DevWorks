@@ -211,30 +211,25 @@ pub struct TrialSkill {
 }
 
 impl TrialSkillSet {
-    /// Read a single bounded window from the owning immutable artifact. The sandbox checks
-    /// that a preceding skills query advertised the reference within this frozen catalog.
-    pub fn read_text(
+    /// The sandbox admits only references previously advertised from this frozen catalog.
+    /// Binary results carry local transcript handles. No provider tool reads the stream itself.
+    pub fn read_artifact(
         &self,
         reference: &crate::protocol::provider::ArtifactRef,
-        offset: u64,
-    ) -> Result<String, StorageError> {
-        use crate::services::artifacts::{READ_WINDOW, preview, version_ref};
-        if !preview::textual(&reference.media_type) || offset > reference.byte_length.get() as u64 {
-            return Err(StorageError::ViewUnavailable);
-        }
+        cursor: Option<&str>,
+        revision: crate::registry::SchemaRevision,
+        stream_id: Id,
+        now_ms: i64,
+    ) -> Result<crate::protocol::records::ArtifactReadContent, super::Failure> {
+        use crate::services::artifacts::version_ref;
         let version =
             crate::ports::storage::read_snapshot(&*self.store, &Default::default(), |read| {
                 read.artifacts().version(&reference.version_id)
             })?
             .filter(|version| version.live() && version_ref(version) == *reference)
             .ok_or(StorageError::ViewUnavailable)?;
-        let bytes = self
-            .artifacts
-            .blob_range(&version, offset, READ_WINDOW)
-            .map_err(trial_error)?;
-        preview::utf8_prefix(&bytes)
-            .map(str::to_owned)
-            .ok_or(StorageError::ViewUnavailable)
+        self.artifacts
+            .read_skill_content(&version, cursor, revision, stream_id, now_ms)
     }
 }
 

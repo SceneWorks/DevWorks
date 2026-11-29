@@ -376,10 +376,12 @@ async fn execute(
     let case = snapshot.case.clone();
     let opening = case.clone();
     let stopping = cancel.clone();
-    let mut sandbox =
-        tokio::task::spawn_blocking(move || Sandbox::open(workspace, stopping, &opening))
-            .await
-            .map_err(|_| "trial setup unavailable")??;
+    let namespace = format!("{}/{}", campaign.as_str(), run.repetition);
+    let mut sandbox = tokio::task::spawn_blocking(move || {
+        Sandbox::open(workspace, stopping, &opening, namespace)
+    })
+    .await
+    .map_err(|_| "trial setup unavailable")??;
     run.git_version = Some(sandbox.git_version().to_string());
     let mut public = worker::PublicScenario::from_case(&case);
     public

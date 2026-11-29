@@ -2334,12 +2334,7 @@ impl ArtifactService {
 
     /// Reads a range of a version's blob; any managed-file failure is `NotFound` (retained
     /// GetAttachment behavior: an unreadable stored file is reported as not found).
-    pub(crate) fn blob_range(
-        &self,
-        v: &StoredVersion,
-        offset: u64,
-        max: usize,
-    ) -> Result<Vec<u8>, Failure> {
+    fn blob_range(&self, v: &StoredVersion, offset: u64, max: usize) -> Result<Vec<u8>, Failure> {
         let _reader = self.readers.acquire(&v.blob_digest);
         self.files
             .read_range(
@@ -2406,15 +2401,60 @@ impl ArtifactService {
         cursor: Option<&str>,
     ) -> Result<OperationResult, Failure> {
         let (artifact, version, derived) = self.target(snapshot, ctx, artifact_id, version_id)?;
-        let (bytes, reference, textual) = if derived {
-            let (p, r) = self.preview_of(&version, artifact.scope.project())?;
-            (Some(p.bytes), r, true)
+        let preview = if derived {
+            let (preview, reference) = self.preview_of(&version, artifact.scope.project())?;
+            Some((preview.bytes, reference))
         } else {
+            None
+        };
+        let value =
+            self.read_content(&version, preview, cursor, query.schema_revision(), || {
+                let grant = self.streams.issue(
+                    &*self.clock,
+                    ctx,
+                    query,
+                    &artifact,
+                    &version,
+                    StreamPurpose::Read,
+                );
+                (grant.stream_id, grant.expires_at_ms)
+            })?;
+        Ok(OperationResult::ArtifactsRead { value })
+    }
+
+    /// Produce the same bounded tool result from a version resolved by the frozen skill catalog.
+    /// The caller supplies the handle identity in its own isolated namespace.
+    pub(crate) fn read_skill_content(
+        &self,
+        version: &StoredVersion,
+        cursor: Option<&str>,
+        revision: SchemaRevision,
+        stream_id: Id,
+        now_ms: i64,
+    ) -> Result<ArtifactReadContent, Failure> {
+        self.read_content(version, None, cursor, revision, || {
             (
-                None,
-                version_ref(&version),
-                preview::textual(&version.media_type),
+                stream_id,
+                now_ms.saturating_add(lifecycle::STREAM_LIFETIME_MS),
             )
+        })
+    }
+
+    fn read_content(
+        &self,
+        version: &StoredVersion,
+        derived: Option<(Vec<u8>, ArtifactRef)>,
+        cursor: Option<&str>,
+        revision: SchemaRevision,
+        issue_binary: impl FnOnce() -> (Id, i64),
+    ) -> Result<ArtifactReadContent, Failure> {
+        let (bytes, reference, textual) = match derived {
+            Some((bytes, reference)) => (Some(bytes), reference, true),
+            None => (
+                None,
+                version_ref(version),
+                preview::textual(&version.media_type),
+            ),
         };
         let total = reference.byte_length.get() as u64;
         let first = match cursor {
@@ -2425,6 +2465,7 @@ impl ArtifactService {
                 .filter(|o| *o <= total)
                 .ok_or_else(|| Refusal::new(DomainErrorCode::InvalidArgument, "cursor", None))?,
         };
+        let tested_repository = tested_repository(version, revision)?;
         if textual {
             let window = match &bytes {
                 Some(b) => b[first as usize..]
@@ -2432,26 +2473,23 @@ impl ArtifactService {
                     .take(READ_WINDOW)
                     .copied()
                     .collect(),
-                None => self.blob_range(&version, first, READ_WINDOW)?,
+                None => self.blob_range(version, first, READ_WINDOW)?,
             };
             if let Some(text) = preview::utf8_prefix(&window)
                 && (!text.is_empty() || first == total)
             {
                 let next = first + text.len() as u64;
-                return Ok(OperationResult::ArtifactsRead {
-                    value: ArtifactReadContent::Text {
-                        tested_repository: tested_repository(&version, query.schema_revision())?,
-                        artifact: reference,
-                        first_byte: counter(first as i64),
-                        next_byte: counter(next as i64),
-                        content: BoundedText(text.to_owned()),
-                        truncated: next < total,
-                    },
+                return Ok(ArtifactReadContent::Text {
+                    tested_repository,
+                    artifact: reference,
+                    first_byte: counter(first as i64),
+                    next_byte: counter(next as i64),
+                    content: BoundedText(text.to_owned()),
+                    truncated: next < total,
                 });
             }
         }
-        // Binary (or not valid UTF-8): a principal-bound, expiring stream handle, issued only
-        // while the stored file is in place.
+        // Binary and invalid UTF-8 return a handle. The provider result carries no raw bytes.
         if !self
             .files
             .present(
@@ -2463,23 +2501,14 @@ impl ArtifactService {
         {
             return Err(not_found("artifact_file", &version.id).into());
         }
-        let grant = self.streams.issue(
-            &*self.clock,
-            ctx,
-            query,
-            &artifact,
-            &version,
-            StreamPurpose::Read,
-        );
-        Ok(OperationResult::ArtifactsRead {
-            value: ArtifactReadContent::Binary {
-                tested_repository: tested_repository(&version, query.schema_revision())?,
-                artifact: reference,
-                stream_id: grant.stream_id,
-                first_byte: counter(0),
-                byte_length: counter(version.byte_count),
-                expires_at_ms: counter(grant.expires_at_ms),
-            },
+        let (stream_id, expires_at_ms) = issue_binary();
+        Ok(ArtifactReadContent::Binary {
+            tested_repository,
+            artifact: reference,
+            stream_id,
+            first_byte: counter(0),
+            byte_length: counter(version.byte_count),
+            expires_at_ms: counter(expires_at_ms),
         })
     }
 
