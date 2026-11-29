@@ -1,6 +1,8 @@
 //! Automatic recorded grading over host-authorized immutable suites. The durable session and
 //! activation state is the queue: boot and periodic keyset sweeps repair lost wakeups. No
 //! provider or inference port is available here. Suite selection/activation belongs to DW-72.
+pub mod failures;
+mod monitor;
 pub mod rubric;
 mod scope;
 use crate::store;
@@ -286,7 +288,11 @@ impl EvalSupervisor {
     /// starve later ones: the first error is returned after the rest of the sweep is attempted.
     pub async fn tick(&self) -> Result<usize, StorageError> {
         let _one = self.ticking.lock().await;
-        if self.suites.is_empty() || self.ticker.is_stopped() {
+        if self.ticker.is_stopped() {
+            return Ok(0);
+        }
+        self.monitor_adoptions().await?;
+        if self.suites.is_empty() {
             return Ok(0);
         }
         let mut after = None;

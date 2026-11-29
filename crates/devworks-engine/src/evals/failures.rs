@@ -1,0 +1,205 @@
+//! Native review of sampled eval failures. Ordinary shared Knowledge commands own both drafts.
+use super::{EvalSupervisor, scope};
+use crate::{runtime::Runtime, store};
+use devworks_core::{
+    context::InvocationContext,
+    fingerprint::canonical_digest,
+    gateway::CommandOutcome,
+    ports::storage::{ConfigScope, StorageError, WriteOptions, read_snapshot},
+    protocol::{
+        Id, ProjectId,
+        provider::Digest,
+        records::{EvalSubjectKind, EvalSubjectRef},
+    },
+    services::{
+        approvals::requests,
+        evals::{
+            failure_review::{
+                self, Assessment, CandidateDraft, FailureSample, FailureSelection, ReviewedFailure,
+            },
+            monitor,
+        },
+    },
+};
+use serde_json::json;
+
+impl EvalSupervisor {
+    pub async fn inspect_failing_instance(
+        &self,
+        ctx: &InvocationContext,
+        project: ProjectId,
+        subject: EvalSubjectRef,
+        selection: FailureSelection,
+    ) -> Result<FailureSample, StorageError> {
+        let ctx = ctx.clone();
+        store::read(&self.store, move |read| {
+            scope::authorize(read, &ctx)?;
+            scope::project(read, &ctx, &project)?;
+            failure_review::inspect(read, &project, &selection, &subject)
+        })
+        .await
+    }
+
+    /// Bind an explicit native review to exactly the evidence the reviewer inspected.
+    pub async fn review_failing_instance(
+        &self,
+        ctx: &InvocationContext,
+        project: ProjectId,
+        subject: EvalSubjectRef,
+        selection: FailureSelection,
+        reviewed: Digest,
+        assessment: Assessment,
+        rationale: String,
+    ) -> Result<ReviewedFailure, StorageError> {
+        let owner = ctx.clone();
+        let (sample, through) = {
+            let project = project.clone();
+            let subject = subject.clone();
+            let owner = owner.clone();
+            store::read(&self.store, move |read| {
+                scope::authorize(read, &owner)?;
+                scope::project(read, &owner, &project)?;
+                let sample = failure_review::inspect(read, &project, &selection, &subject)?;
+                if sample.fingerprint != reviewed {
+                    return Err(StorageError::InvalidRecord(
+                        "failure sample changed since inspection".into(),
+                    ));
+                }
+                Ok((sample, read.stamp().committed_sequence))
+            })
+            .await?
+        };
+        store::write(&self.store, WriteOptions::host_state(), move |tx| {
+            if tx.committed_sequence()? != through {
+                return Err(StorageError::Busy);
+            }
+            failure_review::record_assessment(
+                tx, &owner, &project, &subject, &sample, assessment, rationale,
+            )
+        })
+        .await
+    }
+}
+
+pub struct ImprovementDrafts {
+    pub project: ProjectId,
+    pub reviews: Vec<Id>,
+    pub general: CandidateDraft,
+    pub local: CandidateDraft,
+    /// Recorded native trial runs. The owning suite names their frozen cases and origins.
+    pub general_validation: Vec<(ProjectId, Id)>,
+    pub local_validation: Vec<(ProjectId, Id)>,
+}
+
+impl Runtime {
+    /// Native drafting action. Each command is idempotent, so retry after either delivery
+    /// returns the same two Knowledge receipts. Project-confined actors cannot read foreign
+    /// validation runs. Neither draft changes the measured subject.
+    pub fn draft_eval_improvements(
+        &self,
+        ctx: &InvocationContext,
+        drafts: ImprovementDrafts,
+    ) -> Result<[CommandOutcome; 2], StorageError> {
+        let bad = |s: &str| StorageError::InvalidRecord(s.to_owned());
+        if !(2..=32).contains(&drafts.reviews.len())
+            || drafts.general_validation.len() > 128
+            || drafts.local_validation.len() > 128
+            || !matches!(
+                drafts.general.subject.kind,
+                EvalSubjectKind::Role | EvalSubjectKind::Skill
+            )
+            || !matches!(
+                drafts.local.subject.kind,
+                EvalSubjectKind::Convention | EvalSubjectKind::LessonRule
+            )
+        {
+            return Err(bad(
+                "recurrence requires sampled failures and separate general instruction and project Knowledge or convention drafts",
+            ));
+        }
+        let frames = read_snapshot(&**self.store(), &Default::default(), |read| {
+            scope::authorize(read, ctx)?;
+            scope::project(read, ctx, &drafts.project)?;
+            let mut reviews = Vec::new();
+            let mut sources = std::collections::BTreeSet::new();
+            let mut common = None;
+            for id in &drafts.reviews {
+                let row = read
+                    .evals()
+                    .eval_evidence(&drafts.project, id, "failure/review")?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let review: ReviewedFailure =
+                    serde_json::from_value(row).map_err(|_| bad("invalid stored review"))?;
+                if review.id != *id
+                    || review.project != drafts.project
+                    || review.assessment != Assessment::ObservedBehavior
+                {
+                    return Err(bad(
+                        "a grader defect or unconfirmed failure cannot become an improvement",
+                    ));
+                }
+                let sample = failure_review::inspect(
+                    read,
+                    &drafts.project,
+                    &review.selection,
+                    &review.subject,
+                )?;
+                if sample.fingerprint != review.fingerprint {
+                    return Err(bad("reviewed failure source or measurement changed"));
+                }
+                let identity = json!([
+                    review.subject,
+                    review.selection.check,
+                    review.rule,
+                    review.measurement
+                ]);
+                if common
+                    .as_ref()
+                    .is_some_and(|existing| existing != &identity)
+                {
+                    return Err(bad("reviews concern different rules or measurements"));
+                }
+                common = Some(identity);
+                let location = json!([review.selection.source, review.selection.step]);
+                if !sources.insert(location.to_string()) {
+                    return Err(bad("reviews must sample distinct failure instances"));
+                }
+                reviews.push(review);
+            }
+            let prepare = |draft: &CandidateDraft, general, receipts: &[(ProjectId, Id)]| {
+                for (project, _) in receipts {
+                    scope::project(read, ctx, project)?
+                }
+                let suites = monitor::applicable_suites(
+                    read,
+                    &ConfigScope::Project(drafts.project.clone()),
+                    &draft.subject,
+                )?;
+                let validation = failure_review::case_validation(
+                    read.evals(),
+                    &drafts.project,
+                    &suites,
+                    draft,
+                    receipts,
+                )?;
+                let args = failure_review::proposal_input(
+                    &drafts.project,
+                    draft,
+                    general,
+                    &reviews,
+                    &validation,
+                )?;
+                let value = json!(args);
+                let key = canonical_digest(&json!(["eval-improvement", general, &value]))
+                    .map_err(|_| bad("draft request key"))?;
+                requests::frame("knowledge.record", 3, &value, &key)
+                    .map_err(|_| bad("invalid knowledge draft request"))
+            };
+            Ok([
+                prepare(&drafts.general, true, &drafts.general_validation)?,
+                prepare(&drafts.local, false, &drafts.local_validation)?,
+            ])
+        })?;
+        Ok(frames.map(|frame| self.command(ctx, "knowledge.record", frame.to_string().as_bytes())))
+    }
+}

@@ -850,3 +850,6 @@ fn live_manual_grade_is_readable_and_lacks_a_terminal_grading_receipt() {
 
 #[path = "native_sources.rs"]
 mod native_sources;
+
+#[path = "monitor.rs"]
+mod monitor;

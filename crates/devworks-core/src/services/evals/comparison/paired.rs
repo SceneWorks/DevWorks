@@ -258,7 +258,7 @@ pub(super) fn build_contrast<S: Serialize, R: Serialize>(
     })
 }
 
-pub(super) fn transcript_step(
+pub(crate) fn transcript_step(
     read: &dyn SessionRead,
     link: &EvalStepSource,
 ) -> Result<Option<StoredEntry>, StorageError> {

@@ -4,8 +4,10 @@
 pub mod attribution;
 pub mod automatic;
 pub mod comparison;
+pub mod failure_review;
 mod mcp;
 pub mod measurement;
+pub mod monitor;
 pub mod records;
 pub mod rubric;
 pub mod skill_delivery;
@@ -111,6 +113,31 @@ impl EvalService {
             &|| false,
         )?
         .ok_or_else(|| invalid("eval session is no longer terminal"))
+    }
+
+    /// Grade the currently activated suite with a shutdown fence. Both the snapshot and
+    /// commit bind to the immutable native evaluation revision.
+    pub fn grade_monitored(
+        &self,
+        store: &dyn ApplicationStore,
+        session: &Id,
+        suite: &measurement::ResolvedSuite,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<EvalReport>, StorageError> {
+        let binding = suite.measurement.validate_recorded(
+            &suite.snapshot,
+            &session_measurement(&suite.snapshot)?,
+            false,
+        )?;
+        self.grade_terminal(
+            store,
+            session,
+            &suite.snapshot,
+            Some(&binding),
+            None,
+            None,
+            stopped,
+        )
     }
 
     /// Regrade only when the original report's exact terminal source remains available.

@@ -161,6 +161,38 @@ fn mcp_runs<P: rusqlite::Params>(
 macro_rules! eval_reads {
     ($type:ty) => {
         impl EvalRead for $type {
+            fn eval_adoptions(&self, after: i64, through: i64, limit: u16) -> Result<Vec<EventRecord>, StorageError> {
+                page_limit(limit)?;
+                let mut stmt = db(self.conn.prepare_cached(&format!(
+                    "SELECT {EVENT_COLUMNS} FROM events WHERE aggregate_kind='eval_adoption'
+                     AND kind='EvalSubjectAdopted' AND seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
+                )))?;
+                let rows = db(stmt.query_map(params![after,through,limit], event_row))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(event_of).collect()
+            }
+
+            fn eval_monitor_sessions(&self, project: Option<&ProjectId>, from: i64, until: i64, binding: &str) -> Result<Vec<EvalMonitorSession>, StorageError> {
+                // One extra witness makes a population over the comparison bound explicit.
+                // Never silently trim it and report a biased result.
+                let scope = if project.is_some() {"AND s.project_id=?4"} else {"AND ?4 IS NULL"};
+                let mut stmt = db(self.conn.prepare_cached(&format!(
+                    "SELECT s.id, COALESCE(w.kind,'conversation'), s.next_seq-1,
+                      (SELECT CASE COUNT(DISTINCT catalog_model_id) WHEN 0 THEN 'unrecorded' WHEN 1 THEN MIN(catalog_model_id) ELSE 'mixed' END FROM usage_attempts WHERE session_id=s.id),
+                      (SELECT CASE COUNT(DISTINCT endpoint_profile) WHEN 0 THEN 'unrecorded' WHEN 1 THEN MIN(endpoint_profile) ELSE 'mixed' END FROM usage_attempts WHERE session_id=s.id),
+                      (SELECT r.id FROM eval_runs r WHERE r.session_id=s.id AND r.session_revision=s.revision
+                         AND r.session_sequence=s.next_seq-1 AND json_extract(r.report_json,'$.nativeGradingReceipt')=?3 ORDER BY r.id LIMIT 1)
+                     FROM sessions s LEFT JOIN work_items w ON w.id=s.root_id
+                     LEFT JOIN projects p ON p.id=s.project_id WHERE s.created_at>=?1 AND s.created_at<?2
+                     AND (s.project_id IS NULL OR p.lifecycle='Active') {scope} ORDER BY s.created_at,s.id LIMIT 1001"
+                )))?;
+                let rows = db(stmt.query_map(params![from,until,binding,project.map(|p| p.0.as_str())], |r| {
+                    Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get::<_,Option<String>>(5)?))
+                }))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(|(session,task_kind,steps,model,routing,report)| Ok(EvalMonitorSession{
+                    session:id_of(session)?, task_kind,steps,model,routing,report:report.map(id_of).transpose()?,
+                })).collect()
+            }
+
             fn eval_evidence(
                 &self,
                 project: &ProjectId,

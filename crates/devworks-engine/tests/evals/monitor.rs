@@ -1,0 +1,224 @@
+use super::*;
+use devworks_core::protocol::EventId;
+use devworks_core::services::evals::failure_review::{Assessment, FailureSelection};
+use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
+use serde_json::Value;
+
+fn seed_revisions(
+    tx: &mut dyn WriteTransaction,
+    kind: InstructionKind,
+    key: &str,
+    name: &str,
+    scope: ConfigScope,
+    revisions: Vec<(Digest, Value)>,
+) -> Result<(), StorageError> {
+    let mut item = StoredInstructionItem {
+        id: id(key),
+        kind,
+        name: name.into(),
+        scope,
+        origin: InstructionOrigin::Harness,
+        root_path: Some("instructions".into()),
+        source_path: Some(name.into()),
+        latest_revision: 0,
+        active_revision: None,
+        enabled: true,
+        materialized_digest: None,
+        observed_digest: None,
+        present: true,
+        version: 1,
+        created_at_ms: T0,
+        updated_at_ms: T0,
+        confined_project: None,
+    };
+    tx.instructions().insert_instruction_item(&item)?;
+    for (index, (digest, origin)) in revisions.into_iter().enumerate() {
+        let revision = 1 + index as i64;
+        tx.instructions().insert_instruction_revision(&StoredInstructionRevision{instruction_id:item.id.clone(),revision,content:json!({"artifactId":"text","versionId":"version","byteLength":"0","mediaType":"text/plain","sha256":digest}),content_digest:digest.as_str().into(),state:InstructionRevisionState::Approved,author:ActorId(id("host")),origin,resources:json!([]),applicability:vec![],approval_id:None,created_at_ms:T0,decided_at_ms:Some(T0),confined_project:None})?;
+        item.version += 1;
+        item.active_revision = Some(revision);
+        item.latest_revision = revision;
+        tx.instructions().update_instruction_item(&item)?;
+    }
+    Ok(())
+}
+
+fn setup(h: &Harness, store: &dyn ApplicationStore, confounded: bool) -> InvocationContext {
+    seed_work(store);
+    let ctx = comparison_context(store);
+    h.advance(2);
+    write(store,|tx|{
+        let def=definition(&suite(),ComparisonDesign::Production);
+        let suite=suite();
+        let project=ProjectId(id("project"));
+        tx.decisions().bind_notification_user(&ActorId(id("comparison-owner")))?;
+        seed_revisions(tx,InstructionKind::Suite,"suite",&suite.name.0,ConfigScope::Workspace,vec![(digest("suite content"),json!({"suite":{"comparison":{"metrics":def.metrics,"targetMetric":"check"},"measures":[subject().subject],"checks":suite.checks,"exceptions":[]}}))])?;
+        seed_revisions(tx,InstructionKind::Skill,"skill","Example skill",ConfigScope::Project(project.clone()),vec![(subject().baseline.content,json!({})),(subject().candidate.content,json!({}))])?;
+        tx.history().append(NewEvent{id:EventId(id("adopted")),actor:ActorId(id("host")),project_id:Some(project),root_id:None,operation_id:None,aggregate_kind:"eval_adoption".into(),aggregate_id:"skill".into(),aggregate_revision:2,kind:"EvalSubjectAdopted".into(),payload:json!({"scope":"project:project","subject":subject()})})?;
+        Ok(())
+    }).unwrap();
+    for n in 0..12 {
+        recorded_session(store, &format!("base-{n}"), true, 1, 1);
+        recorded_session(
+            store,
+            &format!("after-{n}"),
+            false,
+            2,
+            if confounded { 2 } else { 1 },
+        );
+    }
+    h.advance(5);
+    ctx
+}
+fn regressions(store: &dyn ApplicationStore) -> Vec<EventRecord> {
+    read(store, |r| {
+        Ok(r.history()
+            .page(
+                &EventFilter::Aggregate {
+                    kind: "eval_regression".into(),
+                    id: "skill".into(),
+                },
+                0,
+                50,
+            )?
+            .events)
+    })
+}
+
+#[test]
+fn monitor_qualifies_native_grades_notifies_once_and_preserves_active_revision() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        let ctx = setup(&h, &*store, false);
+        // No injected suites: the production monitor resolves activated definitions itself.
+        let monitor = EvalSupervisor::new(
+            store.clone(),
+            Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+            vec![],
+        );
+        monitor.tick().await.unwrap();
+        let events = regressions(&*store);
+        assert_eq!(events.len(), 1);
+        let row = &events[0];
+        assert_eq!(row.payload["rollback"]["operation"], "skills.rollback");
+        assert_eq!(
+            row.payload["rollback"]["arguments"]["expectedRevision"],
+            "2"
+        );
+        assert_eq!(row.payload["rollback"]["arguments"]["targetRevision"], "1");
+        assert_eq!(
+            row.payload["comparison"]["candidate"]["reports"]
+                .as_array()
+                .unwrap()
+                .len(),
+            12
+        );
+        read(&*store, |s| {
+            assert_eq!(
+                s.instructions()
+                    .instruction_item(&id("skill"))?
+                    .unwrap()
+                    .active_revision,
+                Some(2)
+            );
+            assert!(
+                s.decisions()
+                    .notification_by_source(
+                        ctx.principal(),
+                        &format!("eval-regression-{}", row.id.0.as_str())
+                    )?
+                    .is_some()
+            );
+            Ok(())
+        });
+        let failure = |name: &str| {
+            let report = reports(&*store, name).into_iter().next().unwrap();
+            FailureSelection {
+                source: WorkSource::Session {
+                    session_id: id(name),
+                },
+                report: report.id,
+                check: id("check"),
+                step: Some(EvalStepSource {
+                    session_id: id(name),
+                    sequence: bounded(1),
+                    entry_id: id(&format!("entry-{name}")),
+                    kind: BoundedText("UserMessage".into()),
+                }),
+            }
+        };
+        let selected = failure("after-0");
+        let project = ProjectId(id("project"));
+        let sample = monitor
+            .inspect_failing_instance(&ctx, project.clone(), subject().subject, selected.clone())
+            .await
+            .unwrap();
+        assert_eq!(sample.rule, "recorded text");
+        assert_eq!(sample.source["content"][0]["text"], "goodbye");
+        let review = monitor
+            .review_failing_instance(
+                &ctx,
+                project.clone(),
+                subject().subject,
+                selected,
+                sample.fingerprint,
+                Assessment::GraderDefect,
+                "This transcript is a user message; this rule cannot establish agent behavior."
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(review.assessment, Assessment::GraderDefect);
+        assert!(
+            monitor
+                .inspect_failing_instance(&ctx, project, subject().subject, failure("base-0"))
+                .await
+                .is_err()
+        );
+        monitor.drain().await;
+        drop(monitor);
+        drop(store);
+        let reopened = h.open();
+        let monitor = EvalSupervisor::new(
+            reopened.clone(),
+            Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+            vec![],
+        );
+        monitor.tick().await.unwrap();
+        assert_eq!(regressions(&*reopened).len(), 1);
+        write(&*reopened, |tx| {
+            let mut item = tx.instructions().instruction_item(&id("skill"))?.unwrap();
+            item.version += 1;
+            item.enabled = false;
+            tx.instructions().update_instruction_item(&item)?;
+            let adoption =
+                Adoption::from_event(tx.history().event(&EventId(id("adopted")))?.unwrap())?
+                    .unwrap();
+            assert!(matches!(
+                rollback_proposal(tx, &adoption)?,
+                RollbackProposal::Conflict { .. }
+            ));
+            Ok(())
+        })
+        .unwrap();
+        monitor.drain().await;
+    });
+}
+
+#[test]
+fn monitor_discloses_confounded_production_without_a_regression_notice() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        setup(&h, &*store, true);
+        let monitor = EvalSupervisor::new(
+            store.clone(),
+            Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+            vec![],
+        );
+        monitor.tick().await.unwrap();
+        assert!(regressions(&*store).is_empty());
+        monitor.drain().await;
+    });
+}

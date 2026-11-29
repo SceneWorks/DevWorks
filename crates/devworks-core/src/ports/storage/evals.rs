@@ -50,7 +50,32 @@ pub struct EvalEvidence {
     pub calibration: Option<(String, bool, bool)>,
 }
 
+/// Cohort membership comes from the session clock, native accounting and the exact graded
+/// terminal boundary. Null report IDs denote work awaiting its first common grade.
+pub struct EvalMonitorSession {
+    pub session: Id,
+    pub task_kind: String,
+    pub steps: i64,
+    pub model: String,
+    pub routing: String,
+    pub report: Option<Id>,
+}
+
 pub trait EvalRead {
+    fn eval_adoptions(
+        &self,
+        after: i64,
+        through: i64,
+        limit: u16,
+    ) -> Result<Vec<EventRecord>, StorageError>;
+    fn eval_monitor_sessions(
+        &self,
+        project: Option<&ProjectId>,
+        from: i64,
+        until: i64,
+        binding: &str,
+    ) -> Result<Vec<EvalMonitorSession>, StorageError>;
+
     fn eval_evidence(
         &self,
         project: &ProjectId,

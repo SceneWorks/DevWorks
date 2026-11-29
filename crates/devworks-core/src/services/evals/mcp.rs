@@ -449,7 +449,26 @@ fn report(
     Ok(report)
 }
 
-fn stored(mut row: StoredMcpEvalRun) -> Result<EvalMcpCommandReport, StorageError> {
+pub(super) fn sample_projection(
+    read: &dyn ReadSnapshot,
+    project: &ProjectId,
+    command: &Id,
+    expected: &Digest,
+) -> Result<Value, StorageError> {
+    let event = read
+        .evals()
+        .mcp_command_event(project, command)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let actual = evidence(&event, EvidenceRead::Snapshot(read))?;
+    if !actual.source_final || &actual.digest != expected {
+        return Err(invalid("MCP source changed since grading"));
+    }
+    actual
+        .projection
+        .ok_or_else(|| invalid("MCP record unavailable"))
+}
+
+pub(super) fn stored(mut row: StoredMcpEvalRun) -> Result<EvalMcpCommandReport, StorageError> {
     super::take_grading_receipt(&mut row.report)?;
     let report: EvalMcpCommandReport =
         serde_json::from_value(row.report).map_err(|_| invalid("stored MCP eval report"))?;
