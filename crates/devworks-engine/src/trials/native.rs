@@ -209,6 +209,11 @@ impl NativeTrials {
             .as_ref()
             .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
         let project = project(ctx, self.store.as_ref())?;
+        if !host.authority.permits_public_case(&case.case_identity()) {
+            return Err(invalid(
+                "the frozen input is not authorized for build workers",
+            ));
+        }
         let roles = [BuildArm::Baseline, BuildArm::Candidate];
         let ids = roles.map(|role| opaque("build-arm", &(&controls.id, role)));
         let mut arms = Vec::new();
@@ -413,6 +418,11 @@ impl NativeTrials {
                 .builds
                 .as_ref()
                 .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
+            if !host.authority.permits_public_case(&case.case_identity()) {
+                return Err(invalid(
+                    "the frozen input is not authorized for build workers",
+                ));
+            }
             host.current(&m.project, &m.arm.subject, evidence)
                 .map_err(invalid)?;
         }
