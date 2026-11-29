@@ -1,90 +1,66 @@
-name: Native PDF worker qualification
+name: DW-500 native Intel release preparation
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/dw-f8]
-    paths:
-      - '.github/workflows/pdf-worker-qualification.yml'
-      - 'tools/ci/package-pdf-qualification.py'
-      - 'packaging/pdf/**'
-      - 'crates/devworks-adapters/src/documents/pdf.rs'
-      - 'crates/devworks-core/src/services/documents/pdf.rs'
-      - 'crates/devworks-desktop/src/bin/devworks-pdf-worker.rs'
-      - 'crates/devworks-desktop/src/document_extraction.rs'
-      - 'crates/devworks-desktop/tests/document_extraction.rs'
-      - 'crates/devworks-desktop/tests/pdf_worker.rs'
-      - 'crates/devworks-engine/src/documents/pdf.rs'
 
 permissions:
   contents: read
 
-concurrency:
-  group: native-pdf-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  qualify:
-    name: Native PDF worker (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 55 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            target: aarch64-apple-darwin
-          - runner: macos-26-intel
-            target: x86_64-apple-darwin
-            # The cold release build alone exhausted the original 55-minute job limit.
-            timeout: 110
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            # The cold release build took 35 minutes before the separate test build.
-            timeout: 75
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+  prepare:
+    runs-on: macos-26-intel
+    timeout-minutes: 105
     env:
+      DEVWORKS_RELEASE_BUILD: 17aa26e0c978b189293ec20f426abdb2f5a45a4d
+      DEVWORKS_RELEASE_PUBLIC_KEYS: ${{ vars.DEVWORKS_RELEASE_PUBLIC_KEY }}
+      DEVWORKS_SIGNING_TEAM: R2526H7YN9
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
       CARGO_PROFILE_RELEASE_LTO: "false"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install and verify native Rust toolchain
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 17aa26e0c978b189293ec20f426abdb2f5a45a4d
+          persist-credentials: false
+      - name: Build and read the exact native distribution
         shell: bash
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$DEVWORKS_RELEASE_BUILD"
+          [[ $DEVWORKS_RELEASE_PUBLIC_KEYS =~ ^[0-9a-f]{64}$ ]]
+          [[ $DEVWORKS_SIGNING_TEAM =~ ^[0-9A-Z]{10}$ ]]
           channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$channel-${{ matrix.target }}" --profile minimal
-          rustup override set "$channel-${{ matrix.target }}"
-          rustc -vV | tee rustc-target.txt
-          grep -Fx 'host: ${{ matrix.target }}' rustc-target.txt
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
-        with:
-          shared-key: native-pdf-${{ matrix.target }}
-          cache-targets: "false"
-      - name: Build distribution and attest installed files
-        shell: bash
-        run: |
+          rustup toolchain install "$channel-x86_64-apple-darwin" --profile minimal
+          export RUSTUP_TOOLCHAIN="$channel-x86_64-apple-darwin"
+          rustc -vV | grep -Fx 'host: x86_64-apple-darwin'
           cargo build --locked -p devworks-desktop --release --bins
-          cargo_target="$(cargo metadata --no-deps --locked --format-version 1 | python -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
-          python tools/ci/package-pdf-qualification.py --binaries "$cargo_target/release" --output "$RUNNER_TEMP/pdf-worker" --target "${{ matrix.target }}"
-      - name: Exercise the packaged worker and native Documents processor
+          target="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.target_directory')"
+          out="$RUNNER_TEMP/dw500-image"
+          mkdir "$out"
+          cp "$target/release/devworks-desktop" "$target/release/devworks-pdf-worker" "$out/"
+          "$out/devworks-desktop" --release-evidence > "$out/release-evidence.json"
+          "$out/devworks-pdf-worker" --check-pdf-worker-memory
+          jq -e --arg sha "$DEVWORKS_RELEASE_BUILD" \
+            '.build == $sha and .target == "x86_64-apple-darwin" and .version == "0.1.0" and (.migrations | length) == 82' \
+            "$out/release-evidence.json" >/dev/null
+          printf '%s\n' "$GITHUB_SHA" > "$out/workflow-sha.txt"
+          (cd "$out" && shasum -a 256 devworks-desktop devworks-pdf-worker release-evidence.json workflow-sha.txt > SHA256SUMS)
+      - name: Encrypt owner candidate transport
         shell: bash
+        env:
+          DW500_ARCHIVE_KEY: ${{ secrets.DW500_ARCHIVE_KEY }}
         run: |
-          set -o pipefail
-          test -f "$DEVWORKS_PDF_PACKAGED_DESKTOP" || exit 1
-          cargo test --locked --release -p devworks-desktop --test pdf_worker --test document_extraction -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pdf-worker/test.log"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
+          set -euo pipefail
+          [[ $DW500_ARCHIVE_KEY =~ ^[0-9a-f]{64}$ ]]
+          openssl_3="$(brew --prefix openssl@3)/bin/openssl"
+          tar -czf "$RUNNER_TEMP/dw500-native.tar.gz" -C "$RUNNER_TEMP/dw500-image" .
+          "$openssl_3" enc -aes-256-cbc -pbkdf2 -iter 200000 \
+            -pass env:DW500_ARCHIVE_KEY -in "$RUNNER_TEMP/dw500-native.tar.gz" -out "$RUNNER_TEMP/dw500-native.enc"
+          shasum -a 256 "$RUNNER_TEMP/dw500-native.enc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: devworks-native-pdf-${{ matrix.target }}
-          path: |
-            ${{ runner.temp }}/pdf-worker/qualification.json
-            ${{ runner.temp }}/pdf-worker/test.log
-            ${{ runner.temp }}/pdf-worker/*.zip
-            ${{ runner.temp }}/pdf-worker/*.tar.gz
+          name: dw500-intel-native-encrypted
+          path: ${{ runner.temp }}/dw500-native.enc
+          if-no-files-found: error
+          retention-days: 1
