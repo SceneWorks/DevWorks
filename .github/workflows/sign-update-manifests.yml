@@ -1,0 +1,113 @@
+name: DevWorks update manifest signing
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: ID of the DevWorks draft release
+        type: string
+        required: true
+      tag:
+        description: Exact release tag (v followed by the app version)
+        type: string
+        required: true
+      source:
+        description: Full reviewed source commit used for the platform builds
+        type: string
+        required: true
+      manifest_sha256s:
+        description: JSON object mapping each approved Rust target to its manifest SHA-256
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/sign-update-manifests.yml
+      - tools/ci/devworks-update-manifest.py
+      - tools/ci/test_devworks_update_manifest.py
+
+permissions: {}
+
+jobs:
+  fixture:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tools/ci -p test_devworks_update_manifest.py
+
+  inspect:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'SceneWorks/DevWorks' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      verified_id: ${{ steps.verified.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the approved manifest and bundle bytes on the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_SOURCE: ${{ inputs.source }}
+          APPROVED: ${{ inputs.manifest_sha256s }}
+        run: |
+          python3 -I tools/ci/devworks-update-manifest.py inspect-draft \
+            --release-id "$RELEASE_ID" --tag "$RELEASE_TAG" --source "$RELEASE_SOURCE" \
+            --approved "$APPROVED" --output "$RUNNER_TEMP/verified-devworks-manifests"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: verified
+        with:
+          name: verified-devworks-manifests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified-devworks-manifests
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: inspect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: devworks-update-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.inspect.outputs.verified_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified-devworks-manifests
+      - name: Sign and verify the exact DevWorks manifests
+        env:
+          DEVWORKS_RELEASE_MANIFEST_KEY: ${{ secrets.DEVWORKS_RELEASE_MANIFEST_KEY }}
+          DEVWORKS_RELEASE_PUBLIC_KEY: ${{ vars.DEVWORKS_RELEASE_PUBLIC_KEY }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_SOURCE: ${{ inputs.source }}
+          APPROVED: ${{ inputs.manifest_sha256s }}
+        run: |
+          python3 -I tools/ci/devworks-update-manifest.py sign \
+            --release-id "$RELEASE_ID" --tag "$RELEASE_TAG" --source "$RELEASE_SOURCE" \
+            --approved "$APPROVED" --verified "$RUNNER_TEMP/verified-devworks-manifests" \
+            --output "$RUNNER_TEMP/signed-devworks-manifests"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-devworks-manifests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed-devworks-manifests
+          if-no-files-found: error
+          retention-days: 7
