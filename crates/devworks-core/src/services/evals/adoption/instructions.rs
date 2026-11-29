@@ -141,8 +141,15 @@ pub(crate) fn observe(
     item: &StoredInstructionItem,
     target: &StoredInstructionRevision,
     provenance: &str,
+    reviewed_binding: Option<&Value>,
 ) -> Result<(), StorageError> {
-    if let Some((change, evidence)) = result(&mut Reader::Write(tx), &item.scope, item, target)? {
+    if let Some((change, mut evidence)) = result(&mut Reader::Write(tx), &item.scope, item, target)?
+    {
+        // An approval may be confined to a project even when the adopted item is shared.
+        // Its digest identifies the exact Human decision without copying private case data.
+        if let Some(binding) = reviewed_binding {
+            evidence["reviewedComparison"] = binding.clone();
+        }
         adopted(tx, actor, &item.scope, &change, evidence, provenance)?;
     }
     Ok(())
@@ -166,5 +173,14 @@ pub(crate) fn expired_grant(
     let Some(review) = approved_review(&mut Reader::Write(tx), &p)? else {
         return Ok(false);
     };
-    Ok(p.payload["evaluation"] != review)
+    let exact = tx
+        .decisions()
+        .human_decision(crate::ports::storage::ApprovalSource::Generic, id)?
+        .and_then(|decision| {
+            decision
+                .reviewed_snapshot
+                .pointer("/reviewedContent/evaluation")
+                .cloned()
+        });
+    Ok(exact.as_ref() != Some(&review))
 }
