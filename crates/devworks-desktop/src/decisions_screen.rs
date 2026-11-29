@@ -85,6 +85,7 @@ pub(crate) struct ApprovalStatus {
     pub(crate) stale: Option<bool>,
     pub(crate) content_digest: String,
     pub(crate) target_revision: String,
+    pub(crate) evaluation_binding: Option<String>,
 }
 impl From<&ApprovalViewRecord> for ApprovalStatus {
     fn from(p: &ApprovalViewRecord) -> Self {
@@ -94,8 +95,17 @@ impl From<&ApprovalViewRecord> for ApprovalStatus {
             stale: p.stale,
             content_digest: p.content_digest.as_str().into(),
             target_revision: p.target_revision.as_str().into(),
+            evaluation_binding: evaluation_binding(p).map(str::to_owned),
         }
     }
+}
+
+fn evaluation_binding(p: &ApprovalViewRecord) -> Option<&str> {
+    p.reviewed_content
+        .as_ref()?
+        .0
+        .pointer("/evaluation/binding")?
+        .as_str()
 }
 
 pub struct ApprovalText {
@@ -414,6 +424,10 @@ pub(crate) fn approval_detail(
         current.revision != p.revision.as_str()
             || current.content_digest != p.content_digest.as_str()
             || current.target_revision != p.target_revision.as_str()
+            || current
+                .evaluation_binding
+                .as_deref()
+                .is_some_and(|b| Some(b) != evaluation_binding(p))
     });
     if changed {
         ui.colored_label(theme::AMBER,"A newer proposal revision is available. This draft remains bound to the inspected revision.");
@@ -594,6 +608,25 @@ pub(crate) fn approval_detail(
     if ui.button("Refresh inspected proposal").clicked() {
         actions.push(Action::Inspect(p.id.as_str().into()));
     }
+    let evaluation = p
+        .reviewed_content
+        .as_ref()
+        .and_then(|v| v.0.get("evaluation"));
+    let override_required = evaluation.is_some_and(|v| v["overrideRequired"] == true);
+    if let Some(results) = evaluation.and_then(|v| v["subjects"].as_array()) {
+        for result in results {
+            ui.label(format!(
+                "Evaluation of {} — {}",
+                result["subject"]["subject"]["name"]
+                    .as_str()
+                    .unwrap_or("change"),
+                result["label"].as_str().unwrap_or("unvalidated")
+            ));
+        }
+        if override_required {
+            ui.label("This change requires an explicit override. Record why you accept the evaluation result.");
+        }
+    }
     let desktop_takeover = p.operation_kind.0 == "desktop.request_control";
     if desktop_takeover {
         ui.label("Desktop control is waiting for your OK. Wait keeps this request pending and sends no input.");
@@ -628,6 +661,8 @@ pub(crate) fn approval_detail(
             approve,
             egui::Button::new(if desktop_takeover {
                 "OK"
+            } else if override_required {
+                "Override evaluation and approve exact proposal"
             } else if matches!(p.payload, Some(ApprovalContent::FindingRisk { .. })) {
                 "Accept this finding's risk"
             } else {

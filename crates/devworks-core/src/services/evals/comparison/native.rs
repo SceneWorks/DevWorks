@@ -17,6 +17,8 @@ pub struct NativeTrialPair {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     pub check_id: Id,
     pub score: Option<f64>,
     pub passed: Option<bool>,
@@ -34,6 +36,8 @@ pub struct NativeTrialStepRef {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialRunRef {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     pub project_id: ProjectId,
     pub run_id: Id,
     pub receipt: Digest,
@@ -113,6 +117,7 @@ pub fn paired_trial_contrast(
             .map(|receipt| {
                 let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
                 Ok(NativeTrialRunRef {
+                    verified_subject: receipt.verified_subject,
                     run_id: receipt.id,
                     project_id: receipt.project,
                     receipt: evidence,
@@ -280,6 +285,7 @@ fn observe_trial(
         prior_measurement_binding: None,
         transcript: None,
         native_trial: Some(NativeTrialSummary {
+            verified_subject: receipt.verified_subject,
             check_id: receipt.check_id,
             score: receipt.score,
             passed: receipt.passed,

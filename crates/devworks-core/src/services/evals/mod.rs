@@ -3,6 +3,7 @@
 //! Supplied suite snapshots are measurements for this run, not activated or gating suites.
 pub mod attribution;
 pub mod automatic;
+pub mod adoption;
 pub mod comparison;
 pub mod failure_review;
 mod mcp;

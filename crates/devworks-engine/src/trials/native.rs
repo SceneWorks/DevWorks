@@ -50,7 +50,16 @@ struct Manifest {
     snapshot: Digest,
     repetitions: u16,
     chunks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction: Option<InstructionBinding>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct InstructionBinding {
+    item: Id,
+    content: Digest,
+    subject: devworks_core::protocol::records::EvalSubjectRef,
+}
+
 /// A store has one writable boot. All executor handles for it share this process-local
 /// ownership until the writer commits its receipt. On restart the provider journal
 /// identifies attempts already settled or still awaiting recovery.
@@ -76,6 +85,7 @@ impl Repetitions {
 }
 
 pub struct NativeTrials {
+    instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     providers: Arc<NativeProviders>,
@@ -159,11 +169,13 @@ impl NativeTrials {
         processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
     ) -> Self {
         Self {
+            instructions: None,
             store,
             artifacts,
             providers,
             router,
             workspace: Workspace {
+                instruction_resources: Default::default(),
                 git,
                 storage,
                 processes,
@@ -177,6 +189,70 @@ impl NativeTrials {
         arm: TrialArm,
         case: &FrozenTrial,
         repetitions: u16,
+    ) -> Result<(), StorageError> {
+        self.begin_bound(ctx, arm, case, repetitions, None).await
+    }
+
+    /// Freeze the instruction owner's bytes, including each resource and execute flag.
+    /// The trial receives the owner-resolved system prompt and can read only its captured resources.
+    pub async fn begin_instruction(
+        &self,
+        ctx: &InvocationContext,
+        mut arm: TrialArm,
+        item: Id,
+        case: &FrozenTrial,
+        repetitions: u16,
+    ) -> Result<(), StorageError> {
+        if arm.subject_field != SubjectField::Instructions {
+            return Err(invalid(
+                "instruction trial requires the instruction subject field",
+            ));
+        }
+        let source = self.instruction(ctx, &arm, &item).await?;
+        arm.instructions = source.text;
+        self.begin_bound(
+            ctx,
+            arm,
+            case,
+            repetitions,
+            Some(InstructionBinding {
+                item,
+                content: source.digest,
+                subject: source.subject,
+            }),
+        )
+        .await
+    }
+    async fn instruction(
+        &self,
+        ctx: &InvocationContext,
+        arm: &TrialArm,
+        item: &Id,
+    ) -> Result<devworks_core::services::instructions::adoption::TrialInstruction, StorageError>
+    {
+        let service = self
+            .instructions
+            .clone()
+            .ok_or(StorageError::ViewUnavailable)?;
+        let (ctx, logical, item, revision) = (
+            ctx.clone(),
+            arm.subject.clone(),
+            item.clone(),
+            arm.revision.get(),
+        );
+        tokio::task::spawn_blocking(move || {
+            service.trial_instruction(&ctx, &logical, &item, revision)
+        })
+        .await
+        .map_err(|_| invalid("instruction trial material unavailable"))?
+    }
+    async fn begin_bound(
+        &self,
+        ctx: &InvocationContext,
+        arm: TrialArm,
+        case: &FrozenTrial,
+        repetitions: u16,
+        instruction: Option<InstructionBinding>,
     ) -> Result<(), StorageError> {
         if !(1..=1000).contains(&repetitions)
             || !(1..=4096).contains(&arm.max_tokens)
@@ -209,6 +285,7 @@ impl NativeTrials {
             snapshot: case.identity.clone().try_into().expect("snapshot digest"),
             repetitions,
             chunks: chunks.len(),
+            instruction,
         };
         let ctx = ctx.clone();
         store::write(&self.store, WriteOptions::host_state(), move |tx| {
@@ -332,6 +409,20 @@ impl NativeTrials {
         {
             return Ok(old);
         }
+        let mut workspace = self.workspace.clone();
+        if let Some(bound) = &m.instruction {
+            let material = self.instruction(ctx, &m.arm, &bound.item).await?;
+            if material.digest != bound.content || material.text != m.arm.instructions {
+                return Err(invalid("instruction revision changed"));
+            }
+            workspace.instruction_resources = Arc::new(
+                material
+                    .resources
+                    .into_iter()
+                    .map(|r| (format!("instruction/{}", r.path), r.bytes))
+                    .collect(),
+            );
+        }
         // Grant creation is a human-scoped accounting operation. Trial tools receive no
         // store, project authority, provider connection, credential, or host filesystem.
         let (store, owner, op) = (
@@ -348,15 +439,7 @@ impl NativeTrials {
             grant,
             arm: &m.arm,
         };
-        let run = run_one(
-            &campaign,
-            case,
-            repetition,
-            self.workspace.clone(),
-            &agent,
-            &cancel,
-        )
-        .await;
+        let run = run_one(&campaign, case, repetition, workspace, &agent, &cancel).await;
         let receipt = receipt(m, case, &run, id)?;
         let project = m.project.clone();
         let ctx = ctx.clone();
@@ -638,7 +721,9 @@ fn receipt(
         );
     }
     let field_model = arm.subject_field == SubjectField::Model;
-    let subject_content = if field_model {
+    let subject_content = if let Some(bound) = &m.instruction {
+        bound.content.clone()
+    } else if field_model {
         digest(&(&arm.model, &bindings))
     } else {
         sha256_hex(arm.instructions.as_bytes())
@@ -677,6 +762,10 @@ fn receipt(
         repetition: run.repetition,
         subject: arm.subject.clone(),
         subject_field: arm.subject_field,
+        verified_subject: m
+            .instruction
+            .as_ref()
+            .map(|binding| binding.subject.clone()),
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),
             content: subject_content,
@@ -718,7 +807,7 @@ impl crate::Runtime {
         git: PathBuf,
         storage: Arc<dyn GitTransportFiles>,
     ) -> Option<NativeTrials> {
-        Some(NativeTrials::new(
+        let mut trials = NativeTrials::new(
             self.store().clone(),
             self.artifacts().clone(),
             self.providers()?.clone(),
@@ -726,6 +815,8 @@ impl crate::Runtime {
             git,
             storage,
             self.accounting().process_host()?,
-        ))
+        );
+        trials.instructions = self.instructions().cloned();
+        Some(trials)
     }
 }

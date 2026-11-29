@@ -3,6 +3,7 @@
 //! provider or inference port is available here. Suite selection/activation belongs to DW-72.
 pub mod failures;
 mod monitor;
+pub mod adoption;
 pub mod rubric;
 mod scope;
 use crate::store;

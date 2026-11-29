@@ -1,5 +1,6 @@
 //! `router.configure` decisions for catalog models, tiers and decision models.
 use super::*;
+use crate::services::evals::adoption::routing;
 
 /// `Model`: a catalog model edit (create, or compare-and-set update).
 pub(super) fn configure_model(
@@ -141,6 +142,14 @@ pub(super) fn configure_model(
         }
     }
     let saved = tx.router().put_route_model(&next, expected)?;
+    routing::adopt(
+        tx,
+        actor,
+        &saved.id,
+        current.as_ref().map(routing::model_revision).transpose()?,
+        routing::model_revision(&saved)?,
+        "RouteModelConfigured",
+    )?;
     // A configuration change ends the model's cooldown (its cause may be gone).
     if current.as_ref().is_some_and(|c| {
         c.endpoint_profile != saved.endpoint_profile
@@ -296,6 +305,17 @@ pub(super) fn configure_decision_model(
         }
     }
     let saved = tx.router().put_decision_model(&next, expected)?;
+    routing::adopt(
+        tx,
+        actor,
+        &saved.id,
+        current
+            .as_ref()
+            .map(routing::decision_revision)
+            .transpose()?,
+        routing::decision_revision(&saved)?,
+        "DecisionModelConfigured",
+    )?;
     tx.router().clear_cooldown(&saved.id)?;
     event(
         tx,

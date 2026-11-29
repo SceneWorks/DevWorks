@@ -317,6 +317,13 @@ impl ConventionService {
                     .add_convention_resource(&resource, row.revision)?;
             }
         }
+        crate::services::evals::adoption::knowledge::convention(
+            tx,
+            ctx.principal(),
+            Some(&old),
+            &row,
+            "ConventionEdited",
+        )?;
         if changed_body && row.lifecycle == "Active" {
             self.index.record_changed(tx, ctx, &row)?;
         }
@@ -349,6 +356,13 @@ impl ConventionService {
                 .to_owned();
         }
         let row = self.write(tx, ctx, &old, row, "ConventionApplicabilityChanged")?;
+        crate::services::evals::adoption::knowledge::convention(
+            tx,
+            ctx.principal(),
+            Some(&old),
+            &row,
+            "ConventionApplicabilityChanged",
+        )?;
         if old.lifecycle != "Active" && row.lifecycle == "Active" {
             self.index.record_changed(tx, ctx, &row)?;
         }
@@ -380,6 +394,13 @@ impl ConventionService {
         let mut row = old.clone();
         row.lifecycle = "Retired".into();
         let row = self.write(tx, ctx, &old, row, "ConventionRetired")?;
+        crate::services::evals::adoption::knowledge::convention(
+            tx,
+            ctx.principal(),
+            Some(&old),
+            &row,
+            "ConventionRetired",
+        )?;
         let convention = self.record_result(tx, &row)?;
         Ok(DomainDecision::Applied {
             result: OperationResult::ConventionsRetire {
@@ -468,6 +489,13 @@ impl ConventionService {
                 old_resource.revision,
                 row.revision,
             )?;
+            crate::services::evals::adoption::knowledge::convention(
+                tx,
+                ctx.principal(),
+                Some(&old),
+                &row,
+                "ConventionAttachmentDeleted",
+            )?;
             (row, Some(deleted))
         } else {
             (self.delete_tree(tx, ctx, &old)?, None)
@@ -550,6 +578,13 @@ impl ConventionService {
                 )?;
             }
         }
+        crate::services::evals::adoption::knowledge::convention(
+            tx,
+            ctx.principal(),
+            Some(old),
+            &row,
+            "ConventionDeleted",
+        )?;
         Ok(row)
     }
     pub(super) fn move_tree(
@@ -702,6 +737,13 @@ impl ConventionService {
                 self.move_node(tx, ctx, &child, next)?;
             }
         }
+        crate::services::evals::adoption::knowledge::convention(
+            tx,
+            ctx.principal(),
+            Some(old),
+            &row,
+            "ConventionMoved",
+        )?;
         if row.lifecycle == "Active" {
             self.index.record_changed(tx, ctx, &row)?;
         }

@@ -428,6 +428,13 @@ impl ImportService {
                 d.expected_scope_revision,
                 resources,
             )?;
+            crate::services::evals::adoption::knowledge::convention(
+                tx,
+                ctx.principal(),
+                None,
+                &row,
+                "ConventionImported",
+            )?;
             index.record_changed(tx, &ctx, &row)?;
             let id = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
