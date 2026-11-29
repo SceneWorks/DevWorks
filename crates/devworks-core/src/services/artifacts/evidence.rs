@@ -192,13 +192,32 @@ impl ArtifactService {
             source: json!({"kind":"VerifiedBuildTrialImage","role":role,"sourceCommit":pin.source_commit,"selection":authority.commitment()}),
         };
         let source = evidence.source.clone();
+        let project_id = project.clone();
+        let selection = authority.commitment().clone();
         let (version, ()) = self.publish_bytes(
             store,
             evidence.scope.clone(),
             &source,
             Gate::Build(ctx.clone(), project.clone()),
             super::publish::Input::Release(input, pin),
-            move |tx, files, staged| Ok(commit(tx, files, &evidence, staged)?),
+            move |tx, files, staged| {
+                // The released byte stream was just verified. Reuse the live project version
+                // under the writer lock so retries and concurrent clicks resolve the same arms.
+                if let Some(version) = tx.artifacts().build_trial_version(
+                    &project_id,
+                    &staged.digest,
+                    selection.as_str(),
+                )? {
+                    put_staged_blob(tx, files, staged)?;
+                    complete_operation(
+                        tx,
+                        &staged.operation_id,
+                        json!({"artifactId":version.artifact_id,"versionId":version.id}),
+                    )?;
+                    return Ok(version_ref(&version));
+                }
+                Ok(commit(tx, files, &evidence, staged)?)
+            },
             |_, _| Ok(()),
         )?;
         Ok(version)
