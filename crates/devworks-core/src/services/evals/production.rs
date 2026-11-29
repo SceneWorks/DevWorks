@@ -1,0 +1,174 @@
+//! Effective provider instruction sources at a native turn boundary. Compare the actual
+//! encoded material to its immutable owners. Unresolved material breaks previous attribution.
+use super::{
+    attribution,
+    skill_delivery::{RecordedProviderContext, SkillDisposition, SkillEligibility},
+};
+use crate::{
+    fingerprint::{canonical_digest, sha256_hex},
+    ports::storage::{ConfigScope, ReadSnapshot, StorageError, StoredInferenceAttempt},
+    protocol::{Id, provider::Digest},
+    services::{
+        instructions::role_item_id,
+        sessions::transcript::{ContextSourceInput, SourceDisposition},
+    },
+    settings::{catalog::AgentRole, service::role_instructions},
+};
+
+fn source(kind: &str, id: Id, revision: i64) -> ContextSourceInput {
+    ContextSourceInput {
+        kind: kind.into(),
+        source_id: id,
+        source_revision: revision,
+        artifact: None,
+        token_estimate: 0,
+        disposition: SourceDisposition::Included,
+    }
+}
+fn absent(kind: &str) -> ContextSourceInput {
+    source(
+        kind,
+        Id::new(format!("none-{}", kind.replace('.', "-"))).expect("static category"),
+        1,
+    )
+}
+fn add(out: &mut Vec<ContextSourceInput>, kind: &str, id: Id, revision: i64, digest: &str) {
+    out.push(source(kind, id.clone(), revision));
+    out.push(source(
+        &format!("eval.digest.{kind}.{digest}"),
+        id,
+        revision,
+    ));
+}
+
+/// The durable source set is determined while constructing the provider request. An unbound
+/// turn or historical tool material without exact source provenance cannot attest absence.
+pub fn prepared_sources(
+    read: &dyn ReadSnapshot,
+    attempt: &StoredInferenceAttempt,
+    role: Option<AgentRole>,
+    delivery: &RecordedProviderContext,
+    eligibility: Option<&SkillEligibility>,
+    route: &str,
+    tools: &str,
+) -> Result<Option<Vec<ContextSourceInput>>, StorageError> {
+    let Some(qualified) = eligibility.filter(|e| e.project_id == attempt.project_id) else {
+        return Ok(None);
+    };
+    if !delivery.instruction_sources_complete || qualified.revisions.len() != delivery.sources.len()
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for entry in &delivery.sources {
+        if !matches!(entry.disposition, SkillDisposition::Included)
+            || !qualified.revisions.contains(&entry.skill)
+        {
+            return Ok(None);
+        }
+        let Some(row) = read
+            .instructions()
+            .instruction_revision(&entry.skill.instruction_id, entry.skill.revision.get())?
+        else {
+            return Ok(None);
+        };
+        add(
+            &mut out,
+            "eval.skill",
+            entry.skill.instruction_id.clone(),
+            entry.skill.revision.get(),
+            &row.content_digest,
+        );
+    }
+    if delivery.sources.is_empty() {
+        out.push(absent("eval.skill"));
+    }
+    if let Some(role) = role {
+        let Ok(actual) = role_instructions(read.configuration(), role, attempt.project_id.as_ref())
+        else {
+            return Ok(None);
+        };
+        if sha256_hex(actual.text.as_bytes()) != delivery.role_instruction_digest {
+            return Ok(None);
+        }
+        let scope = ConfigScope::from(&actual.source.source_scope);
+        let id = role_item_id(role, &scope);
+        let row = if let Some(n) = read
+            .instructions()
+            .instruction_item(&id)?
+            .and_then(|i| i.active_revision)
+        {
+            read.instructions()
+                .instruction_revision(&id, n)?
+                .filter(|r| r.content["sha256"].as_str() == Some(&delivery.role_instruction_digest))
+        } else {
+            None
+        };
+        let (rev, digest) = if let Some(row) = row {
+            (row.revision, row.content_digest)
+        } else {
+            (
+                actual.source.revision.get(),
+                canonical_digest(&actual.source.value.value.0)
+                    .map_err(|_| super::invalid("role material"))?,
+            )
+        };
+        add(&mut out, "eval.role", id, rev, &digest);
+    } else if delivery.role_instruction_digest == sha256_hex(b"") {
+        out.push(absent("eval.role"));
+    } else {
+        return Ok(None);
+    }
+    for (repo, digest) in &delivery.repository_revisions {
+        add(&mut out, "eval.override", repo.clone(), 1, digest);
+    }
+    if delivery.repository_revisions.is_empty() {
+        out.push(absent("eval.override"));
+    }
+    // The closed ProviderContext has only the verified role, skill catalog and repository
+    // guidance in its instruction blocks. Tool-sourced input is excluded above.
+    out.push(absent("eval.convention"));
+    out.push(absent("eval.rule"));
+    add(
+        &mut out,
+        "eval.routing",
+        Id::new("admitted-provider-route").unwrap(),
+        1,
+        route,
+    );
+    add(
+        &mut out,
+        "eval.tools",
+        Id::new("selected-tools").unwrap(),
+        1,
+        tools,
+    );
+    Ok(Some(out))
+}
+
+pub fn boundary(
+    prepared: Option<Vec<ContextSourceInput>>,
+    image: Option<Digest>,
+) -> Vec<ContextSourceInput> {
+    if let (Some(mut rows), Some(image)) = (prepared, image) {
+        add(
+            &mut rows,
+            "eval.app",
+            Id::new("devworks-app").unwrap(),
+            1,
+            image.as_str(),
+        );
+        if let Ok(manifest) = attribution::revision_manifest(&rows) {
+            rows.push(manifest);
+            return rows;
+        }
+    }
+    vec![ContextSourceInput {
+        disposition: SourceDisposition::Omitted,
+        ..source(
+            "eval.unresolved",
+            Id::new("native-provider-context").unwrap(),
+            1,
+        )
+    }]
+}

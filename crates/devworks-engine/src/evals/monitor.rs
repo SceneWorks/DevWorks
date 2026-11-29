@@ -123,3 +123,89 @@ impl EvalSupervisor {
         Ok(())
     }
 }
+
+impl crate::Runtime {
+    /// The authenticated notification recipient opens exactly the evidence the host published.
+    pub fn eval_regression(
+        &self,
+        ctx: &devworks_core::context::InvocationContext,
+        id: &devworks_core::protocol::Id,
+    ) -> Result<serde_json::Value, StorageError> {
+        use devworks_core::{ports::storage::read_snapshot, protocol::EventId};
+        read_snapshot(&**self.store(), &Default::default(), |read| {
+            super::scope::authorize(read, ctx)?;
+            let event = read
+                .history()
+                .event(&EventId(id.clone()))?
+                .filter(|e| {
+                    e.kind == "EvalRegressionObserved" && e.aggregate_kind == "eval_regression"
+                })
+                .ok_or(StorageError::ScopeDenied)?;
+            if ctx.root_id().is_some()
+                || ctx
+                    .project_id()
+                    .is_some_and(|p| event.project_id.as_ref() != Some(p))
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            if let Some(p) = &event.project_id {
+                super::scope::project(read, ctx, p)?;
+            }
+            if read
+                .decisions()
+                .notification_by_source(
+                    ctx.principal(),
+                    &format!("eval-regression-{}", id.as_str()),
+                )?
+                .is_none()
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(event.payload)
+        })
+    }
+
+    /// Only the native Human review action calls this. The owner receives the exact
+    /// reviewed request and applies its normal scope, revision and approval checks.
+    pub fn confirm_eval_rollback(
+        &self,
+        ctx: &devworks_core::context::InvocationContext,
+        id: &devworks_core::protocol::Id,
+    ) -> Result<devworks_core::gateway::CommandOutcome, StorageError> {
+        use devworks_core::{
+            ports::storage::run_write, protocol::EventId, services::approvals::requests,
+        };
+        let payload = self.eval_regression(ctx, id)?;
+        let adoption: EventId = serde_json::from_value(payload["adoption"].clone())
+            .map_err(|_| StorageError::ScopeDenied)?;
+        let (op, args) = run_write(&**self.store(), WriteOptions::observed(), move |tx| {
+            let event = tx
+                .history()
+                .event(&adoption)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let adopted = Adoption::from_event(event)?.ok_or(StorageError::ScopeDenied)?;
+            let proposal = monitor::rollback_proposal(tx, &adopted)?;
+            if serde_json::json!(proposal) != payload["rollback"] {
+                return Err(StorageError::InvalidRecord(
+                    "The rollback recommendation changed. Review the current subject revision."
+                        .into(),
+                ));
+            }
+            match proposal {
+                monitor::RollbackProposal::Review {
+                    operation,
+                    arguments,
+                } if operation != "workspace.approve_install" => Ok((operation, arguments)),
+                _ => Err(StorageError::InvalidRecord(
+                    "This rollback requires its owning review flow".into(),
+                )),
+            }
+        })?;
+        let revision = devworks_core::registry::find(&op)
+            .and_then(|r| r.revisions.iter().max())
+            .ok_or(StorageError::ScopeDenied)?;
+        let request = requests::frame(&op, revision.0, &args, id.as_str())
+            .map_err(|_| StorageError::ScopeDenied)?;
+        Ok(self.command(ctx, &op, request.to_string().as_bytes()))
+    }
+}

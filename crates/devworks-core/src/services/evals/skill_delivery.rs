@@ -114,6 +114,8 @@ pub struct RecordedProviderContext {
     pub role_instruction_digest: String,
     #[serde(default)]
     pub repository_revisions: Vec<(Id, String)>,
+    #[serde(default)]
+    pub instruction_sources_complete: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -170,6 +172,15 @@ impl RecordedProviderContext {
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
             role_instruction_digest,
+            instruction_sources_complete: context.messages.iter().flat_map(|m| &m.content).all(
+                |c| {
+                    !matches!(
+                        c,
+                        crate::providers::context::ContentBlock::ToolResult { .. }
+                            | crate::providers::context::ContentBlock::Native { .. }
+                    )
+                },
+            ),
             repository_revisions: context
                 .instruction_stamps
                 .iter()

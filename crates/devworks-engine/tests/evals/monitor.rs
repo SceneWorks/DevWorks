@@ -222,3 +222,42 @@ fn monitor_discloses_confounded_production_without_a_regression_notice() {
         monitor.drain().await;
     });
 }
+
+#[test]
+fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_failures() {
+    use devworks_core::services::evals::failure_review::CandidateDraft;
+    use devworks_engine::evals::failures::ImprovementDrafts;
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store=h.open();
+        let ctx=setup(&h,&*store,false);
+        let app=boot(composition(&h,store.clone(),vec![])).await.unwrap();
+        app.evals().tick().await.unwrap();
+        let project=ProjectId(id("project"));
+        let mut reviews=Vec::new();
+        for name in ["after-0","after-1","after-2"] {
+            let report=reports(&*store,name).into_iter().next().unwrap();
+            let selection=FailureSelection{source:WorkSource::Session{session_id:id(name)},report:report.id,
+                check:id("check"),step:Some(EvalStepSource{session_id:id(name),sequence:bounded(1),entry_id:id(&format!("entry-{name}")),kind:BoundedText("UserMessage".into())})};
+            let sample=app.evals().inspect_failing_instance(&ctx,project.clone(),subject().subject,selection.clone()).await.unwrap();
+            reviews.push(app.evals().review_failing_instance(&ctx,project.clone(),subject().subject,selection,sample.fingerprint,
+                if name=="after-2"{Assessment::GraderDefect}else{Assessment::ObservedBehavior},
+                "I inspected the exact recorded message against the check and expected greeting.".into()).await.unwrap().id);
+        }
+        let make=|ids:Vec<Id>|ImprovementDrafts{
+            project:project.clone(),reviews:ids,
+            general:CandidateDraft{subject:subject().subject,source_id:id("skill"),candidate:subject().candidate,
+                edit:"Verify the greeting agreement before accepting it.".into(),rationale:"Checking agreements applies across projects.".into()},
+            local:CandidateDraft{subject:EvalSubjectRef{kind:EvalSubjectKind::Convention,name:BoundedText("greeting".into())},
+                source_id:id("convention"),candidate:subject().candidate,edit:"This project accepts hello.".into(),rationale:"The literal is a local convention.".into()},
+            general_validation:vec![],local_validation:vec![]};
+        assert!(app.draft_eval_improvements(&ctx,make(vec![reviews[0].clone(),reviews[0].clone()])).is_err());
+        assert!(app.draft_eval_improvements(&ctx,make(vec![reviews[0].clone(),reviews[2].clone()])).is_err());
+        for outcome in app.draft_eval_improvements(&ctx,make(reviews[..2].to_vec())).unwrap(){
+            let reply=outcome.unwrap();
+            assert!(matches!(reply,devworks_core::protocol::CommandReply::Recorded{ref receipt,..}
+                if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
+        }
+        app.shutdown().await;
+    });
+}

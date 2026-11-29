@@ -174,7 +174,10 @@ pub fn resolve(
         } else {
             Some(digest(&serde_json::json!(rubrics))?)
         },
-        accepted_exceptions: digest(&serde_json::json!(parsed.exceptions))?,
+        accepted_exceptions: digest(&serde_json::json!([
+            "accepted-recorded-instance-v1",
+            parsed.exceptions
+        ]))?,
         session_evaluator: Digest(session_measurement(&snapshot)?),
         mcp_evaluator: Some(Digest(EvalService::mcp_measurement_digest(&snapshot)?)),
     };

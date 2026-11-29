@@ -8,6 +8,7 @@ pub mod failure_review;
 mod mcp;
 pub mod measurement;
 pub mod monitor;
+pub mod production;
 pub mod records;
 pub mod rubric;
 pub mod skill_delivery;
@@ -852,6 +853,42 @@ fn build_report(
                 detail: text(detail),
                 observed_value: None,
             });
+        }
+    }
+    if let Some(binding) = binding
+        && let Some(item) = snapshot.instructions().instruction_item(&suite.id)?
+        && let Some(revision) = snapshot
+            .instructions()
+            .instruction_revision(&suite.id, suite.revision.get())?
+        && let Some(current) = measurement::resolve(&item, &revision)?
+        && &current.measurement.binding()? == binding
+    {
+        let parsed = crate::services::instructions::suite::parsed_of(&revision)?;
+        for exception in parsed.exceptions {
+            if let Some(instance) = instances.iter_mut().find(|i| {
+                i.check_id == exception.check_id
+                    && matches!(i.outcome, EvalOutcome::Failed)
+                    && i.source.as_ref().is_some_and(|s| {
+                        s.session_id == exception.matched_instance.session_id
+                            && s.sequence == exception.matched_instance.sequence
+                            && s.entry_id == exception.matched_instance.entry_id
+                            && s.kind.0 == exception.matched_instance.kind.0
+                    })
+            }) {
+                instance.outcome = EvalOutcome::NotApplicable;
+                instance.coverage = coverage([(EvalOutcome::NotApplicable, 1)]);
+                instance.detail = text(
+                    &format!(
+                        "Approved exception by {} at {}: {}",
+                        exception.approver.0.as_str(),
+                        exception.accepted_at_ms.get(),
+                        exception.reason.0
+                    )
+                    .chars()
+                    .take(256)
+                    .collect::<String>(),
+                );
+            }
         }
     }
     let (outcome, coverage) = summarize(&instances);

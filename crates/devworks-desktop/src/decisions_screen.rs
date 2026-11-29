@@ -28,6 +28,8 @@ pub struct DecisionsUi {
     pub notifications: Paged<NotificationRecord>,
     /// A refused notification read or change (the list's own failure is `notifications.error`).
     pub notification_error: Option<String>,
+    pub(crate) regression: Option<(String, serde_json::Value)>,
+    pub(crate) regression_id: Option<String>,
     pub notification_project: Option<String>,
     pub unread_only: bool,
     pub unacknowledged_only: bool,
@@ -61,6 +63,8 @@ impl DecisionsUi {
         }
         self.approvals.reset();
         self.reviews.reset();
+        self.regression = None;
+        self.regression_id = None;
         self.notifications.reset();
         self.notification = None;
         self.reading_notification = None;
@@ -296,6 +300,7 @@ pub(crate) fn required_approval_text(
 }
 #[derive(Clone)]
 pub(crate) enum Action {
+    ConfirmEvalRollback(String),
     Reload,
     Inspect(String),
     Decide(bool),

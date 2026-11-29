@@ -998,6 +998,35 @@ pub struct DesktopBackend {
     host: Arc<Host>,
 }
 impl Backend for DesktopBackend {
+    fn eval_regression(&self, id: &Id) -> Result<serde_json::Value, String> {
+        self.host
+            .runtime
+            .eval_regression(&self.host.ctx, id)
+            .map_err(|e| e.to_string())
+    }
+    fn confirm_eval_rollback(&self, id: &Id) -> Result<(), String> {
+        use devworks_core::protocol::{CommandReply, results::DomainDecision};
+        let result = self
+            .host
+            .runtime
+            .confirm_eval_rollback(&self.host.ctx, id)
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:?}"))?;
+        match result {
+            CommandReply::Recorded { receipt, .. }
+                if matches!(
+                    receipt.decision,
+                    DomainDecision::Applied { .. }
+                        | DomainDecision::Accepted { .. }
+                        | DomainDecision::NoChange { .. }
+                ) =>
+            {
+                Ok(())
+            }
+            other => Err(format!("The owning service returned {other:?}")),
+        }
+    }
+
     fn publish_current_screen(
         &self,
         screen: Option<(Id, devworks_core::protocol::records::ScreenContext)>,

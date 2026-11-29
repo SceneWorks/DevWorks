@@ -618,6 +618,26 @@ impl DecisionsCtl<'_, '_> {
             (DecisionsSlot::OsNotificationPermission, Reply::OsNotificationPermission(value)) => {
                 self.decisions.permission = Some(value);
             }
+            (DecisionsSlot::EvalRegression(id), Reply::Task(result)) => {
+                if self.decisions.regression_id.as_ref() == Some(&id) {
+                    match result {
+                        Ok(crate::backend::TaskOutput::EvalRegression(detail)) => {
+                            self.decisions.regression = Some((id, detail))
+                        }
+                        Err(e) => self.decisions.notification_error = Some(e),
+                        _ => {}
+                    }
+                }
+            }
+            (DecisionsSlot::ConfirmEvalRollback(id), Reply::Task(result)) => {
+                if self.decisions.regression_id.as_ref() == Some(&id) {
+                    self.decisions.notification_error = Some(match result {
+                        Ok(_) => "The owning service accepted your request.".into(),
+                        Err(e) => e,
+                    });
+                    self.decisions.regression = None;
+                }
+            }
             (s, r) => return Some((s, r)),
         }
         None
@@ -625,6 +645,20 @@ impl DecisionsCtl<'_, '_> {
     fn decision_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
         for a in actions {
             match a {
+                Action::ConfirmEvalRollback(id) => {
+                    if let Ok(target) = Id::new(id.clone())
+                        && let Some(c) = &mut self.client
+                    {
+                        c.task(
+                            DecisionsSlot::ConfirmEvalRollback(id).into(),
+                            "Submitting your reviewed rollback",
+                            move |b| {
+                                b.confirm_eval_rollback(&target)?;
+                                Ok(crate::backend::TaskOutput::Refreshed)
+                            },
+                        );
+                    }
+                }
                 Action::Reload => {
                     self.decisions.approvals.reset();
                     self.decisions.reviews.reset();
@@ -728,6 +762,21 @@ impl DecisionsCtl<'_, '_> {
         }
         if let Some(id) = link.target_id {
             match link.kind.0.to_ascii_lowercase().as_str() {
+                "historyevent" => {
+                    self.decisions.notifications_open = true;
+                    self.decisions.regression = None;
+                    self.decisions.regression_id = Some(id.as_str().into());
+                    if let Some(c) = &mut self.client {
+                        c.task(
+                            DecisionsSlot::EvalRegression(id.as_str().into()).into(),
+                            "Loading evaluation regression",
+                            move |b| {
+                                b.eval_regression(&id)
+                                    .map(crate::backend::TaskOutput::EvalRegression)
+                            },
+                        );
+                    }
+                }
                 "approval" | "decision" => {
                     self.navigate(Route::Approvals);
                     self.cx
@@ -1033,6 +1082,26 @@ impl DecisionsCtl<'_, '_> {
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, TOOLBAR + 4.0))
             .show(ctx, |ui| {
                 let d = &mut self.decisions;
+                if let Some((id,evidence))=&d.regression {
+                    ui.heading("Evaluation regression");
+                    let comparison=&evidence["comparison"];
+                    if let Some(name)=comparison.pointer("/definition/subject/subject/name").and_then(|v|v.as_str()){ui.label(name);}
+                    let rollback=&evidence["rollback"];
+                    if let Some(reason)=rollback["reason"].as_str(){ui.label(reason);}
+                    if let Some(operation)=rollback["operation"].as_str(){
+                        ui.label(format!("Proposed operation: {operation}"));
+                        ui.monospace(serde_json::to_string_pretty(&rollback["arguments"]).unwrap_or_default());
+                        if operation=="workspace.approve_install" {
+                            ui.label("Open the signed installer in Settings to review this build and approve installation.");
+                        } else if ui.button("Confirm reviewed rollback").clicked(){
+                            actions.push(Action::ConfirmEvalRollback(id.clone()));
+                        }
+                    }
+                    ui.collapsing("Comparison, reports and measured revisions",|ui|{
+                        egui::ScrollArea::both().max_height(240.).show(ui,|ui|{ui.monospace(serde_json::to_string_pretty(comparison).unwrap_or_default());});
+                    });
+                    ui.separator();
+                }
                 let old = (
                     d.notification_project.clone(),
                     d.unread_only,

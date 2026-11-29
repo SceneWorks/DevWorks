@@ -318,10 +318,16 @@ pub(super) fn matches_material(
         subject.is_recorded_kind(&source.kind)
             && source.source_id == subject.source_id
             && source.source_revision == revision.revision.get()
-            && source
+            && (source
                 .artifact
                 .as_ref()
                 .is_some_and(|artifact| artifact.sha256 == revision.content)
+                || material.iter().any(|w| {
+                    w.source_id == source.source_id
+                        && w.source_revision == source.source_revision
+                        && w.kind
+                            == format!("eval.digest.{}.{}", source.kind, revision.content.as_str())
+                }))
     })
 }
 
@@ -348,7 +354,12 @@ pub(super) fn revision_changes(
         .collect();
     keys.into_iter()
         .filter_map(|key @ (kind, source)| {
-            if subject.is_recorded_kind(kind) && source == subject.source_id.as_str() {
+            let category = kind
+                .strip_prefix("eval.digest.")
+                .and_then(|s| s.rsplit_once('.'))
+                .map(|(category, _)| category)
+                .unwrap_or(kind);
+            if subject.is_recorded_kind(category) && source == subject.source_id.as_str() {
                 return None;
             }
             let baseline_versions = baseline.revisions.get(key);

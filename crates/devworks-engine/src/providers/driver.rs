@@ -1361,6 +1361,42 @@ impl NativeProviders {
                     "accountRevision": connection.account_revision, "selection": bound.selection,
                 }))
                 .map_err(|_| invalid("admitted routing revision"))?;
+            let route = devworks_core::fingerprint::canonical_digest(&serde_json::json!([
+                attempt.catalog_model_id,
+                model_revision,
+                connection.id,
+                connection.revision,
+                connection.account_revision,
+                prepared.identity.binding.endpoint_profile,
+                prepared.identity.upstream_model
+            ]))
+            .map_err(|_| invalid("admitted provider route"))?;
+            let tools_digest = devworks_core::fingerprint::canonical_digest(&serde_json::json!(
+                prepared
+                    .tools
+                    .iter()
+                    .map(|tool| serde_json::json!([tool.capability_id, tool.input_schema]))
+                    .collect::<Vec<_>>()
+            ))
+            .map_err(|_| invalid("selected tool schemas"))?;
+            let role = if context.workspace_reply().is_some() {
+                Some(devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator)
+            } else {
+                provider_role(&attempt.role)
+                    .and_then(|id| devworks_core::settings::catalog::AgentRole::parse(id.as_str()))
+            };
+            prepared.evaluation_sources =
+                read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    devworks_core::services::evals::production::prepared_sources(
+                        read,
+                        &attempt,
+                        role,
+                        delivery,
+                        skill_eligibility.as_ref(),
+                        &route,
+                        &tools_digest,
+                    )
+                })?;
             let app_revision = option_env!("DEVWORKS_RELEASE_BUILD")
                 .or(option_env!("GITHUB_SHA"))
                 .unwrap_or(concat!("devworks/", env!("CARGO_PKG_VERSION")));
