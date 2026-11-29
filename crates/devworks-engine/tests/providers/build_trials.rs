@@ -269,7 +269,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     let workspace = owner.clone().with_lineage(None, None, None);
     let proposal = id("selected-build-proposal");
     let (updater, selected) =
-        build_update_stage::select(&f, &workspace, &candidate, &grant, &proposal);
+        build_update_stage::select(&f, &workspace, &candidate, &grant, &proposal, false);
     let update_authority = AuthorizedPair::from_verified_update(
         &selected,
         &images[0].sha256,
@@ -289,7 +289,25 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         .is_err()
     );
     assert!(updater.pending_approval().unwrap().is_none());
-    drop(candidate);
+    let replacement = || {
+        let (updater, other) =
+            build_update_stage::select(&f, &workspace, &candidate, &grant, &proposal, true);
+        assert_eq!(other.change, selected.change);
+        assert_eq!(
+            other.stage.manifest.archive,
+            selected.stage.manifest.archive
+        );
+        assert_ne!(other.stage.manifest_digest, selected.stage.manifest_digest);
+        assert_ne!(other.preparation, selected.preparation);
+        let review = updater
+            .review(&workspace, &proposal)
+            .unwrap()
+            .evaluation
+            .unwrap();
+        assert_eq!(review["subjects"][0]["label"], "unvalidated");
+        assert!(review["subjects"][0]["suites"][0]["comparison"].is_null());
+        assert!(updater.pending_approval().unwrap().is_none());
+    };
     let srv = if native.is_some() {
         executor().with_builds(BuildTrials::native(
             update_authority,
@@ -493,6 +511,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         assert_eq!(review["subjects"][0]["label"], "inconclusive");
         assert!(review["subjects"][0]["suites"][0]["comparison"]["evidenceDigest"].is_string());
         assert!(updater.pending_approval().unwrap().is_none());
+        replacement();
         for arm in &receipts {
             println!(
                 "native build receipt {}",
@@ -502,6 +521,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         assert_eq!(f.http.lock().unwrap().requests.lock().unwrap().len(), 4);
         return;
     }
+    replacement();
     let mut changed = grant;
     changed.candidate.source_commit = "c".repeat(40);
     let changed = serde_json::to_vec(&changed).unwrap();

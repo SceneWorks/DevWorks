@@ -19,6 +19,7 @@ pub(super) fn select(
     candidate: &[u8],
     pair: &devworks_engine::trials::build::ReleasePair,
     proposal: &Id,
+    next_migration: bool,
 ) -> (UpdateService, BuildEvaluationCandidate) {
     let key = SigningKey::from_bytes(&[23; 32]);
     let target = devworks_adapters::packages::host_target_triple();
@@ -39,7 +40,7 @@ pub(super) fn select(
         minimum_reader: 1,
         minimum_writer: 1,
     }];
-    let manifest = ReleaseManifest {
+    let mut manifest = ReleaseManifest {
         format: 1,
         product: "SceneWorks/DevWorks".into(),
         release_id: 1,
@@ -59,6 +60,14 @@ pub(super) fn select(
         destructive_migration: false,
         human_author: None,
     };
+    if next_migration {
+        manifest.migrations.push(MigrationWitness {
+            version: 2,
+            checksum: "2".repeat(64),
+            minimum_reader: 1,
+            minimum_writer: 2,
+        });
+    }
     let bytes = serde_json::to_vec(&manifest).unwrap();
     let stage = StagedRelease {
         manifest,

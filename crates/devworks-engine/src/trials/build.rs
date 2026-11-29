@@ -41,6 +41,7 @@ pub struct AuthorizedPair {
     pair: ReleasePair,
     identity: Digest,
     pub(super) preparation: Option<String>,
+    staged_release: Option<devworks_core::services::evals::trial::StagedBuild>,
 }
 impl AuthorizedPair {
     pub fn verify(
@@ -116,6 +117,10 @@ impl AuthorizedPair {
         ));
         let mut selection = Self::checked(pair, identity)?;
         selection.preparation = Some(update.preparation.clone());
+        selection.staged_release = Some(
+            devworks_core::services::evals::trial::StagedBuild::from_stage(&update.stage)
+                .ok_or("invalid signed package identity")?,
+        );
         Ok(selection)
     }
 
@@ -141,6 +146,7 @@ impl AuthorizedPair {
             pair,
             identity,
             preparation: None,
+            staged_release: None,
         })
     }
 
@@ -167,6 +173,7 @@ impl AuthorizedPair {
             return Err(StorageError::ScopeDenied);
         }
         Ok(BuildEvidence {
+            staged_release: self.staged_release.clone(),
             role,
             authorization: self.identity.clone(),
             source_commit: pin.source_commit.clone(),

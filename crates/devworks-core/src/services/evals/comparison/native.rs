@@ -41,6 +41,8 @@ pub struct NativeTrialStepRef {
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialRunRef {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_release: Option<crate::services::evals::trial::StagedBuild>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_preparation: Option<String>,
@@ -123,6 +125,10 @@ pub fn paired_trial_contrast(
             .map(|receipt| {
                 let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
                 Ok(NativeTrialRunRef {
+                    staged_release: receipt
+                        .build
+                        .as_ref()
+                        .and_then(|b| b.staged_release.clone()),
                     verified_subject: receipt.verified_subject,
                     proposal_preparation: receipt.proposal_preparation,
                     run_id: receipt.id,
