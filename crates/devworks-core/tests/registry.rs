@@ -463,6 +463,7 @@ fn schema_revisions_match_the_register_and_each_revision_has_its_own_schemas() {
             "schemas.remove_index",
             "database.configure_sensitive_columns",
             "sessions.append_message",
+            "sessions.append_screen_context",
             "sessions.briefing",
             "sessions.end",
             "sessions.get",
