@@ -625,8 +625,14 @@ fn automatic_catch_up_crosses_pages_and_revisits_deferred_work_after_restart() {
         let digest = tail[0].measurement_digest.clone();
         let candidate_page = || {
             read(&*store, |s| {
-                s.evals()
-                    .mcp_command_events(0, s.stamp().committed_sequence, &digest, 500)
+                s.evals().mcp_command_events(
+                    0,
+                    s.stamp().committed_sequence,
+                    &digest,
+                    None,
+                    &[],
+                    500,
+                )
             })
         };
         let (pending, before) = counted.count(candidate_page);
@@ -682,8 +688,14 @@ fn automatic_catch_up_crosses_pages_and_revisits_deferred_work_after_restart() {
         );
         assert!(
             read(&*store, |s| {
-                s.evals()
-                    .mcp_command_events(0, s.stamp().committed_sequence, &digest, 500)
+                s.evals().mcp_command_events(
+                    0,
+                    s.stamp().committed_sequence,
+                    &digest,
+                    None,
+                    &[],
+                    500,
+                )
             })
             .is_empty()
         );
@@ -789,4 +801,55 @@ fn a_changed_journal_after_preparation_refuses_stale_report_publication() {
             .unwrap(),
     );
     assert_eq!(fresh["outcome"], "passed");
+}
+
+#[test]
+fn automatic_mcp_grades_join_the_approved_failure_review_without_an_adoption() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        seed(&*store);
+        let suite = exact();
+        let selected = suite.clone();
+        write(&*store, |tx| {
+            for name in ["declined-a", "declined-b"] {
+                Command::new(name, "Refused").append(tx)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let evals = EvalSupervisor::new(
+            store.clone(),
+            Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+            vec![suite],
+        );
+        assert_eq!(evals.tick().await.unwrap(), 2);
+        let first = stored(&*store, "declined-a");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].report["nativeGradingReceipt"].is_null());
+        let binding = write(&*store, move |tx| {
+            super::comparison::monitor::activate_automatic_suite(tx, &selected)
+        })
+        .unwrap();
+        assert_eq!(evals.tick().await.unwrap(), 2);
+        let project = ProjectId(id(PROJECT));
+        let rows = stored(&*store, "declined-a");
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r.report["nativeGradingReceipt"] == json!(binding))
+        );
+        let group = devworks_core::fingerprint::canonical_digest(&json!([
+            "recurring-eval-failure",
+            project,
+            binding,
+            "exact"
+        ]))
+        .unwrap();
+        let event = read(&*store, |s| s.history().event(&EventId(id(&group)))).unwrap();
+        assert_eq!(event.kind, "RecurringEvalFailuresObserved");
+        assert_eq!(event.payload["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(evals.tick().await.unwrap(), 0);
+        evals.drain().await;
+    });
 }

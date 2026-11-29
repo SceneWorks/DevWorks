@@ -49,6 +49,123 @@ pub struct JudgeObservation {
     pub eligible: bool,
 }
 
+/// Resolve durable judge runs from the owning project and configuration. Multiple eligible
+/// outputs for the same metric and source are ambiguous and remain ungraded.
+pub fn recorded_selections(
+    read: &dyn ReadSnapshot,
+    definition: &ComparisonDefinition,
+    cohorts: &ComparisonCohorts,
+) -> Result<Vec<RubricSelection>, StorageError> {
+    let metrics: Vec<_> = definition
+        .metrics
+        .iter()
+        .filter_map(|m| match &m.source {
+            MetricSource::CalibratedRubric { configuration } => Some((&m.check_id, configuration)),
+            _ => None,
+        })
+        .collect();
+    let ComparisonCohorts::Production {
+        baseline,
+        candidate,
+        ..
+    } = cohorts
+    else {
+        return Err(invalid("production rubric cohorts"));
+    };
+    if metrics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut projects = BTreeMap::<String, HashMap<Id, &SubjectRevision>>::new();
+    for (arm, revision) in [
+        (baseline, &definition.subject.baseline),
+        (candidate, &definition.subject.candidate),
+    ] {
+        for run in &arm.runs {
+            let WorkSource::Session { session_id } = &run.source else {
+                continue;
+            };
+            if let Some(project) = read
+                .sessions()
+                .session(session_id)?
+                .and_then(|s| s.project_id)
+            {
+                projects
+                    .entry(project.0.as_str().to_owned())
+                    .or_default()
+                    .insert(session_id.clone(), revision);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (project, sessions) in projects {
+        let project = ProjectId(Id::new(project).map_err(invalid)?);
+        for (metric, configuration) in &metrics {
+            let mut matches = BTreeMap::<String, Option<RubricSelection>>::new();
+            let mut after = None;
+            loop {
+                let page = read
+                    .evals()
+                    .rubric_runs(&project, metric, after.as_ref(), 32)?;
+                for id in &page {
+                    let manifest = rubric::manifest(read.evals(), &project, id)?;
+                    if manifest.run.project != project
+                        || manifest.run.id != *id
+                        || manifest.run.rubric.id != **metric
+                    {
+                        return Err(invalid("rubric owner mismatch"));
+                    }
+                    for (index, sample) in manifest.run.sample.iter().enumerate() {
+                        for output in &sample.outputs {
+                            let Some(OutputSource::Session { step }) = &output.source else {
+                                continue;
+                            };
+                            let Some(revision) = sessions.get(&step.session_id) else {
+                                continue;
+                            };
+                            if output.subject_digest.as_ref() != Some(&revision.content)
+                                || output.revision.as_deref()
+                                    != Some(&revision.revision.get().to_string())
+                            {
+                                continue;
+                            }
+                            let verdict = rubric::report_with_agreement(
+                                read.evals(),
+                                &manifest,
+                                index,
+                                |p, c| read.evals().rubric_agreement(p, c),
+                            )?;
+                            if verdict.configuration.as_deref() != Some(configuration.as_str()) {
+                                continue;
+                            }
+                            matches
+                                .entry(step.session_id.as_str().into())
+                                .and_modify(|v| *v = None)
+                                .or_insert_with(|| {
+                                    Some(RubricSelection {
+                                        source: WorkSource::Session {
+                                            session_id: step.session_id.clone(),
+                                        },
+                                        metric_id: (*metric).clone(),
+                                        project_id: project.clone(),
+                                        rubric_run: id.clone(),
+                                        sample_index: index,
+                                        output_id: output.id.clone(),
+                                    })
+                                });
+                        }
+                    }
+                }
+                if page.len() < 32 {
+                    break;
+                }
+                after = page.last().cloned();
+            }
+            out.extend(matches.into_values().flatten());
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn apply(
     read: &dyn ReadSnapshot,
     definition: &ComparisonDefinition,
@@ -389,7 +506,9 @@ fn verify_output(
             let EvalRevisionContext::Exact { sources, .. } = context else {
                 return Ok((!production).then(Vec::new));
             };
-            let matches = super::recorded::matches_material(&material, subject, revision);
+            let matches = super::recorded::matches_production_source(
+                read, &session, &material, subject, revision,
+            )?;
             Ok((matches || !production).then_some(sources.0))
         }
         // External MCP reports do not attest a role/skill context and do not expose a

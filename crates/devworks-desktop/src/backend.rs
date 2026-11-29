@@ -28,6 +28,36 @@ pub type Waker = Box<dyn Fn() + Send + Sync>;
 
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
+    fn assess_eval_failure(
+        &self,
+        _group: &Id,
+        _index: usize,
+        _fingerprint: devworks_core::protocol::provider::Digest,
+        _assessment: devworks_core::services::evals::failure_review::Assessment,
+        _reason: String,
+        _received: ControlEpoch,
+    ) -> Result<Id, String> {
+        Err("Failure review unavailable".into())
+    }
+    fn draft_eval_improvements(
+        &self,
+        _drafts: devworks_engine::evals::failures::ImprovementDrafts,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Failure review unavailable".into())
+    }
+    fn eval_regression(&self, _id: &Id) -> Result<serde_json::Value, String> {
+        Err("Evaluation monitor unavailable".into())
+    }
+    fn confirm_eval_rollback(
+        &self,
+        _id: &Id,
+        _reviewed: &serde_json::Value,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Evaluation monitor unavailable".into())
+    }
+
     /// Boot-local automatic scheduling state. The native implementation never reads the store
     /// or waits for a command from the frame thread.
     fn keep_working_status(
@@ -493,6 +523,7 @@ pub enum TaskOutput {
     /// The text of an MCP resource or prompt a person opened in Settings.
     McpContent(String),
     AnalysisEvidence(String),
+    EvalRegression(serde_json::Value),
     SystemOneCompletion(Box<Option<devworks_core::protocol::results::OperationCompletion>>),
     /// What deleting a repository's folder would remove, for the person to review.
     RepositoryDeletionPreview(Box<devworks_core::authority::deletion::DeletionPreview>),

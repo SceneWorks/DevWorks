@@ -52,7 +52,62 @@ struct Manifest {
     chunks: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build: Option<BuildEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction: Option<InstructionBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<TierBinding>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct TierBinding {
+    proposal: Id,
+    key: String,
+    candidate: bool,
+    content: Digest,
+    preparation: String,
+}
+enum OwnerInput {
+    Instruction(InstructionBinding),
+    Tier(TierBinding),
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct InstructionBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<SettingsRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation: Option<String>,
+    item: Id,
+    content: Digest,
+    subject: devworks_core::protocol::records::EvalSubjectRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal: Option<InstructionProposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skill: Option<devworks_core::services::instructions::adoption::TrialSkillSubject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skill_controls: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct InstructionProposal {
+    scope: devworks_core::protocol::data::DataScope,
+    change: devworks_core::services::evals::adoption::Change,
+    candidate: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SettingsRole {
+    proposal: Id,
+    role: String,
+    candidate: bool,
+}
+/// The exact pending subject and arm the host is about to evaluate. Admission resolves the
+/// actual immutable input and captures the active measurement independently of this request.
+#[derive(Clone)]
+pub struct ProposalTrial {
+    pub scope: devworks_core::ports::storage::ConfigScope,
+    pub change: devworks_core::services::evals::adoption::Change,
+    pub candidate: bool,
+}
+
 /// A store has one writable boot. All executor handles for it share this process-local
 /// ownership until the writer commits its receipt. On restart the provider journal
 /// identifies attempts already settled or still awaiting recovery.
@@ -79,6 +134,7 @@ impl Repetitions {
 
 pub struct NativeTrials {
     builds: Option<build::BuildTrials>,
+    instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     providers: Arc<NativeProviders>,
@@ -91,6 +147,27 @@ fn invalid(s: &str) -> StorageError {
 fn opaque(prefix: &str, parts: &impl Serialize) -> Id {
     Id::new(format!("{prefix}-{}", digest(parts).as_str())).expect("bounded SHA-256 ID")
 }
+fn authorize_case(
+    read: &dyn devworks_core::ports::storage::ReadSnapshot,
+    scope: &devworks_core::ports::storage::ConfigScope,
+    subject: &devworks_core::protocol::records::EvalSubjectRef,
+    arm: &TrialArm,
+    case: &FrozenTrial,
+) -> Result<(), StorageError> {
+    let snapshot = Digest::try_from(case.identity().to_owned()).map_err(invalid)?;
+    devworks_core::services::evals::adoption::authorize_trial_case(
+        read,
+        scope,
+        subject,
+        arm.measurement_binding.as_ref(),
+        &case.case_identity(),
+        &snapshot,
+        &case.fixture_digest(),
+        &arm.check_id,
+        &case.measurement_digest(&arm.check_id),
+    )
+}
+
 fn campaign(ctx: &InvocationContext, arm: &Id) -> Id {
     opaque(
         "trial-arm",
@@ -163,16 +240,26 @@ impl NativeTrials {
     ) -> Self {
         Self {
             builds: None,
+            instructions: None,
             store,
             artifacts,
             providers,
             router,
             workspace: Workspace {
+                instruction_resources: Default::default(),
+                skills: None,
                 git,
                 storage,
                 processes,
             },
         }
+    }
+    pub fn with_instructions(
+        mut self,
+        instructions: Arc<devworks_core::services::instructions::InstructionService>,
+    ) -> Self {
+        self.instructions = Some(instructions);
+        self
     }
     /// Commit the exact case, subject, model settings, and configured repetition count before spending.
     pub async fn begin(
@@ -185,7 +272,347 @@ impl NativeTrials {
         if arm.subject_field == SubjectField::Build {
             return Err(invalid("build arms require an authorized release pair"));
         }
-        self.begin_arms(ctx, vec![(arm, None)], case, repetitions)
+        self.begin_bound(ctx, arm, case, repetitions, None).await
+    }
+
+    /// Freeze the instruction owner's bytes, including each resource and execute flag.
+    /// The trial receives the owner-resolved system prompt and can read only its captured resources.
+    pub async fn begin_instruction(
+        &self,
+        ctx: &InvocationContext,
+        mut arm: TrialArm,
+        item: Id,
+        case: &FrozenTrial,
+        repetitions: u16,
+        proposal: Option<ProposalTrial>,
+    ) -> Result<(), StorageError> {
+        if arm.subject_field != SubjectField::Instructions {
+            return Err(invalid(
+                "instruction trial requires the instruction subject field",
+            ));
+        }
+        let mut owner_input = None;
+        let mut preparation = None;
+        let mut source = if let Some(proposal) = proposal {
+            let expected = if proposal.candidate {
+                Some(&proposal.change.candidate)
+            } else {
+                proposal.change.baseline.as_ref()
+            }
+            .ok_or(StorageError::ViewUnavailable)?;
+            if arm.subject != proposal.change.source_id || arm.revision != expected.revision {
+                return Err(StorageError::ScopeDenied);
+            }
+            let bound = InstructionProposal {
+                scope: (&proposal.scope).into(),
+                change: proposal.change,
+                candidate: proposal.candidate,
+            };
+            let arm_for_plan = arm.clone();
+            let case_for_plan = case.clone();
+            let plan = bound.clone();
+            preparation = Some(
+                store::read(&self.store, move |read| {
+                    let scope = devworks_core::ports::storage::ConfigScope::from(&plan.scope);
+                    authorize_case(
+                        read,
+                        &scope,
+                        &plan.change.subject,
+                        &arm_for_plan,
+                        &case_for_plan,
+                    )?;
+                    devworks_core::services::evals::adoption::preparation(
+                        read,
+                        &scope,
+                        &plan.change,
+                    )
+                })
+                .await?,
+            );
+            let material = self.proposal_instruction(ctx, &bound).await?;
+            owner_input = Some(bound);
+            material
+        } else {
+            self.instruction(ctx, &arm, &item).await?
+        };
+        if owner_input.is_none()
+            && matches!(
+                source.subject.kind,
+                devworks_core::protocol::records::EvalSubjectKind::Skill
+            )
+        {
+            let service = self
+                .instructions
+                .clone()
+                .ok_or(StorageError::ViewUnavailable)?;
+            let (owner, logical, number) = (ctx.clone(), arm.subject.clone(), arm.revision.get());
+            let (scope, change) = tokio::task::spawn_blocking(move || {
+                service.instruction_trial_change(&owner, &logical, number)
+            })
+            .await
+            .map_err(|_| invalid("instruction trial material unavailable"))??;
+            let bound = InstructionProposal {
+                scope: (&scope).into(),
+                change,
+                candidate: true,
+            };
+            source = self.proposal_instruction(ctx, &bound).await?;
+            owner_input = Some(bound);
+        }
+        let skill = source.skill.as_ref().map(|skills| skills.subject.clone());
+        let skill_controls = source.skill.as_ref().map(|skills| skills.controls.clone());
+        arm.instructions = source.text;
+        self.begin_bound(
+            ctx,
+            arm,
+            case,
+            repetitions,
+            Some(OwnerInput::Instruction(InstructionBinding {
+                settings: None,
+                preparation,
+                item,
+                content: source.digest,
+                subject: source.subject,
+                proposal: owner_input,
+                skill,
+                skill_controls,
+            })),
+        )
+        .await
+    }
+    /// Evaluate a role change entered through settings, including inherited prompts. Both
+    /// arms use the same settings owner that will apply the authenticated decision.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_settings_role(
+        &self,
+        ctx: &InvocationContext,
+        mut arm: TrialArm,
+        proposal: Id,
+        role: devworks_core::settings::catalog::AgentRole,
+        candidate: bool,
+        case: &FrozenTrial,
+        repetitions: u16,
+    ) -> Result<(), StorageError> {
+        if arm.subject_field != SubjectField::Instructions {
+            return Err(invalid("a role trial requires instructions"));
+        }
+        let settings = SettingsRole {
+            proposal,
+            role: role.as_str().into(),
+            candidate,
+        };
+        let (scope, change, text) = self.settings_role(ctx, &settings).await?;
+        let expected = if candidate {
+            Some(&change.candidate)
+        } else {
+            change.baseline.as_ref()
+        }
+        .ok_or(StorageError::ViewUnavailable)?;
+        if arm.revision != expected.revision || arm.subject != change.source_id {
+            return Err(StorageError::ScopeDenied);
+        }
+        arm.instructions = text;
+        let content = expected.content.clone();
+        let subject = change.subject.clone();
+        let arm_for_plan = arm.clone();
+        let case_for_plan = case.clone();
+        let preparation = store::read(&self.store, move |read| {
+            authorize_case(read, &scope, &change.subject, &arm_for_plan, &case_for_plan)?;
+            devworks_core::services::evals::adoption::preparation(read, &scope, &change)
+        })
+        .await?;
+        let item = arm.subject.clone();
+        self.begin_bound(
+            ctx,
+            arm,
+            case,
+            repetitions,
+            Some(OwnerInput::Instruction(InstructionBinding {
+                settings: Some(settings),
+                preparation: Some(preparation),
+                item,
+                content,
+                subject,
+                proposal: None,
+                skill: None,
+                skill_controls: None,
+            })),
+        )
+        .await
+    }
+    async fn settings_role(
+        &self,
+        ctx: &InvocationContext,
+        settings: &SettingsRole,
+    ) -> Result<
+        (
+            devworks_core::ports::storage::ConfigScope,
+            devworks_core::services::evals::adoption::Change,
+            String,
+        ),
+        StorageError,
+    > {
+        let ctx = ctx.clone();
+        let settings = settings.clone();
+        store::read(&self.store, move |snapshot| {
+            let role = devworks_core::settings::catalog::AgentRole::parse(&settings.role)
+                .ok_or(StorageError::ViewUnavailable)?;
+            devworks_core::services::evals::adoption::settings::trial_role(
+                snapshot,
+                &ctx,
+                &settings.proposal,
+                role,
+                settings.candidate,
+            )
+        })
+        .await
+    }
+    /// Measure the actual selection of a pending tier policy with a fresh trial-local
+    /// cursor. The production pin and cursor never enter the experiment.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_settings_tier(
+        &self,
+        ctx: &InvocationContext,
+        arm: TrialArm,
+        proposal: Id,
+        key: String,
+        candidate: bool,
+        case: &FrozenTrial,
+        repetitions: u16,
+    ) -> Result<(), StorageError> {
+        if arm.subject_field != SubjectField::Model
+            || !devworks_core::services::router::TIERS
+                .iter()
+                .any(|(_, k)| *k == key)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let owner = ctx.clone();
+        let logical = arm.subject.clone();
+        let revision = arm.revision.clone();
+        let arm_for_plan = arm.clone();
+        let case_for_plan = case.clone();
+        let bound = store::read(&self.store, move |read| {
+            let (scope, change, _) =
+                devworks_core::services::evals::adoption::settings::trial_value(
+                    read, &owner, &proposal, &key, candidate,
+                )?;
+            let expected = if candidate {
+                Some(&change.candidate)
+            } else {
+                change.baseline.as_ref()
+            }
+            .ok_or(StorageError::ScopeDenied)?;
+            if logical != change.source_id || expected.revision != revision {
+                return Err(StorageError::ScopeDenied);
+            }
+            authorize_case(read, &scope, &change.subject, &arm_for_plan, &case_for_plan)?;
+            let preparation =
+                devworks_core::services::evals::adoption::preparation(read, &scope, &change)?;
+            Ok(TierBinding {
+                proposal,
+                key,
+                candidate,
+                content: expected.content.clone(),
+                preparation,
+            })
+        })
+        .await?;
+        self.begin_bound(ctx, arm, case, repetitions, Some(OwnerInput::Tier(bound)))
+            .await
+    }
+    async fn tier_route(
+        &self,
+        ctx: &InvocationContext,
+        bound: &TierBinding,
+        repetition: u16,
+    ) -> Result<devworks_core::services::router::AuxiliaryRoute, StorageError> {
+        let owner = ctx.clone();
+        let bound = bound.clone();
+        let router = self.router.clone();
+        store::read(&self.store, move |read| {
+            let (scope, change, value) =
+                devworks_core::services::evals::adoption::settings::trial_value(
+                    read,
+                    &owner,
+                    &bound.proposal,
+                    &bound.key,
+                    bound.candidate,
+                )?;
+            let expected = if bound.candidate {
+                Some(&change.candidate)
+            } else {
+                change.baseline.as_ref()
+            }
+            .ok_or(StorageError::ScopeDenied)?;
+            if expected.content != bound.content
+                || devworks_core::services::evals::adoption::preparation(read, &scope, &change)?
+                    != bound.preparation
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let members =
+                serde_json::from_value(value).map_err(|_| invalid("invalid tier member list"))?;
+            router.trial_tier_route(read, &bound.key, members, repetition - 1)
+        })
+        .await
+    }
+    async fn proposal_instruction(
+        &self,
+        ctx: &InvocationContext,
+        proposal: &InstructionProposal,
+    ) -> Result<devworks_core::services::instructions::adoption::TrialInstruction, StorageError>
+    {
+        let service = self
+            .instructions
+            .clone()
+            .ok_or(StorageError::ViewUnavailable)?;
+        let ctx = ctx.clone();
+        let proposal = proposal.clone();
+        tokio::task::spawn_blocking(move || {
+            service.proposal_trial_instruction(
+                &ctx,
+                &(&proposal.scope).into(),
+                &proposal.change,
+                proposal.candidate,
+            )
+        })
+        .await
+        .map_err(|_| invalid("instruction trial material unavailable"))?
+    }
+
+    async fn instruction(
+        &self,
+        ctx: &InvocationContext,
+        arm: &TrialArm,
+        item: &Id,
+    ) -> Result<devworks_core::services::instructions::adoption::TrialInstruction, StorageError>
+    {
+        let service = self
+            .instructions
+            .clone()
+            .ok_or(StorageError::ViewUnavailable)?;
+        let (ctx, logical, item, revision) = (
+            ctx.clone(),
+            arm.subject.clone(),
+            item.clone(),
+            arm.revision.get(),
+        );
+        tokio::task::spawn_blocking(move || {
+            service.trial_instruction(&ctx, &logical, &item, revision)
+        })
+        .await
+        .map_err(|_| invalid("instruction trial material unavailable"))?
+    }
+    async fn begin_bound(
+        &self,
+        ctx: &InvocationContext,
+        arm: TrialArm,
+        case: &FrozenTrial,
+        repetitions: u16,
+        input: Option<OwnerInput>,
+    ) -> Result<(), StorageError> {
+        self.begin_arms(ctx, vec![(arm, None)], case, repetitions, input)
             .await
     }
 
@@ -241,7 +668,7 @@ impl NativeTrials {
             arm.revision = host.authority.revision(role).revision;
             arms.push((arm, Some(bound)));
         }
-        self.begin_arms(ctx, arms, case, repetitions).await?;
+        self.begin_arms(ctx, arms, case, repetitions, None).await?;
         Ok(ids)
     }
     pub fn with_builds(mut self, builds: build::BuildTrials) -> Self {
@@ -255,6 +682,7 @@ impl NativeTrials {
         arms: Vec<(TrialArm, Option<BuildEvidence>)>,
         case: &FrozenTrial,
         repetitions: u16,
+        input: Option<OwnerInput>,
     ) -> Result<(), StorageError> {
         let arm = &arms[0].0;
         if !(1..=1000).contains(&repetitions)
@@ -280,6 +708,11 @@ impl NativeTrials {
             chunks.push(source[offset..end].to_string());
             offset = end;
         }
+        let (instruction, tier) = match input {
+            Some(OwnerInput::Instruction(bound)) => (Some(bound), None),
+            Some(OwnerInput::Tier(bound)) => (None, Some(bound)),
+            None => (None, None),
+        };
         let manifests: Vec<_> = arms
             .into_iter()
             .map(|(arm, build)| {
@@ -290,6 +723,8 @@ impl NativeTrials {
                         project: project.clone(),
                         arm,
                         build,
+                        instruction: instruction.clone(),
+                        tier: tier.clone(),
                         snapshot: case.identity.clone().try_into().expect("snapshot digest"),
                         repetitions,
                         chunks: chunks.len(),
@@ -434,6 +869,85 @@ impl NativeTrials {
         {
             return Ok(old);
         }
+        let mut workspace = self.workspace.clone();
+        if let Some(bound) = &m.instruction
+            && let Some(settings) = &bound.settings
+        {
+            let (scope, change, text) = self.settings_role(ctx, settings).await?;
+            let expected = if settings.candidate {
+                Some(&change.candidate)
+            } else {
+                change.baseline.as_ref()
+            }
+            .ok_or(StorageError::ViewUnavailable)?;
+            if text != m.arm.instructions
+                || m.arm.subject != change.source_id
+                || expected.content != bound.content
+                || expected.revision != m.arm.revision
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let current = store::read(&self.store, move |read| {
+                devworks_core::services::evals::adoption::preparation(read, &scope, &change)
+            })
+            .await?;
+            if bound.preparation.as_ref() != Some(&current) {
+                return Err(StorageError::ScopeDenied);
+            }
+        } else if let Some(bound) = &m.instruction {
+            let material = if let Some(proposal) = &bound.proposal {
+                if let Some(sealed) = &bound.preparation {
+                    let expected = sealed.clone();
+                    let proposal = proposal.clone();
+                    let arm = m.arm.clone();
+                    let case = case.clone();
+                    store::read(&self.store, move |read| {
+                        let scope = (&proposal.scope).into();
+                        authorize_case(read, &scope, &proposal.change.subject, &arm, &case)?;
+                        if devworks_core::services::evals::adoption::preparation(
+                            read,
+                            &scope,
+                            &proposal.change,
+                        )? != expected
+                        {
+                            return Err(StorageError::ViewUnavailable);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+                self.proposal_instruction(ctx, proposal).await?
+            } else {
+                self.instruction(ctx, &m.arm, &bound.item).await?
+            };
+            if material.digest != bound.content
+                || material.text != m.arm.instructions
+                || material.skill.as_ref().map(|set| &set.subject) != bound.skill.as_ref()
+                || material.skill.as_ref().map(|set| &set.controls) != bound.skill_controls.as_ref()
+                || (matches!(
+                    material.subject.kind,
+                    devworks_core::protocol::records::EvalSubjectKind::Skill
+                ) && material.skill.is_none())
+            {
+                return Err(invalid("instruction revision or catalog changed"));
+            }
+            workspace.instruction_resources = Arc::new(
+                material
+                    .resources
+                    .into_iter()
+                    .map(|r| (format!("instruction/{}", r.path), r.bytes))
+                    .collect(),
+            );
+            workspace.skills = material.skill.map(Arc::new);
+        }
+        let mut execution = m.clone();
+        let selected = match &m.tier {
+            Some(bound) => Some(self.tier_route(ctx, bound, repetition).await?),
+            None => None,
+        };
+        if let Some(route) = &selected {
+            execution.arm.model = route.model_id.clone();
+        }
         let opening = match (&m.build, m.arm.subject_field) {
             (Some(bound), SubjectField::Build) => {
                 let host = self
@@ -486,13 +1000,19 @@ impl NativeTrials {
                 let agent = Agent {
                     owner: self,
                     grant,
-                    arm: &m.arm,
+                    arm: &execution.arm,
+                    route: selected.clone(),
+                    skill_catalog: workspace
+                        .skills
+                        .as_ref()
+                        .and_then(|set| set.stamp.as_ref())
+                        .map(|stamp| stamp.text_block().text),
                 };
                 run_one_with_worker(
                     &campaign,
                     case,
                     repetition,
-                    self.workspace.clone(),
+                    workspace,
                     &agent,
                     &cancel,
                     worker.map(|w| w.worker),
@@ -500,7 +1020,23 @@ impl NativeTrials {
                 .await
             }
         };
-        let mut receipt = receipt(m, case, &run, id)?;
+        if let Some(route) = selected
+            && run
+                .steps
+                .iter()
+                .filter_map(|s| s.inference.as_ref())
+                .any(|s| {
+                    s.model != route.model_id
+                        || s.connection != route.connection_id
+                        || s.upstream != route.upstream_model_id
+                        || s.endpoint_profile != route.endpoint_profile
+                })
+        {
+            return Err(invalid(
+                "the executing provider differed from the trial's selected tier route",
+            ));
+        }
+        let mut receipt = receipt(&execution, case, &run, id)?;
         if let Some(build) = &m.build {
             let host = self
                 .builds
@@ -658,6 +1194,8 @@ struct Agent<'a> {
     owner: &'a NativeTrials,
     grant: SamplingGrant,
     arm: &'a TrialArm,
+    skill_catalog: Option<String>,
+    route: Option<devworks_core::services::router::AuxiliaryRoute>,
 }
 impl TrialInference for Agent<'_> {
     async fn generate(
@@ -673,14 +1211,24 @@ impl TrialInference for Agent<'_> {
             a.router.clone(),
             turn.request_id.clone(),
             self.arm.model.clone(),
-        );
+        )
+        .with_evaluation_route(self.route.clone());
         let call = SamplingCall {
             ordinal: turn.turn,
             messages: vec![SamplingMessage {
                 assistant: false,
                 text: turn.prompt,
             }],
-            system_prompt: Some(self.arm.instructions.clone()),
+            system_prompt: Some(match &self.skill_catalog {
+                Some(catalog) if self.arm.instructions.is_empty() => catalog.clone(),
+                Some(catalog) => format!(
+                    "{}
+
+{catalog}",
+                    self.arm.instructions
+                ),
+                None => self.arm.instructions.clone(),
+            }),
             max_tokens: self.arm.max_tokens,
             temperature: self.arm.temperature,
             stop_sequences: vec![],
@@ -807,6 +1355,10 @@ fn receipt(
     let field_model = arm.subject_field == SubjectField::Model;
     let subject_content = if let Some(build) = &m.build {
         build.artifact.sha256.clone()
+    } else if let Some(bound) = &m.tier {
+        bound.content.clone()
+    } else if let Some(bound) = &m.instruction {
+        bound.content.clone()
     } else if field_model {
         digest(&(&arm.model, &bindings))
     } else {
@@ -830,14 +1382,31 @@ fn receipt(
         )),
         other: digest(&(
             arm.temperature,
-            if field_model || m.build.is_some() {
+            if field_model
+                || m.build.is_some()
+                || m.instruction
+                    .as_ref()
+                    .is_some_and(|binding| binding.skill.is_some())
+            {
                 Some(&arm.instructions)
             } else {
                 None
             },
+            m.instruction
+                .as_ref()
+                .and_then(|binding| binding.skill_controls.as_ref()),
             include_str!("mod.rs"),
         )),
     };
+    use devworks_core::services::instructions::adoption::TrialSkillSubject;
+    let skill_evidence = m.instruction.as_ref().and_then(|binding| binding.skill.as_ref()).map(|subject| match subject {
+        TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
+        TrialSkillSubject::Present(instruction_id) if run.steps.iter().any(|step| {
+            step.resolved.iter().any(|access| matches!(access, Resource::Skill(id) if id == instruction_id.as_str()))
+        }) => TrialSkillEvidence::Read { instruction_id: instruction_id.clone() },
+        TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread { instruction_id: instruction_id.clone() },
+    });
+    let unread = matches!(skill_evidence, Some(TrialSkillEvidence::Unread { .. }));
     let c = case.private_snapshot();
     Ok(TrialReceipt {
         id,
@@ -847,6 +1416,24 @@ fn receipt(
         subject: arm.subject.clone(),
         subject_field: arm.subject_field,
         build: m.build.clone(),
+        verified_subject: m
+            .instruction
+            .as_ref()
+            .map(|binding| binding.subject.clone())
+            .or_else(|| {
+                m.tier
+                    .as_ref()
+                    .map(|b| devworks_core::protocol::records::EvalSubjectRef {
+                        kind: devworks_core::protocol::records::EvalSubjectKind::Routing,
+                        name: devworks_core::protocol::support::BoundedText(b.key.clone()),
+                    })
+            }),
+        proposal_preparation: m
+            .instruction
+            .as_ref()
+            .and_then(|binding| binding.preparation.clone())
+            .or_else(|| m.tier.as_ref().map(|b| b.preparation.clone())),
+        skill_evidence,
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),
             content: subject_content,
@@ -874,9 +1461,12 @@ fn receipt(
         measurement: case.measurement_digest(&arm.check_id),
         measurement_binding: arm.measurement_binding.clone(),
         case_identity: Some(case.case_identity()),
-        score: run.score,
-        passed: run.passed,
-        unavailable: run.unavailable.clone(),
+        score: run.score.filter(|_| !unread),
+        passed: run.passed.filter(|_| !unread),
+        unavailable: run
+            .unavailable
+            .clone()
+            .or_else(|| unread.then(|| "the subject skill content was never read".into())),
         detection_limit: LIMITATION.into(),
         steps: run.steps.iter().map(|s| s.request_id.clone()).collect(),
     })
@@ -888,7 +1478,7 @@ impl crate::Runtime {
         git: PathBuf,
         storage: Arc<dyn GitTransportFiles>,
     ) -> Option<NativeTrials> {
-        Some(NativeTrials::new(
+        let mut trials = NativeTrials::new(
             self.store().clone(),
             self.artifacts().clone(),
             self.providers()?.clone(),
@@ -896,6 +1486,8 @@ impl crate::Runtime {
             git,
             storage,
             self.accounting().process_host()?,
-        ))
+        );
+        trials.instructions = self.instructions().cloned();
+        Some(trials)
     }
 }

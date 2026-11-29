@@ -40,6 +40,11 @@ pub enum InstructionAction {
         expected: i64,
         target: i64,
     },
+    ReviewObserved {
+        id: String,
+        target: i64,
+        digest: String,
+    },
     /// Turn a skill off or on; `expected` is its latest revision.
     SetEnabled {
         id: String,
@@ -702,17 +707,25 @@ impl InstructionsPanel {
                                 });
                             }
                         } else if iop::confirmable(record) {
-                            let label = format!("Confirm revision {revision}");
+                            let digest = record
+                                .applicability
+                                .0
+                                .iter()
+                                .find_map(|l| l.0.strip_prefix("digest:"));
                             if ui
-                                .add_enabled(!busy && latest.is_some(), egui::Button::new(label))
+                                .add_enabled(
+                                    !busy && digest.is_some(),
+                                    egui::Button::new(format!(
+                                        "Review observed revision {revision}"
+                                    )),
+                                )
                                 .clicked()
-                                && let Some(expected) = latest
+                                && let Some(digest) = digest
                             {
-                                actions.push(InstructionAction::Restore {
-                                    kind: sel.kind,
+                                actions.push(InstructionAction::ReviewObserved {
                                     id: sel.id.clone(),
-                                    expected,
                                     target: revision,
+                                    digest: digest.into(),
                                 });
                             }
                         } else if !record.approved && !s.active && s.state == State::Proposed {

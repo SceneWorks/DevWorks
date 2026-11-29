@@ -279,6 +279,10 @@ impl ProviderSink {
         let attempt = attempt.clone();
         let epoch = self.prepared.identity.binding.context_epoch.get();
         let binding = self.prepared.identity.binding.clone();
+        let mut turn_boundary = self
+            .last_sequence
+            .is_none()
+            .then(|| self.prepared.evaluation_sources.clone());
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &attempt)?;
             validate_binding(tx, &binding)?;
@@ -305,7 +309,14 @@ impl ProviderSink {
                     chunk.to_vec(),
                     || tx.new_id(IdKind::TranscriptEntry),
                 );
-                match SessionWriter::append_in(tx, &context, &SessionBatch::entries(batch))? {
+                let mut batch = SessionBatch::entries(batch);
+                if let Some(effective) = turn_boundary.take() {
+                    batch.context_sources = devworks_core::services::evals::production::boundary(
+                        effective,
+                        tx.running_image(),
+                    );
+                }
+                match SessionWriter::append_in(tx, &context, &batch)? {
                     BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_) => {}
                     BatchOutcome::Refused(_) => return Err(StorageError::ScopeDenied),
                 }

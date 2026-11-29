@@ -6,7 +6,7 @@ mod native;
 mod paired;
 mod recorded;
 
-pub use judged::{JudgeObservation, RubricSelection};
+pub use judged::{JudgeObservation, RubricSelection, recorded_selections};
 pub use native::{
     NativeTrialPair, NativeTrialRunRef, NativeTrialStepRef, NativeTrialSummary,
     paired_trial_contrast,
@@ -51,7 +51,7 @@ impl SubjectComparison {
         Ok(())
     }
 
-    fn category(&self) -> &'static str {
+    pub(super) fn category(&self) -> &'static str {
         match self.subject.kind {
             EvalSubjectKind::Skill => "eval.skill",
             EvalSubjectKind::Role => "eval.role",
@@ -63,7 +63,7 @@ impl SubjectComparison {
         }
     }
 
-    fn is_recorded_kind(&self, kind: &str) -> bool {
+    pub(super) fn is_recorded_kind(&self, kind: &str) -> bool {
         kind == self.category()
             || (kind == "eval.override"
                 && matches!(
@@ -219,43 +219,54 @@ pub struct ComparisonDefinition {
     pub design: ComparisonDesign,
 }
 
+pub(super) fn validate_metrics(
+    metrics: &[MetricDefinition],
+    target_metric: &Id,
+    has_judge: bool,
+) -> Result<(), StorageError> {
+    if metrics.is_empty()
+        || metrics.len() > MAX_METRICS
+        || !distinct(metrics.iter().map(|metric| &metric.check_id))
+        || !metrics
+            .iter()
+            .any(|metric| &metric.check_id == target_metric)
+    {
+        return Err(invalid(
+            "comparison must declare a unique target and suite metrics",
+        ));
+    }
+    for metric in metrics {
+        metric
+            .minimum_effect
+            .check()
+            .map_err(StorageError::InvalidRecord)?;
+        metric
+            .minimum_coverage
+            .check()
+            .map_err(StorageError::InvalidRecord)?;
+        metric
+            .confidence
+            .check()
+            .map_err(StorageError::InvalidRecord)?;
+        if !(0.0..1.0).contains(&metric.confidence.get())
+            || metric.confidence.get() == 0.0
+            || metric.minimum_sample == 0
+            || matches!(metric.source, MetricSource::CalibratedRubric { .. }) && !has_judge
+        {
+            return Err(invalid("invalid metric confidence or minimum sample"));
+        }
+    }
+    Ok(())
+}
+
 impl ComparisonDefinition {
     pub fn binding(&self) -> Result<Digest, StorageError> {
         self.subject.check()?;
-        if self.metrics.is_empty()
-            || self.metrics.len() > MAX_METRICS
-            || !distinct(self.metrics.iter().map(|metric| &metric.check_id))
-            || !self
-                .metrics
-                .iter()
-                .any(|metric| metric.check_id == self.target_metric)
-        {
-            return Err(invalid(
-                "comparison must declare a unique target and suite metrics",
-            ));
-        }
-        for metric in &self.metrics {
-            metric
-                .minimum_effect
-                .check()
-                .map_err(StorageError::InvalidRecord)?;
-            metric
-                .minimum_coverage
-                .check()
-                .map_err(StorageError::InvalidRecord)?;
-            metric
-                .confidence
-                .check()
-                .map_err(StorageError::InvalidRecord)?;
-            if !(0.0..1.0).contains(&metric.confidence.get())
-                || metric.confidence.get() == 0.0
-                || metric.minimum_sample == 0
-                || matches!(metric.source, MetricSource::CalibratedRubric { .. })
-                    && self.measurement.judge.is_none()
-            {
-                return Err(invalid("invalid metric confidence or minimum sample"));
-            }
-        }
+        validate_metrics(
+            &self.metrics,
+            &self.target_metric,
+            self.measurement.judge.is_some(),
+        )?;
         if let ComparisonDesign::MatchedTrials { cases, .. } = &self.design {
             let snapshots: HashSet<_> = cases
                 .iter()
@@ -534,6 +545,10 @@ pub struct ComparisonEvidence {
 }
 
 impl ComparisonEvidence {
+    pub fn definition(&self) -> &ComparisonDefinition {
+        &self.definition
+    }
+
     pub fn label_for(&self, current: &ComparisonDefinition) -> Result<EvidenceLabel, StorageError> {
         Ok(if self.binding == current.binding()? {
             self.label
@@ -602,6 +617,34 @@ pub fn compare_with_rubrics(
     definition: ComparisonDefinition,
     cohorts: &ComparisonCohorts,
     rubrics: &[RubricSelection],
+) -> Result<ComparisonEvidence, StorageError> {
+    compare_owned(snapshot, definition, cohorts, rubrics, None)
+}
+
+/// Only the native adoption event supplies evidence of a treatment's derived route effects.
+pub fn compare_adopted(
+    snapshot: &dyn ReadSnapshot,
+    adoption: &crate::protocol::EventId,
+    definition: ComparisonDefinition,
+    cohorts: &ComparisonCohorts,
+    rubrics: &[RubricSelection],
+) -> Result<ComparisonEvidence, StorageError> {
+    let event = snapshot
+        .history()
+        .event(adoption)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let change = super::monitor::Adoption::from_event(event)?.ok_or(StorageError::ScopeDenied)?;
+    if serde_json::json!(change.subject) != serde_json::json!(definition.subject) {
+        return Err(StorageError::ScopeDenied);
+    }
+    compare_owned(snapshot, definition, cohorts, rubrics, Some(&change))
+}
+fn compare_owned(
+    snapshot: &dyn ReadSnapshot,
+    definition: ComparisonDefinition,
+    cohorts: &ComparisonCohorts,
+    rubrics: &[RubricSelection],
+    adoption: Option<&super::monitor::Adoption>,
 ) -> Result<ComparisonEvidence, StorageError> {
     let binding = definition.binding()?;
     let measurement = definition.measurement.binding()?;
@@ -701,7 +744,36 @@ pub fn compare_with_rubrics(
         rubrics,
     )?;
     let recorded_revision_changes = if case_ids.is_none() {
-        recorded::revision_changes(&definition.subject, &baseline, &candidate)
+        let mut changes = recorded::revision_changes(&definition.subject, &baseline, &candidate);
+        if let Some(adopted) = adoption {
+            let key = super::treatment::key(
+                &adopted.subject.source_id,
+                &adopted.subject.baseline,
+                &adopted.subject.candidate,
+            );
+            let proof = if let Some(v) = adopted.event.payload["evidence"].get("derivedRoutes") {
+                Some(v.clone())
+            } else if matches!(adopted.subject.subject.kind, EvalSubjectKind::Routing) {
+                snapshot.history().event(&key)?.and_then(|r| {
+                    r.payload
+                        .get("derivedRoutes")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                })
+            } else {
+                None
+            };
+            let routes = proof
+                .map(serde_json::from_value::<super::treatment::Routes>)
+                .transpose()
+                .map_err(|_| invalid("owner treatment routes"))?;
+            let empty = format!("none-{}", adopted.subject.category().replace('.', "-"));
+            changes.retain(|c| {
+                !(routes.as_ref().is_some_and(|r| r.explains(c))
+                    || (c.source_id.as_str() == empty && c.kind.0 == adopted.subject.category()))
+            });
+        }
+        changes
     } else {
         vec![]
     };

@@ -83,6 +83,7 @@ pub struct PreparedRequest {
     pub skill_eligibility: Option<crate::services::evals::skill_delivery::SkillEligibility>,
     /// Exact native revision witnesses captured alongside the admitted generation.
     pub recorded_revisions: Option<crate::services::evals::skill_delivery::RecordedNativeRevisions>,
+    pub evaluation_sources: Option<Vec<crate::services::sessions::transcript::ContextSourceInput>>,
     /// Stable per-session affinity for provider-specific send-time headers.
     pub session_key: Option<String>,
     /// Every exact source read, for the host's final current-visibility/metadata fence.

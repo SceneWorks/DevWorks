@@ -94,6 +94,8 @@ fn mcp_pending(
     after: i64,
     through: i64,
     measurement_digest: &str,
+    binding: Option<&str>,
+    excluded: &[String],
     limit: u16,
 ) -> Result<Vec<EventRecord>, StorageError> {
     let mut statement = db(conn.prepare_cached(&format!(
@@ -104,11 +106,20 @@ fn mcp_pending(
            AND NOT EXISTS (
              SELECT 1 FROM mcp_eval_runs WHERE measurement_digest=?3
                AND source_sequence=events.seq AND source_final=1
+               AND (?5 IS NULL OR project_id IN (SELECT value FROM json_each(?6))
+                 OR json_extract(report_json,'$.nativeGradingReceipt')=?5)
            )
          ORDER BY seq LIMIT ?4"
     )))?;
     let rows = db(statement.query_map(
-        params![after, through, measurement_digest, limit],
+        params![
+            after,
+            through,
+            measurement_digest,
+            limit,
+            binding,
+            serde_json::to_string(excluded).map_err(|_| corrupt("MCP suite exclusions"))?
+        ],
         event_row,
     ))?;
     db(rows.collect::<rusqlite::Result<Vec<_>>>())?
@@ -161,6 +172,43 @@ fn mcp_runs<P: rusqlite::Params>(
 macro_rules! eval_reads {
     ($type:ty) => {
         impl EvalRead for $type {
+            fn current_eval_adoption(&self, source: &Id, scope: &ConfigScope) -> Result<Option<EventRecord>, StorageError> {
+                let row=db(self.conn.query_row(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE aggregate_kind='eval_adoption' AND aggregate_id=?1 AND kind='EvalSubjectAdopted' AND json_extract(payload_json,'$.scope')=?2 ORDER BY seq DESC LIMIT 1"),params![source.as_str(),scope.key()],event_row).optional())?;
+                row.map(event_of).transpose()
+            }
+            fn eval_adoptions(&self, after: i64, through: i64, limit: u16) -> Result<Vec<EventRecord>, StorageError> {
+                page_limit(limit)?;
+                let mut stmt = db(self.conn.prepare_cached(&format!(
+                    "SELECT {EVENT_COLUMNS} FROM events WHERE aggregate_kind='eval_adoption'
+                     AND kind='EvalSubjectAdopted' AND seq>?1 AND seq<=?2
+                     AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.aggregate_kind='eval_adoption' AND newer.aggregate_id=events.aggregate_id AND newer.kind='EvalSubjectAdopted' AND newer.seq>events.seq AND newer.seq<=?2 AND json_extract(newer.payload_json,'$.scope')=json_extract(events.payload_json,'$.scope'))
+                     ORDER BY seq LIMIT ?3"
+                )))?;
+                let rows = db(stmt.query_map(params![after,through,limit], event_row))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(event_of).collect()
+            }
+
+            fn eval_monitor_sessions(&self, project: Option<&ProjectId>, from: i64, until: i64, binding: &str, after: Option<&Id>, limit: u16) -> Result<Vec<EvalMonitorSession>, StorageError> {
+                page_limit(limit)?;
+                let scope = if project.is_some() {"AND s.project_id=?4"} else {"AND ?4 IS NULL"};
+                let mut stmt = db(self.conn.prepare_cached(&format!(
+                    "SELECT s.id, COALESCE(w.kind,'conversation'), s.next_seq-1,
+                      (SELECT CASE COUNT(DISTINCT catalog_model_id) WHEN 0 THEN 'unrecorded' WHEN 1 THEN MIN(catalog_model_id) ELSE 'mixed' END FROM usage_attempts WHERE session_id=s.id),
+                      (SELECT CASE COUNT(DISTINCT endpoint_profile) WHEN 0 THEN 'unrecorded' WHEN 1 THEN MIN(endpoint_profile) ELSE 'mixed' END FROM usage_attempts WHERE session_id=s.id),
+                      (SELECT r.id FROM eval_runs r WHERE r.session_id=s.id AND r.session_revision=s.revision
+                         AND r.session_sequence=s.next_seq-1 AND json_extract(r.report_json,'$.nativeGradingReceipt')=?3 ORDER BY r.id LIMIT 1)
+                     FROM sessions s LEFT JOIN work_items w ON w.id=s.root_id
+                     LEFT JOIN projects p ON p.id=s.project_id WHERE s.created_at>=?1 AND s.created_at<?2
+                     AND (s.project_id IS NULL OR p.lifecycle='Active') {scope} AND (?5 IS NULL OR s.id>?5) ORDER BY s.id LIMIT ?6"
+                )))?;
+                let rows = db(stmt.query_map(params![from,until,binding,project.map(|p| p.0.as_str()),after.map(Id::as_str),limit], |r| {
+                    Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get::<_,Option<String>>(5)?))
+                }))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(|(session,task_kind,steps,model,routing,report)| Ok(EvalMonitorSession{
+                    session:id_of(session)?, task_kind,steps,model,routing,report:report.map(id_of).transpose()?,
+                })).collect()
+            }
+
             fn eval_evidence(
                 &self,
                 project: &ProjectId,
@@ -174,6 +222,13 @@ macro_rules! eval_reads {
                 ).optional())?;
                 body.map(|s| serde_json::from_str(&s).map_err(|_| corrupt("rubric evidence")))
                     .transpose()
+            }
+
+            fn rubric_runs(&self, project: &ProjectId, metric: &Id, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
+                page_limit(limit)?;
+                let mut query = db(self.conn.prepare_cached("SELECT run_id FROM eval_evidence WHERE project_id=?1 AND run_id>?2 AND evidence_key='manifest' AND json_extract(body,'$.run.rubric.id')=?3 ORDER BY run_id LIMIT ?4"))?;
+                let rows = db(query.query_map(params![project.0.as_str(),after.map_or("",Id::as_str),metric.as_str(),limit], |r|r.get::<_,String>(0)))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
             }
 
             fn rubric_agreement(
@@ -249,10 +304,12 @@ macro_rules! eval_reads {
                 after: i64,
                 through: i64,
                 measurement_digest: &str,
+                binding: Option<&str>,
+                excluded_projects: &[String],
                 limit: u16,
             ) -> Result<Vec<EventRecord>, StorageError> {
                 page_limit(limit)?;
-                mcp_pending(self.conn, after, through, measurement_digest, limit)
+                mcp_pending(self.conn, after, through, measurement_digest, binding, excluded_projects, limit)
             }
 
             fn mcp_index_receipt(

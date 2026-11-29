@@ -139,6 +139,10 @@ pub struct PairedContrast<S = EvalStepSource, R = TranscriptBoundary> {
 }
 
 impl<S, R> PairedContrast<S, R> {
+    pub fn definition(&self) -> &PairedContrastDefinition {
+        &self.definition
+    }
+
     pub fn is_stale(&self, current: &PairedContrastDefinition) -> Result<bool, StorageError> {
         Ok(self.binding != current.binding()?)
     }
@@ -147,6 +151,9 @@ impl<S, R> PairedContrast<S, R> {
         &self.evidence_digest
     }
 
+    pub fn runs(&self) -> impl Iterator<Item = &R> {
+        self.baseline.iter().chain(&self.candidate)
+    }
     pub fn run_counts(&self) -> (usize, usize) {
         (self.baseline_run_count, self.candidate_run_count)
     }
@@ -258,7 +265,7 @@ pub(super) fn build_contrast<S: Serialize, R: Serialize>(
     })
 }
 
-pub(super) fn transcript_step(
+pub(crate) fn transcript_step(
     read: &dyn SessionRead,
     link: &EvalStepSource,
 ) -> Result<Option<StoredEntry>, StorageError> {

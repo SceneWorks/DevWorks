@@ -35,6 +35,7 @@ pub enum Resource {
     Tool(String),
     NetworkHost(String),
     Artifact(String),
+    Skill(String),
 }
 
 /// Frozen host-owned answers and grading material. None of these fields goes to inference.
@@ -257,6 +258,8 @@ async fn run_trials(
                 snapshot,
                 repetition,
                 Workspace {
+                    instruction_resources: Default::default(),
+                    skills: None,
                     git: git.clone(),
                     storage: storage.clone(),
                     processes: Arc::new(devworks_adapters::process::NativeProcessHost),
@@ -272,6 +275,8 @@ async fn run_trials(
 
 #[derive(Clone)]
 struct Workspace {
+    instruction_resources: Arc<BTreeMap<String, Vec<u8>>>,
+    skills: Option<Arc<devworks_core::services::instructions::adoption::TrialSkillSet>>,
     git: PathBuf,
     storage: Arc<dyn GitTransportFiles>,
     processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
@@ -355,12 +360,17 @@ fn summarize(snapshot: &FrozenTrial, runs: Vec<TrialRun>) -> TrialReport {
 async fn execute(
     campaign: &Id,
     snapshot: &FrozenTrial,
-    workspace: Workspace,
+    mut workspace: Workspace,
     inference: &impl TrialInference,
     cancel: &Cancellation,
     run: &mut TrialRun,
     channel: Option<Box<dyn build::BuildWorker>>,
 ) -> Result<(usize, usize), &'static str> {
+    if channel.is_some() {
+        // Executable trials receive only the public case fixture.
+        workspace.instruction_resources = Default::default();
+        workspace.skills = None;
+    }
     let case = snapshot.case.clone();
     let opening = case.clone();
     let stopping = cancel.clone();
@@ -369,8 +379,11 @@ async fn execute(
             .await
             .map_err(|_| "trial setup unavailable")??;
     run.git_version = Some(sandbox.git_version().to_string());
-    let mut conversation =
-        build::Conversation::new(worker::PublicScenario::from_case(&case), channel);
+    let mut public = worker::PublicScenario::from_case(&case);
+    public
+        .files
+        .extend(sandbox.instruction_resource_names().cloned());
+    let mut conversation = build::Conversation::new(public, channel);
     for turn in 1..=MAX_TURNS {
         if cancel.is_cancelled() {
             return Err("cancelled");

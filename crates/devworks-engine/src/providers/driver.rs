@@ -513,17 +513,17 @@ impl NativeProviders {
                     .then_with(|| a.wire_name.cmp(&b.wire_name))
             });
             let mut selected_aliases = Vec::new();
-            let is_analysis =
-                |id: &str| crate::analysis_tools::Alias::from_capability(id).is_some();
+            let is_native_alias =
+                |id: &str| crate::native_aliases::Alias::from_capability(id).is_some();
             if tools
                 .iter()
-                .any(|tool| is_analysis(tool.capability_id.as_str()))
+                .any(|tool| is_native_alias(tool.capability_id.as_str()))
             {
                 selected_aliases.extend(
                     self.schemas
                         .selected_builtins(&context)?
                         .into_iter()
-                        .filter(|tool| is_analysis(tool.capability_id.as_str())),
+                        .filter(|tool| is_native_alias(tool.capability_id.as_str())),
                 );
             }
             if tools
@@ -535,7 +535,7 @@ impl NativeProviders {
             if tools.iter().any(|tool| {
                 let id = tool.capability_id.as_str();
                 !id.starts_with("mcp/")
-                    && !is_analysis(id)
+                    && !is_native_alias(id)
                     && super::schemas::builtin_operation(id).is_none()
             }) {
                 selected_aliases.extend(self.schemas.selected_package_tools(&context)?);
@@ -1256,6 +1256,14 @@ impl NativeProviders {
             model_id: attempt.catalog_model_id.clone(),
             context_epoch,
         };
+        use devworks_core::services::evals::adoption::routing as eval_routing;
+        let mut persistent_routes = vec![(
+            connection.id.clone(),
+            eval_routing::connection_revision(&connection)?,
+        )];
+        if let Some(model) = model.as_ref() {
+            persistent_routes.push((model.id.clone(), eval_routing::model_revision(model)?));
+        }
         let model_revision = model.as_ref().map(|model| model.revision);
         let upstream =
             super::wire_model::registered_upstream(&connection, model.as_ref(), &bound.query)?;
@@ -1361,6 +1369,41 @@ impl NativeProviders {
                     "accountRevision": connection.account_revision, "selection": bound.selection,
                 }))
                 .map_err(|_| invalid("admitted routing revision"))?;
+            let route = devworks_core::services::evals::production::route_digest(
+                &attempt.catalog_model_id,
+                &connection.id,
+                connection.account_revision,
+                &connection.profile,
+                &prepared.identity.upstream_model,
+            )?;
+            let tools_digest = devworks_core::fingerprint::canonical_digest(&serde_json::json!(
+                prepared
+                    .tools
+                    .iter()
+                    .map(|tool| serde_json::json!([tool.capability_id, tool.input_schema]))
+                    .collect::<Vec<_>>()
+            ))
+            .map_err(|_| invalid("selected tool schemas"))?;
+            let role = if context.workspace_reply().is_some() {
+                Some(devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator)
+            } else {
+                provider_role(&attempt.role)
+                    .and_then(|id| devworks_core::settings::catalog::AgentRole::parse(id.as_str()))
+            };
+            prepared.evaluation_sources =
+                read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    devworks_core::services::evals::production::prepared_sources(
+                        read,
+                        &attempt,
+                        role,
+                        delivery,
+                        skill_eligibility.as_ref(),
+                        route.as_str(),
+                        &tools_digest,
+                        &persistent_routes,
+                        &bound.selection,
+                    )
+                })?;
             let app_revision = option_env!("DEVWORKS_RELEASE_BUILD")
                 .or(option_env!("GITHUB_SHA"))
                 .unwrap_or(concat!("devworks/", env!("CARGO_PKG_VERSION")));

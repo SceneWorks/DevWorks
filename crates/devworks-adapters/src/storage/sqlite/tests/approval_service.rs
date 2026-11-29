@@ -345,7 +345,15 @@ fn settings_proposals_whose_values_would_be_redacted_are_refused_before_review()
         serde_json::to_value(&inspected).unwrap()["reviewedSource"]["entries"],
         serde_json::to_value(&plain).unwrap()
     );
-    let input = json!({"proposalId":p.id,"expectedRevision":"1","contentDigest":p.body["contentDigest"],"decision":"Approve","rationale":"Reviewed"});
+    let wire = serde_json::to_value(&inspected).unwrap();
+    let evaluation = &wire["reviewedContent"]["evaluation"];
+    let reason = devworks_core::services::evals::adoption::decision_reason(
+        evaluation,
+        "Keep the reviewed role instructions",
+        true,
+    )
+    .expect("authenticated evaluation override rationale");
+    let input = json!({"proposalId":p.id,"expectedRevision":"1","contentDigest":p.body["contentDigest"],"decision":"Approve","rationale":reason});
     let typed = serde_json::from_value(input.clone()).unwrap();
     let bound = HostIngress::new(&f.s)
         .human_decision_context(&f.ctx("user"), &typed)

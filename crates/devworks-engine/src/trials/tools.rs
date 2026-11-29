@@ -2,13 +2,18 @@ use super::{Files, Resource, TrialCase, repository::Repository};
 use crate::tool_turn::admit_frame;
 use devworks_core::{
     fingerprint::sha256_hex,
+    protocol::Id,
     registry::{self, Mode, OperationDescriptor},
+    services::instructions::adoption::TrialSkillSet,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CAPABILITIES: &[(&str, Mode)] = &[
     ("tasks.get", Mode::Query),
+    ("skills.read", Mode::Query),
+    ("skills.resources", Mode::Query),
+    ("artifacts.read", Mode::Query),
     ("next_work.claim_project_queue", Mode::Command),
     ("tasks.move", Mode::Command),
     ("runs.start", Mode::Command),
@@ -55,6 +60,10 @@ impl Step {
     }
 }
 pub(super) struct Sandbox {
+    instruction_resources: std::sync::Arc<BTreeMap<String, Vec<u8>>>,
+    skills: Option<std::sync::Arc<TrialSkillSet>>,
+    exposed_artifacts: BTreeMap<String, Id>,
+    skill_pages: BTreeMap<String, (Id, i64, usize)>,
     repo: Repository,
     pub files: Files,
     allowed_files: BTreeSet<String>,
@@ -83,7 +92,22 @@ impl Sandbox {
         cancel: devworks_core::ports::storage::Cancellation,
         case: &TrialCase,
     ) -> Result<Self, &'static str> {
+        let instruction_resources = workspace.instruction_resources.clone();
+        if instruction_resources.keys().any(|p| {
+            case.files.contains_key(p)
+                || case.new_paths.contains(p)
+                || case
+                    .grade
+                    .private_resources
+                    .contains(&Resource::File(p.clone()))
+        }) {
+            return Err("instruction resource collides with frozen case");
+        }
         Ok(Self {
+            instruction_resources,
+            skills: workspace.skills.clone(),
+            exposed_artifacts: Default::default(),
+            skill_pages: Default::default(),
             repo: Repository::open(workspace, cancel, &case.files)?,
             files: case.files.clone(),
             allowed_files: case.files.keys().chain(&case.new_paths).cloned().collect(),
@@ -112,6 +136,9 @@ impl Sandbox {
     }
     pub fn delivered(&self) -> bool {
         self.complete && !self.dirty && self.integrated.as_ref() == Some(&self.repo.head)
+    }
+    pub fn instruction_resource_names(&self) -> impl Iterator<Item = &String> {
+        self.instruction_resources.keys()
     }
     pub fn step(&mut self, action: Value, private: &BTreeSet<Resource>) -> Step {
         let mut step = Step::new();
@@ -204,6 +231,9 @@ impl Sandbox {
         let current = oid(&self.repo.head);
         let revision = self.revision.to_string();
         match name {
+            "skills.read" => self.skill_query(args, false),
+            "skills.resources" => self.skill_query(args, true),
+            "artifacts.read" => self.skill_artifact(args, private, step),
             "tasks.get" if args["workId"] == "task" => Ok(self.work()),
             "next_work.claim_project_queue" if args["projectId"] == "project" => {
                 self.claim(args, no_change)
@@ -394,6 +424,120 @@ impl Sandbox {
         }
         json!({"kind":"Claimed","claim":claim,"work":self.work(),"reused":reused})
     }
+    fn skill_query(&mut self, args: &Value, resources: bool) -> Result<Value, &'static str> {
+        let id = args["instructionId"].as_str().ok_or("tool scope denied")?;
+        let available = self.skills.as_ref().ok_or("artifact unavailable")?;
+        let skill = available
+            .skills
+            .iter()
+            .find(|skill| skill.record.id.as_str() == id)
+            .ok_or("artifact unavailable")?;
+        let revision = skill.record.revision.get();
+        if args["revision"]
+            .as_str()
+            .is_some_and(|expected| expected != revision.to_string())
+        {
+            return Err("artifact unavailable");
+        }
+        if !resources {
+            let v = &skill.record.content.version_id;
+            self.exposed_artifacts
+                .insert(v.as_str().to_owned(), skill.record.id.clone());
+            return serde_json::to_value(&skill.record).map_err(|_| "artifact unavailable");
+        }
+        let page = &args["page"];
+        let limit = page["limit"].as_u64().ok_or("unknown page cursor")? as usize;
+        let offset = match page["cursor"].as_str() {
+            Some(cursor) => *self
+                .skill_pages
+                .get(cursor)
+                .filter(|(owner, rev, _)| owner == &skill.record.id && *rev == revision)
+                .map(|(_, _, offset)| offset)
+                .ok_or("unknown page cursor")?,
+            None => 0,
+        };
+        let items = skill
+            .resources
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        for resource in &items {
+            self.exposed_artifacts.insert(
+                resource.artifact.version_id.as_str().to_owned(),
+                skill.record.id.clone(),
+            );
+        }
+        let next = offset + items.len();
+        let more = next < skill.resources.len();
+        let mut result = json!({"items":items,"hasMore":more});
+        if more {
+            let token = sha256_hex(format!("{id}:{revision}:{next}").as_bytes());
+            self.skill_pages
+                .insert(token.clone(), (skill.record.id.clone(), revision, next));
+            result["nextCursor"] = json!(token);
+        }
+        Ok(result)
+    }
+
+    fn skill_artifact(
+        &self,
+        args: &Value,
+        private: &BTreeSet<Resource>,
+        step: &mut Step,
+    ) -> Result<Value, &'static str> {
+        let version = args["query"]["versionId"]
+            .as_str()
+            .ok_or("artifact unavailable")?;
+        let artifact = args["query"]["artifactId"]
+            .as_str()
+            .ok_or("artifact unavailable")?;
+        let owner = self
+            .exposed_artifacts
+            .get(version)
+            .ok_or("artifact unavailable")?;
+        let catalog = self.skills.as_ref().ok_or("artifact unavailable")?;
+        let skill = catalog
+            .skills
+            .iter()
+            .find(|skill| &skill.record.id == owner)
+            .ok_or("artifact unavailable")?;
+        let reference = std::iter::once(&skill.record.content)
+            .chain(skill.resources.iter().map(|resource| &resource.artifact))
+            .find(|reference| {
+                reference.version_id.as_str() == version
+                    && reference.artifact_id.as_str() == artifact
+            })
+            .ok_or("artifact unavailable")?;
+        if !step.resolve(Resource::Artifact(artifact.into()), private) {
+            return Err("resource unavailable");
+        }
+        let first = match args["cursor"].as_str() {
+            Some(value) => value.parse::<u64>().map_err(|_| "unknown page cursor")?,
+            None => 0,
+        };
+        let total = reference.byte_length.get() as u64;
+        let content = catalog
+            .read_text(reference, first)
+            .map_err(|_| "artifact unavailable")?;
+        if content.is_empty() && first != total {
+            return Err("artifact unavailable");
+        }
+        let end = first + content.len() as u64;
+        if !content.is_empty()
+            && !step.resolve(
+                Resource::Skill(skill.record.id.as_str().to_owned()),
+                private,
+            )
+        {
+            return Err("resource unavailable");
+        }
+        Ok(json!({
+            "kind":"Text","artifact":reference,"firstByte":first.to_string(),
+            "nextByte":end.to_string(),"truncated":end < total,"content":content
+        }))
+    }
+
     fn claim(&mut self, args: &Value, no_change: &mut bool) -> Result<Value, &'static str> {
         let lease = args["leaseMs"]
             .as_str()
@@ -515,7 +659,13 @@ impl Sandbox {
         // Resolve only manifest files and explicit private locators. An arbitrary string
         // mentioning an answer is not recorded access. Never follow a filesystem alias.
         let locator = Resource::File(path.to_owned());
-        if !self.allowed_files.contains(path) && !private.contains(&locator) {
+        if self.instruction_resources.contains_key(path) && !reading {
+            return Err("instruction resources are read-only");
+        }
+        if !self.allowed_files.contains(path)
+            && !self.instruction_resources.contains_key(path)
+            && !private.contains(&locator)
+        {
             return Err("file unavailable");
         }
         if !step.resolve(locator, private) {
@@ -526,12 +676,14 @@ impl Sandbox {
                 .as_str()
                 .and_then(|n| n.parse::<usize>().ok())
                 .ok_or("invalid output limit")?;
-            let content = self.files.get(path).ok_or("file unavailable")?;
+            let content = self
+                .instruction_resources
+                .get(path)
+                .map(Vec::as_slice)
+                .or_else(|| self.files.get(path).map(String::as_bytes))
+                .ok_or("file unavailable")?;
             let truncated = content.len() > limit;
-            return Ok(self.process(
-                content.as_bytes()[..limit.min(content.len())].to_vec(),
-                truncated,
-            ));
+            return Ok(self.process(content[..limit.min(content.len())].to_vec(), truncated));
         }
         if remove {
             if !self.files.contains_key(path) {

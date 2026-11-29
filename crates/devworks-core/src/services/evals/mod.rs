@@ -1,14 +1,22 @@
 //! Deterministic, read-only grading of durable work. Evaluation persists only its own reports;
 //! the evaluator receives read ports, never work, Git, Knowledge or external-service writers.
 //! Supplied suite snapshots are measurements for this run, not activated or gating suites.
+pub mod adoption;
 pub mod attribution;
 pub mod automatic;
 pub mod builds;
 pub mod comparison;
+pub mod failure_review;
 mod mcp;
+pub mod measurement;
+pub mod monitor;
+pub mod production;
+pub mod production_tools;
 pub mod records;
+pub(crate) mod router_rollback;
 pub mod rubric;
 pub mod skill_delivery;
+pub(crate) mod treatment;
 pub mod trial;
 
 use crate::context::InvocationContext;
@@ -113,6 +121,31 @@ impl EvalService {
         .ok_or_else(|| invalid("eval session is no longer terminal"))
     }
 
+    /// Grade the currently activated suite with a shutdown fence. Both the snapshot and
+    /// commit bind to the immutable native evaluation revision.
+    pub fn grade_monitored(
+        &self,
+        store: &dyn ApplicationStore,
+        session: &Id,
+        suite: &measurement::ResolvedSuite,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<EvalReport>, StorageError> {
+        let binding = suite.measurement.validate_recorded(
+            &suite.snapshot,
+            &session_measurement(&suite.snapshot)?,
+            false,
+        )?;
+        self.grade_terminal(
+            store,
+            session,
+            &suite.snapshot,
+            Some(&binding),
+            None,
+            None,
+            stopped,
+        )
+    }
+
     /// Regrade only when the original report's exact terminal source remains available.
     pub fn regrade_for_comparison(
         &self,
@@ -175,6 +208,16 @@ impl EvalService {
             }) {
                 return Ok(None);
             }
+            let binding = if let Some(binding) = binding {
+                Some(binding.clone())
+            } else {
+                measurement::automatic_binding(
+                    adoption::Reader::Snapshot(snapshot),
+                    session.project_id.as_ref(),
+                    Some(session_id),
+                    suite,
+                )?
+            };
             let report = build_report(
                 snapshot,
                 &session,
@@ -182,14 +225,14 @@ impl EvalService {
                 self.clock.now_ms().get(),
                 stopped,
                 true,
-                binding,
+                binding.as_ref(),
             )?;
             Ok(prior
                 .as_ref()
                 .is_none_or(|prior| prior.evidence_digest == report.evidence_digest)
-                .then_some(report))
+                .then_some((report, binding)))
         })?;
-        let Some(report) = report else {
+        let Some((report, selected)) = report else {
             return Ok(None);
         };
         // Interrupted automatic work remains retryable after restart. Persisting a cancelled
@@ -197,13 +240,23 @@ impl EvalService {
         if stopped() {
             return Err(invalid("automatic grading stopped"));
         }
-        let binding = binding.cloned();
+        let automatic = binding.is_none();
         let owner = owner.cloned();
         run_write(store, WriteOptions::observed(), move |tx| {
             if let Some(owner) = &owner {
                 authorize_regrade(tx, owner, report.project_id.as_ref())?;
             }
-            persist(tx, &report, true, binding.as_ref()).map(Some)
+            if automatic
+                && measurement::automatic_binding(
+                    adoption::Reader::Write(tx),
+                    report.project_id.as_ref(),
+                    Some(&report.session_id),
+                    &report.suite,
+                )? != selected
+            {
+                return Err(StorageError::Busy);
+            }
+            persist(tx, &report, true, selected.as_ref()).map(Some)
         })
     }
 }
@@ -827,6 +880,42 @@ fn build_report(
             });
         }
     }
+    if let Some(binding) = binding
+        && let Some(item) = snapshot.instructions().instruction_item(&suite.id)?
+        && let Some(revision) = snapshot
+            .instructions()
+            .instruction_revision(&suite.id, suite.revision.get())?
+        && let Some(current) = measurement::resolve(&item, &revision)?
+        && &current.measurement.binding()? == binding
+    {
+        let parsed = crate::services::instructions::suite::parsed_of(&revision)?;
+        for exception in parsed.exceptions {
+            if let Some(instance) = instances.iter_mut().find(|i| {
+                i.check_id == exception.check_id
+                    && matches!(i.outcome, EvalOutcome::Failed)
+                    && i.source.as_ref().is_some_and(|s| {
+                        s.session_id == exception.matched_instance.session_id
+                            && s.sequence == exception.matched_instance.sequence
+                            && s.entry_id == exception.matched_instance.entry_id
+                            && s.kind.0 == exception.matched_instance.kind.0
+                    })
+            }) {
+                instance.outcome = EvalOutcome::NotApplicable;
+                instance.coverage = coverage([(EvalOutcome::NotApplicable, 1)]);
+                instance.detail = text(
+                    &format!(
+                        "Approved exception by {} at {}: {}",
+                        exception.approver.0.as_str(),
+                        exception.accepted_at_ms.get(),
+                        exception.reason.0
+                    )
+                    .chars()
+                    .take(256)
+                    .collect::<String>(),
+                );
+            }
+        }
+    }
     let (outcome, coverage) = summarize(&instances);
     let report = EvalReport {
         id: Id::new(identity).map_err(|_| invalid("eval id"))?,
@@ -911,6 +1000,29 @@ fn persist(
         source_watermark: report.source_watermark.get(),
         report: encode_report(report, binding)?,
     })?;
+    if let (Some(binding), Some(project)) = (binding, report.project_id.as_ref()) {
+        let source = comparison::WorkSource::Session {
+            session_id: report.session_id.clone(),
+        };
+        failure_review::nominate(
+            tx,
+            project,
+            &report.suite,
+            binding,
+            report
+                .runs
+                .0
+                .iter()
+                .flat_map(|r| &r.instances.0)
+                .filter(|i| matches!(i.outcome, EvalOutcome::Failed) && i.source.is_some())
+                .map(|i| failure_review::FailureSelection {
+                    source: source.clone(),
+                    report: report.id.clone(),
+                    check: i.check_id.clone(),
+                    step: i.source.clone(),
+                }),
+        )?;
+    }
     Ok(report.clone())
 }
 

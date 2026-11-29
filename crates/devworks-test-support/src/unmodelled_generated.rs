@@ -1065,7 +1065,37 @@ impl EmbeddingRepository for Unmodelled {
     }
 }
 impl EvalRead for Unmodelled {
+    fn current_eval_adoption(
+        &self,
+        _: &Id,
+        _: &ConfigScope,
+    ) -> Result<Option<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn eval_adoptions(&self, _: i64, _: i64, _: u16) -> Result<Vec<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn eval_monitor_sessions(
+        &self,
+        _: Option<&ProjectId>,
+        _: i64,
+        _: i64,
+        _: &str,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<EvalMonitorSession>, StorageError> {
+        unmodelled()
+    }
     fn eval_evidence(&self, _: &ProjectId, _: &Id, _: &str) -> Result<Option<Value>, StorageError> {
+        unmodelled()
+    }
+    fn rubric_runs(
+        &self,
+        _: &ProjectId,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
         unmodelled()
     }
     fn rubric_agreement(&self, _: &ProjectId, _: &str) -> Result<(i64, i64, i64), StorageError> {
@@ -1109,6 +1139,8 @@ impl EvalRead for Unmodelled {
         _: i64,
         _: i64,
         _: &str,
+        _: Option<&str>,
+        _: &[String],
         _: u16,
     ) -> Result<Vec<EventRecord>, StorageError> {
         unmodelled()

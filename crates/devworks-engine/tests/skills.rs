@@ -394,11 +394,58 @@ fn newest(fx: &Fx, app: &Runtime, ctx: &InvocationContext, id: &Value) -> Value 
 }
 /// Confirms, as the person would from each skill's history, every skill folder change observed
 /// on disk that awaits confirmation.
-fn confirm_observed(fx: &Fx, app: &Runtime, user: &InvocationContext) {
+fn review_reason(
+    fx: &Fx,
+    app: &Runtime,
+    user: &InvocationContext,
+    p: &Value,
+    reason: &str,
+) -> String {
+    let inspected = fx
+        .query_at(
+            app,
+            user,
+            "approvals.inspect",
+            3,
+            json!({"proposalId":p["id"]}),
+        )
+        .unwrap();
+    let review = &inspected["reviewedContent"]["evaluation"];
+    devworks_core::services::evals::adoption::decision_reason(
+        review,
+        reason,
+        review["overrideRequired"] == true,
+    )
+    .expect("bound comparison")
+}
+async fn confirm_revision(
+    fx: &Fx,
+    app: &Runtime,
+    user: &InvocationContext,
+    record: &Value,
+) -> Value {
+    let p=applied(fx.command(app,user,"skills.propose",json!({"instructionId":record["id"],"expectedRevision":record["revision"],"contentDigest":digest_of(record)})));
+    let reason = review_reason(
+        fx,
+        app,
+        user,
+        &p,
+        "Accept the observed file after reviewing its unvalidated comparison",
+    );
+    let frame = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,"requestKey":fx.h.ids.next_id(IdKind::Link),
+        "body":{"kind":"approvals.record_human_decision","proposalId":p["id"],"expectedRevision":p["revision"],"contentDigest":p["contentDigest"],"decision":"Approve","rationale":reason}});
+    applied(
+        app.record_human_decision(user, &serde_json::to_vec(&frame).unwrap())
+            .unwrap(),
+    );
+    app.approval_resumes().tick().await.unwrap();
+    newest(fx, app, user, &record["id"])
+}
+async fn confirm_observed(fx: &Fx, app: &Runtime, user: &InvocationContext) {
     for item in discover(fx, app, user)["items"].as_array().unwrap() {
         let newest = newest(fx, app, user, &item["id"]);
         if labels(&newest).contains(&"awaiting-confirmation".into()) {
-            applied(fx.command(app, user, "skills.rollback", json!({"instructionId":item["id"],"expectedRevision":newest["revision"],"targetRevision":newest["revision"]})));
+            confirm_revision(fx, app, user, &newest).await;
         }
     }
 }
@@ -457,7 +504,7 @@ fn shared_skills_are_discovered_in_place_and_harness_skills_take_precedence() {
         let pending = discover(&fx, &app, &agent);
         assert!(labels(find(&pending, "alpha", "shared")).contains(&"awaiting-confirmation".into()), "{pending}");
         assert!(app.effective_skills().unwrap().skills.is_empty());
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         let page = discover(&fx, &app, &agent);
         assert_eq!(page["items"].as_array().unwrap().len(), 3, "{page}");
         let alpha = find(&page, "alpha", "shared");
@@ -532,7 +579,7 @@ fn shared_skills_are_discovered_in_place_and_harness_skills_take_precedence() {
         assert_eq!(before["revision"], "1");
         assert!(labels(&before).contains(&"disk-change-pending".into()), "{before}");
         assert_eq!(app.effective_skills().unwrap().digest, first.digest);
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         let page = discover(&fx, &app, &user);
         let alpha2 = find(&page, "alpha", "shared");
         assert_eq!(alpha2["revision"], "2");
@@ -607,7 +654,7 @@ fn shared_skills_are_discovered_in_place_and_harness_skills_take_precedence() {
         );
         assert_eq!(std::fs::read(fx.harness.join("beta/notes.md")).unwrap(), b"added on disk");
         assert_eq!(newest(&fx, &app, &user, &beta["id"])["revision"], "2");
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         assert_eq!(find(&discover(&fx, &app, &user), "beta", "harness")["revision"], "2");
         // While the target's harness directory cannot be captured, no save may replace it.
         #[cfg(unix)]
@@ -653,16 +700,19 @@ fn shared_skills_are_discovered_in_place_and_harness_skills_take_precedence() {
         // `.env` is refused before activation, so the reported active revision is the one on disk.
         write_skill(&fx.harness, "delta", &[("SKILL.md", "---\nname: delta\ndescription: Delta\n---\nDo delta."), ("docs", "flat")]);
         let delta = find(&discover(&fx, &app, &user), "delta", "harness").clone();
+        confirm_revision(&fx,&app,&user,&delta).await;
         std::fs::remove_file(fx.harness.join("delta/docs")).unwrap();
         write_skill(&fx.harness, "delta", &[("docs/ref.md", "nested"), ("docs/.env", "secret")]);
-        let delta2 = find(&discover(&fx, &app, &user), "delta", "harness").clone();
+        let _ = discover(&fx,&app,&user);
+        let delta2=newest(&fx,&app,&user,&delta["id"]);
         assert_ne!(delta2["revision"], delta["revision"]);
         assert_eq!(
             refused(fx.command(&app, &user, "skills.rollback", json!({"instructionId":delta2["id"],"expectedRevision":delta2["revision"],"targetRevision":delta["revision"]}))),
             "Conflict"
         );
-        assert_eq!(find(&discover(&fx, &app, &user), "delta", "harness")["revision"], delta2["revision"]);
+        assert_eq!(find(&discover(&fx, &app, &user), "delta", "harness")["revision"], delta["revision"]);
         assert_eq!(std::fs::read(fx.harness.join("delta/docs/.env")).unwrap(), b"secret");
+        confirm_revision(&fx,&app,&user,&delta2).await;
         // A deleted directory is written again by a restore of its active revision, even though
         // the recorded digests already match it.
         std::fs::remove_dir_all(fx.harness.join("delta")).unwrap();
@@ -727,7 +777,7 @@ fn shared_skills_are_discovered_in_place_and_harness_skills_take_precedence() {
         let decision = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
             "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
             "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-            "decision":"Approve","rationale":"Reviewed"}})).unwrap();
+            "decision":"Approve","rationale":review_reason(&fx,&app,&user,&proposal,"Reviewed")}})).unwrap();
         applied(app.record_human_decision(&user, &decision).unwrap());
         app.approval_resumes().tick().await.unwrap();
         // The approved activation is refused for lack of room: nothing is written or effective.
@@ -756,7 +806,7 @@ fn a_person_disables_and_re_enables_a_skill_without_losing_it() {
     runtime().block_on(async {
         let (user, agent, _reviewer) = fx.principals();
         let app = boot(fx.composition()).await.unwrap();
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         let names = |app: &Runtime| -> Vec<String> {
             app.effective_skills()
                 .unwrap()
@@ -816,12 +866,92 @@ fn a_person_disables_and_re_enables_a_skill_without_losing_it() {
         assert!(!labels(&enabled).contains(&"disabled".into()), "{enabled}");
         assert_eq!(names(&app), ["alpha", "beta"]);
         assert_eq!(app.effective_skills().unwrap().digest, before);
+        let adoption = read(&*fx.store, |snapshot| {
+            snapshot.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_adoption".into(),
+                    id: alpha["id"].as_str().unwrap().into(),
+                },
+                0,
+                100,
+            )
+        });
+        let disabled = adoption
+            .events
+            .iter()
+            .find(|event| event.payload["provenance"] == "InstructionDisabled")
+            .unwrap();
+        let reenabled = adoption
+            .events
+            .iter()
+            .find(|event| event.payload["provenance"] == "InstructionEnabled")
+            .unwrap();
+        let marker = devworks_core::fingerprint::canonical_digest_or_text(
+            &json!({"enabled":false,"item":alpha["id"]}),
+        );
+        assert_eq!(disabled.payload["subject"]["candidate"]["content"], marker);
+        assert_eq!(
+            reenabled.payload["subject"]["baseline"],
+            disabled.payload["subject"]["candidate"]
+        );
+        assert_eq!(
+            reenabled.payload["evidence"]["activeInstruction"],
+            alpha["id"]
+        );
         let page = discover(&fx, &app, &agent);
         assert!(labels(find(&page, "alpha", "shared")).contains(&"effective".into()));
         // The flag survives a sync of the unchanged folders.
         toggle(&user, false, &alpha["revision"]);
         app.instructions().unwrap().sync().unwrap();
         assert_eq!(names(&app), ["beta"]);
+    });
+}
+
+#[test]
+fn a_skill_adoption_binds_the_unicode_matched_fallback() {
+    let fx = Fx::new();
+    write_skill(&fx.shared, "écho", &[("SKILL.md", "shared instructions")]);
+    runtime().block_on(async {
+        let (user, _, _) = fx.principals();
+        let app = boot(fx.composition()).await.unwrap();
+        confirm_observed(&fx, &app, &user).await;
+        let page = discover(&fx, &app, &user);
+        let shared = find(&page, "écho", "shared");
+        let harness = applied(fx.command(
+            &app,
+            &user,
+            "skills.draft",
+            json!({"scope":{"kind":"Workspace"},"name":"Écho","content":fx.upload(&user, "harness instructions")}),
+        ));
+        let before = app.effective_skills().unwrap();
+        assert_eq!(before.skills.len(), 1);
+        assert_eq!(before.skills[0].instruction_id.as_str(), harness["id"].as_str().unwrap());
+        applied(fx.command_at(
+            &app,
+            &user,
+            "skills.set_enabled",
+            8,
+            json!({"instructionId":harness["id"],"expectedRevision":harness["revision"],"enabled":false}),
+        ));
+        let page = read(&*fx.store, |snapshot| {
+            snapshot.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_adoption".into(),
+                    id: harness["id"].as_str().unwrap().into(),
+                },
+                0,
+                100,
+            )
+        });
+        let adoption = page.events.iter().find(|event| event.payload["provenance"] == "HumanSaved").unwrap();
+        assert_eq!(adoption.payload["evidence"]["previousInstruction"], shared["id"]);
+        let disable = page.events.iter().find(|event| event.payload["provenance"] == "InstructionDisabled").unwrap();
+        assert_eq!(disable.payload["evidence"]["activeInstruction"], shared["id"]);
+        assert_eq!(disable.payload["subject"]["candidate"], adoption.payload["subject"]["baseline"]);
+        let after = app.effective_skills().unwrap();
+        assert_eq!(after.skills.len(), 1);
+        assert_eq!(after.skills[0].instruction_id.as_str(), shared["id"].as_str().unwrap());
+        app.shutdown().await;
     });
 }
 
@@ -918,7 +1048,7 @@ fn agent_skill_changes_take_effect_only_through_exact_human_approval() {
     runtime().block_on(async {
         let (user, agent, reviewer) = fx.principals();
         let app = boot(fx.composition()).await.unwrap();
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         let shared = find(&discover(&fx, &app, &agent), "alpha", "shared").clone();
         // Revision 3 of skills.resources reports each resource's execute permission.
         let located = fx
@@ -959,8 +1089,11 @@ fn agent_skill_changes_take_effect_only_through_exact_human_approval() {
             serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
                 "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
                 "proposalId":p["id"],"expectedRevision":p["revision"],"contentDigest":p["contentDigest"],
-                "decision":verdict,"rationale":"Reviewed the exact skill text"}})).unwrap()
+                "decision":verdict,"rationale":review_reason(&fx,&app,&user,&p,"Reviewed the exact skill text")}})).unwrap()
         };
+        let mut inadequate:Value=serde_json::from_slice(&decision(&proposal,"Approve")).unwrap();
+        inadequate["body"]["rationale"]=json!("Approve this skill.");
+        assert_eq!(refused(app.record_human_decision(&user,&serde_json::to_vec(&inadequate).unwrap()).unwrap()),"PermissionDenied");
         applied(app.record_human_decision(&user, &decision(&proposal, "Approve")).unwrap());
         app.approval_resumes().tick().await.unwrap();
         let effective = app.effective_skills().unwrap();
@@ -1019,6 +1152,41 @@ fn agent_skill_changes_take_effect_only_through_exact_human_approval() {
 }
 
 #[test]
+fn deferred_approval_is_rechecked_against_the_current_measurement_before_activation() {
+    let fx = Fx::new();
+    runtime().block_on(async {
+        let (user,agent,_)=fx.principals();
+        let app=boot(fx.composition()).await.unwrap();
+        let draft=applied(fx.command(&app,&agent,"skills.draft",json!({"scope":{"kind":"Workspace"},"name":"deferred","content":fx.upload(&agent,"Use the selected role.")})));
+        let propose=||applied(fx.command(&app,&agent,"skills.propose",json!({"instructionId":draft["id"],"expectedRevision":draft["revision"],"contentDigest":digest_of(&draft)})));
+        let approve=|proposal:&Value,why:&str|{
+            let frame=json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,"requestKey":fx.h.ids.next_id(IdKind::Link),
+                "body":{"kind":"approvals.record_human_decision","proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],"decision":"Approve","rationale":why}});
+            app.record_human_decision(&user,&serde_json::to_vec(&frame).unwrap()).unwrap()
+        };
+        let first=propose();
+        let staged_reason=review_reason(&fx,&app,&user,&first,"Confirm this candidate under these measurement inputs");
+        applied(fx.command(&app,&user,"roles.draft",json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"1","name":"worker","content":fx.upload(&user,"New role before review.")})));
+        assert_eq!(refused(approve(&first,&staged_reason)),"PermissionDenied");
+        let reason=review_reason(&fx,&app,&user,&first,"Confirm this candidate under these measurement inputs");
+        assert_ne!(staged_reason,reason);
+        applied(approve(&first,&reason));
+        applied(fx.command(&app,&user,"roles.draft",json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"2","name":"worker","content":fx.upload(&user,"Changed worker instructions.")})));
+        app.approval_resumes().tick().await.unwrap();
+        assert!(app.effective_skills().unwrap().skills.is_empty());
+        let updated=propose();
+        assert_ne!(first["id"],updated["id"]);
+        assert_eq!(refused(approve(&updated,&reason)),"PermissionDenied");
+        let next=review_reason(&fx,&app,&user,&updated,"Confirm the updated comparison");
+        assert_ne!(reason.split_once('\n').unwrap().0,next.split_once('\n').unwrap().0);
+        applied(approve(&updated,&next));
+        app.approval_resumes().tick().await.unwrap();
+        assert_eq!(app.effective_skills().unwrap().skills[0].name,"deferred");
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn an_on_disk_skill_change_stays_pending_until_a_person_confirms_it() {
     let fx = Fx::new();
     write_skill(&fx.shared, "alpha", &[("SKILL.md", "Do alpha.")]);
@@ -1058,7 +1226,7 @@ fn an_on_disk_skill_change_stays_pending_until_a_person_confirms_it() {
         assert_eq!(effective(&app), []);
         // The person's confirmation approves and activates it.
         for record in [&alpha, &gamma] {
-            let confirmed = applied(fx.command(&app, &user, "skills.rollback", json!({"instructionId":record["id"],"expectedRevision":"1","targetRevision":"1"})));
+            let confirmed = confirm_revision(&fx,&app,&user,record).await;
             assert!(labels(&confirmed).contains(&"active".into()) && confirmed["approved"] == true, "{confirmed}");
         }
         assert_eq!(effective(&app), [("alpha".to_owned(), 1), ("gamma".to_owned(), 1)]);
@@ -1080,7 +1248,7 @@ fn an_on_disk_skill_change_stays_pending_until_a_person_confirms_it() {
         assert_eq!(std::fs::read(fx.harness.join("gamma/SKILL.md")).unwrap(), b"Do gamma, edited on disk.");
         // Confirming revision 2 activates it, with the person's confirmation in its history.
         for record in [&alpha, &gamma] {
-            applied(fx.command(&app, &user, "skills.rollback", json!({"instructionId":record["id"],"expectedRevision":"2","targetRevision":"2"})));
+            confirm_revision(&fx,&app,&user,&newest(&fx,&app,&user,&record["id"])).await;
         }
         assert_eq!(effective(&app), [("alpha".to_owned(), 2), ("gamma".to_owned(), 2)]);
         let page = discover(&fx, &app, &user);
@@ -1108,7 +1276,7 @@ fn a_failed_write_after_a_save_over_a_pending_edit_is_repaired_by_the_next_sync(
     runtime().block_on(async {
         let (user, _, _) = fx.principals();
         let app = boot(fx.composition_with(files.clone())).await.unwrap();
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         let skill = fx.harness.join("gamma/SKILL.md");
         let gamma = find(&discover(&fx, &app, &user), "gamma", "harness").clone();
         // The save's write fails; the folder recovers only when `fail` is cleared.
@@ -1217,7 +1385,7 @@ fn a_proposal_with_a_review_over_the_inline_limit_is_readable_and_decidable() {
         let approve = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
             "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
             "proposalId":second["id"],"expectedRevision":second["revision"],"contentDigest":second["contentDigest"],
-            "decision":"Approve","rationale":"Reviewed the complete manifest"}})).unwrap();
+            "decision":"Approve","rationale":review_reason(&fx,&app,&user,&second,"Reviewed the complete manifest")}})).unwrap();
         applied(app.record_human_decision(&user, &approve).unwrap());
         app.approval_resumes().tick().await.unwrap();
         let active = fx.query(&app, &user, "skills.read", json!({"instructionId":draft["id"]})).unwrap();
@@ -1255,7 +1423,7 @@ fn skill_history_shows_why_who_which_session_state_and_approval_outcome() {
             let frame = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
                 "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
                 "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-                "decision":verdict,"rationale":"Reviewed"}})).unwrap();
+                "decision":verdict,"rationale":review_reason(&fx,&app,&user,&proposal,"Reviewed")}})).unwrap();
             applied(app.record_human_decision(&user, &frame).unwrap());
         };
         let history = |revision: u32| -> Vec<Value> {
@@ -1335,7 +1503,7 @@ fn skill_draft_rationale_is_redacted_checked_and_replies_show_the_approval_outco
         let frame = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
             "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
             "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-            "decision":"Approve","rationale":"Reviewed"}})).unwrap();
+            "decision":"Approve","rationale":review_reason(&fx,&app,&user,&proposal,"Reviewed")}})).unwrap();
         applied(app.record_human_decision(&user, &frame).unwrap());
         app.approval_resumes().tick().await.unwrap();
         let same = applied(fx.command_at(&app, &user, "skills.rollback", 8, json!({"instructionId":drafted["id"],"expectedRevision":"1","targetRevision":"1"})));
@@ -1558,7 +1726,7 @@ fn a_project_agents_skill_draft_is_confined_to_its_project_until_a_person_approv
         let decision = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
             "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
             "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-            "decision":"Approve","rationale":"Reviewed"}})).unwrap();
+            "decision":"Approve","rationale":review_reason(&fx,&app,&user,&proposal,"Reviewed")}})).unwrap();
         applied(app.record_human_decision(&user, &decision).unwrap());
         app.approval_resumes().tick().await.unwrap();
         let seen = fx.query(&app, &b, "skills.read", json!({"instructionId":item_id})).unwrap();
@@ -1835,7 +2003,7 @@ fn a_project_agents_project_skill_draft_takes_effect_only_after_a_person_approve
         let decision = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
             "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
             "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-            "decision":"Approve","rationale":"Reviewed"}})).unwrap();
+            "decision":"Approve","rationale":review_reason(&fx,&app,&user,&proposal,"Reviewed")}})).unwrap();
         applied(app.record_human_decision(&user, &decision).unwrap());
         app.approval_resumes().tick().await.unwrap();
         assert_eq!(project_names(&app, "project-a"), ["release"]);
@@ -1898,7 +2066,7 @@ fn a_project_skill_changed_on_disk_stays_pending_until_a_person_confirms_it() {
         assert!(!matches!(&direct, CommandReply::Recorded{receipt,..} if matches!(receipt.decision, DomainDecision::Applied{..})), "{direct:?}");
         assert!(project_names(&app, "project-a").is_empty());
         // The person's confirmation puts it in effect for project A only.
-        applied(fx.command(&app, &user, "skills.rollback", json!({"instructionId":first["id"],"expectedRevision":"1","targetRevision":"1"})));
+        confirm_revision(&fx,&app,&user,&first).await;
         assert_eq!(project_names(&app, "project-a"), ["gamma"]);
         assert!(project_names(&app, "project-b").is_empty());
         // A later edit on disk leaves revision 1 active until it is confirmed too.
@@ -1916,7 +2084,7 @@ fn a_project_skill_changed_on_disk_stays_pending_until_a_person_confirms_it() {
         // Repeated syncs record nothing and never replace the pending edit.
         assert_eq!(sync().observed, 0);
         assert_eq!(std::fs::read(fx.projects.join("project-a/gamma/SKILL.md")).unwrap(), b"Do gamma, edited on disk.");
-        applied(fx.command(&app, &user, "skills.rollback", json!({"instructionId":first["id"],"expectedRevision":"2","targetRevision":"2"})));
+        confirm_revision(&fx,&app,&user,&newest_revision).await;
         assert_eq!(revision_of(), 2);
         // Restoring the earlier revision rewrites the folder from the recorded files.
         applied(fx.command(&app, &user, "skills.rollback", json!({"instructionId":first["id"],"expectedRevision":"2","targetRevision":"1"})));
@@ -1980,7 +2148,7 @@ fn a_project_agents_workspace_role_draft_is_confined_until_approved() {
         let decision = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
             "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
             "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-            "decision":"Approve","rationale":"Adopt"}})).unwrap();
+            "decision":"Approve","rationale":review_reason(&fx,&app,&user,&proposal,"Adopt")}})).unwrap();
         assert_eq!(setting(&*fx.store, AgentRole::Worker), default);
         applied(app.record_human_decision(&user, &decision).unwrap());
         app.approval_resumes().tick().await.unwrap();
@@ -2016,10 +2184,31 @@ fn role_saves_adopt_at_once_and_agent_role_edits_need_approval() {
             refused(fx.command(&app, &user, "roles.draft", json!({"scope":{"kind":"Workspace"},"name":"nobody","content":fx.upload(&user, "x")}))),
             "NotFound"
         );
+        let prior_settings = read(&*fx.store, |snapshot| {
+            Ok(devworks_core::settings::service::role_instructions(snapshot.configuration(), AgentRole::Worker, None)
+                .unwrap()
+                .revisions.workspace)
+        });
         // A human save is effective at once, through the setting running agents adopt.
         let saved = applied(fx.command(&app, &user, "roles.draft", json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"1","name":"worker","content":fx.upload(&user, "Implement carefully.")})));
         assert_eq!(saved["revision"], "2");
         assert_eq!(setting(&*fx.store, AgentRole::Worker), "Implement carefully.");
+        let page = read(&*fx.store, |snapshot| {
+            snapshot.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_adoption".into(),
+                    id: "role-worker".into(),
+                },
+                0,
+                100,
+            )
+        });
+        let event = page.events.iter().find(|event| event.payload["provenance"] == "HumanSaved").unwrap();
+        assert_eq!(event.payload["evidence"]["previousInstruction"], "role-worker");
+        assert_eq!(event.payload["evidence"]["previousInstructionRevision"], 1);
+        assert_eq!(event.payload["evidence"]["previousInstructionScope"], "workspace");
+        assert_eq!(event.payload["evidence"]["previousSettingsRevision"], prior_settings);
+        assert_eq!(event.payload["evidence"]["latestInstructionRevision"], 2);
         // Reset to the default restores revision 1 as a new effective setting.
         applied(fx.command(&app, &user, "roles.rollback", json!({"instructionId":"role-worker","expectedRevision":"2","targetRevision":"1"})));
         assert_eq!(setting(&*fx.store, AgentRole::Worker), default);
@@ -2046,7 +2235,7 @@ fn role_saves_adopt_at_once_and_agent_role_edits_need_approval() {
         let decision = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
             "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
             "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-            "decision":"Approve","rationale":"Adopt these worker rules"}})).unwrap();
+            "decision":"Approve","rationale":review_reason(&fx,&app,&user,&proposal,"Adopt these worker rules")}})).unwrap();
         applied(app.record_human_decision(&user, &decision).unwrap());
         app.approval_resumes().tick().await.unwrap();
         assert_eq!(setting(&*fx.store, AgentRole::Worker), "Agent-suggested worker rules.");
@@ -2104,7 +2293,7 @@ fn provider_contexts_bind_skills_gate_dispatch_and_adopt_changes_at_an_epoch() {
     runtime().block_on(async {
         let (user, _, _) = fx.principals();
         let app = boot(fx.composition()).await.unwrap();
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         let base = devworks_core::providers::context::ProviderContext {
             version: 1,
             instructions: vec![devworks_core::providers::context::TextBlock {
@@ -2211,7 +2400,7 @@ fn provider_contexts_bind_skills_gate_dispatch_and_adopt_changes_at_an_epoch() {
             "an unchanged skill set keeps the context"
         );
         std::fs::write(fx.shared.join("alpha/SKILL.md"), "Do alpha, revised.").unwrap();
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         let adopted = app
             .adopt_instruction_epoch(&host, &session_id, &previous, &binding, &[])
             .unwrap();
@@ -2254,7 +2443,7 @@ fn provider_contexts_bind_skills_gate_dispatch_and_adopt_changes_at_an_epoch() {
         assert_eq!(adoption.payload["transitions"], json!(["alpha"]));
         // A refused transition (here: from a stale epoch) records no adoption.
         std::fs::write(fx.shared.join("alpha/SKILL.md"), "Do alpha, third.").unwrap();
-        confirm_observed(&fx, &app, &user);
+        confirm_observed(&fx, &app, &user).await;
         assert!(
             app.adopt_instruction_epoch(&host, &session_id, &previous, &binding, &[])
                 .is_err()
@@ -2277,6 +2466,59 @@ fn provider_contexts_bind_skills_gate_dispatch_and_adopt_changes_at_an_epoch() {
                 .count(),
             1
         );
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn eval_rollback_reaches_the_native_owners_of_first_skills_and_inherited_role_overrides() {
+    use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
+    let fx = Fx::new();
+    runtime().block_on(async {
+        let (human,_,_)=fx.principals();
+        let mut ports=fx.composition();
+        ports.application.settings=Some(devworks_engine::SettingsPorts{
+            roles:Arc::new(devworks_core::authority::HostRoles{store:fx.store.clone()}),
+            paths:Arc::new(devworks_adapters::paths::FsPathProbe),
+        });
+        let app=boot(ports).await.unwrap();
+        let p=ProjectId(id("project-a"));
+        project_agent(&fx,&human,"agent-a",p.0.as_str());
+        let scope=ConfigScope::Project(p.clone());
+        let apply = |source:&Value| {
+            let id=id(source["id"].as_str().unwrap());
+            let scope=scope.clone();
+            let proposal=write(&*fx.store,move|tx|{
+                let event=tx.evals().current_eval_adoption(&id,&scope)?.unwrap();
+                let adoption=Adoption::from_event(event)?.unwrap();
+                rollback_proposal(tx,&adoption)
+            }).unwrap();
+            let RollbackProposal::Review{operation,arguments}=proposal else {panic!("{proposal:?}")};
+            let revision=devworks_core::registry::find(&operation).unwrap().revisions.iter().max().unwrap().0;
+            applied(fx.command_at(&app,&human,&operation,revision,arguments));
+            operation
+        };
+        let draft=|family:&str,scope:Value,name:&str,text:&str|{
+            applied(fx.command(&app,&human,&format!("{family}.draft"),json!({"scope":scope,"name":name,"content":fx.upload_in(&human,text,ArtifactScope::Project(p.clone()))})))
+        };
+        let first=draft("skills",in_project("project-a"),"first-skill","Review this work.");
+        assert_eq!(project_names(&app,"project-a"), ["first-skill"]);
+        assert_eq!(apply(&first),"skills.set_enabled");
+        assert!(project_names(&app,"project-a").is_empty());
+        // An override of an existing skill must restore the same effective workspace definition.
+        let workspace=applied(fx.command(&app,&human,"skills.draft",json!({"scope":{"kind":"Workspace"},"name":"greeting","content":fx.upload(&human,"Default workspace greeting.")})));
+        let local=draft("skills",in_project("project-a"),"greeting","The project greeting.");
+        assert_eq!(apply(&local),"skills.set_enabled");
+        let effective=app.effective_skills_in(Some(&p)).unwrap();
+        assert!(effective.skills.iter().any(|s|s.name=="greeting" && json!(s.instruction_id)==workspace["id"]));
+
+        let inherited=setting(&*fx.store,AgentRole::Worker);
+        let worker=draft("roles",in_project("project-a"),"worker","Project-specific worker instructions.");
+        let role = || read(&*fx.store,|read|devworks_core::settings::service::role_instructions(read.configuration(),AgentRole::Worker,Some(&p)).map_err(|e|StorageError::InvalidRecord(format!("{e:?}"))));
+        assert_eq!(role().text,"Project-specific worker instructions.");
+        assert_eq!(apply(&worker),"settings.save_revision");
+        assert_eq!(role().text,inherited);
+        assert_eq!(ConfigScope::from(&role().source.source_scope),ConfigScope::Workspace);
         app.shutdown().await;
     });
 }

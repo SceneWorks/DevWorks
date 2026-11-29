@@ -200,6 +200,7 @@ pub fn prepare(
         recorded_context,
         skill_eligibility: None,
         recorded_revisions: None,
+        evaluation_sources: None,
         session_key,
         artifact_refs: tracked.references.into_inner(),
     })

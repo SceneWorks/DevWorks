@@ -1,4 +1,5 @@
 //! Approval and notification view state. All eligibility, promotion, and wakeups are server-owned.
+mod eval_failures;
 use crate::paged::Paged;
 use crate::theme;
 use devworks_core::protocol::records::{
@@ -28,6 +29,9 @@ pub struct DecisionsUi {
     pub notifications: Paged<NotificationRecord>,
     /// A refused notification read or change (the list's own failure is `notifications.error`).
     pub notification_error: Option<String>,
+    pub(crate) regression: Option<(String, serde_json::Value)>,
+    pub(crate) regression_id: Option<String>,
+    pub(crate) failure_editor: eval_failures::ReviewEditor,
     pub notification_project: Option<String>,
     pub unread_only: bool,
     pub unacknowledged_only: bool,
@@ -61,6 +65,9 @@ impl DecisionsUi {
         }
         self.approvals.reset();
         self.reviews.reset();
+        self.failure_editor = Default::default();
+        self.regression = None;
+        self.regression_id = None;
         self.notifications.reset();
         self.notification = None;
         self.reading_notification = None;
@@ -81,6 +88,7 @@ pub(crate) struct ApprovalStatus {
     pub(crate) stale: Option<bool>,
     pub(crate) content_digest: String,
     pub(crate) target_revision: String,
+    pub(crate) evaluation_binding: Option<String>,
 }
 impl From<&ApprovalViewRecord> for ApprovalStatus {
     fn from(p: &ApprovalViewRecord) -> Self {
@@ -90,8 +98,17 @@ impl From<&ApprovalViewRecord> for ApprovalStatus {
             stale: p.stale,
             content_digest: p.content_digest.as_str().into(),
             target_revision: p.target_revision.as_str().into(),
+            evaluation_binding: evaluation_binding(p).map(str::to_owned),
         }
     }
+}
+
+fn evaluation_binding(p: &ApprovalViewRecord) -> Option<&str> {
+    p.reviewed_content
+        .as_ref()?
+        .0
+        .pointer("/evaluation/binding")?
+        .as_str()
 }
 
 pub struct ApprovalText {
@@ -100,6 +117,86 @@ pub struct ApprovalText {
     pub(crate) page: usize,
     pub(crate) next: Option<String>,
     pub(crate) error: Option<String>,
+}
+
+/// Show measured behavior and coverage alongside the signed-off result.
+fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or("unknown").to_owned();
+    ui.strong(format!(
+        "{} · {}",
+        text(&result["subject"]["subject"]["name"]),
+        text(&result["label"])
+    ));
+    for suite in result["suites"].as_array().into_iter().flatten() {
+        let comparison = &suite["comparison"];
+        ui.label(format!(
+            "Suite {} · revision {} · {}",
+            text(&suite["id"]),
+            suite["revision"],
+            text(&suite["label"])
+        ));
+        for metric in comparison["metrics"].as_array().into_iter().flatten() {
+            let target = if metric["metric"] == comparison["targetMetric"] {
+                " (target)"
+            } else {
+                ""
+            };
+            ui.label(format!(
+                "{}{} · {}",
+                text(&metric["metric"]),
+                target,
+                text(&metric["label"])
+            ));
+            if let (Some(delta), Some(lower), Some(upper)) = (
+                metric["estimate"]["difference"].as_f64(),
+                metric["estimate"]["lower"].as_f64(),
+                metric["estimate"]["upper"].as_f64(),
+            ) {
+                ui.label(format!(
+                    "Change {:+.1} percentage points · interval {:+.1} to {:+.1}",
+                    delta * 100.,
+                    lower * 100.,
+                    upper * 100.
+                ));
+            }
+            ui.label(format!(
+                "{} · {} uncertainty",
+                text(&metric["method"]),
+                text(&metric["uncertainty"])
+            ));
+            for (name, count, coverage) in [
+                ("Baseline", "baselineRuns", "baselineCoverage"),
+                ("Candidate", "candidateRuns", "candidateCoverage"),
+            ] {
+                ui.label(format!(
+                    "{name} · {} runs · {} of {} eligible observations graded",
+                    metric[count],
+                    text(&metric[coverage]["graded"]),
+                    text(&metric[coverage]["eligible"])
+                ));
+            }
+        }
+    }
+    if let Some(contrast) = result.get("pairedContrast").filter(|v| v.is_object()) {
+        ui.label(format!(
+            "Paired contrast · {} baseline runs · {} candidate runs",
+            contrast["baselineRunCount"], contrast["candidateRunCount"]
+        ));
+        if let Some(total) = contrast["totalClaims"].as_u64() {
+            ui.label(format!(
+                "{} of {total} claims have supporting steps in the originating project",
+                contrast["supportedClaims"]
+            ));
+        }
+        for claim in contrast["claims"].as_array().into_iter().flatten() {
+            let support = if claim["supported"] == true {
+                "linked steps"
+            } else {
+                "unsupported"
+            };
+            ui.label(format!("{} · {support}", text(&claim["statement"])));
+        }
+    }
 }
 
 /// A small owner-derived package review carries its source bundle as an attachment. Large
@@ -296,6 +393,18 @@ pub(crate) fn required_approval_text(
 }
 #[derive(Clone)]
 pub(crate) enum Action {
+    AssessFailure(
+        String,
+        usize,
+        devworks_core::protocol::provider::Digest,
+        devworks_core::services::evals::failure_review::Assessment,
+        String,
+    ),
+    DraftImprovements(
+        String,
+        Box<devworks_engine::evals::failures::ImprovementDrafts>,
+    ),
+    ConfirmEvalRollback(String, serde_json::Value),
     Reload,
     Inspect(String),
     Decide(bool),
@@ -409,6 +518,10 @@ pub(crate) fn approval_detail(
         current.revision != p.revision.as_str()
             || current.content_digest != p.content_digest.as_str()
             || current.target_revision != p.target_revision.as_str()
+            || current
+                .evaluation_binding
+                .as_deref()
+                .is_some_and(|b| Some(b) != evaluation_binding(p))
     });
     if changed {
         ui.colored_label(theme::AMBER,"A newer proposal revision is available. This draft remains bound to the inspected revision.");
@@ -589,6 +702,19 @@ pub(crate) fn approval_detail(
     if ui.button("Refresh inspected proposal").clicked() {
         actions.push(Action::Inspect(p.id.as_str().into()));
     }
+    let evaluation = p
+        .reviewed_content
+        .as_ref()
+        .and_then(|v| v.0.get("evaluation"));
+    let override_required = evaluation.is_some_and(|v| v["overrideRequired"] == true);
+    if let Some(results) = evaluation.and_then(|v| v["subjects"].as_array()) {
+        for result in results {
+            eval_summary(ui, result);
+        }
+        if override_required {
+            ui.label("This change requires an explicit override. Record why you accept the evaluation result.");
+        }
+    }
     let desktop_takeover = p.operation_kind.0 == "desktop.request_control";
     if desktop_takeover {
         ui.label("Desktop control is waiting for your OK. Wait keeps this request pending and sends no input.");
@@ -623,6 +749,8 @@ pub(crate) fn approval_detail(
             approve,
             egui::Button::new(if desktop_takeover {
                 "OK"
+            } else if override_required {
+                "Override evaluation and approve exact proposal"
             } else if matches!(p.payload, Some(ApprovalContent::FindingRisk { .. })) {
                 "Accept this finding's risk"
             } else {

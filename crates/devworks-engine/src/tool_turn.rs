@@ -1260,9 +1260,13 @@ fn operation_update_text(
     if payload["operationId"] != operation_id.0.as_str() || payload["revision"] != revision.get() {
         return Err(StorageError::ScopeDenied);
     }
+    operation_update_rendered(&bytes)
+}
+
+fn operation_update_rendered(bytes: &[u8]) -> Result<String, StorageError> {
     Ok(format!(
         "Tool operation update: {}",
-        String::from_utf8(bytes).map_err(invalid)?
+        std::str::from_utf8(bytes).map_err(invalid)?
     ))
 }
 
@@ -2010,12 +2014,7 @@ pub(crate) fn dispatch_step(
             Err(StorageError::InvalidRecord(_)) => failed("tool_invalid_arguments"),
             Err(error) => return Err(error),
         }
-    } else if let Some(alias) =
-        crate::analysis_tools::Alias::from_capability(call.capability_id.as_str())
-    {
-        schemas
-            .selected_analysis_alias(ctx, alias, &call.input_schema)
-            .map_err(|_| StorageError::ScopeDenied)?;
+    } else if crate::native_aliases::Alias::from_capability(call.capability_id.as_str()).is_some() {
         let raw = artifacts
             .read_exact(store, ctx, &call.arguments, 8 * 1024 * 1024)
             .map_err(artifact_read_fault)?
@@ -2023,9 +2022,11 @@ pub(crate) fn dispatch_step(
         let args = devworks_core::framing::parse(&raw)
             .map_err(|_| invalid("recorded analysis tool arguments are invalid"))?;
         mark_dispatch_started(store, ctx, session_id, key, cancellation)?;
-        match alias.dispatch(
+        match schemas.dispatch_native_alias(
             engine,
             ctx,
+            &call.capability_id,
+            &call.input_schema,
             &ReadOptions {
                 cancellation: cancellation.cloned(),
                 deadline_ms: None,
@@ -2231,6 +2232,13 @@ fn record_response(
                 _ => return Err(invalid("tool result artifact without successful outcome")),
             }
         }
+        devworks_core::services::evals::production_tools::record(
+            tx,
+            &session_for_write,
+            &key_for_write,
+            &outcome,
+            bytes.as_deref(),
+        )?;
         let session = tx
             .sessions()
             .session(&session_for_write)?
@@ -2584,6 +2592,22 @@ fn record_observed_operation_update(
             },
         )?;
         let reference = version_ref(&version);
+        if update["untrustedRemoteContent"].is_null() && update.get("approval").is_none() {
+            let mut owners = linked
+                .iter()
+                .filter(|call| call.operation_id.as_ref() == Some(&operation_for_write));
+            if let Some(call) = owners.next()
+                && owners.next().is_none()
+            {
+                devworks_core::services::evals::production_tools::record_operation_status(
+                    tx,
+                    &session_for_write,
+                    call,
+                    &operation,
+                    &operation_update_rendered(&bytes)?,
+                )?;
+            }
+        }
         let batch = turn::batch_of(
             &session_for_write,
             tx.new_id(IdKind::TranscriptBatch),

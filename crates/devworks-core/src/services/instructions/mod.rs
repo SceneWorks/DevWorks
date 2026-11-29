@@ -60,8 +60,9 @@
 pub mod adoption;
 mod approval;
 mod commands;
-mod package_suites;
+pub(crate) mod package_suites;
 mod queries;
+pub(crate) use queries::{Standing, skill_items_considering};
 pub mod scan;
 pub mod suite;
 mod suite_ops;
@@ -71,6 +72,10 @@ pub use adoption::{
     EffectiveSkill, EffectiveSkills, SkillConflict, effective_skills, effective_skills_in,
 };
 pub use sync::SyncReport;
+
+pub(crate) fn skill_name_key(name: &str) -> String {
+    name.to_lowercase()
+}
 
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
@@ -136,7 +141,7 @@ pub const MAX_TEXT_BYTES: u64 = scan::MAX_INSTRUCTION_BYTES;
 pub(crate) const OBSERVED_ORIGIN: &str = "Observed";
 
 /// A skill folder change observed on disk that no person has confirmed yet: a human
-/// `skills.rollback` to it approves and activates it; nothing else can.
+/// reviews its proposal before the approval worker activates it.
 pub(crate) fn awaiting_confirmation(revision: &StoredInstructionRevision) -> bool {
     revision.state == InstructionRevisionState::Draft && revision.origin["kind"] == OBSERVED_ORIGIN
 }

@@ -1002,6 +1002,108 @@ pub struct DesktopBackend {
     host: Arc<Host>,
 }
 impl Backend for DesktopBackend {
+    fn assess_eval_failure(
+        &self,
+        group: &Id,
+        index: usize,
+        fingerprint: devworks_core::protocol::provider::Digest,
+        assessment: devworks_core::services::evals::failure_review::Assessment,
+        reason: String,
+        received: ControlEpoch,
+    ) -> Result<Id, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this failure again.".into());
+        }
+        let detail = self.eval_regression(group)?;
+        let decode = |key: &str| {
+            detail
+                .get(key)
+                .cloned()
+                .ok_or_else(|| "Unknown failure sample".to_owned())
+        };
+        let project = serde_json::from_value(decode("project")?).map_err(|e| e.to_string())?;
+        let subject =
+            serde_json::from_value(detail["subjects"][0].clone()).map_err(|e| e.to_string())?;
+        let selection =
+            serde_json::from_value(detail["samples"][index].clone()).map_err(|e| e.to_string())?;
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.evals().review_failing_instance(
+                &self.host.ctx,
+                project,
+                subject,
+                selection,
+                fingerprint,
+                assessment,
+                reason,
+            ))
+            .map(|r| r.id)
+            .map_err(|e| e.to_string())
+    }
+    fn draft_eval_improvements(
+        &self,
+        drafts: devworks_engine::evals::failures::ImprovementDrafts,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review these proposals again.".into());
+        }
+        use devworks_core::protocol::{CommandReply, results::DomainDecision};
+        let outcomes = self
+            .host
+            .runtime
+            .draft_eval_improvements(&self.host.ctx, drafts)
+            .map_err(|e| e.to_string())?;
+        for result in outcomes {
+            match result {
+                Ok(CommandReply::Recorded { receipt, .. })
+                    if matches!(
+                        receipt.decision,
+                        DomainDecision::Applied { .. } | DomainDecision::NoChange { .. }
+                    ) => {}
+                other => return Err(format!("Knowledge returned {other:?}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_regression(&self, id: &Id) -> Result<serde_json::Value, String> {
+        self.host
+            .runtime
+            .eval_regression(&self.host.ctx, id)
+            .map_err(|e| e.to_string())
+    }
+    fn confirm_eval_rollback(
+        &self,
+        id: &Id,
+        reviewed: &serde_json::Value,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this rollback again.".into());
+        }
+        use devworks_core::protocol::{CommandReply, results::DomainDecision};
+        let result = self
+            .host
+            .runtime
+            .confirm_eval_rollback(&self.host.ctx, id, reviewed)
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:?}"))?;
+        match result {
+            CommandReply::Recorded { receipt, .. }
+                if matches!(
+                    receipt.decision,
+                    DomainDecision::Applied { .. }
+                        | DomainDecision::Accepted { .. }
+                        | DomainDecision::NoChange { .. }
+                ) =>
+            {
+                Ok(())
+            }
+            other => Err(format!("The owning service returned {other:?}")),
+        }
+    }
+
     fn publish_current_screen(
         &self,
         screen: Option<(Id, devworks_core::protocol::records::ScreenContext)>,

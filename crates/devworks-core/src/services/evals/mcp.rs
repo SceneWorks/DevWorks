@@ -449,7 +449,26 @@ fn report(
     Ok(report)
 }
 
-fn stored(mut row: StoredMcpEvalRun) -> Result<EvalMcpCommandReport, StorageError> {
+pub(super) fn sample_projection(
+    read: &dyn ReadSnapshot,
+    project: &ProjectId,
+    command: &Id,
+    expected: &Digest,
+) -> Result<Value, StorageError> {
+    let event = read
+        .evals()
+        .mcp_command_event(project, command)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let actual = evidence(&event, EvidenceRead::Snapshot(read))?;
+    if !actual.source_final || &actual.digest != expected {
+        return Err(invalid("MCP source changed since grading"));
+    }
+    actual
+        .projection
+        .ok_or_else(|| invalid("MCP record unavailable"))
+}
+
+pub(super) fn stored(mut row: StoredMcpEvalRun) -> Result<EvalMcpCommandReport, StorageError> {
     super::take_grading_receipt(&mut row.report)?;
     let report: EvalMcpCommandReport =
         serde_json::from_value(row.report).map_err(|_| invalid("stored MCP eval report"))?;
@@ -541,6 +560,31 @@ pub(super) fn persist(
         source_final: current.source_final,
         report: super::encode_report(report, binding)?,
     })?;
+    if let Some(binding) = binding.filter(|_| current.source_final) {
+        let project = &report.source.project_id;
+        let source = super::comparison::WorkSource::McpCommand {
+            project_id: project.clone(),
+            command_id: report.source.command_id.clone(),
+        };
+        super::failure_review::nominate(
+            tx,
+            project,
+            &report.suite,
+            binding,
+            report
+                .run
+                .instances
+                .0
+                .iter()
+                .filter(|i| matches!(i.outcome, EvalOutcome::Failed))
+                .map(|i| super::failure_review::FailureSelection {
+                    source: source.clone(),
+                    report: report.id.clone(),
+                    check: i.check_id.clone(),
+                    step: None,
+                }),
+        )?;
+    }
     Ok(report.clone())
 }
 
@@ -671,14 +715,20 @@ impl EvalService {
             if evidence.live {
                 return Ok(None);
             }
-            let report = report(evidence, suite, self.clock.now_ms().get(), None)?;
+            let binding = super::measurement::automatic_binding(
+                super::adoption::Reader::Snapshot(snapshot),
+                Some(project),
+                None,
+                suite,
+            )?;
+            let report = report(evidence, suite, self.clock.now_ms().get(), binding.as_ref())?;
             Ok(snapshot
                 .evals()
                 .mcp_eval_run(&report.id)?
                 .is_none()
-                .then_some(report))
+                .then_some((report, binding)))
         })?;
-        let Some(report) = prepared.filter(|_| !stopped()) else {
+        let Some((report, binding)) = prepared.filter(|_| !stopped()) else {
             return Ok(false);
         };
         run_write(store, WriteOptions::observed(), move |tx| {
@@ -691,7 +741,16 @@ impl EvalService {
             if tx.evals().mcp_eval_run(&report.id)?.is_some() {
                 return Ok(false);
             }
-            persist(tx, &report, &event, true, None)?;
+            if super::measurement::automatic_binding(
+                super::adoption::Reader::Write(tx),
+                Some(&report.source.project_id),
+                None,
+                &report.suite,
+            )? != binding
+            {
+                return Err(StorageError::Busy);
+            }
+            persist(tx, &report, &event, true, binding.as_ref())?;
             Ok(true)
         })
     }

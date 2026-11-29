@@ -94,11 +94,22 @@ impl Fixture {
             .lock()
             .unwrap()
             .insert("agent-a".into(), AgentRole::Worker);
-        let cases = UseCases::new().with_settings(Arc::new(svc::SettingsService {
-            roles: roles.clone(),
-            paths: Arc::new(Paths),
-            ids: h.ids.clone(),
-        }));
+        let cases = UseCases::new()
+            .with_settings(Arc::new(svc::SettingsService {
+                roles: roles.clone(),
+                paths: Arc::new(Paths),
+                ids: h.ids.clone(),
+            }))
+            .with_approvals(Arc::new(
+                devworks_core::services::approvals::ApprovalService::new(
+                    h.ids.clone(),
+                    h.clock.clone(),
+                    roles.clone(),
+                    Arc::new(devworks_core::services::runs::ControlService::new(
+                        h.ids.clone(),
+                    )),
+                ),
+            ));
         Self {
             h,
             store,
@@ -154,6 +165,38 @@ impl Fixture {
                 &assignments,
             ))
         })
+    }
+    /// Exercise the native decision owner and its exact authenticated input.
+    fn review(&self, actor: &str, p: &ProposalRecord) {
+        let scope = &p.body["evaluation"];
+        assert_eq!(scope["overrideRequired"], true);
+        let reason = devworks_core::services::evals::adoption::decision_reason(
+            scope,
+            "Reviewed the unvalidated role instructions",
+            true,
+        )
+        .unwrap();
+        let input = json!({"proposalId":p.id,"expectedRevision":p.revision.to_string(),"contentDigest":p.body["contentDigest"],"decision":"Approve","rationale":reason});
+        let typed = serde_json::from_value(input.clone()).unwrap();
+        let ctx = devworks_core::context::HostIngress::new(&self.store)
+            .human_decision_context(&self.ctx(actor), &typed)
+            .unwrap();
+        let mut body = input;
+        body["kind"] = json!("approvals.record_human_decision");
+        let frame = json!({"mode":"Command","schemaRevision":3,"protocol":"1.0-draft.1","requestKey":self.key(),"body":body});
+        let reply = self
+            .cases
+            .command(
+                &self.gateway(),
+                &ctx,
+                "approvals.record_human_decision",
+                frame.to_string().as_bytes(),
+            )
+            .unwrap();
+        assert!(
+            matches!(&reply,CommandReply::Recorded{receipt,..} if matches!(receipt.decision, DomainDecision::Applied{..})),
+            "{reply:?}"
+        );
     }
     fn key(&self) -> String {
         let n = self.n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -794,9 +837,10 @@ fn agent_proposals_need_human_approval_and_keep_history() {
     );
 
     let (p, user) = (proposal.clone(), f.ctx("user-a"));
-    let approved = f
-        .write(move |tx| Ok(svc::approve_proposal(tx, &user, &p, 1)))
-        .unwrap();
+    let bypass = f.write(move |tx| Ok(svc::approve_proposal(tx, &user, &p, 1)));
+    assert!(matches!(bypass, Err(svc::Failure::Refused(_))));
+    f.review("user-a", &staged);
+    let approved = f.read(|r| r.proposal(&proposal)).unwrap();
     assert_eq!(approved.state, ProposalState::Approved);
     assert_eq!(approved.applied_revision, Some(2));
     assert_eq!(
@@ -929,9 +973,7 @@ fn rejection_and_concurrent_edits_require_reconciliation() {
         matches!(&own, Err(svc::Failure::Refused(r)) if r.code == DomainErrorCode::PermissionDenied),
         "{own:?}"
     );
-    let (p, user) = (pid.clone(), f.ctx("user-b"));
-    f.write(move |tx| Ok(svc::approve_proposal(tx, &user, &p, 2)))
-        .unwrap();
+    f.review("user-b", &rec);
     assert_eq!(f.effective(ws(), key).value.value.0, json!("Dream more."));
     assert_eq!(
         f.effective(ws(), "power.keepAwake").value.value.0,

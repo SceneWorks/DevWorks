@@ -160,6 +160,7 @@ pub struct InvocationContext {
     keep_working_project: Option<(ProjectId, i64)>,
     workspace_reply: Option<WorkspaceReply>,
     reviewed_operation: Option<ReviewedOperation>,
+    eval_write_fence: Option<std::sync::Arc<crate::services::evals::monitor::EvalWriteFence>>,
 }
 
 /// A reply claimed from the ordered workspace queue. The invocation ID is its durable operation.
@@ -309,7 +310,23 @@ impl InvocationContext {
             keep_working_project: None,
             workspace_reply: None,
             reviewed_operation: None,
+            eval_write_fence: None,
         }
+    }
+
+    /// Adds a state precondition to an already authorized native Human action.
+    pub fn with_eval_write_fence(
+        &self,
+        fence: crate::services::evals::monitor::EvalWriteFence,
+    ) -> Self {
+        let mut ctx = self.clone();
+        ctx.eval_write_fence = Some(std::sync::Arc::new(fence));
+        ctx
+    }
+    pub(crate) fn eval_write_fence(
+        &self,
+    ) -> Option<&crate::services::evals::monitor::EvalWriteFence> {
+        self.eval_write_fence.as_deref()
     }
 
     /// Whether trusted human ingress bound this exact, complete decision. This is not a grant

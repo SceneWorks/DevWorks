@@ -114,6 +114,10 @@ pub struct RecordedProviderContext {
     pub role_instruction_digest: String,
     #[serde(default)]
     pub repository_revisions: Vec<(Id, String)>,
+    #[serde(default)]
+    pub instruction_sources_complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_results: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -149,6 +153,53 @@ impl RecordedProviderContext {
             .collect();
         let role_instruction_digest =
             crate::fingerprint::sha256_hex(prefix.join("\n\n").as_bytes());
+        use crate::providers::context::{ContentBlock, ResultBlock};
+        let mut calls = std::collections::HashMap::new();
+        let mut tool_results = Vec::new();
+        let mut complete = true;
+        for block in context.messages.iter().flat_map(|m| &m.content) {
+            match block {
+                ContentBlock::Native { .. } => complete = false,
+                ContentBlock::ToolCall {
+                    call_id, arguments, ..
+                } => {
+                    if calls.insert(call_id, arguments).is_some() {
+                        complete = false;
+                    }
+                }
+                ContentBlock::ToolResult {
+                    call_id,
+                    operation_id,
+                    content,
+                    ..
+                } => {
+                    let Some(args) = calls.remove(call_id) else {
+                        complete = false;
+                        continue;
+                    };
+                    let binding = super::production_tools::call_binding(call_id, args);
+                    if content.is_empty() {
+                        complete = false;
+                    }
+                    for (index, block) in content.iter().enumerate() {
+                        match block {
+                            ResultBlock::Text { text }
+                                if index == 0
+                                    || (operation_id.is_some()
+                                        && text.starts_with("Tool operation update: ")) =>
+                            {
+                                tool_results.push((
+                                    binding.clone(),
+                                    crate::fingerprint::sha256_hex(text.as_bytes()),
+                                ))
+                            }
+                            _ => complete = false,
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         Self {
             sources: context
                 .skill_stamp
@@ -170,6 +221,8 @@ impl RecordedProviderContext {
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
             role_instruction_digest,
+            instruction_sources_complete: complete,
+            tool_results,
             repository_revisions: context
                 .instruction_stamps
                 .iter()

@@ -259,6 +259,26 @@ fn commit(
     origin: Value,
 ) -> Result<ConfigRevision, StorageError> {
     let scope = &current.scope;
+    if origin["kind"] != "RoleInstruction" {
+        use crate::services::evals::adoption::{self, Reader};
+        for change in adoption::settings::changes(tx.configuration(), current, plan)? {
+            let mut evidence = adoption::evaluate(&mut Reader::Write(tx), scope, &change)?;
+            evidence["owner"] = json!("settings");
+            if let Some(routes) =
+                crate::services::evals::treatment::tier_change(tx.router(), current, plan, &change)?
+            {
+                evidence["derivedRoutes"] = routes;
+            }
+            adoption::adopted(
+                tx,
+                ctx.principal(),
+                scope,
+                &change,
+                evidence,
+                origin["kind"].as_str().unwrap_or("SettingsSaved"),
+            )?;
+        }
+    }
     let doc = body(plan, ctx.principal(), tx.now_ms(), origin.clone());
     super::secrets::retain(tx, &doc)?;
     let saved = tx.configuration().append_revision(
@@ -268,6 +288,7 @@ fn commit(
         model::BODY_SCHEMA_VERSION,
         doc,
     )?;
+    crate::services::evals::adoption::settings_changed(tx, scope, plan, saved.revision)?;
     let changes: Vec<Value> = plan
         .changed
         .iter()
@@ -675,12 +696,20 @@ fn stage(
     planned: &Plan,
 ) -> Result<ProposalRecord, StorageError> {
     let id = tx.new_id(IdKind::Operation);
-    let doc = proposal_body(
+    let mut doc = proposal_body(
         entries,
         planned,
         provenance(ctx),
         &[ctx.principal().0.as_str().to_owned()],
     );
+    if let Some(review) = crate::services::evals::adoption::settings::plan_review(
+        &mut crate::services::evals::adoption::Reader::Write(tx),
+        current,
+        planned,
+        ctx.principal_kind() == PrincipalKind::Human,
+    )? {
+        doc["evaluation"] = review;
+    }
     super::secrets::retain(tx, &doc)?;
     let record = tx.configuration().stage(NewProposal {
         id: id.clone(),
@@ -766,6 +795,15 @@ pub fn approve_proposal(
     id: &Id,
     expected_revision: i64,
 ) -> Result<ProposalRecord, Failure> {
+    approve_reviewed(tx, ctx, id, expected_revision, None)
+}
+pub(crate) fn approve_reviewed(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    id: &Id,
+    expected_revision: i64,
+    decision: Option<&crate::operations::approvals::RecordHumanDecisionInput>,
+) -> Result<ProposalRecord, Failure> {
     require_human(tx, ctx)?;
     let p = pending(tx, id, expected_revision)?;
     let approver = ctx.principal().0.as_str();
@@ -781,6 +819,21 @@ pub fn approve_proposal(
     let blocking: Vec<&Issue> = planned.blocking().collect();
     if !blocking.is_empty() {
         return Err(plan_refusal(&blocking, &p.scope).into());
+    }
+    let human = tx.actors().actor_kind(&p.author)? == Some(PrincipalKind::Human);
+    let eval = crate::services::evals::adoption::settings::plan_review(
+        &mut crate::services::evals::adoption::Reader::Write(tx),
+        &current,
+        &planned,
+        human,
+    )?;
+    if let Some(review) = eval
+        && !decision.is_some_and(|i| {
+            ctx.human_decision_matches(i)
+                && crate::services::evals::adoption::accepts(&review, &i.rationale.0)
+        })
+    {
+        return Err(denied("review_exact_eval_comparison"));
     }
     let saved = commit(
         tx,
@@ -868,7 +921,16 @@ pub fn reconcile_proposal(
     if !authors.contains(&reconciler) {
         authors.push(reconciler);
     }
-    let doc = proposal_body(&entries, &planned, p.body["provenance"].clone(), &authors);
+    let mut doc = proposal_body(&entries, &planned, p.body["provenance"].clone(), &authors);
+    let human = tx.actors().actor_kind(&p.author)? == Some(PrincipalKind::Human);
+    if let Some(review) = crate::services::evals::adoption::settings::plan_review(
+        &mut crate::services::evals::adoption::Reader::Write(tx),
+        &current,
+        &planned,
+        human,
+    )? {
+        doc["evaluation"] = review;
+    }
     super::secrets::retain(tx, &doc)?;
     let reconciled = tx.configuration().update_proposal(
         id,

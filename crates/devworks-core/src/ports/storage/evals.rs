@@ -1,5 +1,5 @@
 //! Immutable eval reports, stored separately from the session and the work they measure.
-use super::{EventRecord, StorageError};
+use super::{ConfigScope, EventRecord, StorageError};
 use crate::protocol::records::IndexRunRecord;
 use crate::protocol::{Id, ProjectId};
 use serde_json::Value;
@@ -50,13 +50,53 @@ pub struct EvalEvidence {
     pub calibration: Option<(String, bool, bool)>,
 }
 
+/// Cohort membership comes from the session clock, native accounting and the exact graded
+/// terminal boundary. Null report IDs denote work awaiting its first common grade.
+pub struct EvalMonitorSession {
+    pub session: Id,
+    pub task_kind: String,
+    pub steps: i64,
+    pub model: String,
+    pub routing: String,
+    pub report: Option<Id>,
+}
+
 pub trait EvalRead {
+    fn current_eval_adoption(
+        &self,
+        source: &Id,
+        scope: &ConfigScope,
+    ) -> Result<Option<EventRecord>, StorageError>;
+    fn eval_adoptions(
+        &self,
+        after: i64,
+        through: i64,
+        limit: u16,
+    ) -> Result<Vec<EventRecord>, StorageError>;
+    fn eval_monitor_sessions(
+        &self,
+        project: Option<&ProjectId>,
+        from: i64,
+        until: i64,
+        binding: &str,
+        after: Option<&Id>,
+        limit: u16,
+    ) -> Result<Vec<EvalMonitorSession>, StorageError>;
+
     fn eval_evidence(
         &self,
         project: &ProjectId,
         run: &Id,
         key: &str,
     ) -> Result<Option<Value>, StorageError>;
+    /// Native rubric manifests for a project and metric, in exclusive ascending run order.
+    fn rubric_runs(
+        &self,
+        project: &ProjectId,
+        metric: &Id,
+        after: Option<&Id>,
+        limit: u16,
+    ) -> Result<Vec<Id>, StorageError>;
     /// Matching human labels, total labels and labels given blind for this measurement.
     fn rubric_agreement(
         &self,
@@ -100,6 +140,8 @@ pub trait EvalRead {
         after: i64,
         through: i64,
         measurement_digest: &str,
+        binding: Option<&str>,
+        excluded_projects: &[String],
         limit: u16,
     ) -> Result<Vec<EventRecord>, StorageError>;
     /// The typed indexing result in the exact receipt for this decided command.

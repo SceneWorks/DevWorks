@@ -1,5 +1,6 @@
 //! `router.configure` decisions for connections.
 use super::*;
+use crate::services::evals::adoption::routing;
 
 /// The fields of a `Connection` action.
 pub(super) struct ConnectionEdit<'a> {
@@ -321,6 +322,20 @@ impl ConnectionService {
         let saved = tx
             .router()
             .put_connection(&next, current.as_ref().map(|c| c.revision))?;
+        routing::adopt(
+            tx,
+            actor,
+            &saved.id,
+            current
+                .as_ref()
+                .map(routing::connection_revision)
+                .transpose()?,
+            routing::connection_revision(&saved)?,
+            "ConnectionConfigured",
+        )?;
+        if let Some(prior) = &current {
+            crate::services::evals::router_rollback::connection(tx, prior, &saved)?;
+        }
         if credential_changed || profile_changed || endpoint_changed {
             self.cancel_flows(&saved.id);
             clear_profile_cooldowns(tx, &saved)?;
@@ -367,6 +382,17 @@ impl ConnectionService {
             ));
         }
         tx.router().delete_connection(id, expected)?;
+        routing::adopt(
+            tx,
+            actor,
+            id,
+            Some(routing::connection_revision(&c)?),
+            crate::services::evals::adoption::revision(
+                expected + 1,
+                &crate::fingerprint::canonical_digest_or_text(&json!(null)),
+            )?,
+            "ConnectionRemoved",
+        )?;
         self.cancel_flows(id);
         event(
             tx,
@@ -438,6 +464,14 @@ impl ConnectionService {
         }
         next.updated_at_ms = now;
         let saved = tx.router().put_connection(&next, Some(c.revision))?;
+        routing::adopt(
+            tx,
+            actor,
+            id,
+            Some(routing::connection_revision(&c)?),
+            routing::connection_revision(&saved)?,
+            "SubscriptionRiskChanged",
+        )?;
         if !accepted {
             self.cancel_flows(id);
         }

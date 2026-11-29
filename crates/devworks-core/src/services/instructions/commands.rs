@@ -413,10 +413,24 @@ impl InstructionService {
                 result: result(kind, Op::SetEnabled, record(&item, &revision, None)?),
             });
         }
+        let before = crate::services::evals::adoption::instructions::effective_skill(
+            tx.instructions(),
+            &item,
+        )?;
+        let disabled_baseline = (!item.enabled && before.is_none())
+            .then(|| crate::services::evals::adoption::disabled_skill_revision(&item))
+            .transpose()?;
         item.enabled = enabled;
         item.version += 1;
         item.updated_at_ms = tx.now_ms();
         tx.instructions().update_instruction_item(&item)?;
+        crate::services::evals::adoption::instructions::enabled(
+            tx,
+            ctx.principal(),
+            &item,
+            before,
+            disabled_baseline,
+        )?;
         event(
             tx,
             ctx.principal(),
@@ -597,6 +611,14 @@ impl InstructionService {
         let previous = item.active_revision;
         item.latest_revision = revision.revision;
         if human {
+            crate::services::evals::adoption::instructions::observe(
+                tx,
+                ctx.principal(),
+                &item,
+                &revision,
+                "HumanSaved",
+                None,
+            )?;
             item.active_revision = Some(revision.revision);
             item.confined_project = None;
             supersede_disk(&mut item);
@@ -793,11 +815,14 @@ impl InstructionService {
         let item = visible_item(tx.instructions(), ctx, id, kind)?;
         super::package_suites::require_schema(&item, command.schema_revision().0)?;
         let package = item.origin == InstructionOrigin::Package;
-        if !package && ctx.principal_kind() == PrincipalKind::Human {
+        let revision = visible_revision(tx.instructions(), ctx, &item, expected)?;
+        let observed = kind == InstructionKind::Skill
+            && revision.origin["kind"] == super::OBSERVED_ORIGIN
+            && ctx.principal_kind() == PrincipalKind::Human;
+        if !package && !observed && ctx.principal_kind() == PrincipalKind::Human {
             // A person saves their own local drafts directly.
             return Err(invalid("human_saves_directly"));
         }
-        let revision = visible_revision(tx.instructions(), ctx, &item, expected)?;
         super::package_suites::require_current(
             tx.packages(),
             ctx,
@@ -805,14 +830,16 @@ impl InstructionService {
             &revision,
             command.schema_revision().0,
         )?;
-        if revision.state != InstructionRevisionState::Draft {
+        let expired = revision.state == InstructionRevisionState::Proposed
+            && crate::services::evals::adoption::instructions::expired_grant(tx, &revision)?;
+        if revision.state != InstructionRevisionState::Draft && !expired {
             return Err(refusal(
                 DomainErrorCode::Conflict,
                 "instruction_revision",
                 Some(&item.id),
             ));
         }
-        if !package && revision.author != *ctx.principal() {
+        if !package && !observed && revision.author != *ctx.principal() {
             return Err(denied("draft_author"));
         }
         if revision.content_digest != digest {
@@ -888,6 +915,16 @@ impl InstructionService {
         .map_err(|e| StorageError::InvalidRecord(format!("instruction proposal: {e}")))?;
         let approval =
             crate::services::approvals::stage_saved(tx, ctx, &input, &request, &preview)?;
+        if expired {
+            tx.instructions().set_instruction_revision_state(
+                &item.id,
+                revision.revision,
+                InstructionRevisionState::Proposed,
+                InstructionRevisionState::Draft,
+                None,
+                None,
+            )?;
+        }
         tx.instructions().set_instruction_revision_state(
             &item.id,
             revision.revision,
@@ -954,6 +991,7 @@ impl InstructionService {
             }
         }
         let mut confirmed = false;
+        let mut reviewed_binding = None;
         let approval_id = match a.proposal {
             // Activation of reviewed agent content: only the exact approved proposal.
             Some(proposal) => {
@@ -987,6 +1025,30 @@ impl InstructionService {
                     || !binding_matches(&reviewed.binding, &item, &target, proposal)
                 {
                     return Err(denied("instruction_proposal"));
+                }
+                if let Some(current) =
+                    crate::services::evals::adoption::instructions::approved_review(
+                        &mut crate::services::evals::adoption::Reader::Write(tx),
+                        &approval,
+                    )?
+                {
+                    let audit = tx
+                        .decisions()
+                        .human_decision(
+                            crate::ports::storage::ApprovalSource::Generic,
+                            &approval_id,
+                        )?
+                        .ok_or_else(|| denied("review_exact_eval_comparison"))?;
+                    if audit.decision != "Approved"
+                        || audit.reviewed_snapshot["reviewedContent"]["evaluation"] != current
+                        || !audit
+                            .rationale
+                            .as_ref()
+                            .is_some_and(|r| crate::services::evals::adoption::accepts(&current, r))
+                    {
+                        return Err(denied("review_exact_eval_comparison"));
+                    }
+                    reviewed_binding = current.get("binding").cloned();
                 }
                 // An agent's suite draft keeps the active revision's accepted exceptions; one
                 // whose exceptions differ (taken from an unconfirmed folder change, or overtaken
@@ -1053,6 +1115,13 @@ impl InstructionService {
                 // activated only through its reviewed proposal.
                 require_human(tx, ctx)?;
                 confirmed = super::awaiting_confirmation(&target);
+                if confirmed && kind == InstructionKind::Skill {
+                    return Err(refusal(
+                        DomainErrorCode::ApprovalRequired,
+                        "skills.propose",
+                        Some(&item.id),
+                    ));
+                }
                 if !confirmed && target.state != InstructionRevisionState::Approved {
                     return Err(refusal(
                         DomainErrorCode::ApprovalRequired,
@@ -1118,6 +1187,18 @@ impl InstructionService {
             target.state = InstructionRevisionState::Approved;
             target.decided_at_ms = Some(now);
         }
+        crate::services::evals::adoption::instructions::observe(
+            tx,
+            ctx.principal(),
+            &item,
+            &target,
+            if approval_id.is_some() {
+                "ApprovedProposal"
+            } else {
+                "HumanRestore"
+            },
+            reviewed_binding.as_ref(),
+        )?;
         item.active_revision = Some(target.revision);
         item.confined_project = None;
         supersede_disk(&mut item);
@@ -1164,7 +1245,7 @@ impl InstructionService {
                 "contentDigest": target.content_digest,
                 "approvalId": approval_id.as_ref().map(Id::as_str),
                 "proposalId": a.proposal.map(Id::as_str),
-                "confirmedObservation": confirmed,
+                "confirmedObservation": confirmed || (target.origin["kind"] == "Observed" && approval_id.is_some()),
                 "provenance": provenance(ctx),
             }),
         )?;
@@ -1335,6 +1416,14 @@ impl InstructionService {
         };
         tx.instructions().insert_instruction_revision(&revision)?;
         let previous = item.active_revision;
+        crate::services::evals::adoption::instructions::observe(
+            tx,
+            ctx.principal(),
+            &item,
+            &revision,
+            "HumanRestore",
+            None,
+        )?;
         item.latest_revision = revision.revision;
         item.active_revision = Some(revision.revision);
         item.version += 1;

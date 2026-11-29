@@ -310,7 +310,7 @@ fn production_attribution(
                         &session,
                         &entry,
                     )?;
-                    matches_material(&material, subject, revision)
+                    matches_production_source(read, &session, &material, subject, revision)?
                 }
             } else {
                 if build {
@@ -341,6 +341,77 @@ pub(super) fn matches_running_build(
         && image == Some(&revision.content)
 }
 
+/// Older boundaries predate a new override’s logical ID. Accept only the earlier effective
+/// owner identified by this adoption, or the proved absence of this skill in a complete catalog.
+pub(super) fn matches_production_source(
+    read: &dyn ReadSnapshot,
+    session: &crate::ports::storage::StoredSession,
+    material: &[crate::services::sessions::transcript::ContextSourceInput],
+    subject: &SubjectComparison,
+    revision: &SubjectRevision,
+) -> Result<bool, StorageError> {
+    if matches_material(material, subject, revision) {
+        return Ok(true);
+    }
+    if revision != &subject.baseline
+        || !matches!(
+            subject.subject.kind,
+            EvalSubjectKind::Skill | EvalSubjectKind::Role
+        )
+    {
+        return Ok(false);
+    }
+    let Some(item) = read.instructions().instruction_item(&subject.source_id)? else {
+        return Ok(false);
+    };
+    if item
+        .scope
+        .project_id()
+        .is_some_and(|p| Some(p) != session.project_id.as_ref())
+    {
+        return Ok(false);
+    }
+    let Some(event) = read.evals().current_eval_adoption(&item.id, &item.scope)? else {
+        return Ok(false);
+    };
+    if event.payload["subject"] != serde_json::json!(subject) {
+        return Ok(false);
+    }
+    let evidence = &event.payload["evidence"];
+    if let Some(id) = evidence["previousInstruction"]
+        .as_str()
+        .and_then(|id| Id::new(id).ok())
+    {
+        let mut prior = subject.clone();
+        prior.source_id = id;
+        return Ok(matches_material(material, &prior, revision));
+    }
+    if matches!(subject.subject.kind, EvalSubjectKind::Skill)
+        && &super::super::adoption::absent_skill_revision(&item)? == revision
+        && evidence
+            .get("previousInstruction")
+            .is_some_and(|v| v.is_null())
+    {
+        let mut saw = false;
+        for source in material.iter().filter(|s| s.kind == "eval.skill") {
+            saw = true;
+            if source.source_id.as_str() == "none-eval-skill" {
+                continue;
+            }
+            let Some(owner) = read.instructions().instruction_item(&source.source_id)? else {
+                return Ok(false);
+            };
+            if crate::services::instructions::skill_name_key(&owner.name)
+                == crate::services::instructions::skill_name_key(&item.name)
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(saw);
+    }
+    Ok(false)
+}
+
 pub(super) fn matches_material(
     material: &[crate::services::sessions::transcript::ContextSourceInput],
     subject: &SubjectComparison,
@@ -350,10 +421,16 @@ pub(super) fn matches_material(
         subject.is_recorded_kind(&source.kind)
             && source.source_id == subject.source_id
             && source.source_revision == revision.revision.get()
-            && source
+            && (source
                 .artifact
                 .as_ref()
                 .is_some_and(|artifact| artifact.sha256 == revision.content)
+                || material.iter().any(|w| {
+                    w.source_id == source.source_id
+                        && w.source_revision == source.source_revision
+                        && w.kind
+                            == format!("eval.digest.{}.{}", source.kind, revision.content.as_str())
+                }))
     })
 }
 
@@ -380,7 +457,12 @@ pub(super) fn revision_changes(
         .collect();
     keys.into_iter()
         .filter_map(|key @ (kind, source)| {
-            if subject.is_recorded_kind(kind) && source == subject.source_id.as_str() {
+            let category = kind
+                .strip_prefix("eval.digest.")
+                .and_then(|s| s.rsplit_once('.'))
+                .map(|(category, _)| category)
+                .unwrap_or(kind);
+            if subject.is_recorded_kind(category) && source == subject.source_id.as_str() {
                 return None;
             }
             let baseline_versions = baseline.revisions.get(key);
