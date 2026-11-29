@@ -12,14 +12,14 @@ use devworks_core::ports::storage::{
 };
 use devworks_core::protocol::records::EvalSuiteSnapshot;
 use devworks_core::protocol::{Id, ProjectId};
-use devworks_core::services::evals::{
-    EvalService,
-    skill_delivery::{SkillDeliveryPeriod, SkillDeliveryReport, SkillDeliveryScope},
-};
 use devworks_core::services::evals::comparison::{
     self, ComparisonCohorts, ComparisonDefinition, ComparisonEvidence, ContrastClaim,
     NativeTrialRunRef, NativeTrialStepRef, PairedContrast, PairedContrastDefinition, RecordedGrade,
     RubricSelection, TrialRun, WorkSource,
+};
+use devworks_core::services::evals::{
+    EvalService,
+    skill_delivery::{SkillDeliveryPeriod, SkillDeliveryReport, SkillDeliveryScope},
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

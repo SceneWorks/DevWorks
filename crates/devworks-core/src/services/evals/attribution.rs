@@ -184,7 +184,10 @@ pub(super) fn identity(rows: &[StoredContextSource]) -> Result<String, StorageEr
         .ok_or_else(|| invalid("missing evaluation revision manifest"))
 }
 
-pub(super) fn evaluate(rows: &[StoredContextSource], epoch: i64) -> Result<EvalRevisionContext, StorageError> {
+pub(super) fn evaluate(
+    rows: &[StoredContextSource],
+    epoch: i64,
+) -> Result<EvalRevisionContext, StorageError> {
     evaluate_with_material(rows, epoch).map(|(context, _)| context)
 }
 
