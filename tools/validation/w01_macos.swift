@@ -1,4 +1,5 @@
 import ApplicationServices
+import Darwin
 import Foundation
 
 struct MeasurementError: Error, CustomStringConvertible {
@@ -67,23 +68,49 @@ func openLog(_ path: URL) throws -> FileHandle {
     return try FileHandle(forWritingTo: path)
 }
 
-struct Desktop {
+final class Desktop {
     let process: Process
-    let window: AXUIElement
-    let launchedAfterMilliseconds: Double
-    let initialBuild: Bool
+    let profile: URL
+    let log: URL
+    var window: AXUIElement?
+    var notificationState: NSNumber?
+    var launchedAfterMilliseconds = 0.0
+
+    private init(process: Process, profile: URL, log: URL) {
+        self.process = process
+        self.profile = profile
+        self.log = log
+    }
+
+    deinit {
+        guard process.isRunning else { return }
+        if let window, Self.closeWindow(window) {
+            _ = try? wait(3, "Waiting for native close") { process.isRunning ? nil : true }
+        }
+        if process.isRunning {
+            process.terminate()
+            _ = try? wait(2, "Waiting for termination") { process.isRunning ? nil : true }
+        }
+        if process.isRunning {
+            _ = kill(process.processIdentifier, SIGKILL)
+            _ = try? wait(2, "Waiting for forced cleanup") { process.isRunning ? nil : true }
+        }
+        if !process.isRunning { process.waitUntilExit() }
+    }
 
     static func launch(
-        executable: URL, profile: URL, logs: URL, runName: String, guardSeconds: Int, clean: Bool
+        executable: URL, profile: URL, logs: URL, runName: String, guardSeconds: Int
     ) throws -> Desktop {
         let process = Process()
-        let log = try openLog(logs.appendingPathComponent("\(runName).log"))
+        let logPath = logs.appendingPathComponent("\(runName).log")
+        let log = try openLog(logPath)
         process.executableURL = executable
         process.arguments = ["--data-dir", profile.path, "--close-after-secs", String(guardSeconds)]
         process.standardOutput = log
         process.standardError = log
         let launched = monotonic()
         try process.run()
+        let desktop = Desktop(process: process, profile: profile, log: logPath)
         let app = AXUIElementCreateApplication(process.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.15)
         let pair: (AXUIElement, AXUIElement, NSNumber) = try wait(35, "\(runName) lacked a native Notifications control") {
@@ -96,6 +123,8 @@ struct Desktop {
             return nil
         }
         let (window, button, state) = pair
+        desktop.window = window
+        desktop.notificationState = state
         guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else {
             throw MeasurementError(description: "\(runName) could not press Notifications")
         }
@@ -105,15 +134,42 @@ struct Desktop {
                   value != state else { return nil }
             return value
         }
-        return Desktop(process: process, window: window,
-                       launchedAfterMilliseconds: (monotonic() - launched) * 1000,
-                       initialBuild: clean)
+        desktop.launchedAfterMilliseconds = (monotonic() - launched) * 1000
+        guard try desktop.runtimeLog().contains(where: { line in
+            line.hasPrefix("devworks: runtime booted in ") &&
+                line.contains(" at \(profile.path) (recovery:")
+        }) else {
+            throw MeasurementError(description: "\(runName) lacked a successful runtime boot at its disposable profile")
+        }
+        return desktop
+    }
+
+    func restoreNotifications() throws {
+        guard let window, let initial = notificationState,
+              let button = notifications(window),
+              AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else {
+            throw MeasurementError(description: "Could not restore Notifications before idle")
+        }
+        let _: NSNumber = try wait(5, "Notifications did not return to its pre-action state") {
+            guard let button = notifications(window),
+                  let state = attribute(button, kAXValueAttribute) as? NSNumber,
+                  state == initial else { return nil }
+            return state
+        }
+    }
+
+    private func runtimeLog() throws -> [Substring] {
+        try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+    }
+
+    private static func closeWindow(_ window: AXUIElement) -> Bool {
+        guard let value = attribute(window, kAXCloseButtonAttribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+        return AXUIElementPerformAction(value as! AXUIElement, kAXPressAction as CFString) == .success
     }
 
     func close() throws {
-        guard let value = attribute(window, kAXCloseButtonAttribute),
-              CFGetTypeID(value) == AXUIElementGetTypeID(),
-              AXUIElementPerformAction(value as! AXUIElement, kAXPressAction as CFString) == .success else {
+        guard let window, Self.closeWindow(window) else {
             throw MeasurementError(description: "Could not request native window close")
         }
         let _: Bool = try wait(15, "Desktop did not shut down after its window closed") {
@@ -122,6 +178,12 @@ struct Desktop {
         process.waitUntilExit()
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             throw MeasurementError(description: "Desktop did not exit successfully")
+        }
+        guard try runtimeLog().contains(where: { line in
+            line.hasPrefix("devworks: window closed (Runtime stopped:") &&
+                line.hasSuffix("resource reconciliation recorded.)")
+        }) else {
+            throw MeasurementError(description: "Desktop exited without a clean runtime close receipt")
         }
     }
 }
@@ -188,28 +250,27 @@ func measure() throws {
     let launches = try openLog(evidence.appendingPathComponent("launches.jsonl"))
     for repetition in 1...20 {
         let desktop = try Desktop.launch(executable: executable, profile: profile, logs: evidence,
-                                         runName: "launch-\(repetition)", guardSeconds: 60, clean: repetition == 1)
+                                         runName: "launch-\(repetition)", guardSeconds: 60)
         try desktop.close()
         try writeJSON([
             "repetition": repetition, "pid": desktop.process.processIdentifier,
-            "freshProfile": desktop.initialBuild, "interactiveUpperBoundMs": desktop.launchedAfterMilliseconds,
+            "freshProfile": repetition == 1, "interactiveUpperBoundMs": desktop.launchedAfterMilliseconds,
             "exitedCleanly": true,
         ], to: launches)
     }
     let idle = try Desktop.launch(executable: executable, profile: profile, logs: evidence,
-                                  runName: "idle", guardSeconds: 720, clean: false)
-    if let button = notifications(idle.window) {
-        guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else {
-            throw MeasurementError(description: "Could not restore the desktop before idle")
-        }
-    }
+                                  runName: "idle", guardSeconds: 720)
+    try idle.restoreNotifications()
     Thread.sleep(forTimeInterval: 30)
     let samples = try openLog(evidence.appendingPathComponent("idle.jsonl"))
-    let started = monotonic()
+    var firstSample: Double?
     var elapsed = 0.0
     repeat {
         let tree = try runningTree(idle.process.processIdentifier)
-        elapsed = monotonic() - started
+        let sampled = monotonic()
+        let origin = firstSample ?? sampled
+        firstSample = origin
+        elapsed = sampled - origin
         try writeJSON([
             "elapsedSeconds": elapsed,
             "processes": tree.map { ["pid": $0.pid, "parent": $0.parent, "rssKiB": $0.rssKiB,
