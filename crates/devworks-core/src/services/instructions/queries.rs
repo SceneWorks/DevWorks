@@ -108,7 +108,7 @@ pub(crate) fn skill_items_considering(
     for item in all.iter().filter(|i| usable(i)) {
         let r = rank(item);
         let entry = best
-            .entry(item.name.to_lowercase())
+            .entry(super::skill_name_key(&item.name))
             .or_insert((r, Vec::new()));
         if r < entry.0 {
             *entry = (r, Vec::new());
@@ -125,7 +125,7 @@ pub(crate) fn skill_items_considering(
     Ok(all
         .into_iter()
         .map(|i| {
-            let standing = match best.get(&i.name.to_lowercase()) {
+            let standing = match best.get(&super::skill_name_key(&i.name)) {
                 _ if !usable(&i) => Standing::Inactive,
                 Some((_, ids)) if ids.len() > 1 && ids.contains(&i.id) => Standing::Conflict,
                 Some((_, ids)) if ids.len() == 1 && ids[0] == i.id => Standing::Effective,

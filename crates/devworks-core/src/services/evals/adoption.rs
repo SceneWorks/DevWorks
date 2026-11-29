@@ -26,6 +26,16 @@ pub fn absent_skill_revision(
     instructions::absent_skill(item)
 }
 
+/// Identity recorded by production when this skill is disabled with no replacement in effect.
+pub fn disabled_skill_revision(
+    item: &StoredInstructionItem,
+) -> Result<SubjectRevision, StorageError> {
+    revision(
+        item.version,
+        &digest(&json!({"enabled":false,"item":item.id})),
+    )
+}
+
 pub fn revision(number: i64, content: &str) -> Result<SubjectRevision, StorageError> {
     Ok(SubjectRevision {
         revision: Revision::new(number).map_err(|e| StorageError::InvalidRecord(e.into()))?,
@@ -218,14 +228,16 @@ fn fingerprint(
     change: &Change,
     suites: &[(StoredInstructionItem, StoredInstructionRevision)],
 ) -> Result<String, StorageError> {
-    let baseline_id = if matches!(
+    let skill_state = if matches!(
         change.subject.kind,
         crate::protocol::records::EvalSubjectKind::Skill
     ) {
         match read.instructions().instruction_item(&change.source_id)? {
-            Some(item) => {
-                instructions::effective_skill(read.instructions(), &item)?.map(|(id, _)| id)
-            }
+            Some(item) => Some((
+                item.enabled,
+                item.present,
+                instructions::effective_skill(read.instructions(), &item)?.map(|(id, _)| id),
+            )),
             None => None,
         }
     } else {
@@ -235,7 +247,7 @@ fn fingerprint(
         "eval-adoption-v2",
         scope.key(),
         change,
-        baseline_id,
+        skill_state,
         settings_digest(read.config(), scope)?,
         read.routing_environment()?,
         suites

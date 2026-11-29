@@ -3,7 +3,7 @@
 //! rejected proposal can never appear here; a change of the set's digest is the adoption
 //! boundary that a session records (SKILL-03, SKILL-05).
 use super::queries::{Standing, skill_items_considering};
-use super::{HARNESS_ROOT_ID, SHARED_ROOT_ID};
+use super::{HARNESS_ROOT_ID, SHARED_ROOT_ID, skill_name_key};
 use crate::fingerprint::sha256_hex;
 use crate::ports::storage::{InstructionOrigin, InstructionRead, StorageError};
 use crate::protocol::{Id, ProjectId};
@@ -109,7 +109,7 @@ fn effective_skills_after(
     let mut conflicts: Vec<SkillConflict> = Vec::new();
     for (item, standing) in skill_items_considering(read, project, None, activation)? {
         if standing == Standing::Conflict {
-            let name = item.name.to_lowercase();
+            let name = skill_name_key(&item.name);
             match conflicts.iter_mut().find(|c| c.name == name) {
                 Some(c) => c.instruction_ids.push(item.id.clone()),
                 None => conflicts.push(SkillConflict {
@@ -278,7 +278,7 @@ impl super::InstructionService {
                 let target = load(logical)?;
                 if item.kind != InstructionKind::Skill
                     || target.kind != item.kind
-                    || !target.name.eq_ignore_ascii_case(&item.name)
+                    || skill_name_key(&target.name) != skill_name_key(&item.name)
                     || !effective_skills_in(s.instructions(), target.scope.project_id())?
                         .skills
                         .iter()
@@ -426,10 +426,11 @@ impl super::InstructionService {
                         let activation = candidate.then_some((&item.id, target.revision));
                         let effective =
                             effective_skills_after(read.instructions(), working, activation)?;
+                        let name = skill_name_key(&item.name);
                         let selected = effective
                             .skills
                             .iter()
-                            .find(|skill| skill.name.eq_ignore_ascii_case(&item.name));
+                            .find(|skill| skill_name_key(&skill.name) == name);
                         let expected = if candidate {
                             &proposal.candidate
                         } else {
@@ -462,7 +463,7 @@ impl super::InstructionService {
                                 effective
                                     .skills
                                     .iter()
-                                    .filter(|skill| !skill.name.eq_ignore_ascii_case(&item.name))
+                                    .filter(|skill| skill_name_key(&skill.name) != name)
                                     .map(|skill| (
                                         &skill.instruction_id,
                                         skill.revision,
@@ -472,9 +473,7 @@ impl super::InstructionService {
                                 effective
                                     .conflicts
                                     .iter()
-                                    .filter(|conflict| !conflict
-                                        .name
-                                        .eq_ignore_ascii_case(&item.name))
+                                    .filter(|conflict| conflict.name != name)
                                     .collect::<Vec<_>>()
                             ]));
                         let records = effective

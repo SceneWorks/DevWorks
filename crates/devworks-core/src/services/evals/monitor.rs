@@ -318,12 +318,11 @@ pub fn rollback_proposal(
                     Some((&item.id, false)),
                     None,
                 )?;
-                let name = item.name.to_lowercase();
+                let name = crate::services::instructions::skill_name_key(&item.name);
                 let mut selected = None;
-                for (entry, standing) in rows
-                    .into_iter()
-                    .filter(|(entry, _)| entry.name.to_lowercase() == name)
-                {
+                for (entry, standing) in rows.into_iter().filter(|(entry, _)| {
+                    crate::services::instructions::skill_name_key(&entry.name) == name
+                }) {
                     use crate::services::instructions::Standing;
                     if standing == Standing::Conflict {
                         return Ok(conflict(
@@ -441,7 +440,7 @@ fn skill_enablement(
     {
         return Ok(conflict("Skill enablement or its ownership changed"));
     }
-    let folded = item.name.to_lowercase();
+    let folded = crate::services::instructions::skill_name_key(&item.name);
     for (enabled, expected, version) in [
         (
             item.enabled,
@@ -460,9 +459,9 @@ fn skill_enablement(
             Some((&item.id, enabled)),
             None,
         )?;
-        let named = rows
-            .iter()
-            .filter(|(other, _)| other.name.to_lowercase() == folded);
+        let named = rows.iter().filter(|(other, _)| {
+            crate::services::instructions::skill_name_key(&other.name) == folded
+        });
         if named
             .clone()
             .any(|(_, status)| *status == Standing::Conflict)
@@ -487,20 +486,19 @@ fn skill_enablement(
                     "Changing enablement would select a different instruction revision",
                 ));
             }
-        } else if !expected.is_null()
-            || enabled
-            || version.revision.get()
-                != (if item.enabled {
-                    item.version - 1
-                } else {
-                    item.version
-                })
-            || canonical_digest(&json!({"enabled":false,"item":item.id})).as_deref()
-                != Ok(version.content.as_str())
-        {
-            return Ok(conflict(
-                "The disabled instruction differs from its reviewed state",
-            ));
+        } else {
+            let mut disabled = item.clone();
+            if item.enabled {
+                disabled.version -= 1;
+            }
+            if !expected.is_null()
+                || enabled
+                || super::adoption::disabled_skill_revision(&disabled)? != *version
+            {
+                return Ok(conflict(
+                    "The disabled instruction differs from its reviewed state",
+                ));
+            }
         }
     }
     Ok(review(

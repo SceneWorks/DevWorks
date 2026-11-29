@@ -417,6 +417,9 @@ impl InstructionService {
             tx.instructions(),
             &item,
         )?;
+        let disabled_baseline = (!item.enabled && before.is_none())
+            .then(|| crate::services::evals::adoption::disabled_skill_revision(&item))
+            .transpose()?;
         item.enabled = enabled;
         item.version += 1;
         item.updated_at_ms = tx.now_ms();
@@ -426,6 +429,7 @@ impl InstructionService {
             ctx.principal(),
             &item,
             before,
+            disabled_baseline,
         )?;
         event(
             tx,

@@ -97,10 +97,13 @@ pub fn prepared_sources(
     for (item, standing) in &catalog {
         match standing {
             Standing::Effective => {
-                effective.insert(item.name.to_lowercase(), &item.id);
+                effective.insert(
+                    crate::services::instructions::skill_name_key(&item.name),
+                    &item.id,
+                );
             }
             Standing::Conflict => {
-                conflicts.insert(item.name.to_lowercase());
+                conflicts.insert(crate::services::instructions::skill_name_key(&item.name));
             }
             _ => {}
         }
@@ -109,7 +112,7 @@ pub fn prepared_sources(
         if *status != Standing::Inactive || item.confined_project.is_some() {
             continue;
         }
-        let name = item.name.to_lowercase();
+        let name = crate::services::instructions::skill_name_key(&item.name);
         if conflicts.contains(&name) {
             return Ok(None);
         }
@@ -128,14 +131,13 @@ pub fn prepared_sources(
                 absent.content.as_str(),
             );
         } else {
-            let digest = canonical_digest(&serde_json::json!({"enabled":false,"item":item.id}))
-                .map_err(|_| super::invalid("disabled skill"))?;
+            let disabled = super::adoption::disabled_skill_revision(item)?;
             add(
                 &mut out,
                 "eval.skill",
                 item.id.clone(),
-                item.version,
-                &digest,
+                disabled.revision.get(),
+                disabled.content.as_str(),
             );
         }
     }
