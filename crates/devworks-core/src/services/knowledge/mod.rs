@@ -63,7 +63,9 @@ pub mod import;
 pub mod model;
 mod vectors;
 mod writes;
-pub(crate) use writes::{reverse_dream_changes, review_dream_change};
+pub(crate) use writes::{
+    dream_rule_material, prospective_dream_rules, reverse_dream_changes, review_dream_change,
+};
 
 pub use fusion::{CANDIDATES, FUSION_K};
 pub use graph::NO_MEMORIES;

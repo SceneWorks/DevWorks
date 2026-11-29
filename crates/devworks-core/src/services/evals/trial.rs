@@ -15,6 +15,7 @@ use serde_json::Value;
 pub enum TrialSubjectField {
     Instructions,
     Model,
+    ProposalMaterial,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

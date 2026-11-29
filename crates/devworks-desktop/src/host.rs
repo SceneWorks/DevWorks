@@ -1252,6 +1252,36 @@ impl DesktopBackend {
 }
 
 impl Backend for DesktopBackend {
+    fn evaluate_dreaming(
+        &self,
+        request: devworks_engine::trials::native::DreamingComparison,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        let runtime = &self.host.runtime;
+        if !runtime.control_quiet_since(received) {
+            return Err("Running a proposal trial requires direct desktop input.".into());
+        }
+        let git = devworks_core::services::process::executables::PathExecutables::from_settings(
+            runtime.store().clone(),
+        )
+        .lookup("git")
+        .ok_or("Git is unavailable for isolated trials.")?;
+        let executor = runtime
+            .trial_executor(
+                git.canonical,
+                Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
+            )
+            .ok_or("Native trial execution is unavailable.")?;
+        self.host
+            .async_runtime
+            .block_on(executor.compare_dreaming(
+                runtime.clone(),
+                &self.host.ctx,
+                request,
+                Default::default(),
+            ))
+            .map_err(|e| e.to_string())
+    }
     fn update_status(&self) -> Result<UpdateStatus, String> {
         self.host
             .updates

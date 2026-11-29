@@ -172,7 +172,8 @@ pub(super) fn stage_from_tool(
         .as_array()
         .ok_or_else(|| invalid("dreaming_proposal_evidence"))?;
     let selection = super::proposal_evidence_selection(requested);
-    if matches!(&change, Supersede { replacement } if replacement.supersedes.is_some()) {
+    if matches!(&change, Supersede { replacement } if replacement.supersedes.is_some() || replacement.lesson.as_ref().is_some_and(|l|l.same_as.is_some()))
+    {
         return Err(invalid("dreaming_proposal_replacement").into());
     }
     if matches!(&change, SkillDraft {} | HookDraft {} | TestDraft {}) {
@@ -326,21 +327,34 @@ fn stage(
     Ok((stored, false))
 }
 
-/// An authoring proposal retains a draft artifact. Approving it leaves the active rule
-/// and executable skills, hooks and tests untouched.
+/// The native journal and retained proposal bytes presented to an isolated trial.
 pub struct DraftEvaluationCandidate {
     pub scope: ConfigScope,
     pub change: adoption::Change,
     pub preparation: String,
     pub baseline_snapshot: Value,
+    pub effective_rules: Vec<Value>,
+    pub prospective_rules: Vec<Value>,
     pub artifact: ArtifactRef,
     pub action: DreamProposalChange,
+    pub run: Id,
+    pub action_id: Id,
+    pub proposal_revision: i64,
 }
 
 pub fn evaluation_candidate(
     read: &dyn crate::ports::storage::ReadSnapshot,
     ctx: &InvocationContext,
     proposal_id: &Id,
+) -> Result<DraftEvaluationCandidate, StorageError> {
+    evaluation_subject(read, ctx, proposal_id, None)
+}
+
+pub fn evaluation_subject(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    ctx: &InvocationContext,
+    proposal_id: &Id,
+    subject: Option<&Id>,
 ) -> Result<DraftEvaluationCandidate, StorageError> {
     if ctx.principal_kind() != PrincipalKind::Human
         || read.stamp().store_id != *ctx.store_id()
@@ -360,43 +374,136 @@ pub fn evaluation_candidate(
                     .is_none_or(|p| r.scope.project_id() == Some(p))
         })
         .ok_or(StorageError::ScopeDenied)?;
-    let mut read = Reader::Snapshot(read);
-    let (change, proposal, baseline_snapshot) =
-        draft_source(&mut read, &row)?.ok_or(StorageError::ViewUnavailable)?;
-    if change
-        .baseline
-        .as_ref()
-        .is_none_or(|r| r.revision.get() != row.target_revision)
-    {
-        return Err(StorageError::ViewUnavailable);
+    let mut reader = Reader::Snapshot(read);
+    let RuleSources {
+        proposal,
+        subjects: sources,
+        effective_rules,
+        prospective_rules,
+    } = rule_sources(&mut reader, &row)?.ok_or(StorageError::ViewUnavailable)?;
+    let target = subject.unwrap_or(&row.target_id);
+    let (change, snapshot) = sources
+        .iter()
+        .find(|(change, _)| &change.source_id == target)
+        .ok_or(StorageError::ViewUnavailable)?;
+    let mut targets = proposal.targets.clone();
+    if let Some(DreamProposalChange::Merge { other }) = &proposal.change {
+        targets.push(other.clone());
     }
-    let preparation = adoption::preparation_in(&mut read, &row.scope, &change)?;
+    for target in targets {
+        if !read
+            .knowledge()
+            .knowledge_claim(&target.id)?
+            .is_some_and(|c| {
+                c.revision == target.revision.get()
+                    && c.lifecycle == "Active"
+                    && ConfigScope::from(&c.scope) == row.scope
+            })
+        {
+            return Err(StorageError::ViewUnavailable);
+        }
+    }
+    let version = read
+        .artifacts()
+        .version(&proposal.artifact.version_id)?
+        .filter(|v| v.live() && super::version_ref(v) == proposal.artifact)
+        .ok_or(StorageError::ViewUnavailable)?;
+    let source = &version.source["source"];
+    let action_id: Id = serde_json::from_value(source["actionId"].clone())
+        .map_err(|_| StorageError::ViewUnavailable)?;
+    let run = read
+        .dreaming()?
+        .dream_run(&proposal.run_id)?
+        .ok_or(StorageError::ViewUnavailable)?;
+    if source["kind"] != "DreamingProposalDraft"
+        || source["runId"] != json!(run.id)
+        || ConfigScope::from(&run.scope) != row.scope
+        || version.source["principalKind"] != "Host"
+        || !read
+            .dreaming()?
+            .dream_action(&run.id, &action_id)?
+            .is_some_and(|a| {
+                a.action["tool"] == "dream_propose"
+                    && a.action["result"]["proposalId"] == json!(row.id)
+                    && a.action["result"]["proposal"]["artifact"] == json!(proposal.artifact)
+            })
+    {
+        return Err(StorageError::ScopeDenied);
+    }
     Ok(DraftEvaluationCandidate {
+        preparation: adoption::preparation_in(&mut reader, &row.scope, change)?,
+        change: change.clone(),
         scope: row.scope,
-        change,
-        preparation,
-        baseline_snapshot,
+        baseline_snapshot: snapshot.clone(),
+        effective_rules,
+        prospective_rules,
         artifact: proposal.artifact,
         action: proposal.change.ok_or(StorageError::ViewUnavailable)?,
+        run: run.id,
+        action_id,
+        proposal_revision: row.revision,
     })
+}
+
+pub fn require_trial_source(
+    tx: &mut dyn WriteTransaction,
+    proposal_id: &Id,
+    change: &adoption::Change,
+) -> Result<(), StorageError> {
+    let row = tx
+        .decisions()
+        .approval(proposal_id)?
+        .filter(|r| r.state == "Pending" && r.restore_epoch == tx.store().restore_epoch)
+        .ok_or(StorageError::ViewUnavailable)?;
+    let current =
+        rule_sources(&mut Reader::Write(tx), &row)?.ok_or(StorageError::ViewUnavailable)?;
+    if !current
+        .subjects
+        .iter()
+        .any(|(c, _)| json!(c) == json!(change))
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    valid_draft(
+        tx,
+        &KnowledgeScope::from(&crate::protocol::data::DataScope::from(&row.scope)),
+        &current.proposal.artifact,
+    )
+    .map_err(|_| StorageError::ViewUnavailable)
 }
 
 pub(crate) fn draft_review(
     read: &mut Reader<'_>,
     row: &StoredApproval,
 ) -> Result<Option<Value>, StorageError> {
-    let Some((change, proposal, _)) = draft_source(read, row)? else {
+    let Some(RuleSources {
+        proposal,
+        subjects: sources,
+        ..
+    }) = rule_sources(read, row)?
+    else {
         return Ok(None);
     };
-    let mut evidence = adoption::evaluate(read, &row.scope, &change)?;
-    evidence["draft"] = json!({"proposalId":row.id,"contentDigest":row.content_digest,"artifact":proposal.artifact,"change":proposal.change});
-    Ok(adoption::review(vec![evidence], true))
+    let mut subjects = Vec::new();
+    for (change, _) in sources {
+        let mut evidence = adoption::evaluate(read, &row.scope, &change)?;
+        evidence["draft"] = json!({"proposalId":row.id,"proposalRevision":row.revision,"contentDigest":row.content_digest,"artifact":proposal.artifact,"runId":proposal.run_id,"change":proposal.change});
+        subjects.push(evidence);
+    }
+    Ok(adoption::review(subjects, true))
 }
 
-fn draft_source(
+struct RuleSources {
+    proposal: Proposal,
+    subjects: Vec<(adoption::Change, Value)>,
+    effective_rules: Vec<Value>,
+    prospective_rules: Vec<Value>,
+}
+
+fn rule_sources(
     read: &mut Reader<'_>,
     row: &StoredApproval,
-) -> Result<Option<(adoption::Change, Proposal, Value)>, StorageError> {
+) -> Result<Option<RuleSources>, StorageError> {
     if row.operation_kind != PROPOSAL_OPERATION
         || row.payload["content"]["kind"] != "DreamingProposal"
     {
@@ -404,40 +511,93 @@ fn draft_source(
     }
     let proposal: Proposal = serde_json::from_value(row.payload["reviewed"].clone())
         .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
-    if !matches!(
-        proposal.change,
-        Some(
-            DreamProposalChange::SkillDraft {}
-                | DreamProposalChange::HookDraft {}
-                | DreamProposalChange::TestDraft {}
-        )
-    ) {
+    let Some(action) = &proposal.change else {
         return Ok(None);
+    };
+    let mut targets = proposal.targets.clone();
+    if let DreamProposalChange::Merge { other } = action {
+        targets.push(other.clone());
     }
+    let threshold = if matches!(action, DreamProposalChange::Merge { .. }) {
+        let ds = crate::protocol::data::DataScope::from(&row.scope);
+        let scope = KnowledgeScope::from(&ds);
+        let config = match read {
+            Reader::Snapshot(s) => s.configuration(),
+            Reader::Write(tx) => {
+                tx.configuration() as &dyn crate::ports::storage::ConfigurationRead
+            }
+        };
+        u16::try_from(
+            crate::services::knowledge::thresholds(config, std::slice::from_ref(&scope))?
+                [&scope.key()],
+        )
+        .map_err(|_| StorageError::ViewUnavailable)?
+    } else {
+        0
+    };
     let knowledge = match read {
         Reader::Snapshot(s) => s.knowledge(),
         Reader::Write(tx) => tx.knowledge() as &dyn crate::ports::storage::KnowledgeRead,
     };
-    let current = knowledge
-        .knowledge_claim(&row.target_id)?
-        .filter(|claim| crate::ports::storage::ConfigScope::from(&claim.scope) == row.scope)
-        .ok_or(StorageError::ScopeDenied)?;
-    let snapshot = knowledge
-        .knowledge_history_at(&current.id, current.revision)?
-        .ok_or(StorageError::ViewUnavailable)?;
-    let change = adoption::Change {
-        subject: crate::protocol::records::EvalSubjectRef {
-            kind: crate::protocol::records::EvalSubjectKind::LessonRule,
-            name: crate::protocol::support::BoundedText(current.id.as_str().into()),
-        },
-        source_id: current.id,
-        baseline: Some(adoption::revision(
-            current.revision,
-            &adoption::knowledge::rule_content(&snapshot.snapshot),
-        )?),
-        candidate: adoption::revision(row.revision, proposal.artifact.sha256.as_str())?,
-    };
-    Ok(Some((change, proposal, snapshot.snapshot)))
+    let mut snapshots = Vec::new();
+    for target in targets {
+        let claim = knowledge
+            .knowledge_claim(&target.id)?
+            .filter(|c| ConfigScope::from(&c.scope) == row.scope)
+            .ok_or(StorageError::ScopeDenied)?;
+        if claim.lesson.is_none() {
+            return Ok(None);
+        }
+        let history = knowledge
+            .knowledge_history_at(&claim.id, claim.revision)?
+            .ok_or(StorageError::ViewUnavailable)?;
+        snapshots.push((claim, history.snapshot));
+    }
+    if !snapshots
+        .iter()
+        .any(|(_, s)| s["lesson"]["ruleState"] == "Effective" && s["lifecycle"] == "Active")
+    {
+        return Ok(None);
+    }
+    let effective_rules = snapshots
+        .iter()
+        .filter(|(_, s)| s["lifecycle"] == "Active" && s["lesson"]["ruleState"] == "Effective")
+        .map(|(_, s)| crate::services::knowledge::dream_rule_material(s))
+        .collect::<Vec<_>>();
+    let prospective_rules = crate::services::knowledge::prospective_dream_rules(
+        knowledge, &snapshots, action, threshold,
+    )?;
+    let mut changes = Vec::new();
+    for (claim, snapshot) in &snapshots {
+        let id = &claim.id;
+        let digest = adoption::knowledge::rule_content(snapshot);
+        let content = crate::fingerprint::canonical_digest_or_text(&json!([
+            row.id,
+            row.revision,
+            row.content_digest,
+            proposal.run_id,
+            proposal.artifact,
+            id,
+            effective_rules,
+            prospective_rules
+        ]));
+        let change = adoption::Change {
+            subject: crate::protocol::records::EvalSubjectRef {
+                kind: crate::protocol::records::EvalSubjectKind::LessonRule,
+                name: crate::protocol::support::BoundedText(id.as_str().into()),
+            },
+            source_id: id.clone(),
+            baseline: Some(adoption::revision(claim.revision, &digest)?),
+            candidate: adoption::revision(row.revision, &content)?,
+        };
+        changes.push((change, snapshot.clone()));
+    }
+    Ok(Some(RuleSources {
+        proposal,
+        subjects: changes,
+        effective_rules,
+        prospective_rules,
+    }))
 }
 
 fn has_fresh_evidence(

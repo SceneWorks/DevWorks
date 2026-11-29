@@ -9,7 +9,9 @@ pub mod windows;
 mod worker;
 
 pub use intake::SweepDelivery;
-pub use proposals::{DraftEvaluationCandidate, evaluation_candidate};
+pub use proposals::{
+    DraftEvaluationCandidate, evaluation_candidate, evaluation_subject, require_trial_source,
+};
 pub use tools::DreamTools;
 pub use worker::{SweepLease, inference_fence_in};
 

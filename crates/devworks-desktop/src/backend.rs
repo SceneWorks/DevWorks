@@ -125,6 +125,13 @@ pub trait Backend: Send + Sync {
     fn update_status(&self) -> Result<devworks_core::services::update::UpdateStatus, String> {
         Err("App updates are unavailable.".into())
     }
+    fn evaluate_dreaming(
+        &self,
+        _request: devworks_engine::trials::native::DreamingComparison,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Dreaming trials are unavailable.".into())
+    }
     fn review_app_update(
         &self,
         _proposal: &Id,

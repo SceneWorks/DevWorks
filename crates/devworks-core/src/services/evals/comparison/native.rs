@@ -224,6 +224,11 @@ fn setup_matches(
     };
     let field = match subject.subject.kind {
         EvalSubjectKind::Routing => Some(TrialSubjectField::Model),
+        EvalSubjectKind::LessonRule
+            if receipt.subject_field == TrialSubjectField::ProposalMaterial =>
+        {
+            Some(TrialSubjectField::ProposalMaterial)
+        }
         EvalSubjectKind::Skill
         | EvalSubjectKind::Role
         | EvalSubjectKind::Convention

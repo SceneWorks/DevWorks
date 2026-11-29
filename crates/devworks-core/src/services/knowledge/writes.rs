@@ -3800,6 +3800,103 @@ pub(crate) fn reverse_dream_changes(
     writer.finish(scope)
 }
 
+/// Project only the applicable rule material. The proposal remains pending and this reader
+/// never writes a Knowledge event, loads a hook, installs a skill or runs a proposed test.
+pub(crate) fn dream_rule_material(snapshot: &Value) -> Value {
+    json!({"claim":snapshot["id"], "revision":snapshot["revision"], "scope":snapshot["scope"],
+        "subject":snapshot["subjectId"], "predicate":snapshot["predicate"], "object":snapshot["objectId"],
+        "value":snapshot["value"], "valueJson":snapshot["valueJson"], "normalizedText":snapshot["normalizedText"],
+        "applicability":snapshot["lesson"]["applicability"], "entityRevisions":snapshot["$entities"]})
+}
+
+pub(crate) fn prospective_dream_rules(
+    read: &dyn KnowledgeRead,
+    claims: &[(StoredClaim, Value)],
+    action: &crate::protocol::records::DreamProposalChange,
+    threshold: u16,
+) -> Result<Vec<Value>, StorageError> {
+    use crate::protocol::records::DreamProposalChange::*;
+    let effective = |c: &StoredClaim| {
+        c.lifecycle == "Active"
+            && c.lesson
+                .as_ref()
+                .is_some_and(|l| l.rule_state == "Effective")
+    };
+    let Some((primary, _)) = claims.first() else {
+        return Err(StorageError::ViewUnavailable);
+    };
+    match action {
+        Retract {} => Ok(vec![]),
+        Supersede { replacement } => {
+            if replacement
+                .lesson
+                .as_ref()
+                .is_some_and(|l| l.same_as.is_some())
+                || replacement.supersedes.is_some()
+            {
+                return Err(StorageError::InvalidRecord(
+                    "a Dreaming replacement cannot include another lifecycle action".into(),
+                ));
+            }
+            // The new claim is recorded as the reviewing Human. A lesson with no
+            // explicit source therefore receives the native default Prompt source.
+            if wire(&replacement.kind) != "Lesson"
+                || replacement
+                    .lesson
+                    .as_ref()
+                    .is_some_and(|l| !model::user_source(&wire(&l.source)))
+            {
+                return Ok(vec![]);
+            }
+            let applicability = replacement
+                .lesson
+                .as_ref()
+                .map(|l| model::fold_applicability(&l.applicability))
+                .unwrap_or_else(no_applicability);
+            Ok(vec![
+                json!({"scope":crate::protocol::data::DataScope::from(&primary.scope),"subject":replacement.subject_id,"predicate":fold(&replacement.predicate.0),
+                "object":replacement.object_id,"value":replacement.value,"valueJson":replacement.value_json,"normalizedText":replacement.normalized_text,"applicability":applicability}),
+            ])
+        }
+        Merge { .. } => {
+            let (target, snapshot) = claims.get(1).ok_or(StorageError::ViewUnavailable)?;
+            let lesson = target
+                .lesson
+                .as_ref()
+                .ok_or(StorageError::ViewUnavailable)?;
+            let inherits = user_effect(primary).is_some()
+                && takes_user_effect(&lesson.rule_state, target.body.lesson_effect.as_deref());
+            let mut serves = effective(target) || inherits;
+            if !serves && matches!(lesson.rule_state.as_str(), "Candidate" | "Proposed") {
+                // If either claim already has at least the threshold, its union does too.
+                // Otherwise both complete key sets fit in this threshold-bounded read.
+                let mut keys = HashSet::new();
+                for id in [&primary.id, &target.id] {
+                    keys.extend(
+                        read.knowledge_lesson_events(id, threshold)?
+                            .into_iter()
+                            .map(|e| e.event_key),
+                    );
+                    if keys.len() >= usize::from(threshold) {
+                        serves = true;
+                        break;
+                    }
+                }
+            }
+            Ok(if serves {
+                vec![dream_rule_material(snapshot)]
+            } else {
+                vec![]
+            })
+        }
+        SkillDraft {} | HookDraft {} | TestDraft {} => Ok(claims
+            .iter()
+            .filter(|(c, _)| effective(c))
+            .map(|(_, s)| dream_rule_material(s))
+            .collect()),
+    }
+}
+
 /// A current, explicitly approved Dreaming proposal mutates Knowledge as the reviewing person.
 pub(crate) fn review_dream_change(
     tx: &mut dyn WriteTransaction,

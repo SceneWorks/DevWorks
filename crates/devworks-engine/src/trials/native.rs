@@ -1,5 +1,6 @@
 //! The explicitly invoked, accounted live trial owner. Sealed snapshots and transcripts
 //! use private immutable evaluation evidence; agent tools have no read/write path to it.
+mod dreaming;
 use super::*;
 use crate::{
     mcp_sampling::McpSampling, package_host::inference::person_grant,
@@ -23,6 +24,7 @@ use devworks_core::{
         usage::accounting,
     },
 };
+pub use dreaming::DreamingComparison;
 
 pub use devworks_core::services::evals::trial::TrialSubjectField as SubjectField;
 
@@ -69,6 +71,8 @@ enum OwnerInput {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct InstructionBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dreaming: Option<dreaming::Witness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<SettingsRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +292,7 @@ impl NativeTrials {
             case,
             repetitions,
             Some(OwnerInput::Instruction(InstructionBinding {
+                dreaming: None,
                 settings: None,
                 preparation,
                 item,
@@ -342,6 +347,7 @@ impl NativeTrials {
             case,
             repetitions,
             Some(OwnerInput::Instruction(InstructionBinding {
+                dreaming: None,
                 settings: Some(settings),
                 preparation: Some(preparation),
                 item,
@@ -618,13 +624,14 @@ impl NativeTrials {
         cancel: Cancellation,
     ) -> Result<TrialReceipt, StorageError> {
         let (m, case) = self.inputs(ctx, arm).await?;
-        self.execute_repetition(ctx, &m, &case, repetition, cancel)
+        self.execute_repetition(ctx, ctx, &m, &case, repetition, cancel)
             .await
     }
 
     async fn execute_repetition(
         &self,
         ctx: &InvocationContext,
+        source_ctx: &InvocationContext,
         m: &Manifest,
         case: &FrozenTrial,
         repetition: u16,
@@ -658,7 +665,23 @@ impl NativeTrials {
             return Ok(old);
         }
         let mut workspace = self.workspace.clone();
+        let mut reviewed_material = None;
         if let Some(bound) = &m.instruction
+            && let Some(w) = &bound.dreaming
+        {
+            let (verified, material) = self
+                .dreaming_material(source_ctx, &w.proposal, &m.arm.subject, w.candidate)
+                .await?;
+            if &verified != w
+                || verified.content != bound.content
+                || Some(&verified.preparation) != bound.preparation.as_ref()
+                || verified.subject_revision != m.arm.revision
+                || m.arm.subject_field != SubjectField::ProposalMaterial
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            reviewed_material = Some(material);
+        } else if let Some(bound) = &m.instruction
             && let Some(settings) = &bound.settings
         {
             let (scope, change, text) = self.settings_role(ctx, settings).await?;
@@ -719,6 +742,7 @@ impl NativeTrials {
             grant,
             arm: &execution.arm,
             route: selected.clone(),
+            reviewed_material,
         };
         let run = run_one(&campaign, case, repetition, workspace, &agent, &cancel).await;
         if let Some(route) = selected
@@ -740,6 +764,10 @@ impl NativeTrials {
         let receipt = receipt(&execution, case, &run, id)?;
         let project = m.project.clone();
         let ctx = ctx.clone();
+        let dreaming_witness = execution
+            .instruction
+            .as_ref()
+            .and_then(|i| i.dreaming.clone());
         store::write(&self.store, WriteOptions::observed(), move |tx| {
             authorize(tx, &ctx, &project)?;
             if let Some(old) = load_receipt(tx.evals(), &project, &receipt.id)? {
@@ -802,6 +830,15 @@ impl NativeTrials {
                     json!(entry),
                 )?;
             }
+            if let Some(witness) = &dreaming_witness {
+                put(
+                    tx,
+                    &project,
+                    &receipt.id,
+                    "trial/dreaming-source".into(),
+                    json!(witness),
+                )?;
+            }
             put(
                 tx,
                 &project,
@@ -825,7 +862,7 @@ impl NativeTrials {
         let mut receipts = Vec::new();
         for n in 1..=m.repetitions {
             let receipt = self
-                .execute_repetition(ctx, &m, &case, n, cancel.clone())
+                .execute_repetition(ctx, ctx, &m, &case, n, cancel.clone())
                 .await?;
             runs.push(TrialRun {
                 repetition: n,
@@ -872,6 +909,7 @@ struct Agent<'a> {
     grant: SamplingGrant,
     arm: &'a TrialArm,
     route: Option<devworks_core::services::router::AuxiliaryRoute>,
+    reviewed_material: Option<Value>,
 }
 impl TrialInference for Agent<'_> {
     async fn generate(
@@ -893,7 +931,12 @@ impl TrialInference for Agent<'_> {
             ordinal: turn.turn,
             messages: vec![SamplingMessage {
                 assistant: false,
-                text: turn.prompt,
+                text: match &self.reviewed_material {
+                    Some(material) => {
+                        json!({"trial":turn.prompt,"reviewMaterial":material}).to_string()
+                    }
+                    None => turn.prompt,
+                },
             }],
             system_prompt: Some(self.arm.instructions.clone()),
             max_tokens: self.arm.max_tokens,
@@ -1047,7 +1090,7 @@ fn receipt(
         )),
         other: digest(&(
             arm.temperature,
-            if field_model {
+            if field_model || arm.subject_field == SubjectField::ProposalMaterial {
                 Some(&arm.instructions)
             } else {
                 None
