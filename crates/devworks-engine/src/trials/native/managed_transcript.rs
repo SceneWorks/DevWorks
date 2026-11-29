@@ -351,7 +351,7 @@ async fn settle_source(
 ) -> Result<bool, StorageError> {
     enum Pending {
         Settled(bool),
-        Read(CompleteToolCall),
+        Read(Box<CompleteToolCall>),
     }
     let p = agent.profile.clone();
     let session = receipt.session.clone();
@@ -394,7 +394,7 @@ async fn settle_source(
                 vec![TranscriptBody::ToolDispatchStarted { call: check }],
             )?;
         }
-        Ok(Pending::Read(tool_call))
+        Ok(Pending::Read(Box::new(tool_call)))
     })
     .await?;
     let recorded = match pending {

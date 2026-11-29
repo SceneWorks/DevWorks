@@ -1976,6 +1976,7 @@ fn route_observed_head(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn route_session_head(
     store: &dyn devworks_core::ports::storage::ApplicationStore,
     router: Option<&devworks_core::services::router::InferenceRouter>,

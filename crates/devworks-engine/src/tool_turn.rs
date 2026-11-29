@@ -894,6 +894,7 @@ pub(crate) async fn publish_managed_turn(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn continuation_context_at_epoch(
     store: &dyn ApplicationStore,
     artifacts: &Arc<ArtifactService>,
@@ -1180,6 +1181,7 @@ pub(crate) fn publish_continuation(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_turn(
     store: &dyn ApplicationStore,
     artifacts: &Arc<ArtifactService>,

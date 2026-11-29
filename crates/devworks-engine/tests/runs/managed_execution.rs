@@ -126,6 +126,7 @@ fn signed_task(
     (builds, evidence)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn verify(
     scenario: Scenario,
     f: &Fx,

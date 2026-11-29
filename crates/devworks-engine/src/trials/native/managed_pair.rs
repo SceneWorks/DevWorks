@@ -15,12 +15,15 @@ impl NativeTrials {
         &self,
         ctx: &InvocationContext,
         manifest: &Manifest,
-        binding: &ManagedBinding,
         case: &FrozenTrial,
         repetition: u16,
         id: Id,
         cancel: Cancellation,
     ) -> Result<TrialReceipt, StorageError> {
+        let binding = manifest
+            .managed_trial
+            .as_ref()
+            .ok_or(StorageError::ViewUnavailable)?;
         let parent = self
             .parent_runtime
             .as_ref()

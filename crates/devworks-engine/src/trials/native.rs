@@ -1126,11 +1126,9 @@ impl NativeTrials {
         {
             return Ok(old);
         }
-        if let Some(binding) = &m.managed_trial {
-            return Box::pin(
-                self.execute_managed_repetition(ctx, m, binding, case, repetition, id, cancel),
-            )
-            .await;
+        if m.managed_trial.is_some() {
+            return Box::pin(self.execute_managed_repetition(ctx, m, case, repetition, id, cancel))
+                .await;
         }
         let mut workspace = self.workspace.clone();
         if let Some(bound) = &m.instruction

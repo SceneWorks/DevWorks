@@ -209,6 +209,7 @@ impl LowClassifier for TurnEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn assign_low(
     store: &std::sync::Arc<dyn ApplicationStore>,
     clock: &dyn devworks_core::ports::Clock,
