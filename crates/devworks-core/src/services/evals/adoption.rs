@@ -1,0 +1,174 @@
+//! Bind a proposal or adoption to the effective baseline, candidate and measurement.
+//! The result publisher accepts evidence produced by the comparison owner only.
+use super::comparison::{ComparisonDefinition, ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision};
+use crate::fingerprint::canonical_digest_or_text as digest;
+use crate::ports::{IdKind, storage::*};
+use crate::protocol::{ActorId, EventId, Id, Revision, provider::Digest, records::EvalSubjectRef};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    pub subject: EvalSubjectRef,
+    pub source_id: Id,
+    pub baseline: Option<SubjectRevision>,
+    pub candidate: SubjectRevision,
+}
+pub fn revision(number: i64, content: &str) -> Result<SubjectRevision, StorageError> {
+    Ok(SubjectRevision {
+        revision: Revision::new(number).map_err(StorageError::InvalidRecord)?,
+        content: Digest::try_from(content.to_owned()).map_err(|e| StorageError::InvalidRecord(e.into()))?,
+    })
+}
+
+pub(crate) enum Reader<'a> {
+    Snapshot(&'a dyn ReadSnapshot),
+    Write(&'a mut dyn WriteTransaction),
+}
+impl Reader<'_> {
+    pub(crate) fn instructions(&mut self) -> &dyn InstructionRead {
+        match self { Self::Snapshot(s) => s.instructions(), Self::Write(t) => t.instructions() }
+    }
+    fn config(&mut self) -> &dyn ConfigurationRead {
+        match self { Self::Snapshot(s) => s.configuration(), Self::Write(t) => t.configuration() }
+    }
+}
+
+fn namespace(change: &Change, suite: Option<&Id>) -> String {
+    format!("eval.proposal.{}", digest(&json!([change, suite])))
+}
+
+// Only public active measurement revisions can contribute to approval. A draft or a
+// project-confined grade must never become readable through a workspace proposal.
+fn applicable(read: &dyn InstructionRead, scope: &ConfigScope, change: &Change)
+    -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError>
+{
+    let mut scopes = vec![ConfigScope::Workspace];
+    if let Some(project) = scope.project_id() { scopes.push(ConfigScope::Project(project.clone())); }
+    if matches!(scope, ConfigScope::Repository{..}) { scopes.push(scope.clone()); }
+    let filter = InstructionFilter {kind: Some(InstructionKind::Suite), scopes, name: None};
+    let mut after = None;
+    let mut found = Vec::new();
+    loop {
+        let page = read.instruction_items(&filter, after.as_ref(), MAX_PAGE)?;
+        let done = page.len() < MAX_PAGE as usize;
+        after = page.last().map(|r| r.id.clone());
+        for item in page {
+            if !item.present || !item.enabled || item.confined_project.is_some() { continue; }
+            let Some(active) = item.active_revision else { continue };
+            let rev = read.instruction_revision(&item.id, active)?.ok_or_else(|| StorageError::InvalidRecord("missing active suite revision".into()))?;
+            if rev.state != InstructionRevisionState::Approved || rev.confined_project.is_some() { continue; }
+            let parsed = crate::services::instructions::suite::parsed_of(&rev)?;
+            if parsed.measures.iter().any(|s| json!(s) == json!(change.subject)) {found.push((item,rev));}
+        }
+        if done {break;}
+    }
+    Ok(found)
+}
+
+fn settings(read: &dyn ConfigurationRead, scope: &ConfigScope) -> Result<String, StorageError> {
+    let layers = crate::settings::model::current_chain(read, scope)?;
+    Ok(digest(&json!(layers.iter().map(|l| (&l.values, l.scope.key())).collect::<Vec<_>>())))
+}
+
+/// Fingerprint taken before scheduling trial work. Publishing after a dependency changes
+/// cannot attach old evidence to the new proposal.
+pub fn preparation(read: &dyn ReadSnapshot, scope: &ConfigScope, change: &Change) -> Result<String, StorageError> {
+    preparation_in(&mut Reader::Snapshot(read), scope, change)
+}
+fn preparation_in(read: &mut Reader<'_>, scope: &ConfigScope, change: &Change) -> Result<String, StorageError> {
+    let suites = applicable(read.instructions(), scope, change)?;
+    Ok(digest(&json!([scope.key(), change, settings(read.config(), scope)?, suites.iter()
+        .map(|(i,r)| (&i.id, r.revision, &r.content_digest)).collect::<Vec<_>>() ])))
+}
+
+fn save(tx: &mut dyn WriteTransaction, scope: &ConfigScope, key: &str, body: Value) -> Result<(), StorageError> {
+    let old = tx.configuration().current(scope, key)?;
+    if old.as_ref().is_some_and(|r| r.body == body) {return Ok(());}
+    tx.configuration().append_revision(scope, key, old.map_or(1, |r| r.revision), 1, body)?;
+    Ok(())
+}
+
+/// Trusted, transaction-owned ingress after both arms have produced a DW-75 comparison.
+/// Production cohorts describe observed work, and cannot justify a prospective approval.
+pub fn attach_comparison(tx: &mut dyn WriteTransaction, scope: &ConfigScope, change: &Change, prepared: &str, evidence: &ComparisonEvidence) -> Result<(), StorageError> {
+    let definition = evidence.definition();
+    if !matches!(definition.design, ComparisonDesign::MatchedTrials{..}) || json!(definition.subject) != json!(change)
+        || preparation_in(&mut Reader::Write(tx), scope, change)? != prepared {
+        return Err(StorageError::InvalidRecord("proposal comparison binding changed".into()));
+    }
+    let suites = applicable(tx.instructions(), scope, change)?;
+    let measured = suites.iter().find(|(i,r)| i.id == definition.measurement.suite_id
+        && r.revision == definition.measurement.suite_revision.get() && r.content_digest == definition.measurement.suite_content.as_str());
+    let Some((item, revision)) = measured else {return Err(StorageError::InvalidRecord("proposal suite is no longer active".into()));};
+    let eligible = measurement_matches(item, revision, definition)?;
+    let label = if eligible {evidence.label_for(definition)?} else {super::comparison::EvidenceLabel::Unvalidated};
+    let metrics: Vec<Value> = evidence.metrics().iter().map(|m| json!({
+        "metric":m.definition.check_id, "method":m.definition.method, "uncertainty":m.definition.uncertainty,
+        "confidence":m.definition.confidence, "baselineRuns":m.baseline.runs, "candidateRuns":m.candidate.runs,
+        "baselineCoverage":m.baseline.coverage, "candidateCoverage":m.candidate.coverage,
+        "estimate":m.estimate, "label":m.label, "limitations":m.limitations
+    })).collect();
+    save(tx, scope, &namespace(change, Some(&item.id)), json!({"preparation":prepared,
+        "binding":definition.binding()?,"evidenceDigest":evidence.evidence_digest(),"measurement": definition.measurement,
+        "targetMetric":definition.target_metric,"metrics":metrics,"label":label}))
+}
+
+fn measurement_matches(_item: &StoredInstructionItem, _revision: &StoredInstructionRevision, _definition: &ComparisonDefinition) -> Result<bool, StorageError> {
+    // Suites without a native policy for their target, coverage and criteria cannot qualify a change.
+    Ok(false)
+}
+
+pub fn attach_contrast<S: Serialize, R: Serialize>(tx: &mut dyn WriteTransaction, scope: &ConfigScope, change: &Change, prepared: &str, contrast: &PairedContrast<S,R>) -> Result<(), StorageError> {
+    if json!(contrast.definition().subject) != json!(change) || !applicable(tx.instructions(), scope, change)?.is_empty()
+        || preparation_in(&mut Reader::Write(tx), scope, change)? != prepared {
+        return Err(StorageError::InvalidRecord("paired contrast requires the same subject and frozen preparation without an applicable suite".into()));
+    }
+    save(tx, scope, &namespace(change,None),json!({"preparation":prepared,"contrast":contrast}))
+}
+
+pub(crate) fn evaluate(read: &mut Reader<'_>, scope: &ConfigScope, change: &Change) -> Result<Value, StorageError> {
+    let suites = applicable(read.instructions(), scope, change)?;
+    let settings = settings(read.config(), scope)?;
+    let prepared = digest(&json!([scope.key(), change, settings, suites.iter().map(|(i,r)| (&i.id,r.revision,&r.content_digest)).collect::<Vec<_>>()]));
+    let mut results = Vec::new();
+    for (item,rev) in &suites {
+        let stored = read.config().current(scope,&namespace(change,Some(&item.id)))?;
+        let result = stored.filter(|r| r.body["preparation"]==prepared).map(|r|r.body);
+        results.push(json!({"id":item.id,"revision":rev.revision,"contentDigest":rev.content_digest,"label":result.as_ref().map_or("unvalidated",|r|r["label"].as_str().unwrap_or("unvalidated")),"comparison":result}));
+    }
+    let label = if results.is_empty() { "unvalidated" } else {
+        ["regressed","unvalidated","inconclusive"].into_iter().find(|s| results.iter().any(|r| r["label"] == *s)).unwrap_or("improved")
+    };
+    let contrast = if results.is_empty() {
+        read.config().current(scope,&namespace(change,None))?.filter(|r|r.body["preparation"]==prepared).and_then(|r|r.body.get("contrast").cloned())
+    } else {None};
+    Ok(json!({"subject":change,"scope":scope.key(),"preparation":prepared,"label":label,"suites":results,"pairedContrast":contrast}))
+}
+
+/// Scope and content participate in the displayed witness even when no suite can run.
+pub(crate) fn review(results: Vec<Value>, agent_authored: bool) -> Option<Value> {
+    if results.is_empty() {return None;}
+    let blocked = agent_authored && results.iter().any(|r| matches!(r["label"].as_str(),Some("regressed"|"unvalidated")));
+    Some(json!({"binding":digest(&json!([agent_authored,results])),"overrideRequired":blocked,"subjects":results}))
+}
+
+/// The native decision ingress authenticates the entire rationale. Bind explicit override
+/// intent separately from ordinary approval, including the comparison actually displayed.
+pub fn decision_reason(review: &Value, reason: &str, accept_override: bool) -> Option<String> {
+    if reason.trim().is_empty() || (review["overrideRequired"] == true) != accept_override {return None;}
+    let action = if accept_override {"Override eval"} else {"Review eval"};
+    Some(format!("{action} {}\n{}", review["binding"].as_str()?, reason.trim()))
+}
+pub(crate) fn accepts(review: &Value, reason: &str) -> bool {
+    let Some((_,text)) = reason.split_once('\n') else{return false;};
+    decision_reason(review,text,review["overrideRequired"]==true).as_deref()==Some(reason)
+}
+pub(crate) fn adopted(tx: &mut dyn WriteTransaction, actor: &ActorId, scope: &ConfigScope, change: &Change, result: Value, provenance: &str) -> Result<(), StorageError> {
+    let id = EventId(tx.new_id(IdKind::Event));
+    tx.history().append(NewEvent { id, actor:actor.clone(), project_id:scope.project_id().cloned(),root_id:None,operation_id:None,
+        aggregate_kind:"eval_adoption".into(),aggregate_id:change.source_id.as_str().into(),aggregate_revision:change.candidate.revision.get(),
+        kind:"EvalSubjectAdopted".into(),payload:json!({"subject":change,"scope":scope.key(),"evidence":result,"provenance":provenance}) })?;
+    Ok(())
+}
