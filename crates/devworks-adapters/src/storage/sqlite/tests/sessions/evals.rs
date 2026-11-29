@@ -1031,3 +1031,117 @@ fn skill_delivery_report_uses_distinct_sessions_and_preserves_unavailable_covera
         (1, 70, 70)
     );
 }
+
+#[test]
+fn skill_delivery_report_uses_the_recorded_result_for_an_unversioned_read() {
+    use devworks_core::services::evals::skill_delivery::{SkillDeliveryPeriod, SkillDeliveryScope};
+
+    let fx = fixture();
+    fx.seed_session("session-pending", "agent-a", Some("root-a"));
+    let skill_call = |attempt: &str, argument: &str| {
+        let mut call = call("unversioned", 0);
+        call["call"]["attemptId"] = json!(attempt);
+        call["capabilityId"] = json!("devworks/skills.read");
+        call["arguments"]["artifactId"] = json!(argument);
+        call["arguments"]["versionId"] = json!(format!("version-{argument}"));
+        call
+    };
+    let resolved = skill_call("turn-resolved", "arguments-resolved");
+    let pending = skill_call("turn-pending", "arguments-pending");
+    let recorded_target = json!({"instructionId":"skill-a","revision":null});
+    let call_key = resolved["call"].clone();
+    fx.write(move |tx| {
+        let artifact = tx.artifacts().artifact(&id("artifact-a"))?.unwrap();
+        let version = tx.artifacts().version(&id("version-a"))?.unwrap();
+        for (name, derived) in [
+            (
+                "arguments-resolved",
+                json!({"kind":"ProviderEvidence","sessionId":"session-a",
+                "attemptId":"turn-resolved","evalSkillRead":recorded_target}),
+            ),
+            (
+                "arguments-pending",
+                json!({"kind":"ProviderEvidence","sessionId":"session-pending",
+                "attemptId":"turn-pending","evalSkillRead":recorded_target}),
+            ),
+            (
+                "skill-result",
+                json!({"kind":"ToolResult","sessionId":"session-a","call":call_key,
+                "evalSkillRead":{"instructionId":"skill-a","revision":"2"}}),
+            ),
+        ] {
+            let mut artifact = artifact.clone();
+            artifact.id = id(name);
+            artifact.current_version_id = None;
+            artifact.provenance = json!({"principalKind":"Host","derived":derived});
+            tx.artifacts().insert_artifact(&artifact)?;
+            let mut version = version.clone();
+            version.id = id(&format!("version-{name}"));
+            version.artifact_id = artifact.id.clone();
+            tx.artifacts().insert_version(&version)?;
+            artifact.current_version_id = Some(version.id);
+            tx.artifacts().update_artifact(&artifact)?;
+        }
+        Ok(())
+    });
+    let mut response = art();
+    response["artifactId"] = json!("skill-result");
+    response["versionId"] = json!("version-skill-result");
+    measured_turn(
+        &fx,
+        "session-a",
+        "turn-resolved",
+        "old-context",
+        21,
+        &[("skill-a", "1", "Included")],
+        vec![
+            json!({"kind":"ToolCallRecorded","toolCall":resolved}),
+            json!({"kind":"ToolResponseRecorded","call":resolved["call"],
+                "outcome":{"kind":"Completed","artifacts":[response]}}),
+        ],
+    );
+    measured_turn(
+        &fx,
+        "session-a",
+        "turn-adopted",
+        "new-context",
+        22,
+        &[("skill-a", "2", "Included")],
+        vec![],
+    );
+    measured_turn(
+        &fx,
+        "session-pending",
+        "turn-pending",
+        "old-context",
+        21,
+        &[("skill-a", "1", "Included")],
+        vec![json!({"kind":"ToolCallRecorded","toolCall":pending})],
+    );
+    let report = EvalService::new(fx.h.ids.clone(), fx.h.clock.clone())
+        .skill_delivery_report(
+            fx.store.as_ref(),
+            &SkillDeliveryScope::Project(project("project-a")),
+            SkillDeliveryPeriod {
+                start_ms: T0,
+                end_ms: T0 + 1,
+            },
+            &ReadOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(report.opening_evidence_unavailable, 1);
+    let old = &report.skills[0];
+    assert_eq!(old.skill.revision.get(), 1);
+    assert_eq!(
+        (
+            old.eligible_sessions,
+            old.opening_observed_sessions,
+            old.opened_sessions
+        ),
+        (2, 1, 0)
+    );
+    assert!(!old.unused);
+    let new = &report.skills[1];
+    assert_eq!(new.skill.revision.get(), 2);
+    assert_eq!(new.opened_sessions, 1);
+}
