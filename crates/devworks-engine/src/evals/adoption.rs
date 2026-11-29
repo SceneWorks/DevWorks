@@ -53,7 +53,7 @@ impl EvalSupervisor {
             definition,
             pairs,
             rubrics,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
         .await
     }
@@ -72,6 +72,7 @@ impl EvalSupervisor {
         check: impl FnOnce(
             &mut dyn devworks_core::ports::storage::WriteTransaction,
             &Change,
+            &ComparisonEvidence,
         ) -> Result<(), StorageError>
         + Send
         + 'static,
@@ -85,7 +86,7 @@ impl EvalSupervisor {
             .await?;
         let owner = ctx.clone();
         store::write(&self.store, WriteOptions::observed(), move |tx| {
-            check(tx, &change)?;
+            check(tx, &change, &evidence)?;
             adoption::attach_comparison(tx, &owner, &scope, &change, &prepared, &project, &evidence)
         })
         .await

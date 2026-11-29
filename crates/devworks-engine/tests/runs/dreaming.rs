@@ -1264,7 +1264,12 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 let request=devworks_engine::trials::native::DreamingComparison{
                     project:ProjectId(super::id("project-a")),proposal:id.clone(),subject:claim.clone(),suite,model:super::id("watch-model"),repetitions:1,max_tokens:64,max_pairs:1,expected_preparation:prepared
                 };
-                executor.compare_dreaming(app.clone(),&fx.user,request,Default::default()).await.unwrap();
+                let mut stale_request=request.clone();
+                stale_request.expected_preparation=candidate.preparation.clone();
+                assert!(executor.compare_dreaming(app.clone(),&fx.user,stale_request,Default::default()).await.is_err());
+                assert!(wire.materials.lock().unwrap().is_empty());
+                executor.compare_dreaming(app.clone(),&fx.user,request.clone(),Default::default()).await.unwrap();
+                executor.compare_dreaming(app.clone(),&fx.user,request.clone(),Default::default()).await.unwrap();
                 let material=wire.materials.lock().unwrap();
                 assert_eq!(material.len(),2,"{material:?}");
                 assert_eq!(material[0]["effectiveRules"][0]["value"],"Review the release notes.");
@@ -1276,7 +1281,27 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 let DomainQueryReply::Result{result,..}=app.query(&fx.user,"approvals.inspect",inspect.to_string().as_bytes()).unwrap() else {panic!("approval inspection")};
                 let measured=serde_json::to_value(result).unwrap();
                 let measured=&measured["value"]["reviewedContent"]["evaluation"]["subjects"][0];
-                assert!(measured["suites"][0]["comparison"].is_object(),"{measured}");
+                let comparison=&measured["suites"][0]["comparison"];
+                assert_eq!(comparison["label"],"inconclusive","{measured}");
+                let metric=&comparison["metrics"][0];
+                assert_eq!(metric["baselineRuns"],1,"{metric}");
+                assert_eq!(metric["candidateRuns"],1);
+                assert_eq!(metric["baselineRate"],1.0);
+                assert_eq!(metric["candidateRate"],1.0);
+                let key=format!("dreaming/comparison/{}",comparison["evidenceDigest"].as_str().unwrap());
+                let links=read(&*fx.store,|s|s.evals().eval_evidence(&request.project,id,&key)).unwrap();
+                for (field,arm) in [("baselineRun",false),("candidateRun",true)] {
+                    let run_id=super::id(links[0][field].as_str().unwrap());
+                    let witness=read(&*fx.store,|s|s.evals().eval_evidence(&request.project,&run_id,"trial/dreaming-source")).unwrap();
+                    assert_eq!(witness["run"],json!(candidate.run));
+                    assert_eq!(witness["action"],json!(candidate.action_id));
+                    assert_eq!(witness["artifact"],json!(candidate.artifact));
+                    assert_eq!(witness["proposal"],json!(id));
+                    assert_eq!(witness["proposalRevision"],candidate.proposal_revision);
+                    assert_eq!(witness["candidate"],arm);
+                    assert_eq!(witness["preparation"],request.expected_preparation);
+                    assert_eq!(witness["materialDigest"].as_str().unwrap().len(),64);
+                }
                 assert_eq!(read(&*fx.store,|s|s.decisions().approval(id)).unwrap().state,"Pending");
                 fx.tx(|_, tx| {
                     tx.configuration().append_revision(&ConfigScope::Workspace, "eval.routing.inputs", 1, 1, json!({"changed":true}))?;
@@ -1457,7 +1482,14 @@ fn effective_rule_retraction_supersession_and_merge_require_the_exact_decisions_
             let DomainQueryReply::Result{result,..}=app.query(&fx.user,"approvals.inspect",inspected.to_string().as_bytes()).unwrap() else {panic!("native approval inspect")};
             let view=serde_json::to_value(result).unwrap();
             let evaluation=&view["value"]["reviewedContent"]["evaluation"];
+            let source=read(&*fx.store,|r|devworks_core::services::dreaming::evaluation_candidate(r,&fx.user,&proposal));
             let merge=row.target_id==targets[2];
+            assert_eq!(source.effective_rules.len(),1);
+            if merge{
+                assert_eq!(source.prospective_rules[0]["claim"],json!(targets[3]));
+            } else {
+                assert!(source.prospective_rules.is_empty());
+            }
             assert_eq!(evaluation["overrideRequired"],true,"{view}");
             assert_eq!(evaluation["subjects"].as_array().unwrap().len(),if merge{2}else{1});
             let reason=devworks_core::services::evals::adoption::decision_reason(evaluation,"Accept the release change",true).unwrap();
