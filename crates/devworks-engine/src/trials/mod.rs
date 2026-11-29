@@ -255,6 +255,7 @@ async fn run_trials(
                 snapshot,
                 repetition,
                 Workspace {
+                    instruction_resources: Default::default(),
                     git: git.clone(),
                     storage: storage.clone(),
                     processes: Arc::new(devworks_adapters::process::NativeProcessHost),
@@ -270,6 +271,7 @@ async fn run_trials(
 
 #[derive(Clone)]
 struct Workspace {
+    instruction_resources: Arc<BTreeMap<String, Vec<u8>>>,
     git: PathBuf,
     storage: Arc<dyn GitTransportFiles>,
     processes: Arc<dyn devworks_core::ports::process::ProcessHost>,

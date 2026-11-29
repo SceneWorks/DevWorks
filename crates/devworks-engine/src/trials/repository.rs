@@ -44,6 +44,7 @@ impl Repository {
             git: program,
             storage,
             processes,
+            ..
         } = workspace;
         if !program.is_absolute() || !program.is_file() {
             return Err("host Git executable unavailable");

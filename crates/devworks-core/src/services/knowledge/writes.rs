@@ -250,6 +250,14 @@ impl<'a> Writer<'a> {
             }
         }
         snapshot[super::SNAPSHOT_ENTITIES] = Value::Object(entities);
+        crate::services::evals::adoption::knowledge::lesson(
+            self.tx,
+            self.ctx.principal(),
+            stored,
+            expected,
+            &snapshot,
+            change,
+        )?;
         self.history(
             &stored.id,
             stored.revision,

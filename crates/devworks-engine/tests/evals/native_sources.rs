@@ -49,6 +49,7 @@ fn native_receipts(
                     repetition: 1,
                     subject: subject().source_id,
                     subject_field: TrialSubjectField::Instructions,
+                    verified_subject: None,
                     subject_revision: if candidate {
                         subject().candidate
                     } else {

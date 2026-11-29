@@ -171,3 +171,97 @@ impl ChainConflicts for String {
         self
     }
 }
+
+/// The exact revision material available to an isolated instruction trial.
+pub struct TrialInstruction {
+    pub subject: crate::protocol::records::EvalSubjectRef,
+    pub text: String,
+    pub resources: Vec<crate::ports::skill_files::SkillFile>,
+    pub digest: crate::protocol::provider::Digest,
+}
+impl super::InstructionService {
+    /// Resolve the prompt and every resource through the instruction owner's managed
+    /// artifacts. A same-name override may compare against its current effective baseline.
+    pub fn trial_instruction(
+        &self,
+        ctx: &crate::context::InvocationContext,
+        logical: &Id,
+        actual: &Id,
+        revision: i64,
+    ) -> Result<TrialInstruction, StorageError> {
+        use crate::ports::storage::{InstructionKind, read_snapshot};
+        let (item, revision) = read_snapshot(&*self.store, &Default::default(), |s| {
+            if ctx.principal_kind() != crate::context::PrincipalKind::Human
+                || s.stamp().store_id != *ctx.store_id()
+                || s.stamp().restore_epoch != ctx.restore_epoch().get()
+                || s.actors().actor_kind(ctx.principal())?
+                    != Some(crate::context::PrincipalKind::Human)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let load = |id: &Id| {
+                s.instructions()
+                    .instruction_item(id)?
+                    .filter(|i| super::item_visible(ctx, i))
+                    .ok_or(StorageError::ScopeDenied)
+            };
+            let item = load(actual)?;
+            if item.kind == InstructionKind::Suite {
+                return Err(StorageError::ScopeDenied);
+            }
+            if logical != actual {
+                let target = load(logical)?;
+                if item.kind != InstructionKind::Skill
+                    || target.kind != item.kind
+                    || !target.name.eq_ignore_ascii_case(&item.name)
+                    || !effective_skills_in(s.instructions(), target.scope.project_id())?
+                        .skills
+                        .iter()
+                        .any(|r| &r.instruction_id == actual && r.revision == revision)
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+            }
+            let revision = s
+                .instructions()
+                .instruction_revision(actual, revision)?
+                .filter(|r| super::revision_visible(ctx, r))
+                .ok_or(StorageError::ScopeDenied)?;
+            Ok((item, revision))
+        })?;
+        let mut files = self.revision_files(item.kind, &revision)?.into_iter();
+        let first = files.next().ok_or(StorageError::ViewUnavailable)?;
+        let resources = files.collect::<Vec<_>>();
+        let hashes = resources
+            .iter()
+            .map(|r| {
+                (
+                    r.path.clone(),
+                    crate::fingerprint::sha256_hex(&r.bytes),
+                    r.executable,
+                )
+            })
+            .collect::<Vec<_>>();
+        let digest =
+            super::scan::revision_digest(&crate::fingerprint::sha256_hex(&first.bytes), &hashes);
+        if digest != revision.content_digest {
+            return Err(StorageError::ViewUnavailable);
+        }
+        let kind = match item.kind {
+            InstructionKind::Skill => crate::protocol::records::EvalSubjectKind::Skill,
+            InstructionKind::Role => crate::protocol::records::EvalSubjectKind::Role,
+            InstructionKind::Suite => return Err(StorageError::ScopeDenied),
+        };
+        Ok(TrialInstruction {
+            subject: crate::protocol::records::EvalSubjectRef {
+                kind,
+                name: crate::protocol::support::BoundedText(item.name),
+            },
+            text: String::from_utf8(first.bytes).map_err(|_| StorageError::ViewUnavailable)?,
+            resources,
+            digest: digest
+                .try_into()
+                .map_err(|_| StorageError::ViewUnavailable)?,
+        })
+    }
+}

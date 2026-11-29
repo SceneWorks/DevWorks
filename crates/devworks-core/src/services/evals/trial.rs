@@ -57,6 +57,10 @@ pub struct TrialReceipt {
     pub repetition: u16,
     pub subject: Id,
     pub subject_field: TrialSubjectField,
+    /// Set by an executor that resolved and exercised the actual subject owner. Historical
+    /// raw instruction/model experiments remain readable without this attestation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     pub subject_revision: SubjectRevision,
     pub snapshot: Digest,
     pub fixture: Digest,
