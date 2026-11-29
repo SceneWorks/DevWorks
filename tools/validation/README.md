@@ -85,7 +85,7 @@ early peer disconnect, timeout, and close. Socket writes do not establish when t
 a chunk or when DevWorks persisted it. The responder records neither prompts nor credentials,
 and runs no inference.
 
-Run the focused protocol checks against the same frozen corpus:
+Run the focused protocol checks against the same frozen corpus.
 
 ```sh
 python3 tools/validation/test_stream_provider.py "$workload_run/full" \
@@ -93,7 +93,7 @@ python3 tools/validation/test_stream_provider.py "$workload_run/full" \
 ```
 
 With a responder running without a release file and with the default chunk delay, run the
-opt-in native catalog discovery, streaming adapter, and CompatibleChat decoder checks:
+opt-in native catalog discovery, streaming adapter, and CompatibleChat decoder checks.
 
 ```sh
 DEVWORKS_WORKLOAD_STREAM_ENDPOINT="$fixture_endpoint" \
