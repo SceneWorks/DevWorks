@@ -213,6 +213,7 @@ struct Cx {
     svc: Arc<ConnectionService>,
     cases: UseCases,
     http: Arc<FakeHttp>,
+    transport: Option<Arc<dyn HttpTransport>>,
     secrets: Arc<SessionSecrets>,
     hooked: Arc<Hooked>,
     n: AtomicU64,
@@ -276,7 +277,7 @@ impl Cx {
                 h.ids.clone(),
                 h.clock.clone(),
                 store.clone(),
-                transport.unwrap_or_else(|| http.clone()),
+                transport.clone().unwrap_or_else(|| http.clone()),
                 hooked.clone(),
                 Arc::new(Counting(AtomicU8::new(0))),
             )
@@ -310,6 +311,7 @@ impl Cx {
             svc,
             cases,
             http,
+            transport,
             secrets,
             hooked,
             n: AtomicU64::new(0),
@@ -323,12 +325,13 @@ impl Cx {
             svc,
             cases,
             http,
+            transport,
             secrets,
             hooked,
             n,
         } = self;
         drop((cases, svc, store, hooked));
-        let cx = Self::open(h, http, secrets, None);
+        let cx = Self::open(h, http, secrets, transport);
         cx.n.store(n.load(Ordering::SeqCst), Ordering::SeqCst);
         cx
     }
