@@ -14,6 +14,7 @@ use devworks_core::{
     services::{
         UseCases,
         artifacts::ArtifactService,
+        mcp::McpToolMaterial,
         packages::{PackageService, policy as package_policy},
     },
 };
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 pub struct RegisteredSchemas {
@@ -29,6 +30,46 @@ pub struct RegisteredSchemas {
     cases: UseCases,
     packages: Option<Arc<PackageService>>,
     artifacts: Arc<ArtifactService>,
+}
+
+/// One authorization snapshot for the MCP tools resolved in a single preparation step.
+/// Estimation, request encoding, and the final send gate each take their own snapshot.
+pub(crate) struct RequestSchemas<'a> {
+    registry: &'a RegisteredSchemas,
+    context: &'a InvocationContext,
+    mcp: OnceLock<Result<Vec<McpToolMaterial>, ProviderError>>,
+}
+
+impl SchemaDocuments for RequestSchemas<'_> {
+    fn resolve(
+        &self,
+        context: &InvocationContext,
+        reference: &SchemaRef,
+    ) -> Result<Value, ProviderError> {
+        if context != self.context {
+            return Err(ProviderError::MaterialUnavailable);
+        }
+        self.registry.resolve(context, reference)
+    }
+
+    fn tool(
+        &self,
+        context: &InvocationContext,
+        alias: &ToolSchema,
+    ) -> Result<PreparedTool, ProviderError> {
+        if context != self.context {
+            return Err(ProviderError::MaterialUnavailable);
+        }
+        if alias.capability_id.as_str().starts_with("mcp/") {
+            let materials = self
+                .mcp
+                .get_or_init(|| self.registry.selected_mcp_materials(context))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            return prepare_mcp_tool(materials, alias);
+        }
+        self.registry.tool(context, alias)
+    }
 }
 
 fn package_wire_name(
@@ -90,6 +131,15 @@ impl RegisteredSchemas {
             artifacts,
         }
     }
+
+    pub(crate) fn for_request<'a>(&'a self, context: &'a InvocationContext) -> RequestSchemas<'a> {
+        RequestSchemas {
+            registry: self,
+            context,
+            mcp: OnceLock::new(),
+        }
+    }
+
     /// Generates the exact same schema reference consumed by resolve/tool. No arbitrary ID is
     /// parsed into an operation, and no uncomposed operation enters this inventory. This is
     /// only a candidate alias: `SchemaDocuments::tool(context, alias)` separately qualifies
@@ -370,7 +420,7 @@ impl RegisteredSchemas {
     fn selected_mcp_materials(
         &self,
         ctx: &InvocationContext,
-    ) -> Result<Vec<devworks_core::services::mcp::McpToolMaterial>, ProviderError> {
+    ) -> Result<Vec<McpToolMaterial>, ProviderError> {
         let service = self
             .cases
             .mcp_service()
@@ -753,6 +803,27 @@ fn package_context(
     Ok(effective)
 }
 
+fn prepare_mcp_tool(
+    materials: &[McpToolMaterial],
+    alias: &ToolSchema,
+) -> Result<PreparedTool, ProviderError> {
+    let material = materials
+        .iter()
+        .find(|material| {
+            material.alias.capability_id.as_str() == alias.capability_id.as_str()
+                && material.alias.wire_name == alias.wire_name
+                && equal(&material.alias.input_schema, &alias.input_schema)
+        })
+        .ok_or(ProviderError::MaterialUnavailable)?;
+    Ok(PreparedTool {
+        wire_name: alias.wire_name.clone(),
+        capability_id: alias.capability_id.clone(),
+        input_schema: alias.input_schema.clone(),
+        schema: material.schema.clone(),
+        description: Some(material.description.clone()),
+    })
+}
+
 impl SchemaDocuments for RegisteredSchemas {
     fn resolve(
         &self,
@@ -804,22 +875,7 @@ impl SchemaDocuments for RegisteredSchemas {
             });
         }
         if alias.capability_id.as_str().starts_with("mcp/") {
-            let material = self
-                .selected_mcp_materials(ctx)?
-                .into_iter()
-                .find(|material| {
-                    material.alias.capability_id.as_str() == alias.capability_id.as_str()
-                        && material.alias.wire_name == alias.wire_name
-                        && equal(&material.alias.input_schema, &alias.input_schema)
-                })
-                .ok_or(ProviderError::MaterialUnavailable)?;
-            return Ok(PreparedTool {
-                wire_name: alias.wire_name.clone(),
-                capability_id: alias.capability_id.clone(),
-                input_schema: alias.input_schema.clone(),
-                schema: material.schema,
-                description: Some(material.description),
-            });
+            return prepare_mcp_tool(&self.selected_mcp_materials(ctx)?, alias);
         }
         let (schema, description) = match self.builtin_document(ctx, &alias.input_schema)? {
             Some((schema, d, selected)) => {
