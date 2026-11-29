@@ -2368,3 +2368,56 @@ fn provider_contexts_bind_skills_gate_dispatch_and_adopt_changes_at_an_epoch() {
         app.shutdown().await;
     });
 }
+
+#[test]
+fn eval_rollback_reaches_the_native_owners_of_first_skills_and_inherited_role_overrides() {
+    use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
+    let fx = Fx::new();
+    runtime().block_on(async {
+        let (human,_,_)=fx.principals();
+        let mut ports=fx.composition();
+        ports.application.settings=Some(devworks_engine::SettingsPorts{
+            roles:Arc::new(devworks_core::authority::HostRoles{store:fx.store.clone()}),
+            paths:Arc::new(devworks_adapters::paths::FsPathProbe),
+        });
+        let app=boot(ports).await.unwrap();
+        let p=ProjectId(id("project-a"));
+        project_agent(&fx,&human,"agent-a",p.0.as_str());
+        let scope=ConfigScope::Project(p.clone());
+        let apply = |source:&Value| {
+            let id=id(source["id"].as_str().unwrap());
+            let scope=scope.clone();
+            let proposal=write(&*fx.store,move|tx|{
+                let event=tx.evals().current_eval_adoption(&id,&scope)?.unwrap();
+                let adoption=Adoption::from_event(event)?.unwrap();
+                rollback_proposal(tx,&adoption)
+            }).unwrap();
+            let RollbackProposal::Review{operation,arguments}=proposal else {panic!("{proposal:?}")};
+            let revision=devworks_core::registry::find(&operation).unwrap().revisions.iter().max().unwrap().0;
+            applied(fx.command_at(&app,&human,&operation,revision,arguments));
+            operation
+        };
+        let draft=|family:&str,scope:Value,name:&str,text:&str|{
+            applied(fx.command(&app,&human,&format!("{family}.draft"),json!({"scope":scope,"name":name,"content":fx.upload_in(&human,text,ArtifactScope::Project(p.clone()))})))
+        };
+        let first=draft("skills",in_project("project-a"),"first-skill","Review this work.");
+        assert_eq!(project_names(&app,"project-a"), ["first-skill"]);
+        assert_eq!(apply(&first),"skills.set_enabled");
+        assert!(project_names(&app,"project-a").is_empty());
+        // An override of an existing skill must restore the same effective workspace definition.
+        let workspace=applied(fx.command(&app,&human,"skills.draft",json!({"scope":{"kind":"Workspace"},"name":"greeting","content":fx.upload(&human,"Default workspace greeting.")})));
+        let local=draft("skills",in_project("project-a"),"greeting","The project greeting.");
+        assert_eq!(apply(&local),"skills.set_enabled");
+        let effective=app.effective_skills_in(Some(&p)).unwrap();
+        assert!(effective.skills.iter().any(|s|s.name=="greeting" && json!(s.instruction_id)==workspace["id"]));
+
+        let inherited=setting(&*fx.store,AgentRole::Worker);
+        let worker=draft("roles",in_project("project-a"),"worker","Project-specific worker instructions.");
+        let role = || read(&*fx.store,|read|devworks_core::settings::service::role_instructions(read.configuration(),AgentRole::Worker,Some(&p)).map_err(|e|StorageError::InvalidRecord(format!("{e:?}"))));
+        assert_eq!(role().text,"Project-specific worker instructions.");
+        assert_eq!(apply(&worker),"settings.save_revision");
+        assert_eq!(role().text,inherited);
+        assert_eq!(ConfigScope::from(&role().source.source_scope),ConfigScope::Workspace);
+        app.shutdown().await;
+    });
+}

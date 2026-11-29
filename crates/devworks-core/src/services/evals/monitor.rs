@@ -248,7 +248,7 @@ pub fn rollback_proposal(
     let subject = &a.subject;
     let id = &subject.source_id;
     let candidate = subject.candidate.revision.get();
-    let baseline = subject.baseline.revision.get();
+    let mut baseline = subject.baseline.revision.get();
     let scope = DataScope::from(&a.scope);
     Ok(match subject.subject.kind {
         EvalSubjectKind::Skill | EvalSubjectKind::Role => {
@@ -276,33 +276,101 @@ pub fn rollback_proposal(
                 InstructionKind::Role => matches!(subject.subject.kind, EvalSubjectKind::Role),
                 _ => false,
             };
+            let adoption_evidence = &a.event.payload["evidence"];
+            let latest = adoption_evidence["latestInstructionRevision"]
+                .as_i64()
+                .unwrap_or(candidate);
             if !matches
                 || item.scope != a.scope
                 || !item.present
                 || !item.enabled
                 || item.confined_project.is_some()
                 || item.active_revision != Some(candidate)
-                || item.latest_revision != candidate
+                || item.latest_revision != latest
             {
                 return Ok(conflict("The instruction has changed since adoption"));
             }
-            for version in [&subject.baseline, &subject.candidate] {
-                let Some(row) = tx
-                    .instructions()
-                    .instruction_revision(id, version.revision.get())?
-                else {
-                    return Ok(unavailable(
-                        "The owner no longer has both reviewed instruction revisions",
-                    ));
+            let exact_row =
+                |tx: &mut dyn WriteTransaction, n, digest: &str| -> Result<bool, StorageError> {
+                    Ok(tx
+                        .instructions()
+                        .instruction_revision(id, n)?
+                        .is_some_and(|row| {
+                            row.content_digest == digest
+                                && row.state == InstructionRevisionState::Approved
+                                && row.confined_project.is_none()
+                        }))
                 };
-                if row.content_digest != version.content.as_str()
-                    || row.state != InstructionRevisionState::Approved
-                    || row.confined_project.is_some()
+            if !exact_row(tx, candidate, subject.candidate.content.as_str())? {
+                return Ok(conflict(
+                    "The active instruction content differs from the adopted revision",
+                ));
+            }
+            if item.kind == InstructionKind::Skill
+                && (subject.baseline == super::adoption::absent_skill_revision(&item)?
+                    || adoption_evidence["previousInstruction"]
+                        .as_str()
+                        .is_some_and(|prior| prior != id.as_str()))
+            {
+                let rows = crate::services::instructions::skill_items_considering(
+                    tx.instructions(),
+                    item.scope.project_id(),
+                    Some((&item.id, false)),
+                    None,
+                )?;
+                let name = item.name.to_lowercase();
+                let mut selected = None;
+                for (entry, standing) in rows
+                    .into_iter()
+                    .filter(|(entry, _)| entry.name.to_lowercase() == name)
                 {
+                    use crate::services::instructions::Standing;
+                    if standing == Standing::Conflict {
+                        return Ok(conflict(
+                            "The previous skill now has conflicting definitions",
+                        ));
+                    }
+                    if standing == Standing::Effective {
+                        selected = Some(entry);
+                    }
+                }
+                let matches = match selected {
+                    None => subject.baseline == super::adoption::absent_skill_revision(&item)?,
+                    Some(prior) => {
+                        adoption_evidence["previousInstruction"] == json!(prior.id)
+                            && prior.active_revision == Some(baseline)
+                            && tx
+                                .instructions()
+                                .instruction_revision(&prior.id, baseline)?
+                                .is_some_and(|r| {
+                                    r.content_digest == subject.baseline.content.as_str()
+                                })
+                    }
+                };
+                if !matches {
                     return Ok(conflict(
-                        "Instruction content does not match the adopted revision",
+                        "The prior effective skill is no longer available in this scope",
                     ));
                 }
+                return Ok(review(
+                    "skills.set_enabled",
+                    json!({"instructionId":id,"enabled":false,"expectedRevision":latest.to_string()}),
+                ));
+            }
+            if item.kind == InstructionKind::Role {
+                if let Some(prior_layer) = adoption_evidence["previousSettingsRevision"].as_i64()
+                    && adoption_evidence["previousInstruction"].as_str() != Some(id.as_str())
+                {
+                    return role_assignment_proposal(tx, a, &item, prior_layer);
+                }
+                baseline = adoption_evidence["previousInstructionRevision"]
+                    .as_i64()
+                    .unwrap_or(baseline);
+            }
+            if !exact_row(tx, baseline, subject.baseline.content.as_str())? {
+                return Ok(unavailable(
+                    "The instruction owner cannot restore this prior effective revision from its retained rows",
+                ));
             }
             review(
                 if item.kind == InstructionKind::Role {
@@ -310,7 +378,7 @@ pub fn rollback_proposal(
                 } else {
                     "skills.rollback"
                 },
-                json!({"instructionId":id,"expectedRevision":candidate.to_string(),"targetRevision":baseline.to_string()}),
+                json!({"instructionId":id,"expectedRevision":latest.to_string(),"targetRevision":baseline.to_string()}),
             )
         }
         EvalSubjectKind::Routing
@@ -421,7 +489,12 @@ fn skill_enablement(
             }
         } else if !expected.is_null()
             || enabled
-            || version.revision.get() != item.version
+            || version.revision.get()
+                != (if item.enabled {
+                    item.version - 1
+                } else {
+                    item.version
+                })
             || canonical_digest(&json!({"enabled":false,"item":item.id})).as_deref()
                 != Ok(version.content.as_str())
         {
@@ -434,6 +507,100 @@ fn skill_enablement(
         "skills.set_enabled",
         json!({"instructionId":item.id,"enabled":!item.enabled,"expectedRevision":item.latest_revision.to_string()}),
     ))
+}
+
+/// A first role override has no previous project instruction row. Restore its exact
+/// settings assignment so future workspace edits still reach the project through inheritance.
+fn role_assignment_proposal(
+    tx: &mut dyn WriteTransaction,
+    a: &Adoption,
+    item: &StoredInstructionItem,
+    prior_layer: i64,
+) -> Result<RollbackProposal, StorageError> {
+    use crate::settings::{
+        catalog::{AgentRole, descriptor},
+        model,
+    };
+    let Some(role) = AgentRole::parse(&item.name) else {
+        return Ok(conflict("The role is no longer registered"));
+    };
+    let key = role.instructions_key();
+    let d = descriptor(key).ok_or_else(|| invalid("role setting unavailable"))?;
+    let evidence = &a.event.payload["evidence"];
+    let mut chain = model::current_chain(tx.configuration(), &a.scope)?;
+    let current = chain[0].clone();
+    let Some(prior) = model::layer_at(tx.configuration(), &a.scope, prior_layer)? else {
+        return Ok(unavailable("The prior role assignment was not retained"));
+    };
+    let candidate = tx
+        .instructions()
+        .instruction_revision(&item.id, a.subject.candidate.revision.get())?
+        .ok_or_else(|| invalid("missing adopted role revision"))?;
+    let active = model::chain(d, &chain)
+        .ok()
+        .and_then(|rows| rows.into_iter().next());
+    if !active.is_some_and(|value| {
+        ConfigScope::from(&value.source_scope) == a.scope
+            && value.value.value.0.as_str().is_some_and(|v| {
+                json!(crate::fingerprint::sha256_hex(v.as_bytes())) == candidate.content["sha256"]
+            })
+    }) {
+        return Ok(conflict(
+            "The role's active settings assignment has changed",
+        ));
+    }
+    chain[0] = prior.clone();
+    let Some(restored) = model::chain(d, &chain)
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+    else {
+        return Ok(conflict("The prior effective role setting is unavailable"));
+    };
+    let supplier = ConfigScope::from(&restored.source_scope);
+    let Some(text) = restored.value.value.0.as_str() else {
+        return Ok(conflict(
+            "The prior role setting has an incompatible schema",
+        ));
+    };
+    let sha = crate::fingerprint::sha256_hex(text.as_bytes());
+    if evidence["previousInstructionScope"] != json!(supplier.key()) {
+        return Ok(conflict(
+            "The source of the prior effective role has changed",
+        ));
+    }
+    let prior_content = if let Some(source) = evidence["previousInstruction"].as_str() {
+        let source_id = crate::services::instructions::role_item_id(role, &supplier);
+        if source != source_id.as_str() {
+            return Ok(conflict("The prior role source has changed"));
+        }
+        let Some(revision) = tx
+            .instructions()
+            .instruction_item(&source_id)?
+            .and_then(|current| current.active_revision)
+        else {
+            return Ok(conflict("The inherited role instruction is unavailable"));
+        };
+        let Some(row) = tx
+            .instructions()
+            .instruction_revision(&source_id, revision)?
+            .filter(|row| {
+                row.state == InstructionRevisionState::Approved
+                    && row.content["sha256"] == sha
+                    && Some(row.revision) == evidence["previousInstructionRevision"].as_i64()
+            })
+        else {
+            return Ok(conflict("The inherited role instruction has changed"));
+        };
+        row.content_digest
+    } else {
+        crate::services::instructions::scan::revision_digest(&sha, &[])
+    };
+    if prior_content != a.subject.baseline.content.as_str() {
+        return Ok(conflict(
+            "The settings assignment would now resolve to different role content",
+        ));
+    }
+    settings_assignment(&a.scope, key, &current, &prior)
 }
 
 /// Restore only the single reviewed key, preserving both inheritance and unrelated edits in the layer.
@@ -485,14 +652,23 @@ fn settings_proposal(
             ));
         }
     }
-    let Some(entry) = model::restore_assignments(&layers[0], &prior)
+    settings_assignment(&a.scope, key, &layers[0], &prior)
+}
+
+fn settings_assignment(
+    scope: &ConfigScope,
+    key: &str,
+    current: &crate::settings::model::Layer,
+    prior: &crate::settings::model::Layer,
+) -> Result<RollbackProposal, StorageError> {
+    let Some(entry) = crate::settings::model::restore_assignments(current, prior)
         .into_iter()
         .find(|e| e.key.0 == key)
     else {
         return Ok(conflict("No reviewed assignment remains to restore"));
     };
-    let mut args = json!({"scope":DataScope::from(&a.scope),"expectedRevision":layers[0].revision.to_string(),"entries":[entry]});
-    if let Some(repo) = a.scope.repository_id() {
+    let mut args = json!({"scope":DataScope::from(scope),"expectedRevision":current.revision.to_string(),"entries":[entry]});
+    if let Some(repo) = scope.repository_id() {
         args["repositoryId"] = json!(repo);
     }
     Ok(review("settings.save_revision", args))

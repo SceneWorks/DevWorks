@@ -106,11 +106,7 @@ pub fn prepared_sources(
         }
     }
     for (item, status) in &catalog {
-        if *status != Standing::Inactive
-            || item.enabled
-            || !item.present
-            || item.confined_project.is_some()
-        {
+        if *status != Standing::Inactive || item.confined_project.is_some() {
             continue;
         }
         let name = item.name.to_lowercase();
@@ -122,6 +118,15 @@ pub fn prepared_sources(
                 return Ok(None);
             };
             add(&mut out, "eval.skill", item.id.clone(), *n, digest);
+        } else if item.enabled {
+            let absent = super::adoption::absent_skill_revision(item)?;
+            add(
+                &mut out,
+                "eval.skill",
+                item.id.clone(),
+                absent.revision.get(),
+                absent.content.as_str(),
+            );
         } else {
             let digest = canonical_digest(&serde_json::json!({"enabled":false,"item":item.id}))
                 .map_err(|_| super::invalid("disabled skill"))?;

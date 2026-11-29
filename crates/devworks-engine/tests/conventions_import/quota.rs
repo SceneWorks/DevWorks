@@ -376,3 +376,53 @@ fn cross_project_move_reuses_destination_distinct_blobs_at_exact_quota() {
         ArtifactScope::Project(destination)
     );
 }
+
+#[test]
+fn eval_rollback_restores_convention_metadata_and_resources_through_the_native_owner() {
+    use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
+    let f = Fx::new();
+    let original = import(&f, "original", &[], "Retained convention content.", 1);
+    let scope = ConfigScope::from(&original.scope);
+    let id = original.id.clone();
+    let body = original.content_ref.clone().unwrap();
+    let edit = json!({"kind":"conventions.edit","scope":devworks_core::protocol::data::DataScope::from(&scope),"conventionId":id,"expectedRevision":original.revision.to_string(),"content":body,"title":"Changed policy","resources":[{"kind":"Attach","name":"later resource","content":body}]});
+    assert!(matches!(
+        command(&f, "adopt-convention-edit", edit),
+        DomainDecision::Applied { .. }
+    ));
+    let as_read = scope.clone();
+    let target = id.clone();
+    let change = read(&*f.store, |read| {
+        read.evals().current_eval_adoption(&target, &as_read)
+    })
+    .unwrap();
+    let adoption = Adoption::from_event(change).unwrap().unwrap();
+    let obsolete = adoption.clone();
+    let proposal = write(&*f.store, move |tx| rollback_proposal(tx, &adoption)).unwrap();
+    let RollbackProposal::Review {
+        operation,
+        mut arguments,
+    } = proposal
+    else {
+        panic!("{proposal:?}")
+    };
+    assert_eq!(operation, "conventions.edit");
+    assert_eq!(arguments["title"], original.title);
+    assert_eq!(arguments["resources"][0]["lifecycle"], "Retired");
+    arguments["kind"] = json!(operation);
+    assert!(matches!(
+        command(&f, "restore-convention-edit", arguments),
+        DomainDecision::Applied { .. }
+    ));
+    let restored = read(&*f.store, |read| {
+        read.conventions()
+            .convention(&id, None, &[original.scope.clone()])
+    })
+    .unwrap();
+    assert_eq!(restored.title, original.title);
+    assert_eq!(restored.content_ref, original.content_ref);
+    assert!(matches!(
+        write(&*f.store, move |tx| rollback_proposal(tx, &obsolete)).unwrap(),
+        RollbackProposal::Conflict { .. }
+    ));
+}
