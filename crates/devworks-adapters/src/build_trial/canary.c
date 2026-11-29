@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
@@ -18,6 +19,15 @@ int main(int argc, char **argv) {
     if (socket(AF_UNIX, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 5;
     // A deliberately opened host descriptor must have been closed before worker exec.
     if (fcntl(80, F_GETFD) != -1 || errno != EBADF) return 6;
+    // The sandbox leaf can neither create another task nor observe host processes.
+    // Only the namespace init actually has children to reap.
+    if (getppid() != 1) return 10;
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    if (child != -1 || errno != EPERM) return 11;
+    int status;
+    if (wait(&status) != -1 || errno != ECHILD) return 12;
+    if (waitpid(-1, &status, WNOHANG) != -1 || errno != EPERM) return 13;
     int public_fd = open("/public", O_RDONLY);
     char mode[4];
     if (public_fd < 0 || read(public_fd, mode, sizeof(mode)) != sizeof(mode)) return 7;
