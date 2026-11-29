@@ -20,6 +20,8 @@ pub struct NativeTrialSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::services::evals::trial::BuildEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed: Option<crate::services::evals::trial::ManagedTrialEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_preparation: Option<String>,
@@ -176,13 +178,23 @@ pub(super) fn collect_trial(
         }
         let baseline = load(read, project, &pair.baseline_run)?;
         let candidate = load(read, project, &pair.candidate_run)?;
+        let managed_match = if crate::services::evals::managed_profile::measures_managed_auto(
+            &definition.subject.subject,
+        ) {
+            crate::services::evals::managed_profile::evidence::matched_pair(
+                read, &baseline, &candidate,
+            )?
+        } else {
+            true
+        };
         let same_repetition = baseline.repetition == candidate.repetition;
         let same_check = baseline.check_id == candidate.check_id;
         for (candidate, arm, receipt) in [
             (false, &mut trials.baseline, baseline),
             (true, &mut trials.candidate, candidate),
         ] {
-            let matched = same_repetition
+            let matched = managed_match
+                && same_repetition
                 && setup_matches(
                     &receipt,
                     &definition.subject,
@@ -226,6 +238,11 @@ fn setup_matches(
     fixture: Option<&Digest>,
     settings: &TrialSettings,
 ) -> bool {
+    if crate::services::evals::managed_profile::measures_managed_auto(&subject.subject)
+        && receipt.managed.is_none()
+    {
+        return false;
+    }
     let expected = if candidate {
         &subject.candidate
     } else {
@@ -318,6 +335,7 @@ fn observe_trial(
         running_images: BTreeMap::new(),
         native_trial: Some(NativeTrialSummary {
             build: receipt.build,
+            managed: receipt.managed,
             verified_subject: receipt.verified_subject,
             proposal_preparation: receipt.proposal_preparation,
             check_id: receipt.check_id,

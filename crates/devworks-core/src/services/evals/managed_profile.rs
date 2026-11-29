@@ -2,6 +2,7 @@
 //! authority: the parent trial owner resolves the profile, source and local stage again.
 use crate::locks::LockExt;
 pub mod assignment;
+pub(crate) mod evidence;
 pub mod restart;
 use crate::{
     ports::{
@@ -20,6 +21,13 @@ use std::{
 pub enum Arm {
     Baseline,
     Candidate,
+}
+
+pub(crate) fn measures_managed_auto(subject: &crate::protocol::records::EvalSubjectRef) -> bool {
+    matches!(
+        subject.kind,
+        crate::protocol::records::EvalSubjectKind::Routing
+    ) && subject.name.0 == crate::settings::catalog::MANAGED_AUTO_KEY
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

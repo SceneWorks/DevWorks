@@ -2,6 +2,7 @@
 //! The result publisher accepts evidence produced by the comparison owner only.
 pub(crate) mod instructions;
 pub mod knowledge;
+mod managed;
 pub mod routing;
 pub mod settings;
 use super::comparison::{ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision};
@@ -49,6 +50,38 @@ pub(crate) enum Reader<'a> {
     Write(&'a mut dyn WriteTransaction),
 }
 impl Reader<'_> {
+    fn running_image(&self) -> Option<Digest> {
+        match self {
+            Self::Snapshot(s) => s.running_image(),
+            Self::Write(t) => t.running_image(),
+        }
+    }
+    fn artifacts(&mut self) -> &dyn ArtifactRead {
+        match self {
+            Self::Snapshot(s) => s.artifacts(),
+            Self::Write(t) => t.artifacts(),
+        }
+    }
+    fn assignment_source(
+        &mut self,
+        owner: &crate::context::InvocationContext,
+        assignment: &crate::protocol::AssignmentId,
+    ) -> Result<Option<Digest>, StorageError> {
+        use super::managed_profile::assignment::FrozenAssignment;
+        let captured = match self {
+            Self::Snapshot(s) => FrozenAssignment::capture(*s, owner, assignment),
+            Self::Write(t) => FrozenAssignment::capture_in(*t, owner, assignment),
+        };
+        match captured {
+            Ok(source) => source.digest().map(Some),
+            Err(
+                StorageError::ScopeDenied
+                | StorageError::ViewUnavailable
+                | StorageError::NotFound { .. },
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     pub(crate) fn instructions(&mut self) -> &dyn InstructionRead {
         match self {
             Self::Snapshot(s) => s.instructions(),
@@ -243,7 +276,7 @@ fn fingerprint(
     } else {
         None
     };
-    Ok(digest(&json!([
+    let preparation = digest(&json!([
         "eval-adoption-v2",
         scope.key(),
         change,
@@ -254,7 +287,15 @@ fn fingerprint(
             .iter()
             .map(|(i, r)| (&i.id, i.active_revision, &r.content_digest))
             .collect::<Vec<_>>()
-    ])))
+    ]));
+    if super::managed_profile::measures_managed_auto(&change.subject) {
+        return Ok(digest(&json!([
+            "eval-adoption-managed-auto-v1",
+            preparation,
+            read.running_image()
+        ])));
+    }
+    Ok(preparation)
 }
 
 fn authorize_publication(
@@ -358,9 +399,20 @@ pub fn attach_comparison(
     } else {
         true
     };
-    let eligible = owner_verified
+    let mut eligible = owner_verified
         && skill_access
         && measurement_matches(trial_project, item, revision, evidence)?;
+    let managed = if super::managed_profile::measures_managed_auto(&change.subject) {
+        let proof = if eligible {
+            managed::Proof::from_comparison(tx, owner, evidence)?
+        } else {
+            None
+        };
+        eligible &= proof.is_some();
+        proof
+    } else {
+        None
+    };
     let label = if eligible {
         evidence.label_for(definition)?
     } else {
@@ -386,14 +438,13 @@ pub fn attach_comparison(
         "label": if eligible {metric.label} else {super::comparison::EvidenceLabel::Unvalidated},
         "limitations":metric.limitations
     })).collect::<Vec<_>>();
-    save(
-        tx,
-        scope,
-        &namespace(change, Some(&item.id)),
-        json!({"preparation":prepared,
+    let mut body = json!({"preparation":prepared,
         "binding":definition.binding()?,"evidenceDigest":evidence.evidence_digest(),"measurement": definition.measurement,
-        "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label}),
-    )
+        "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label});
+    if let Some(proof) = managed {
+        body["managedProof"] = json!(proof);
+    }
+    save(tx, scope, &namespace(change, Some(&item.id)), body)
 }
 
 fn measurement_matches(
@@ -566,6 +617,15 @@ pub(crate) fn evaluate(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<Value, StorageError> {
+    evaluate_for(read, scope, change, None)
+}
+
+pub(crate) fn evaluate_for(
+    read: &mut Reader<'_>,
+    scope: &ConfigScope,
+    change: &Change,
+    reviewed: Option<(&crate::context::InvocationContext, &Id)>,
+) -> Result<Value, StorageError> {
     let suites = applicable(read, scope, &change.subject)?;
     let prepared = fingerprint(read, scope, change, &suites)?;
     let mut results = Vec::new();
@@ -573,9 +633,26 @@ pub(crate) fn evaluate(
         let stored = read
             .config()
             .current(scope, &namespace(change, Some(&item.id)))?;
-        let result = stored
+        let mut result = stored
             .filter(|r| r.body["preparation"] == prepared)
             .map(|r| r.body);
+        if super::managed_profile::measures_managed_auto(&change.subject) {
+            let proof = result
+                .as_mut()
+                .and_then(|body| body.as_object_mut()?.remove("managedProof"));
+            let supported = match (reviewed, proof) {
+                (Some((owner, id)), Some(proof)) => {
+                    match serde_json::from_value::<managed::Proof>(proof) {
+                        Ok(proof) => proof.is_current(read, owner, id)?,
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !supported {
+                result = None;
+            }
+        }
         results.push(json!({"id":item.id,"revision":rev.revision,"contentDigest":rev.content_digest,"label":result.as_ref().map_or("unvalidated",|r|r["label"].as_str().unwrap_or("unvalidated")),"comparison":result}));
     }
     let label = if results.is_empty() {

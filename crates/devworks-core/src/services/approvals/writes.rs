@@ -182,6 +182,7 @@ impl ApprovalService {
                 &mut crate::services::evals::adoption::Reader::Write(tx),
                 &p,
                 human,
+                ctx,
             )?;
             crate::services::evals::adoption::instructions::attach_view(&mut before, review);
             check_review(&before, i)?;

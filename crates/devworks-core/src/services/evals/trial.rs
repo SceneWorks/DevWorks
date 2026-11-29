@@ -3,7 +3,7 @@
 //! A trial run and its steps have their own identities, independent of chat transcripts.
 use crate::{
     ports::storage::{EvalRead, StorageError},
-    protocol::{ActorId, Id, ProjectId, Revision, provider::Digest},
+    protocol::{ActorId, AssignmentId, Id, ProjectId, Revision, StoreId, provider::Digest},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +40,38 @@ pub struct BuildEvidence {
     pub source_commit: String,
     pub artifact: crate::protocol::provider::ArtifactRef,
     pub worker_protocol: u8,
+}
+
+/// The durable native routing experiment. The ordinary trial steps remain the scoring
+/// inputs. This receipt binds the private assignment and every parent-accounted stage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedTrialEvidence {
+    pub profile: super::managed_profile::ProfileKey,
+    pub source: Digest,
+    pub routing: Digest,
+    pub assignment_producer: Digest,
+    pub evaluation_producer: Digest,
+    pub task: BuildEvidence,
+    pub task_environment: Digest,
+    pub source_assignment: AssignmentId,
+    pub source_state: Digest,
+    pub child_store: StoreId,
+    pub child_assignment: AssignmentId,
+    pub child_session: Id,
+    pub pin: Id,
+    pub tier: crate::protocol::records::TierName,
+    pub policy_enabled: bool,
+    pub effects: Vec<ManagedTrialEffect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedTrialEffect {
+    pub effect: super::managed_profile::ManagedEffectRef,
+    pub request: Id,
+    pub attempt: Id,
+    pub receipt_digest: Digest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -105,6 +137,8 @@ pub struct TrialReceipt {
     pub isolation_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<BuildEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedTrialEvidence>,
     pub check_id: Id,
     pub measurement: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]

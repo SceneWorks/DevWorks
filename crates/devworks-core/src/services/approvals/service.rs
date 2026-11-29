@@ -184,6 +184,7 @@ impl ApprovalService {
                     &mut crate::services::evals::adoption::Reader::Snapshot(s),
                     &p,
                     human,
+                    ctx,
                 )?;
                 crate::services::evals::adoption::instructions::attach_view(&mut view, evaluation);
             }

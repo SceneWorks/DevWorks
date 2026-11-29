@@ -707,6 +707,7 @@ fn stage(
         current,
         planned,
         ctx.principal_kind() == PrincipalKind::Human,
+        None,
     )? {
         doc["evaluation"] = review;
     }
@@ -826,6 +827,7 @@ pub(crate) fn approve_reviewed(
         &current,
         &planned,
         human,
+        Some((ctx, &p.id)),
     )?;
     if let Some(review) = eval
         && !decision.is_some_and(|i| {
@@ -928,6 +930,7 @@ pub fn reconcile_proposal(
         &current,
         &planned,
         human,
+        Some((ctx, &p.id)),
     )? {
         doc["evaluation"] = review;
     }

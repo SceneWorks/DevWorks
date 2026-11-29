@@ -1,0 +1,90 @@
+use super::{ComparisonEvidence, Reader};
+use crate::context::InvocationContext;
+use crate::ports::storage::{StorageError, WriteTransaction};
+use crate::protocol::{ActorId, AssignmentId, Id, provider::Digest};
+use crate::services::evals::{managed_profile::evidence::task_is_current, trial::BuildEvidence};
+use serde::{Deserialize, Serialize};
+
+/// The private dependencies to recheck when settings owner displays or applies this review.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Proof {
+    proposal: Id,
+    owner: ActorId,
+    evaluator: Digest,
+    task: BuildEvidence,
+    sources: Vec<(AssignmentId, Digest)>,
+}
+
+impl Proof {
+    pub(super) fn from_comparison(
+        tx: &mut dyn WriteTransaction,
+        owner: &InvocationContext,
+        evidence: &ComparisonEvidence,
+    ) -> Result<Option<Self>, StorageError> {
+        let reports = evidence
+            .baseline()
+            .reports
+            .iter()
+            .chain(&evidence.candidate().reports);
+        let mut proof = None::<Self>;
+        for report in reports {
+            let Some(native) = report
+                .native_trial
+                .as_ref()
+                .and_then(|n| n.managed.as_ref())
+            else {
+                return Ok(None);
+            };
+            let current = proof.get_or_insert_with(|| Self {
+                proposal: native.profile.proposal.clone(),
+                owner: owner.principal().clone(),
+                evaluator: native.evaluation_producer.clone(),
+                task: native.task.clone(),
+                sources: Vec::new(),
+            });
+            if current.proposal != native.profile.proposal
+                || current.evaluator != native.evaluation_producer
+                || current.task != native.task
+                || native.assignment_producer != current.evaluator
+            {
+                return Ok(None);
+            }
+            let source = (
+                native.source_assignment.clone(),
+                native.source_state.clone(),
+            );
+            if !current.sources.contains(&source) {
+                current.sources.push(source);
+            }
+        }
+        if let Some(proof) = &proof
+            && !proof.is_current(&mut Reader::Write(tx), owner, &proof.proposal)?
+        {
+            return Ok(None);
+        }
+        Ok(proof)
+    }
+
+    pub(super) fn is_current(
+        &self,
+        read: &mut Reader<'_>,
+        owner: &InvocationContext,
+        proposal: &Id,
+    ) -> Result<bool, StorageError> {
+        if &self.proposal != proposal
+            || &self.owner != owner.principal()
+            || read.running_image().as_ref() != Some(&self.evaluator)
+            || !task_is_current(read.artifacts(), &self.task)?
+            || self.sources.is_empty()
+        {
+            return Ok(false);
+        }
+        for (assignment, expected) in &self.sources {
+            if read.assignment_source(owner, assignment)?.as_ref() != Some(expected) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

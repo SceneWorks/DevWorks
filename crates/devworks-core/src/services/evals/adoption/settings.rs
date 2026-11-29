@@ -173,11 +173,12 @@ pub(crate) fn review_for(
     read: &mut Reader<'_>,
     p: &ProposalRecord,
     human: bool,
+    viewer: &crate::context::InvocationContext,
 ) -> Result<Option<Value>, StorageError> {
     let current = model::current_layer(read.config(), &p.scope)?;
     let entries = crate::settings::service::proposal_entries(p)?;
     let plan = model::plan(&current, &entries);
-    plan_review(read, &current, &plan, human)
+    plan_review(read, &current, &plan, human, Some((viewer, &p.id)))
 }
 
 pub(crate) fn plan_review(
@@ -185,11 +186,12 @@ pub(crate) fn plan_review(
     current: &Layer,
     plan: &Plan,
     human: bool,
+    reviewed: Option<(&crate::context::InvocationContext, &Id)>,
 ) -> Result<Option<Value>, StorageError> {
     let subjects = changes(read.config(), current, plan)?;
     let evidence = subjects
         .iter()
-        .map(|change| evaluate(read, &current.scope, change))
+        .map(|change| super::evaluate_for(read, &current.scope, change, reviewed))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(review(evidence, !human))
 }

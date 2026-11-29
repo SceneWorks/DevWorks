@@ -81,8 +81,8 @@ impl TrialTurn {
             profile.authorize_outbound_task(tx, &phase)?;
             profile.authorize_measurement(tx)?;
             let key = profile.key();
-            let manifest = saved_manifest(tx.evals(), &key.project, &key.campaign)?
-                .ok_or(StorageError::ScopeDenied)?;
+            let manifest =
+                saved_managed_manifest(tx.evals(), key)?.ok_or(StorageError::ScopeDenied)?;
             if capacity > i64::from(manifest.arm.max_tokens)
                 || manifest.owner != *profile.parent_person().principal()
                 || manifest.snapshot != key.snapshot
