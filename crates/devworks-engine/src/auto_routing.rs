@@ -113,70 +113,19 @@ pub(crate) async fn assign(
     engine: &TurnEngine,
     ctx: &InvocationContext,
     origin: String,
-    mut material: ProviderContext,
+    material: ProviderContext,
     cancel: &Cancellation,
     capacity: Option<&mut EffectCapacity<'_>>,
 ) -> Result<(), TurnError> {
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     check_cancel(cancel)?;
 
-    let owner_context = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-        let owner = auxiliary::ownership(read, &engine.store().info(), ctx)
-            .map_err(|_| StorageError::ScopeDenied)?;
-        let mut context = format!("Assigned role: {}", owner.role);
-        if let (Some(project_id), Some(root_id)) = (ctx.project_id(), ctx.root_id()) {
-            let project = read
-                .projects()
-                .project(project_id)?
-                .ok_or(StorageError::ScopeDenied)?;
-            let root = read
-                .work()
-                .work(&root_id.0)?
-                .ok_or(StorageError::ScopeDenied)?;
-            if root.project_id != *project_id || project.lifecycle != "Active" {
-                return Err(StorageError::ScopeDenied);
-            }
-            context.push_str(&format!(
-                "\nProject: {}\nWork: {}",
-                project.name, root.title
-            ));
-        }
-        Ok(context)
+    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+        auxiliary::ownership(read, &engine.store().info(), ctx)
+            .map_err(|_| StorageError::ScopeDenied)
+            .map(|_| ())
     })?;
-    let saved_role = std::mem::take(&mut material.instructions)
-        .into_iter()
-        .map(|block| block.text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let owner_context = if saved_role.is_empty() {
-        owner_context
-    } else {
-        format!("{owner_context}\nAssigned role instructions:\n{saved_role}")
-    };
-    let rubric = RUBRIC
-        .iter()
-        .map(|(tier, description)| format!("{tier}: {description}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    material.instructions = vec![TextBlock {
-        text: format!(
-            "{CLASSIFIER_INSTRUCTIONS}\nReturn exactly one of Low, Mid, High, Max.\nRubric version {RUBRIC_VERSION}\n{rubric}"
-        ),
-        cache: None,
-    }];
-    material.messages.insert(
-        0,
-        Message {
-            role: MessageRole::User,
-            content: vec![ContentBlock::Text {
-                text: owner_context,
-                cache: None,
-            }],
-        },
-    );
-    // The common encoder applies the request's response headroom as the output limit on
-    // endpoints that support it. A Codex subscription must omit that wire parameter.
-    material.parameters = GenerationParameters::default();
+    let material = classifier_material(engine.store().as_ref(), ctx, material)?;
     let source = capture_source(engine, ctx, origin, material, cancel)?;
     let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
         read.router()
@@ -346,6 +295,108 @@ fn invalid(error: impl std::fmt::Display) -> StorageError {
 
 fn failure(detail: String, retry: RetryAdvice) -> TurnError {
     TurnError::Command { detail, retry }
+}
+
+/// The native classifier render uses the actual assignment owner and bound display context.
+pub(crate) fn classifier_material(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+    material: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
+    let owner_context = read_snapshot(store, &ReadOptions::default(), |read| {
+        use devworks_core::context::PrincipalKind;
+        if read.stamp().store_id != *ctx.store_id()
+            || read.stamp().restore_epoch != ctx.restore_epoch().get()
+            || ctx.principal_kind() != PrincipalKind::Agent
+            || read.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Agent)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let session = read
+            .sessions()
+            .session(ctx.session_id().ok_or(StorageError::ScopeDenied)?)?
+            .filter(|session| {
+                !session.closed()
+                    && session.agent_id == *ctx.principal()
+                    && session.project_id.as_ref() == ctx.project_id()
+                    && session.root_id.as_ref() == ctx.root_id()
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        let role = read
+            .authority()
+            .principal(ctx.principal())?
+            .filter(|principal| {
+                principal.active
+                    && principal.kind == PrincipalKind::Agent
+                    && principal.project_id == session.project_id
+            })
+            .and_then(|principal| principal.role)
+            .ok_or(StorageError::ScopeDenied)?;
+        let mut context = format!("Assigned role: {role:?}");
+        if let (Some(project_id), Some(root_id)) = (ctx.project_id(), ctx.root_id()) {
+            let project = read
+                .projects()
+                .project(project_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let root = read
+                .work()
+                .work(&root_id.0)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if root.project_id != *project_id || project.lifecycle != "Active" {
+                return Err(StorageError::ScopeDenied);
+            }
+            context.push_str(&format!(
+                "\nProject: {}\nWork: {}",
+                project.name, root.title
+            ));
+        }
+        Ok(context)
+    })?;
+    render_classifier_prompt(owner_context, material)
+}
+
+pub(crate) fn render_classifier_prompt(
+    owner_context: String,
+    mut material: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
+    let saved_role = std::mem::take(&mut material.instructions)
+        .into_iter()
+        .map(|block| block.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let owner_context = if saved_role.is_empty() {
+        owner_context
+    } else {
+        format!("{owner_context}\nAssigned role instructions:\n{saved_role}")
+    };
+    let rubric = RUBRIC
+        .iter()
+        .map(|(tier, description)| format!("{tier}: {description}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    material.instructions = vec![TextBlock {
+        text: format!(
+            "{CLASSIFIER_INSTRUCTIONS}\nReturn exactly one of Low, Mid, High, Max.\nRubric version {RUBRIC_VERSION}\n{rubric}"
+        ),
+        cache: None,
+    }];
+    material.messages.insert(
+        0,
+        Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: owner_context,
+                cache: None,
+            }],
+        },
+    );
+    // The common encoder applies the request's response headroom as the output limit on
+    // endpoints that support it. A Codex subscription must omit that wire parameter.
+    material.parameters = GenerationParameters::default();
+    material
+        .validate()
+        .map_err(|_| invalid("classifier context"))?;
+    Ok(material)
 }
 
 fn capture_source(

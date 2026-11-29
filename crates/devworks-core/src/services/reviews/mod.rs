@@ -7,7 +7,12 @@ mod final_review;
 mod findings;
 mod local;
 mod local_fix;
-pub use local::{CodeReviewReport, LocalReviewInput};
+mod managed_profile;
+pub(crate) use local::frozen_local_review;
+pub use local::{
+    CodeReviewReport, FrozenLocalReview, LocalReviewInput, bound_local_review, schedule_local,
+};
+pub use managed_profile::start_frozen_local_review;
 pub mod policy;
 mod queries;
 mod readiness;
@@ -173,14 +178,14 @@ struct ReviewStateRecord {
     verified_candidates: Vec<crate::protocol::records::ReviewCandidateRepair>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewDiffArtifact {
     pub repository_id: Id,
     pub reference: ArtifactRef,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 enum ReviewTarget {
     Local { target: LocalReviewTarget },

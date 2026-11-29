@@ -10,7 +10,7 @@ use crate::protocol::records::{
     AgentRecord, CodeReviewSeverity, ReviewFinding, ReviewObservationState, ReviewState, Severity,
 };
 use crate::protocol::support::{BoundedList, BoundedText};
-use crate::protocol::{ActorId, AssignmentId, EventId, Id, RootId};
+use crate::protocol::{ActorId, AssignmentId, EventId, Id, ProjectId, RootId};
 use crate::services::agents::AgentService;
 use crate::services::artifacts::{host::HostArtifactPublication, version_ref};
 use crate::services::kernel::{Failure, content, counter, rev};
@@ -42,7 +42,7 @@ pub struct CodeReviewReportFinding {
     pub repository_id: Option<Id>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalReviewInput {
     pub review_id: Id,
     pub diff_digest: String,
@@ -100,6 +100,338 @@ fn ready_for_fallback(state: &ReviewStateRecord) -> bool {
         })
 }
 
+/// A native independently bound local/fallback review. Canonical state and exact immutable
+/// patch references stay tied to the actual session and revision of the review owner.
+#[derive(Clone, Serialize)]
+pub struct FrozenLocalReview {
+    pub revision: i64,
+    pub input: LocalReviewInput,
+    pub state_digest: String,
+    pub(super) requester: ActorId,
+    pub(super) project: ProjectId,
+    pub(super) root: RootId,
+    pub(super) operation: crate::protocol::OperationId,
+    pub(super) target: ReviewTarget,
+    pub(super) fallback: Vec<crate::protocol::records::ReviewSourceEvidence>,
+    pub(super) rounds: Vec<super::final_review::FinalRound>,
+    pub(super) source_witnesses: Vec<super::managed_profile::ReviewArtifactWitness>,
+    pub(super) repository_witnesses: Vec<(Id, i64)>,
+    pub(super) git_witnesses: Vec<(Id, i64, i64)>,
+    pub(super) view_witnesses: Vec<(Id, Option<(Id, i64, String)>)>,
+}
+
+impl std::fmt::Debug for FrozenLocalReview {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FrozenLocalReview")
+            .field("revision", &self.revision)
+            .field("input", &self.input)
+            .field("state_digest", &self.state_digest)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn frozen_local_review(
+    git: &dyn GitRead,
+    root: &RootId,
+    assignment: &AssignmentId,
+    session: &Id,
+    actor: &ActorId,
+    project: Option<&ProjectId>,
+    epoch: i64,
+    policy: i64,
+) -> Result<Option<FrozenLocalReview>, StorageError> {
+    let Some((row, state)) = pending_for_root(git, root, Some((assignment, session, actor)), None)
+        .map_err(Failure::into_storage)?
+    else {
+        return Ok(None);
+    };
+    if Some(&row.project_id) != project
+        || state.restore_epoch != epoch
+        || state.revision_of_policy != policy
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let state_digest = crate::fingerprint::canonical_digest_or_text(&row.body);
+    let allowed = &state
+        .local_binding
+        .as_ref()
+        .ok_or(StorageError::ScopeDenied)?
+        .repositories;
+    let sources: Vec<_> = state
+        .source_artifacts
+        .into_iter()
+        .filter(|s| allowed.contains(&s.repository_id))
+        .collect();
+    if sources.is_empty()
+        || sources.len() != allowed.len()
+        || allowed.iter().any(|repository| {
+            sources
+                .iter()
+                .filter(|source| &source.repository_id == repository)
+                .count()
+                != 1
+        })
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let fallback = state
+        .value
+        .sources
+        .0
+        .into_iter()
+        .filter(|source| {
+            allowed.contains(&source.repository_id) && source.run_id.as_ref() == Some(session)
+        })
+        .collect();
+    let rounds = state
+        .final_rounds
+        .into_iter()
+        .filter(|round| allowed.contains(&round.repository_id))
+        .collect();
+    Ok(Some(FrozenLocalReview {
+        revision: row.revision,
+        state_digest,
+        requester: state.requested_by,
+        project: row.project_id,
+        root: row.root_id,
+        operation: state.operation,
+        target: state.target,
+        fallback,
+        rounds,
+        source_witnesses: Vec::new(),
+        repository_witnesses: Vec::new(),
+        git_witnesses: Vec::new(),
+        view_witnesses: Vec::new(),
+        input: LocalReviewInput {
+            review_id: row.id,
+            diff_digest: state.value.head_digest.0,
+            source_artifacts: sources,
+        },
+    }))
+}
+
+/// Bind the next eligible native local review to an independent child assignment.
+pub fn schedule_local(
+    tx: &mut dyn WriteTransaction,
+    agents: &AgentService,
+    coordinator: &InvocationContext,
+) -> Result<Option<AgentRecord>, Failure> {
+    let root = coordinator
+        .root_id()
+        .ok_or(StorageError::ScopeDenied)?
+        .clone();
+    let mut after = None;
+    let (mut row, mut state) = loop {
+        let Some((row, state)) = pending_for_root(tx.git(), &root, None, after)? else {
+            return Ok(None);
+        };
+        after = Some(row.id.clone());
+        if coordinator.project_id() != Some(&row.project_id)
+            || coordinator.policy_revision().get() != state.revision_of_policy
+            || tx.store().restore_epoch != state.restore_epoch
+        {
+            continue;
+        }
+        let operation = tx
+            .operations()
+            .operation(&state.operation)?
+            .ok_or(StorageError::ScopeDenied)?;
+        if crate::ports::storage::is_terminal(operation.state) {
+            continue;
+        }
+        break (row, state);
+    };
+    let (tasks, repositories) = match &state.target {
+        ReviewTarget::Local { target } => (
+            vec![target.task_id.clone()],
+            target
+                .diffs
+                .0
+                .iter()
+                .map(|diff| diff.repository_id.clone())
+                .collect(),
+        ),
+        ReviewTarget::PullRequests { .. } => (
+            Vec::new(),
+            state
+                .final_rounds
+                .iter()
+                .filter(|round| {
+                    round.fallback_requested
+                        && !state.value.sources.0.iter().any(|source| {
+                            source.repository_id == round.repository_id
+                                && matches!(source.state, ReviewObservationState::Completed)
+                        })
+                })
+                .map(|round| round.repository_id.clone())
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let control = crate::services::runs::control_of(tx.runs(), &root)?;
+    let child = agents.delegate(
+        tx,
+        coordinator,
+        &crate::operations::agents::DelegateInput {
+            root_id: root.clone(),
+            expected_control_revision: rev(control.revision),
+            task_ids: BoundedList(tasks),
+            role_id: Id::new(AgentRole::CodeReviewer.as_str()).expect("reviewer role"),
+            instruction: content("Independently review the exact committed task diff."),
+            source_checkpoint_id: None,
+        },
+    )?;
+    let assignment = tx
+        .runs()
+        .assignment(&child.assignment_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let session = tx
+        .sessions()
+        .session(&assignment.session_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    if session.agent_id == state.requested_by {
+        return Err(StorageError::ScopeDenied.into());
+    }
+    state.local_binding = Some(LocalBinding {
+        assignment_id: child.assignment_id.clone(),
+        session_id: session.id.clone(),
+        actor: session.agent_id.clone(),
+        repositories: repositories.clone(),
+    });
+    if let Some(local) = state.value.local_review.as_mut() {
+        local.state = ReviewObservationState::Running;
+        local.reviewer_actor_id = Some(session.agent_id.0);
+        local.reviewer_session_id = Some(session.id.clone());
+    } else {
+        use crate::protocol::records::ReviewSourceKind;
+        for repository in &repositories {
+            let source = state
+                .value
+                .sources
+                .0
+                .iter_mut()
+                .find(|source| &source.repository_id == repository)
+                .ok_or(StorageError::ScopeDenied)?;
+            if matches!(source.source_kind, ReviewSourceKind::InAppIndependent) {
+                source.state = ReviewObservationState::Running;
+                source.run_id = Some(session.id.clone());
+            } else {
+                let mut fallback = source.clone();
+                fallback.source_kind = ReviewSourceKind::InAppFallback;
+                fallback.source_id = session.agent_id.0.clone();
+                fallback.run_id = Some(session.id.clone());
+                fallback.state = ReviewObservationState::Running;
+                fallback.completed_at = None;
+                fallback.finding_count = counter(0);
+                fallback.zero_findings_confirmed = false;
+                fallback.findings_coverage.state =
+                    crate::protocol::data::CoverageState::Unavailable;
+                fallback.evidence = BoundedList(Vec::new());
+                state.value.sources.0.push(fallback);
+            }
+        }
+    }
+    state.value.state = ReviewState::Running;
+    write_local(tx, &mut row, &mut state, coordinator, "CodeReviewStarted")?;
+    Ok(Some(child))
+}
+
+pub fn bound_local_review(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+) -> Result<Option<FrozenLocalReview>, StorageError> {
+    let Some((root, assignment, session)) = ctx
+        .root_id()
+        .zip(ctx.assignment_id())
+        .zip(ctx.session_id())
+        .map(|((root, assignment), session)| (root, assignment, session))
+    else {
+        return Ok(None);
+    };
+    if ctx.principal_kind() != PrincipalKind::Agent
+        || !snapshot
+            .runs()
+            .agent_assignment_context(assignment)?
+            .is_some_and(|owner| {
+                owner.role_id.as_str() == AgentRole::CodeReviewer.as_str()
+                    && Some(&owner.project_id) == ctx.project_id()
+            })
+    {
+        return Ok(None);
+    }
+    let binding = frozen_local_review(
+        snapshot.git(),
+        root,
+        assignment,
+        session,
+        ctx.principal(),
+        ctx.project_id(),
+        ctx.restore_epoch().get(),
+        ctx.policy_revision().get(),
+    )?;
+    if let Some(review) = &binding {
+        use crate::ports::storage::{ActivationPhase, AssignmentState, DesiredExecution};
+        let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
+        let (execution, epoch) = ctx.activation().ok_or(StorageError::ScopeDenied)?;
+        let valid = ctx.store_id() == &snapshot.stamp().store_id
+            && ctx.restore_epoch().get() == snapshot.stamp().restore_epoch
+            && snapshot
+                .projects()
+                .project(project)?
+                .is_some_and(|project| project.lifecycle == crate::ports::storage::ACTIVE)
+            && snapshot
+                .authority()
+                .principal(ctx.principal())?
+                .is_some_and(|principal| {
+                    principal.active
+                        && principal.kind == PrincipalKind::Agent
+                        && principal.role == Some(AgentRole::CodeReviewer)
+                        && principal.project_id.as_ref() == Some(project)
+                })
+            && snapshot
+                .sessions()
+                .session(session)?
+                .is_some_and(|session| {
+                    !session.closed()
+                        && &session.agent_id == ctx.principal()
+                        && session.project_id.as_ref() == Some(project)
+                        && session.root_id.as_ref() == Some(root)
+                })
+            && snapshot
+                .runs()
+                .assignment(assignment)?
+                .is_some_and(|assignment| {
+                    assignment.state == AssignmentState::Active
+                        && &assignment.root_id == root
+                        && &assignment.session_id == session
+                        && assignment.execution_id.as_ref() == Some(execution)
+                });
+        if !valid {
+            return Err(StorageError::ScopeDenied);
+        }
+        let control = crate::services::runs::control_of(snapshot.runs(), root)?;
+        let active = snapshot
+            .runs()
+            .activation(execution)?
+            .is_some_and(|activation| {
+                activation.phase == ActivationPhase::Running
+                    && activation.owner_epoch == epoch
+                    && &activation.root_id == root
+                    && activation.generation == control.generation
+                    && snapshot.stamp().boot_id.as_ref() == Some(&activation.boot_id)
+                    && activation
+                        .lease_until_ms
+                        .is_some_and(|until| until > snapshot.stamp().now_ms)
+            });
+        if !active || control.desired != DesiredExecution::Enabled {
+            return Err(StorageError::ScopeDenied);
+        }
+        review.authenticate_operation(snapshot.operations())?;
+    }
+
+    Ok(binding)
+}
+
 impl ReviewService {
     pub fn pending_for_coordinator(
         &self,
@@ -147,123 +479,7 @@ impl ReviewService {
         agents: &AgentService,
         coordinator: &InvocationContext,
     ) -> Result<Option<AgentRecord>, Failure> {
-        let root = coordinator
-            .root_id()
-            .ok_or(StorageError::ScopeDenied)?
-            .clone();
-        let mut after = None;
-        let (mut row, mut state) = loop {
-            let Some((row, state)) = pending_for_root(tx.git(), &root, None, after)? else {
-                return Ok(None);
-            };
-            after = Some(row.id.clone());
-            if coordinator.project_id() != Some(&row.project_id)
-                || coordinator.policy_revision().get() != state.revision_of_policy
-                || tx.store().restore_epoch != state.restore_epoch
-            {
-                continue;
-            }
-            let operation = tx
-                .operations()
-                .operation(&state.operation)?
-                .ok_or(StorageError::ScopeDenied)?;
-            if crate::ports::storage::is_terminal(operation.state) {
-                continue;
-            }
-            break (row, state);
-        };
-        let (tasks, repositories) = match &state.target {
-            ReviewTarget::Local { target } => (
-                vec![target.task_id.clone()],
-                target
-                    .diffs
-                    .0
-                    .iter()
-                    .map(|diff| diff.repository_id.clone())
-                    .collect(),
-            ),
-            ReviewTarget::PullRequests { .. } => (
-                Vec::new(),
-                state
-                    .final_rounds
-                    .iter()
-                    .filter(|round| {
-                        round.fallback_requested
-                            && !state.value.sources.0.iter().any(|source| {
-                                source.repository_id == round.repository_id
-                                    && matches!(source.state, ReviewObservationState::Completed)
-                            })
-                    })
-                    .map(|round| round.repository_id.clone())
-                    .collect::<Vec<_>>(),
-            ),
-        };
-        let control = crate::services::runs::control_of(tx.runs(), &root)?;
-        let child = agents.delegate(
-            tx,
-            coordinator,
-            &crate::operations::agents::DelegateInput {
-                root_id: root.clone(),
-                expected_control_revision: rev(control.revision),
-                task_ids: BoundedList(tasks),
-                role_id: Id::new(AgentRole::CodeReviewer.as_str()).expect("reviewer role"),
-                instruction: content("Independently review the exact committed task diff."),
-                source_checkpoint_id: None,
-            },
-        )?;
-        let assignment = tx
-            .runs()
-            .assignment(&child.assignment_id)?
-            .ok_or(StorageError::ScopeDenied)?;
-        let session = tx
-            .sessions()
-            .session(&assignment.session_id)?
-            .ok_or(StorageError::ScopeDenied)?;
-        if session.agent_id == state.requested_by {
-            return Err(StorageError::ScopeDenied.into());
-        }
-        state.local_binding = Some(LocalBinding {
-            assignment_id: child.assignment_id.clone(),
-            session_id: session.id.clone(),
-            actor: session.agent_id.clone(),
-            repositories: repositories.clone(),
-        });
-        if let Some(local) = state.value.local_review.as_mut() {
-            local.state = ReviewObservationState::Running;
-            local.reviewer_actor_id = Some(session.agent_id.0);
-            local.reviewer_session_id = Some(session.id.clone());
-        } else {
-            use crate::protocol::records::ReviewSourceKind;
-            for repository in &repositories {
-                let source = state
-                    .value
-                    .sources
-                    .0
-                    .iter_mut()
-                    .find(|source| &source.repository_id == repository)
-                    .ok_or(StorageError::ScopeDenied)?;
-                if matches!(source.source_kind, ReviewSourceKind::InAppIndependent) {
-                    source.state = ReviewObservationState::Running;
-                    source.run_id = Some(session.id.clone());
-                } else {
-                    let mut fallback = source.clone();
-                    fallback.source_kind = ReviewSourceKind::InAppFallback;
-                    fallback.source_id = session.agent_id.0.clone();
-                    fallback.run_id = Some(session.id.clone());
-                    fallback.state = ReviewObservationState::Running;
-                    fallback.completed_at = None;
-                    fallback.finding_count = counter(0);
-                    fallback.zero_findings_confirmed = false;
-                    fallback.findings_coverage.state =
-                        crate::protocol::data::CoverageState::Unavailable;
-                    fallback.evidence = BoundedList(Vec::new());
-                    state.value.sources.0.push(fallback);
-                }
-            }
-        }
-        state.value.state = ReviewState::Running;
-        write_local(tx, &mut row, &mut state, coordinator, "CodeReviewStarted")?;
-        Ok(Some(child))
+        schedule_local(tx, agents, coordinator)
     }
 
     /// Trusted runner input for this independently admitted child, revalidated on every reload.
@@ -272,59 +488,7 @@ impl ReviewService {
         snapshot: &dyn ReadSnapshot,
         ctx: &InvocationContext,
     ) -> Result<Option<LocalReviewInput>, StorageError> {
-        let Some((root, assignment, session)) = ctx
-            .root_id()
-            .zip(ctx.assignment_id())
-            .zip(ctx.session_id())
-            .map(|((root, assignment), session)| (root, assignment, session))
-        else {
-            return Ok(None);
-        };
-        if ctx.principal_kind() != PrincipalKind::Agent
-            || !snapshot
-                .runs()
-                .agent_assignment_context(assignment)?
-                .is_some_and(|owner| owner.role_id.as_str() == AgentRole::CodeReviewer.as_str())
-        {
-            return Ok(None);
-        }
-        let found = pending_for_root(
-            snapshot.git(),
-            root,
-            Some((assignment, session, ctx.principal())),
-            None,
-        )
-        .map_err(Failure::into_storage)?;
-        let Some((row, state)) = found else {
-            return Ok(None);
-        };
-        if ctx.project_id() != Some(&row.project_id)
-            || ctx.restore_epoch().get() != state.restore_epoch
-            || ctx.policy_revision().get() != state.revision_of_policy
-            || !snapshot
-                .runs()
-                .agent_assignment_context(assignment)?
-                .is_some_and(|owner| {
-                    owner.role_id.as_str() == AgentRole::CodeReviewer.as_str()
-                        && owner.project_id == row.project_id
-                })
-        {
-            return Err(StorageError::ScopeDenied);
-        }
-        Ok(Some(LocalReviewInput {
-            review_id: row.id,
-            diff_digest: state.value.head_digest.0,
-            source_artifacts: state
-                .source_artifacts
-                .into_iter()
-                .filter(|source| {
-                    state
-                        .local_binding
-                        .as_ref()
-                        .is_some_and(|binding| binding.repositories.contains(&source.repository_id))
-                })
-                .collect(),
-        }))
+        Ok(bound_local_review(snapshot, ctx)?.map(|review| review.input))
     }
 
     /// Publish one attributable result. Empty findings must arrive in an explicit completed report.

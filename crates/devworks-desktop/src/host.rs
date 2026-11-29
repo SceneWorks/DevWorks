@@ -165,6 +165,12 @@ impl std::fmt::Debug for DesktopConfig {
     }
 }
 impl DesktopConfig {
+    pub fn production(data_root: impl Into<PathBuf>) -> Self {
+        let mut config = Self::new(data_root);
+        config.running_image = crate::running_image::digest();
+        config
+    }
+
     pub fn new(data_root: impl Into<PathBuf>) -> Self {
         Self {
             data_root: data_root.into(),
@@ -453,6 +459,13 @@ async fn compose(
         .with_store(&*store),
     );
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
+    runtime_config.managed_profiles = Some(Arc::new(
+        devworks_adapters::storage::sqlite::managed_profiles::SqliteManagedProfiles::new(
+            config.data_root.clone(),
+            clock.clone(),
+            id_source.clone(),
+        ),
+    ));
     runtime_config.purge = Some(devworks_engine::runtime::PurgeComposition {
         files: {
             let (data_root, paste_root) = (
@@ -1705,6 +1718,30 @@ mod container_credential_boundary_tests {
             Ok("private-token".into())
         );
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn production_host_composes_managed_assignments_with_the_running_image() {
+    let scratch = std::env::temp_dir().join(format!(
+        "devworks-managed-host-{}",
+        HostIds::new().next_id(IdKind::Boot).as_str()
+    ));
+    let config = DesktopConfig::production(&scratch);
+    let image = config
+        .running_image
+        .clone()
+        .expect("kernel-selected executable");
+    let engine = Engine::start(config).expect("native desktop boot");
+    let runtime = engine.host().runtime();
+    assert!(runtime.managed_assignments().is_some());
+    let recorded = run_write(&**runtime.store(), WriteOptions::recovery(), |tx| {
+        Ok(tx.running_image())
+    })
+    .unwrap();
+    assert_eq!(recorded.as_ref(), Some(&image));
+    assert!(engine.shutdown().is_some());
+    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 #[cfg(test)]

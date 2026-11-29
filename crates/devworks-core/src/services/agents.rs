@@ -270,7 +270,7 @@ fn operation_state(state: AssignmentState) -> OperationState {
         AssignmentState::Superseded => OperationState::CancelledBeforeDispatch,
     }
 }
-fn agent_record(
+pub(crate) fn agent_record(
     read: &dyn RunRead,
     assignment: &StoredAssignment,
 ) -> Result<AgentRecord, StorageError> {
@@ -457,6 +457,17 @@ impl AgentService {
         activation_id: &crate::protocol::Id,
         owner_epoch: i64,
     ) -> Result<AgentRecord, Failure> {
+        self.materialize_primary_with_brief(tx, host, activation_id, owner_epoch, None)
+    }
+
+    pub(crate) fn materialize_primary_with_brief(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        host: &InvocationContext,
+        activation_id: &crate::protocol::Id,
+        owner_epoch: i64,
+        frozen_brief: Option<&str>,
+    ) -> Result<AgentRecord, Failure> {
         if host.principal_kind() != PrincipalKind::Host {
             return Err(Refusal::new(DomainErrorCode::PermissionDenied, "host", None).into());
         }
@@ -566,7 +577,10 @@ impl AgentService {
                     Refusal::new(refusal.code, refusal.target_kind, refusal.target_id).into()
                 }
             })?;
-            let brief = primary_brief(tx, &root)?;
+            let brief = match frozen_brief {
+                Some(text) => text.to_owned(),
+                None => primary_brief(tx, &root)?,
+            };
             tx.runs()
                 .insert_agent_assignment_context(&StoredAgentAssignmentContext {
                     assignment_id: assignment.id.clone(),
@@ -919,6 +933,15 @@ impl AgentService {
         ctx: &InvocationContext,
         target: &crate::services::work::plan_review::ReviewTarget,
     ) -> Result<AgentRecord, Failure> {
+        self.delegate_plan_review_with_views(tx, ctx, target, None)
+    }
+    pub(crate) fn delegate_plan_review_with_views(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        ctx: &InvocationContext,
+        target: &crate::services::work::plan_review::ReviewTarget,
+        frozen_views: Option<&[Id]>,
+    ) -> Result<AgentRecord, Failure> {
         let root_id = ctx.root_id().ok_or(StorageError::ScopeDenied)?.clone();
         let control = runs::control_of(tx.runs(), &root_id)?;
         let input = ops::DelegateInput {
@@ -937,12 +960,13 @@ impl AgentService {
             .assignment(&reviewer.assignment_id)?
             .ok_or(StorageError::ScopeDenied)?
             .session_id;
-        crate::services::work::plan_review::attach(
+        crate::services::work::plan_review::attach_with_views(
             tx,
             ctx,
             target,
             reviewer.assignment_id.clone(),
             session,
+            frozen_views,
         )?;
         Ok(reviewer)
     }

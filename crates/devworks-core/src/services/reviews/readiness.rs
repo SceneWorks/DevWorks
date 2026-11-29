@@ -3,7 +3,9 @@
 use super::{ReviewService, ReviewStateRecord, ReviewTarget, decode};
 use crate::context::InvocationContext;
 use crate::operations::reviews::ReadinessInput;
-use crate::ports::storage::{GithubObservationFilter, GithubScope, ReadSnapshot, StorageError};
+use crate::ports::storage::{
+    GithubObservationFilter, GithubRead, GithubScope, ReadSnapshot, StorageError,
+};
 use crate::protocol::Id;
 use crate::protocol::provider::Digest;
 use crate::protocol::records::{
@@ -408,11 +410,23 @@ pub(super) fn observed_current_pull(
     head: &str,
     base: &str,
 ) -> Result<bool, StorageError> {
-    if !snapshot.projects().members(project)?.contains(repository)
-        || snapshot
-            .github()
-            .github_repository_binding(repository)?
-            .is_none_or(|binding| binding.state != "Active")
+    if !snapshot.projects().members(project)?.contains(repository) {
+        return Ok(false);
+    }
+    observed_pull_target(snapshot.github(), project, repository, number, head, base)
+}
+
+pub(super) fn observed_pull_target(
+    github: &dyn GithubRead,
+    project: &crate::protocol::ProjectId,
+    repository: &Id,
+    number: u64,
+    head: &str,
+    base: &str,
+) -> Result<bool, StorageError> {
+    if github
+        .github_repository_binding(repository)?
+        .is_none_or(|binding| binding.state != "Active")
     {
         return Ok(false);
     }
@@ -428,9 +442,7 @@ pub(super) fn observed_current_pull(
     let mut after = None;
     let mut latest = None;
     for _ in 0..20 {
-        let page = snapshot
-            .github()
-            .github_observations(&filter, after.as_ref(), 200)?;
+        let page = github.github_observations(&filter, after.as_ref(), 200)?;
         for row in &page {
             if latest.as_ref().is_none_or(|(stamp, _, _, _, _)| {
                 *stamp <= (row.source_updated_at_ms, row.observed_at_ms)

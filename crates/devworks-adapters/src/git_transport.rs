@@ -60,12 +60,12 @@ impl GitTransportFiles for NativeGitTransportFiles {
     }
 }
 #[cfg(unix)]
-fn private_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn private_directory(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 #[cfg(windows)]
-fn private_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn private_directory(path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -103,7 +103,7 @@ fn private_directory(path: &Path) -> std::io::Result<()> {
     }
 }
 #[cfg(not(any(unix, windows)))]
-fn private_directory(_: &Path) -> std::io::Result<()> {
+pub(crate) fn private_directory(_: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Private Git context unsupported",

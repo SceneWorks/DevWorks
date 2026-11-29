@@ -7,6 +7,7 @@ pub mod automatic;
 pub mod builds;
 pub mod comparison;
 pub mod failure_review;
+pub mod managed_profile;
 mod mcp;
 pub mod measurement;
 pub mod monitor;

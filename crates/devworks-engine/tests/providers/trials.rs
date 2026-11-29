@@ -46,6 +46,7 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
             source: "frozen work record".into(),
             captured_at_ms: 123,
             files: Default::default(),
+            source_files: Default::default(),
             new_paths: Default::default(),
             read_only: true,
             checks_pass: true,

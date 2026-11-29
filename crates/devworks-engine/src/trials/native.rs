@@ -1,5 +1,9 @@
 //! The explicitly invoked, accounted live trial owner. Sealed snapshots and transcripts
 //! use private immutable evaluation evidence; agent tools have no read/write path to it.
+#[path = "managed_assignment.rs"]
+pub mod managed_assignment;
+#[path = "managed_code_review.rs"]
+pub(crate) mod managed_code_review;
 use super::*;
 use crate::{
     mcp_sampling::McpSampling, package_host::inference::person_grant,
@@ -203,6 +207,20 @@ fn authorize(
         return Err(StorageError::ScopeDenied);
     }
     Ok(())
+}
+fn evidence_chunks(source: &str) -> Vec<String> {
+    // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
+    let mut chunks = Vec::new();
+    let mut offset = 0;
+    while offset < source.len() {
+        let mut end = (offset + 64 * 1024).min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(source[offset..end].to_string());
+        offset = end;
+    }
+    chunks
 }
 fn put(
     tx: &mut dyn WriteTransaction,
@@ -697,17 +715,7 @@ impl NativeTrials {
         let project = project(ctx, self.store.as_ref())?;
         let source = serde_json::to_string(case.private_snapshot())
             .map_err(|_| invalid("snapshot unavailable"))?;
-        // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
-        let mut chunks = Vec::new();
-        let mut offset = 0;
-        while offset < source.len() {
-            let mut end = (offset + 64 * 1024).min(source.len());
-            while !source.is_char_boundary(end) {
-                end -= 1;
-            }
-            chunks.push(source[offset..end].to_string());
-            offset = end;
-        }
+        let chunks = evidence_chunks(&source);
         let (instruction, tier) = match input {
             Some(OwnerInput::Instruction(bound)) => (Some(bound), None),
             Some(OwnerInput::Tier(bound)) => (None, Some(bound)),

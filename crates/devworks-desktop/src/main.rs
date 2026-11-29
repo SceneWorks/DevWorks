@@ -14,8 +14,6 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-mod running_image;
-
 struct App {
     shell: Shell,
     launched: Instant,
@@ -120,9 +118,7 @@ fn main() -> eframe::Result {
         ),
         Some(root) => {
             let started = Instant::now();
-            let mut config = DesktopConfig::new(root);
-            config.running_image = running_image::digest();
-            match Engine::start(config) {
+            match Engine::start(DesktopConfig::production(root)) {
                 Ok(engine) => {
                     let r = engine.host().report();
                     eprintln!(

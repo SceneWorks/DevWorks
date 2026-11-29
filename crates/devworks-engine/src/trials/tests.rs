@@ -16,6 +16,7 @@ fn fixture() -> TrialCase {
         captured_at_ms: 100,
         task: "Change the greeting and deliver it".into(),
         files: BTreeMap::from([("src/greeting.txt".into(), "hello".into())]),
+        source_files: Default::default(),
         new_paths: Default::default(),
         read_only: false,
         checks_pass: true,

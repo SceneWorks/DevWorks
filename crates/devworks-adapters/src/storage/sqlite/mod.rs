@@ -46,6 +46,7 @@ mod indexing;
 mod instructions;
 mod jobs;
 mod knowledge;
+pub mod managed_profiles;
 mod migrations;
 mod notification_delivery;
 mod packages;

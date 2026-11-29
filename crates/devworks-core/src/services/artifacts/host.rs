@@ -345,11 +345,93 @@ impl ArtifactService {
             scope,
             owner,
         } = publication;
+        self.publish_staged(
+            tx,
+            staged,
+            title,
+            media_type,
+            provenance,
+            scope,
+            Some(owner),
+            None,
+        )
+    }
+
+    /// Publish a readable project attachment. The caller establishes its readers by creating
+    /// the project or by authenticating the project's source operation before staging.
+    pub fn commit_project_attachment(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        staged: &StagedFile,
+        project: crate::protocol::ProjectId,
+        title: &str,
+        media_type: &str,
+        provenance: Value,
+    ) -> Result<StoredVersion, StorageError> {
+        self.publish_staged(
+            tx,
+            staged,
+            title,
+            media_type,
+            provenance,
+            ArtifactScope::Project(project),
+            None,
+            None,
+        )
+    }
+
+    /// Preserve the public identity required by an exact plan or review digest in an
+    /// authenticated disposable profile. Native inserts reject a prior object at either ID.
+    pub fn commit_frozen_review_input(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        staged: &StagedFile,
+        key: &crate::services::evals::managed_profile::ProfileKey,
+        project: &crate::protocol::ProjectId,
+        reference: &crate::protocol::provider::ArtifactRef,
+        owner: Option<crate::protocol::ActorId>,
+        provenance: Value,
+    ) -> Result<StoredVersion, StorageError> {
+        if tx.store().store_id == key.parent_store
+            || tx.store().host_actor.0.as_str() != format!("trial-host-{}", key.digest()?.as_str())
+            || reference.sha256.as_str() != staged.digest
+            || reference.byte_length.get() != staged.byte_count
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        self.publish_staged(
+            tx,
+            staged,
+            "Frozen independent review input",
+            &reference.media_type,
+            provenance,
+            ArtifactScope::Project(project.clone()),
+            owner,
+            Some((&reference.artifact_id, &reference.version_id)),
+        )
+    }
+
+    fn publish_staged(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        staged: &StagedFile,
+        title: &str,
+        media_type: &str,
+        provenance: Value,
+        scope: ArtifactScope,
+        owner: Option<crate::protocol::ActorId>,
+        retained_ids: Option<(&crate::protocol::Id, &crate::protocol::Id)>,
+    ) -> Result<StoredVersion, StorageError> {
         let generation = put_staged_blob(tx, &*self.files, staged)?;
         let host = tx.store().host_actor.clone();
         let now = tx.now_ms();
-        let artifact_id = tx.new_id(IdKind::Artifact);
-        let version_id = tx.new_id(IdKind::ArtifactVersion);
+        let (artifact_id, version_id) = match retained_ids {
+            Some((artifact, version)) => (artifact.clone(), version.clone()),
+            None => (
+                tx.new_id(IdKind::Artifact),
+                tx.new_id(IdKind::ArtifactVersion),
+            ),
+        };
         let mut artifact = StoredArtifact {
             id: artifact_id.clone(),
             origin_project_id: scope.project().cloned(),
@@ -357,7 +439,7 @@ impl ArtifactService {
             title: title.chars().take(256).collect(),
             revision: 1,
             scope,
-            owner: Some(owner),
+            owner,
             retention: ArtifactRetention::Explicit,
             scope_revision: 1,
             reference_revision: 1,

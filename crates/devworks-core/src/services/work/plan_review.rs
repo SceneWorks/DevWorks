@@ -11,8 +11,13 @@ use crate::ports::storage::{
     IndexRead, NewEvent, StorageError, StoredReadiness, WorkRead, WriteTransaction,
 };
 use crate::protocol::provider::ArtifactRef;
+use crate::protocol::provider::{TranscriptBody, UserContent};
 use crate::protocol::records::PlanDraft;
-use crate::protocol::{AssignmentId, EventId, Id};
+use crate::protocol::{ActorId, AssignmentId, EventId, Id, RootId, StoreId};
+use crate::services::sessions::{
+    transcript::{BatchOutcome, SessionBatch, SessionWriter},
+    turn::batch_of,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -159,6 +164,17 @@ pub fn attach(
     assignment: AssignmentId,
     session: Id,
 ) -> Result<(), StorageError> {
+    attach_with_views(tx, ctx, target, assignment, session, None)
+}
+
+pub(crate) fn attach_with_views(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    target: &ReviewTarget,
+    assignment: AssignmentId,
+    session: Id,
+    frozen: Option<&[Id]>,
+) -> Result<(), StorageError> {
     let (Some(root), Some((activation, owner_epoch))) = (ctx.root_id(), ctx.activation()) else {
         return Err(StorageError::ScopeDenied);
     };
@@ -168,7 +184,10 @@ pub fn attach(
         .map(|r| Slots::of(&r.body))
         .unwrap_or_default();
     let current = targets(tx.work(), &root.0)?;
-    let source_views = published_views(tx.indexing(), &target.draft.repository_ids.0)?;
+    let source_views = match frozen {
+        Some(views) => views.to_vec(),
+        None => published_views(tx.indexing(), &target.draft.repository_ids.0)?,
+    };
     if !current
         .iter()
         .any(|t| t.digest == target.digest && t.revision == target.revision)
@@ -245,6 +264,14 @@ pub fn attach(
     )
 }
 
+/// Text emitted by the native source-phase transition and recognized by retained trials.
+pub fn source_redirect(views: &[Id]) -> String {
+    let views = views.iter().map(Id::as_str).collect::<Vec<_>>().join(", ");
+    format!(
+        "Use the allowed exact source views to resolve the material uncertainties, then return the final JSON report. Allowed view IDs: {views}."
+    )
+}
+
 pub fn begin_source_phase(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
@@ -258,12 +285,100 @@ pub fn begin_source_phase(
     })
 }
 
+/// Authority for one disposable review to settle against the exact original published views.
+/// Only the live source review's transaction can issue this proof.
+pub struct ProjectedPlanSources {
+    store: StoreId,
+    restore_epoch: i64,
+    actor: ActorId,
+    root: RootId,
+    assignment: AssignmentId,
+    session: Id,
+    revision: i64,
+    digest: String,
+    views: Vec<Id>,
+}
+
+pub fn with_projected_sources(
+    tx: &mut dyn WriteTransaction,
+    source: &InvocationContext,
+    child: &InvocationContext,
+    settle: impl FnOnce(ProjectedPlanSources) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    review_authority(tx, source)?;
+    if source.store_id() != &tx.store().store_id
+        || source.restore_epoch().get() != tx.store().restore_epoch
+        || child.store_id() == source.store_id()
+        || child.principal_kind() != PrincipalKind::Agent
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let (review, target) = target_for_assignment(
+        tx.work(),
+        &source.root_id().ok_or(StorageError::ScopeDenied)?.0,
+        source.assignment_id().ok_or(StorageError::ScopeDenied)?,
+    )?
+    .ok_or(StorageError::ScopeDenied)?;
+    if !review.source_phase
+        || review.source_views.is_empty()
+        || &review.actor != source.principal()
+        || source.session_id() != Some(&review.session)
+        || !matches!(review.outcome, ReviewOutcome::Running)
+        || review.source_views != published_views(tx.indexing(), &target.draft.repository_ids.0)?
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    settle(ProjectedPlanSources {
+        store: child.store_id().clone(),
+        restore_epoch: child.restore_epoch().get(),
+        actor: child.principal().clone(),
+        root: child.root_id().ok_or(StorageError::ScopeDenied)?.clone(),
+        assignment: child
+            .assignment_id()
+            .ok_or(StorageError::ScopeDenied)?
+            .clone(),
+        session: child.session_id().ok_or(StorageError::ScopeDenied)?.clone(),
+        revision: target.revision,
+        digest: target.digest,
+        views: review.source_views,
+    })
+}
+
 /// The child owns only its own review result. Superseded plans, assignments and activations
 /// cannot settle a newer attempt.
 pub fn settle(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
     outcome: ReviewOutcome,
+) -> Result<bool, StorageError> {
+    settle_with_sources(tx, ctx, outcome, None)
+}
+
+pub fn settle_projected(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    outcome: ReviewOutcome,
+    sources: &ProjectedPlanSources,
+) -> Result<bool, StorageError> {
+    let store = tx.store();
+    if sources.store != store.store_id
+        || sources.restore_epoch != store.restore_epoch
+        || !store.host_actor.0.as_str().starts_with("trial-host-")
+        || ctx.principal() != &sources.actor
+        || ctx.root_id() != Some(&sources.root)
+        || ctx.assignment_id() != Some(&sources.assignment)
+        || ctx.session_id() != Some(&sources.session)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    settle_with_sources(tx, ctx, outcome, Some(sources))
+}
+
+fn settle_with_sources(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    outcome: ReviewOutcome,
+    projected: Option<&ProjectedPlanSources>,
 ) -> Result<bool, StorageError> {
     if matches!(outcome, ReviewOutcome::Running) {
         return Err(StorageError::ScopeDenied);
@@ -272,11 +387,21 @@ pub fn settle(
         && let (Some(root), Some(assignment)) = (ctx.root_id(), ctx.assignment_id())
         && let Some((review, target)) = target_for_assignment(tx.work(), &root.0, assignment)?
         && review.source_phase
-        && review.source_views != published_views(tx.indexing(), &target.draft.repository_ids.0)?
     {
-        return Err(StorageError::InvalidRecord(
-            "the published source changed during review; retry against the current source".into(),
-        ));
+        let published = if let Some(projected) = projected {
+            if projected.revision != target.revision || projected.digest != target.digest {
+                return Err(StorageError::ScopeDenied);
+            }
+            projected.views.clone()
+        } else {
+            published_views(tx.indexing(), &target.draft.repository_ids.0)?
+        };
+        if review.source_views != published {
+            return Err(StorageError::InvalidRecord(
+                "the published source changed during review; retry against the current source"
+                    .into(),
+            ));
+        }
     }
     change(tx, ctx, |review| {
         review.outcome = outcome;
@@ -284,11 +409,10 @@ pub fn settle(
     })
 }
 
-fn change(
+fn review_authority(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
-    update: impl FnOnce(&mut PlanReview) -> Option<&'static str>,
-) -> Result<bool, StorageError> {
+) -> Result<(), StorageError> {
     let (Some(root), Some(assignment), Some(session), Some((activation, owner_epoch))) = (
         ctx.root_id(),
         ctx.assignment_id(),
@@ -298,27 +422,45 @@ fn change(
         return Err(StorageError::ScopeDenied);
     };
     if ctx.principal_kind() != PrincipalKind::Agent
-        || tx
-            .authority()
-            .principal(ctx.principal())?
-            .and_then(|p| p.role)
-            != Some(crate::settings::catalog::AgentRole::PlanReviewer)
+        || tx.authority().principal(ctx.principal())?.is_none_or(|p| {
+            !p.active
+                || p.kind != PrincipalKind::Agent
+                || p.project_id.as_ref() != ctx.project_id()
+                || p.role != Some(crate::settings::catalog::AgentRole::PlanReviewer)
+        })
         || tx.runs().activation(activation)?.is_none_or(|a| {
             a.root_id != *root
                 || a.owner_epoch != owner_epoch
                 || a.phase != crate::ports::storage::ActivationPhase::Running
         })
-        || tx
-            .sessions()
-            .session(session)?
-            .is_none_or(|s| s.closed() || s.agent_id != *ctx.principal())
+        || tx.sessions().session(session)?.is_none_or(|s| {
+            s.closed()
+                || s.agent_id != *ctx.principal()
+                || s.root_id.as_ref() != Some(root)
+                || s.project_id.as_ref() != ctx.project_id()
+        })
         || tx.runs().assignment(assignment)?.is_none_or(|a| {
             a.execution_id.as_ref() != Some(activation)
+                || a.root_id != *root
+                || a.session_id != *session
                 || a.state != crate::ports::storage::AssignmentState::Active
         })
     {
         return Err(StorageError::ScopeDenied);
     }
+    Ok(())
+}
+
+fn change(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    update: impl FnOnce(&mut PlanReview) -> Option<&'static str>,
+) -> Result<bool, StorageError> {
+    review_authority(tx, ctx)?;
+    let root = ctx.root_id().ok_or(StorageError::ScopeDenied)?;
+    let assignment = ctx.assignment_id().ok_or(StorageError::ScopeDenied)?;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let (activation, owner_epoch) = ctx.activation().ok_or(StorageError::ScopeDenied)?;
     let Some(existing) = tx.work().readiness(&root.0)? else {
         return Ok(false);
     };
@@ -733,5 +875,120 @@ mod tests {
                 .readiness
                 .is_current()
         );
+    }
+}
+
+pub fn report_in(
+    read: &dyn crate::ports::storage::SessionRead,
+    ctx: &InvocationContext,
+) -> Result<Report, StorageError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let mut after = 0;
+    let mut last = None;
+    loop {
+        let entries = read.entries(session, after, 100)?;
+        let more = entries.len() == 100;
+        for entry in entries {
+            after = entry.sequence;
+            if entry.kind == "AssistantAttempt" && &entry.actor == ctx.principal() {
+                let body: TranscriptBody = serde_json::from_value(entry.body)
+                    .map_err(|_| StorageError::InvalidRecord("invalid review transcript".into()))?;
+                if let TranscriptBody::AssistantAttempt {
+                    visible_text,
+                    interrupted: false,
+                    ..
+                } = body
+                {
+                    last = Some(visible_text);
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let text =
+        last.ok_or_else(|| StorageError::InvalidRecord("the reviewer returned no report".into()))?;
+    let report: Report = serde_json::from_str(text.trim()).map_err(|_| {
+        StorageError::InvalidRecord(
+            "the reviewer did not return the requested structured report".into(),
+        )
+    })?;
+    if report.findings.len() > 100
+        || report.findings.iter().any(|finding| {
+            [
+                &finding.concern,
+                &finding.consequence,
+                &finding.acceptance_case,
+            ]
+            .into_iter()
+            .any(|field| field.trim().is_empty() || field.len() > 4096)
+        })
+    {
+        return Err(StorageError::InvalidRecord(
+            "the review findings are incomplete or exceed the report limit".into(),
+        ));
+    }
+    Ok(report)
+}
+
+/// Only the native reviewer that returned an independent source request may advance its session.
+pub fn enable_sources_in(
+    tx: &mut dyn WriteTransaction,
+    host: &InvocationContext,
+    ctx: &InvocationContext,
+) -> Result<(), StorageError> {
+    if host.principal_kind() != PrincipalKind::Host
+        || host.principal() != &tx.store().host_actor
+        || host.store_id() != &tx.store().store_id
+        || host.restore_epoch().get() != tx.store().restore_epoch
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let (review, _) = target_for_assignment(
+        tx.work(),
+        &ctx.root_id().ok_or(StorageError::ScopeDenied)?.0,
+        ctx.assignment_id().ok_or(StorageError::ScopeDenied)?,
+    )?
+    .ok_or(StorageError::ScopeDenied)?;
+    if ctx.session_id() != Some(&review.session) {
+        return Err(StorageError::ScopeDenied);
+    }
+
+    if !report_in(tx.sessions(), ctx)?.needs_source || !begin_source_phase(tx, ctx)? {
+        return Err(StorageError::ScopeDenied);
+    }
+    append_host_message(
+        tx,
+        host,
+        &review.session,
+        source_redirect(&review.source_views),
+    )
+}
+
+pub fn append_host_message(
+    tx: &mut dyn WriteTransaction,
+    host: &InvocationContext,
+    session: &Id,
+    text: String,
+) -> Result<(), StorageError> {
+    let session = tx
+        .sessions()
+        .session(session)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let host = host.clone().with_session(session.id.clone());
+    let batch = batch_of(
+        &session.id,
+        tx.new_id(IdKind::TranscriptBatch),
+        session.context_epoch,
+        session.next_sequence,
+        vec![TranscriptBody::UserMessage {
+            content: vec![UserContent::Text { text }],
+        }],
+        || tx.new_id(IdKind::TranscriptEntry),
+    );
+    match SessionWriter::append_in(tx, &host, &SessionBatch::entries(batch))? {
+        BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_) => Ok(()),
+        BatchOutcome::Refused(_) => Err(StorageError::ScopeDenied),
     }
 }
