@@ -7,6 +7,7 @@ mod mcp;
 pub mod records;
 pub mod rubric;
 pub mod skill_delivery;
+pub mod trial;
 
 use crate::context::InvocationContext;
 use crate::fingerprint::sha256_hex;

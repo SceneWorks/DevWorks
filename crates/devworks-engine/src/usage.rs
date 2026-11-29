@@ -123,6 +123,9 @@ impl UsageRuntime {
             status,
         })
     }
+    pub(crate) fn process_host(&self) -> Option<Arc<dyn ProcessHost>> {
+        self.process_host.clone()
+    }
     pub(crate) fn accounting_fence(&self) -> Arc<WriteFence> {
         self.fence.clone()
     }

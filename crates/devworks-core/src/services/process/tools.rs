@@ -924,13 +924,11 @@ impl QueryHandler for ProcessToolService {
         } else {
             (Vec::new(), false)
         };
-        // Base64 keeps byte offsets stable for arbitrary requested boundaries and avoids an
-        // accidental split of a multibyte UTF-8 character. 48 KiB encodes within Content's
-        // 64 KiB bound, regardless of the caller's larger ByteLimit.
-        let first = (input.after_bytes.get().max(0) as usize).min(bytes.len());
-        let end = first
-            .saturating_add(input.max_bytes.get().min(49_152) as usize)
-            .min(bytes.len());
+        let (first, end, content) = output_page(
+            &bytes,
+            input.after_bytes.get() as usize,
+            input.max_bytes.get() as usize,
+        );
         let state = match process.phase {
             ProcessPhase::Launching | ProcessPhase::Running | ProcessPhase::Stopping => {
                 OperationState::Dispatching
@@ -945,9 +943,7 @@ impl QueryHandler for ProcessToolService {
             state,
             first_byte: counter(first as i64),
             next_byte: counter(end as i64),
-            content: BoundedText(
-                base64::engine::general_purpose::STANDARD.encode(&bytes[first..end]),
-            ),
+            content: BoundedText(content),
             encoding: OutputEncoding::Base64,
             truncated: live_truncated || completion_truncated.unwrap_or(false),
             complete: completed,
@@ -973,3 +969,15 @@ impl JournaledEffect for Arc<ProcessToolService> {
 #[cfg(test)]
 #[path = "tool_modules/tests.rs"]
 mod tests;
+
+/// Apply the native byte bounds and base64 projection for a process output page.
+pub fn output_page(bytes: &[u8], offset: usize, limit: usize) -> (usize, usize, String) {
+    let first = offset.min(bytes.len());
+    // 48 KiB encodes into Content's 64 KiB limit, including split UTF-8 characters.
+    let end = first.saturating_add(limit.min(49_152)).min(bytes.len());
+    (
+        first,
+        end,
+        base64::engine::general_purpose::STANDARD.encode(&bytes[first..end]),
+    )
+}
