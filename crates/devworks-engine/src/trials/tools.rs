@@ -460,9 +460,8 @@ impl Sandbox {
             None => 0,
         };
         let items = skill
-            .artifacts
+            .resources
             .iter()
-            .filter_map(|(resource, _, _)| resource.as_ref())
             .skip(offset)
             .take(limit)
             .collect::<Vec<_>>();
@@ -473,7 +472,7 @@ impl Sandbox {
             );
         }
         let next = offset + items.len();
-        let more = next < skill.artifacts.len().saturating_sub(1);
+        let more = next < skill.resources.len();
         let mut result = json!({"items":items,"hasMore":more});
         if more {
             let token = sha256_hex(format!("{id}:{revision}:{next}").as_bytes());
@@ -500,15 +499,15 @@ impl Sandbox {
             .exposed_artifacts
             .get(version)
             .ok_or("artifact unavailable")?;
-        let skill = self
+        let catalog = self.skills.as_ref().ok_or("artifact unavailable")?;
+        let skill = catalog
             .skills
-            .as_ref()
-            .and_then(|set| set.skills.iter().find(|skill| &skill.record.id == owner))
-            .ok_or("artifact unavailable")?;
-        let (_, reference, bytes) = skill
-            .artifacts
             .iter()
-            .find(|(_, reference, _)| {
+            .find(|skill| &skill.record.id == owner)
+            .ok_or("artifact unavailable")?;
+        let reference = std::iter::once(&skill.record.content)
+            .chain(skill.resources.iter().map(|resource| &resource.artifact))
+            .find(|reference| {
                 reference.version_id.as_str() == version
                     && reference.artifact_id.as_str() == artifact
             })
@@ -517,18 +516,17 @@ impl Sandbox {
             return Err("resource unavailable");
         }
         let first = match args["cursor"].as_str() {
-            Some(value) => value.parse::<usize>().map_err(|_| "unknown page cursor")?,
+            Some(value) => value.parse::<u64>().map_err(|_| "unknown page cursor")?,
             None => 0,
         };
-        let text = std::str::from_utf8(bytes).map_err(|_| "artifact unavailable")?;
-        if !text.is_char_boundary(first) {
-            return Err("unknown page cursor");
+        let total = reference.byte_length.get() as u64;
+        let content = catalog
+            .read_text(reference, first)
+            .map_err(|_| "artifact unavailable")?;
+        if content.is_empty() && first != total {
+            return Err("artifact unavailable");
         }
-        let mut end = (first + devworks_core::services::artifacts::READ_WINDOW).min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let content = &text[first..end];
+        let end = first + content.len() as u64;
         if !content.is_empty()
             && !step.resolve(
                 Resource::Skill(skill.record.id.as_str().to_owned()),
@@ -539,7 +537,7 @@ impl Sandbox {
         }
         Ok(json!({
             "kind":"Text","artifact":reference,"firstByte":first.to_string(),
-            "nextByte":end.to_string(),"truncated":end < text.len(),"content":content
+            "nextByte":end.to_string(),"truncated":end < total,"content":content
         }))
     }
 
