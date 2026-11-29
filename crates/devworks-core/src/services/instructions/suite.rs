@@ -68,6 +68,8 @@ pub struct Definition {
 pub struct Parsed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<crate::services::evals::measurement::SuiteCriteria>,
     pub measures: Vec<EvalSubjectRef>,
     pub checks: Vec<EvalDeterministicCheck>,
     pub exceptions: Vec<EvalAcceptedException>,
@@ -133,6 +135,7 @@ pub fn parse(documentation: &str, files: &[(&str, &[u8])]) -> Result<Parsed, Str
     check_exceptions(&definition.checks, &exceptions)?;
     validate_documentation(documentation, &definition.checks)?;
     Ok(Parsed {
+        comparison: crate::services::evals::measurement::parse(files, &definition.checks)?,
         description: scan::description(documentation).map(|d| d.chars().take(4096).collect()),
         measures: definition.measures,
         checks: definition.checks,

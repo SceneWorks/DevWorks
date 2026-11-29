@@ -212,6 +212,14 @@ impl InstructionService {
                 false,
             ));
         }
+        let comparison = crate::services::evals::measurement::parse(
+            &resources
+                .iter()
+                .map(|f| (f.path.as_str(), f.bytes.as_slice()))
+                .collect::<Vec<_>>(),
+            &definition.checks,
+        )
+        .map_err(|_| invalid("eval_suite_comparison"))?;
         let capture = Capture {
             instruction: ScannedFile::new(suite::SUITE_FILE.into(), doc.clone()),
             resources,
@@ -224,6 +232,7 @@ impl InstructionService {
         Ok(Some(Prepared::new(PreparedSuiteDraft {
             staged: Arc::new(staged),
             parsed: Parsed {
+                comparison,
                 description: scan::description(&text).map(|d| d.chars().take(4096).collect()),
                 measures: definition.measures,
                 checks: definition.checks,
