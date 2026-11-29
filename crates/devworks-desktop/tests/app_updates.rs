@@ -662,3 +662,87 @@ fn desktop_build_evaluation_refuses_unsupported_host_and_keeps_both_receipts() {
     );
     assert!(engine.shutdown().is_some());
 }
+
+#[test]
+fn eval_regression_stages_only_compatible_retained_signed_predecessor_for_human_review() {
+    use devworks_core::{
+        ports::storage::{ConfigScope, NewEvent, WriteOptions, run_write},
+        protocol::{EventId, Id},
+        services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal},
+    };
+    let _case = native_runtime_case();
+    let root = Root::new("eval-rollback-owner");
+    let (feed, mut running) = Feed::new();
+    let installed = StagedRelease {
+        manifest: feed.manifest.clone(),
+        manifest_digest: "d".repeat(64),
+    };
+    let mut previous = installed.clone();
+    previous.manifest.tag = "v1.1.0".into();
+    previous.manifest.build = "e".repeat(40);
+    previous.manifest.files[0].content.sha256 = "a".repeat(64);
+    previous.manifest_digest = "f".repeat(64);
+    running.build = installed.manifest.build.clone();
+    running.version = feed.release.version().unwrap();
+    running.installed_binary_digest = Some(installed.manifest.entrypoint().content.sha256.clone());
+    let mut config = config(&root.0);
+    config.update_fixture = Some((feed.clone(), running));
+    let engine = Engine::start(config).unwrap();
+    let store = engine.host().runtime().store().clone();
+    let proposal=run_write(&*store,WriteOptions::observed(),move|tx|{
+        let id=EventId(Id::new("app-adoption").unwrap());
+        let actor=tx.store().host_actor.clone();
+        tx.history().append(NewEvent{id:id.clone(),actor,project_id:None,root_id:None,operation_id:None,aggregate_kind:"eval_adoption".into(),aggregate_id:"devworks-app".into(),aggregate_revision:1,kind:"EvalSubjectAdopted".into(),payload:json!({"scope":ConfigScope::Workspace.key(),"subject":{"subject":{"kind":"Build","name":"DevWorks"},"sourceId":"devworks-app","baseline":{"revision":"1","content":"a".repeat(64)},"candidate":{"revision":"1","content":"b".repeat(64)}}})})?;
+        let adoption=Adoption::from_event(tx.history().event(&id)?.unwrap())?.unwrap();
+        assert!(matches!(rollback_proposal(tx,&adoption)?,RollbackProposal::NotRollbackCapable{..}));
+        let mut state=tx.updates()?.update_state()?;
+        state.installed_stage=Some(installed);
+        let mut unsafe_prior=previous.clone();
+        unsafe_prior.manifest.migrations.pop();
+        state.previous_stage=Some(unsafe_prior);
+        tx.updates()?.save_update_state(&state)?;
+        assert!(matches!(rollback_proposal(tx,&adoption)?,RollbackProposal::NotRollbackCapable{..}));
+        state.previous_stage=Some(previous);
+        tx.updates()?.save_update_state(&state)?;
+        Ok(rollback_proposal(tx,&adoption)?)
+    }).unwrap();
+    assert!(matches!(proposal,RollbackProposal::Review{ref operation,..} if operation==APPROVE));
+    assert!(
+        engine
+            .host()
+            .updates()
+            .pending_approval()
+            .unwrap()
+            .is_none()
+    );
+    let backend = engine.backend();
+    assert!(backend.update_status().unwrap().can_install);
+    let (generic, _) = frame(&*backend);
+    assert!(
+        !matches!(backend.command(APPROVE,&generic).unwrap(),CommandReply::Recorded{receipt,..} if matches!(receipt.decision,DomainDecision::Accepted{..}))
+    );
+    let (approved, selected) = frame(&*backend);
+    backend
+        .approve_app_update(&approved, &selected, backend.control_epoch())
+        .unwrap();
+    assert!(
+        engine
+            .host()
+            .updates()
+            .pending_approval()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(feed.downloads.load(Ordering::SeqCst), 0);
+    engine
+        .host()
+        .updates()
+        .finish(
+            &engine.host().updates().pending_approval().unwrap().unwrap(),
+            devworks_core::services::update::InstallOutcome::Cancelled,
+            "scripted cancellation",
+        )
+        .unwrap();
+    drop(backend);
+    assert!(engine.shutdown().is_some());
+}

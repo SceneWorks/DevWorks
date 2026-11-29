@@ -263,10 +263,9 @@ impl UpdateService {
             && state
                 .checked_at_ms
                 .is_some_and(|last| last <= now && now < last.saturating_add(HOUR))
-            && state
-                .update
-                .as_ref()
-                .is_some_and(|current| self.eligible_stage(&current.stage))
+            && state.update.as_ref().is_some_and(|current| {
+                self.eligible_stage(&current.stage) || self.eligible_rollback(state, &current.stage)
+            })
     }
 
     fn eligible_stage(&self, stage: &StagedRelease) -> bool {
@@ -281,6 +280,22 @@ impl UpdateService {
             && plan.starts_with(&self.running.migrations)
             && Version::parse(stage.manifest.tag.trim_start_matches('v'))
                 .is_ok_and(|version| version.cmp_precedence(&self.running.version).is_gt())
+    }
+
+    fn eligible_rollback(&self, state: &UpdateState, stage: &StagedRelease) -> bool {
+        let Some(installed) = &state.installed_stage else {
+            return false;
+        };
+        state.previous_stage.as_ref() == Some(stage)
+            && installed.manifest.build == self.running.build
+            && installed.manifest.target == self.running.target
+            && self.running.installed_binary_digest.as_deref()
+                == Some(&installed.manifest.entrypoint().content.sha256)
+            && installed.manifest.tag.trim_start_matches('v') == self.running.version.to_string()
+            && stage.manifest.target == self.running.target
+            && !stage.manifest.destructive_migration
+            && stage.manifest.entrypoint().content.sha256
+                != installed.manifest.entrypoint().content.sha256
     }
 
     pub fn set_channel(
@@ -357,7 +372,22 @@ impl UpdateService {
                 .approval
                 .as_ref()
                 .map(|approval| approval.stage.manifest_digest.as_str());
-            let retained: Vec<_> = keep.into_iter().chain(approval).collect();
+            let retained: Vec<_> = keep
+                .into_iter()
+                .chain(approval)
+                .chain(
+                    state
+                        .installed_stage
+                        .as_ref()
+                        .map(|s| s.manifest_digest.as_str()),
+                )
+                .chain(
+                    state
+                        .previous_stage
+                        .as_ref()
+                        .map(|s| s.manifest_digest.as_str()),
+                )
+                .collect();
             self.source.retain(&retained);
         }
         let mut poll = self.poll.locked();
@@ -622,6 +652,12 @@ impl UpdateService {
                 let scope = crate::ports::storage::ConfigScope::Workspace;
                 let evidence = adoption::evaluate(&mut Reader::Write(tx), &scope, &change)?;
                 adoption::adopted(tx, &approval.actor, &scope, &change, evidence, APPROVE)?;
+                state.previous_stage = state.installed_stage.take().filter(|old| {
+                    old.manifest.build == approval.old_build
+                        && old.manifest.tag.trim_start_matches('v') == approval.old_version
+                        && old.manifest.entrypoint().content.sha256 == approval.old_binary_digest
+                });
+                state.installed_stage = Some(approval.stage.clone());
             }
             state.last_detail = Some(detail);
             if terminal == OperationState::OutcomeUnknown {
@@ -881,6 +917,90 @@ impl QueryHandler for UpdateService {
             },
         })
     }
+}
+
+/// Stage the retained signed predecessor for native SELF-03 review. Only the original
+/// update owner can authorize installation. The requested direction is bound to its
+/// receipt of two successive successful installations in this exact store epoch.
+pub(crate) fn propose_eval_rollback(
+    tx: &mut dyn WriteTransaction,
+    old: &Digest,
+    current: &Digest,
+) -> Result<crate::services::evals::monitor::RollbackProposal, StorageError> {
+    use crate::services::evals::monitor::RollbackProposal;
+    let unavailable = |reason: &str| RollbackProposal::NotRollbackCapable {
+        reason: reason.into(),
+    };
+    let mut state = tx.updates()?.update_state()?;
+    if state.profile.as_ref() != Some(&(tx.store().store_id.clone(), tx.store().restore_epoch)) {
+        return Ok(unavailable(
+            "The installer has no installation receipt for this profile epoch",
+        ));
+    }
+    let Some(installed) = &state.installed_stage else {
+        return Ok(unavailable(
+            "The installer has no verified signed installation receipt",
+        ));
+    };
+    let Some(previous) = state
+        .previous_stage
+        .as_ref()
+        .filter(|s| s.manifest.entrypoint().content.sha256 == old.as_str())
+    else {
+        return Ok(unavailable(
+            "The installer did not retain the exact signed prior build",
+        ));
+    };
+    if installed.manifest.entrypoint().content.sha256 != current.as_str()
+        || installed.manifest.target != previous.manifest.target
+        || installed.manifest.owner != previous.manifest.owner
+    {
+        return Ok(RollbackProposal::Conflict {
+            reason: "The installed owner or binary changed after adoption".into(),
+        });
+    }
+    let profile = tx.updates()?.update_profile()?;
+    if previous.manifest.destructive_migration
+        || profile
+            .reviewed_prefix(&previous.manifest.migrations)
+            .is_none()
+    {
+        return Ok(unavailable(
+            "The signed prior build cannot read and write the current stored data and migration history",
+        ));
+    }
+    if state.approval.is_some() || state.update.as_ref().is_some_and(|s| &s.stage != previous) {
+        return Ok(RollbackProposal::Conflict {
+            reason: "Another installer proposal or approval is active".into(),
+        });
+    }
+    let update = state.update.get_or_insert_with(|| DownloadedUpdate {
+        record: UpdateRecord {
+            id: tx.new_id(IdKind::Operation),
+            revision: rev(1),
+            version: label(previous.manifest.tag.trim_start_matches('v'), "DevWorks"),
+            channel: if previous.manifest.tag.contains('-') {
+                UpdateChannel::Prerelease
+            } else {
+                UpdateChannel::Stable
+            },
+            digest: old.clone(),
+            signature_verified: true,
+            state: OperationState::NeedsInput,
+            migration_required: previous.manifest.migrations.len() as i64 > profile.schema,
+        },
+        stage: previous.clone(),
+        proposal_id: tx.new_id(IdKind::Operation),
+    });
+    let args = json!({"updateId":update.record.id,"expectedRevision":update.record.revision,"binaryDigest":update.record.digest,"proposalId":update.proposal_id});
+    state.checked_at_ms = Some(tx.now_ms());
+    state.issue = None;
+    state.generation = state.generation.saturating_add(1);
+    tx.updates()?.save_update_state(&state)?;
+    Ok(RollbackProposal::Review {
+        operation: APPROVE.into(),
+        arguments: args,
+    })
 }
 
 struct PollResult {

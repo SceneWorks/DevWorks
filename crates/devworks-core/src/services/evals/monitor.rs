@@ -448,9 +448,16 @@ pub fn rollback_proposal(
             convention_proposal(tx, &scope, subject, &old, &current)?
         }
         EvalSubjectKind::LessonRule => lesson_proposal(tx, &scope, subject)?,
-        EvalSubjectKind::Build => unavailable(
-            "No signed prior build and compatible stored migration history have been verified by the installer",
-        ),
+        EvalSubjectKind::Build if a.scope == ConfigScope::Workspace => {
+            crate::services::update::propose_eval_rollback(
+                tx,
+                &a.subject.baseline.content,
+                &a.subject.candidate.content,
+            )?
+        }
+        EvalSubjectKind::Build => {
+            unavailable("Only the workspace installer owns application rollback")
+        }
         EvalSubjectKind::PackageContribution => unavailable(
             "The package owner has not supplied a guarded rollback for this contribution",
         ),
@@ -850,6 +857,14 @@ fn lesson_proposal(
         return Ok(conflict(
             "Stored rule content no longer matches the adoption",
         ));
+    }
+    if let Some(input) = crate::services::dreaming::review_claim_reversion(
+        tx.dreaming()?,
+        &claim.scope,
+        &now,
+        subject.baseline.revision.get(),
+    )? {
+        return Ok(review("dreaming.revert", json!(input)));
     }
     if old.snapshot["lifecycle"] == now.snapshot["lifecycle"]
         && claim.lifecycle == "Active"

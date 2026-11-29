@@ -360,6 +360,11 @@ pub struct InstallApproval {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateState {
+    /// The two most recent consecutively observed installed signed stages in this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_stage: Option<StagedRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_stage: Option<StagedRelease>,
     pub generation: i64,
     pub profile: Option<(StoreId, i64)>,
     pub channel: UpdateChannel,
@@ -377,6 +382,8 @@ pub struct UpdateState {
 impl Default for UpdateState {
     fn default() -> Self {
         Self {
+            installed_stage: None,
+            previous_stage: None,
             generation: 1,
             profile: None,
             channel: UpdateChannel::Stable,

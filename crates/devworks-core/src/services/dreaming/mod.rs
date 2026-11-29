@@ -4,6 +4,7 @@ mod intake;
 pub(crate) mod proposals;
 mod queries;
 mod revert;
+pub(crate) use revert::review_claim_reversion;
 mod tools;
 pub mod windows;
 mod worker;
