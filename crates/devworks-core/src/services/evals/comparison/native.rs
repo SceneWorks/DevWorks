@@ -3,7 +3,7 @@ use super::paired::{build_contrast, resolve_claims};
 use super::recorded::{Arm, Trials};
 use super::*;
 use crate::protocol::support::BoundedText;
-use crate::services::evals::trial::{TrialReceipt, load_receipt, load_step};
+use crate::services::evals::trial::{TrialReceipt, TrialSubjectField, load_receipt, load_step};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -21,6 +21,7 @@ pub struct NativeTrialSummary {
     pub score: Option<f64>,
     pub passed: Option<bool>,
     pub unavailable: Option<String>,
+    pub detection_limit: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,22 +153,25 @@ pub(super) fn collect_trial(
             .get(&pair.case_id)
             .ok_or_else(|| invalid("native trial case was not frozen"))?;
         trials.case_ids.push(pair.case_id.clone());
-        for (candidate, arm, run) in [
-            (false, &mut trials.baseline, &pair.baseline_run),
-            (true, &mut trials.candidate, &pair.candidate_run),
+        if !seen.insert(&pair.baseline_run) || !seen.insert(&pair.candidate_run) {
+            return Err(invalid("a native trial run appears more than once"));
+        }
+        let baseline = load(read, project, &pair.baseline_run)?;
+        let candidate = load(read, project, &pair.candidate_run)?;
+        let same_repetition = baseline.repetition == candidate.repetition;
+        for (candidate, arm, receipt) in [
+            (false, &mut trials.baseline, baseline),
+            (true, &mut trials.candidate, candidate),
         ] {
-            if !seen.insert(run) {
-                return Err(invalid("a native trial run appears more than once"));
-            }
-            let receipt = load(read, project, run)?;
-            let matched = setup_matches(
-                &receipt,
-                &definition.subject,
-                candidate,
-                &case.snapshot,
-                Some(&case.fixture),
-                settings,
-            );
+            let matched = same_repetition
+                && setup_matches(
+                    &receipt,
+                    &definition.subject,
+                    candidate,
+                    &case.snapshot,
+                    Some(&case.fixture),
+                    settings,
+                );
             trials.mismatch |= !matched;
             let compatible = Some(&receipt.measurement) == case.trial_measurement.as_ref();
             arm.non_comparable |= !compatible;
@@ -205,7 +209,16 @@ fn setup_matches(
     } else {
         &subject.baseline
     };
-    receipt.subject == subject.source_id
+    let field = match subject.subject.kind {
+        EvalSubjectKind::Routing => Some(TrialSubjectField::Model),
+        EvalSubjectKind::Skill
+        | EvalSubjectKind::Role
+        | EvalSubjectKind::Convention
+        | EvalSubjectKind::LessonRule => Some(TrialSubjectField::Instructions),
+        EvalSubjectKind::Build | EvalSubjectKind::PackageContribution => None,
+    };
+    Some(receipt.subject_field) == field
+        && receipt.subject == subject.source_id
         && &receipt.subject_revision == expected
         && &receipt.snapshot == snapshot
         && Some(&receipt.fixture) == fixture
@@ -219,16 +232,16 @@ fn observe_trial(
     eligible: bool,
 ) -> Result<(), StorageError> {
     let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
-    let outcome = if !receipt.isolation_verified {
-        EvalOutcome::EvidenceUnavailable
-    } else {
-        match (receipt.passed, receipt.unavailable.as_deref()) {
-            (Some(true), None) => EvalOutcome::Passed,
-            (Some(false), None) => EvalOutcome::Failed,
-            (_, Some("cancelled")) => EvalOutcome::Cancelled,
-            (_, Some("budget_exhausted" | "budget exhausted")) => EvalOutcome::BudgetExhausted,
-            _ => EvalOutcome::EvidenceUnavailable,
-        }
+    let outcome = match (
+        receipt.passed,
+        receipt.unavailable.as_deref(),
+        receipt.isolation_verified,
+    ) {
+        (Some(true), None, true) => EvalOutcome::Passed,
+        (Some(false), None, true) => EvalOutcome::Failed,
+        (_, Some("cancelled"), _) => EvalOutcome::Cancelled,
+        (_, Some("budget_exhausted" | "budget exhausted"), _) => EvalOutcome::BudgetExhausted,
+        _ => EvalOutcome::EvidenceUnavailable,
     };
     let revision = EvalRevisionSource {
         source_id: receipt.subject.clone(),
@@ -259,6 +272,7 @@ fn observe_trial(
         measurement: Some(receipt.measurement),
         measurement_binding: None,
         prior_report: None,
+        prior_evidence: None,
         prior_measurement: None,
         prior_measurement_binding: None,
         transcript: None,
@@ -267,6 +281,7 @@ fn observe_trial(
             score: receipt.score,
             passed: receipt.passed,
             unavailable: receipt.unavailable,
+            detection_limit: receipt.detection_limit,
         }),
     });
     Ok(())

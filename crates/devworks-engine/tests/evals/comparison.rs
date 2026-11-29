@@ -527,6 +527,18 @@ fn comparison_production_keeps_regrade_provenance_and_discloses_confounding() {
         assert_eq!(evidence.candidate().strata[0].stratum.task_size.0, "small");
         assert_eq!(evidence.candidate().strata[0].runs, 8);
 
+        let mut changed_retention = baseline.clone();
+        let old: EvalSuiteSnapshot = serde_json::from_value(json!({
+            "id":"suite", "revision":"3", "name":"Historical record requirements",
+            "checks":[{"id":"check","ruleRef":"Recorded session","measurement":"Proxy",
+                "predicate":{"kind":"RecordFieldEquals","source":"Session","pointer":"/title","expected":"test"}}]
+        })).unwrap();
+        let retained_session = read(&*store, |snapshot| snapshot.sessions().session(&id("production-1-1-0"))).unwrap();
+        changed_retention.runs[0].prior_report = Some(host_grade(&h, &*store, &retained_session, &old));
+        let evidence = compare(changed_retention, candidate.clone(), vec![]).await.unwrap();
+        assert_eq!(evidence.label_for(&definition).unwrap(), EvidenceLabel::Unvalidated);
+        assert!(evidence.metrics()[0].limitations.contains(&ComparisonLimitation::NonComparableMeasurement));
+
         let (changed, _) = cohort(true, 2);
         let evidence = compare(
             baseline,

@@ -166,7 +166,7 @@ pub enum MetricSource {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MetricDefinition {
-    /// ID of the metric's recorded check in the immutable suite.
+    /// ID of the check or rubric declared in the immutable suite.
     pub check_id: Id,
     #[serde(default)]
     pub source: MetricSource,
@@ -415,6 +415,7 @@ pub struct ReportProvenance {
     pub measurement: Option<Digest>,
     pub measurement_binding: Option<Digest>,
     pub prior_report: Option<Id>,
+    pub prior_evidence: Option<Digest>,
     pub prior_measurement: Option<Digest>,
     pub prior_measurement_binding: Option<Digest>,
     #[serde(skip_serializing_if = "Option::is_none")]

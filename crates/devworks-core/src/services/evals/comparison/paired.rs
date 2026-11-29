@@ -21,7 +21,9 @@ pub struct TranscriptBoundary {
     pub sequence: Counter,
 }
 
-/// The trial executor attests these values from the effective run, not its requested settings.
+/// The trial executor attests these values from the effective run. An app-build executor
+/// must bind the verified running binary's content digest to the subject revision, run the
+/// same frozen case and controls under both builds, and capture each terminal session here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrialRun {

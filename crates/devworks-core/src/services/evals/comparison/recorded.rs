@@ -120,6 +120,7 @@ impl Arm {
             measurement: report.as_ref().map(|report| report.measurement.clone()),
             measurement_binding: report.as_ref().map(|report| report.binding.clone()),
             prior_report: prior.as_ref().map(|prior| prior.id.clone()),
+            prior_evidence: prior.as_ref().map(|prior| prior.evidence.clone()),
             prior_measurement: prior.as_ref().map(|prior| prior.measurement.clone()),
             prior_measurement_binding: prior.map(|prior| prior.binding),
             native_trial: None,
@@ -469,18 +470,15 @@ pub(super) fn collect_production(
         };
         let report = load_report(&run.report)?;
         let prior = load_report(&run.prior_report)?;
-        if let Some(prior) = &prior {
-            if !report.as_ref().is_some_and(|new| {
+        let retained = prior.as_ref().is_none_or(|prior| {
+            report.as_ref().is_some_and(|new| {
                 new.id != prior.id
                     && new.boundary == prior.boundary
                     && new.evidence == prior.evidence
-            }) {
-                return Err(invalid(
-                    "regrade must use the same retained source boundary and evidence",
-                ));
-            }
-        }
-        let eligible = report.as_ref().is_none_or(|report| report.finalized);
+            })
+        });
+        arm.non_comparable |= !retained;
+        let eligible = retained && report.as_ref().is_none_or(|report| report.finalized);
         let revision = if candidate {
             &definition.subject.candidate
         } else {

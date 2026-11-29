@@ -1,5 +1,5 @@
 use super::*;
-use devworks_core::protocol::records::EvalMeasurementKind;
+use devworks_core::protocol::{Id, records::EvalMeasurementKind};
 use devworks_core::services::evals::{rubric, trial::*};
 
 fn insert(
@@ -47,6 +47,7 @@ fn native_receipts(
                     owner: ActorId(id("host")),
                     repetition: 1,
                     subject: subject().source_id,
+                    subject_field: TrialSubjectField::Instructions,
                     subject_revision: if candidate {
                         subject().candidate
                     } else {
@@ -55,6 +56,18 @@ fn native_receipts(
                     snapshot: case.snapshot.clone(),
                     fixture: case.fixture.clone(),
                     settings: settings(),
+                    configuration: TrialConfiguration {
+                        requested_model: id("test-model"),
+                        effective_models: vec![id("test-model")],
+                        instructions_digest: digest("instructions"),
+                        max_output_tokens: 1024,
+                        max_turns: 8,
+                        temperature: None,
+                        read_only: false,
+                        git_version: Some("fixture".into()),
+                        operating_system: "macos".into(),
+                        architecture: "aarch64".into(),
+                    },
                     isolation_verified: true,
                     check_id: id("check"),
                     measurement: case.trial_measurement.clone().unwrap(),
@@ -142,6 +155,19 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
                 .unwrap()
                 .passed,
             Some(false)
+        );
+
+        let mut wrong_subject = definition.clone();
+        wrong_subject.subject.subject.kind = EvalSubjectKind::Routing;
+        let subject_mismatch = service
+            .compare_recorded(wrong_subject, cohorts.clone())
+            .await
+            .unwrap();
+        assert!(subject_mismatch.metrics()[0].estimate.is_none());
+        assert!(
+            subject_mismatch.metrics()[0]
+                .limitations
+                .contains(&ComparisonLimitation::TrialSetupMismatch)
         );
 
         let mut wrong = definition;
