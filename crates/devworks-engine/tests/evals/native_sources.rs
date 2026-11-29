@@ -927,6 +927,23 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
         });
         let exact = show();
         assert_eq!(exact["label"], "improved", "{exact}");
+        let toggle = |enabled| {
+            write(&*store, move |tx| {
+                let mut skill = tx
+                    .instructions()
+                    .instruction_item(&subject().source_id)?
+                    .unwrap();
+                skill.enabled = enabled;
+                skill.version += 1;
+                tx.instructions().update_instruction_item(&skill)
+            })
+            .unwrap();
+        };
+        toggle(false);
+        assert_eq!(show()["label"], "unvalidated");
+        toggle(true);
+        assert_eq!(show()["label"], "improved");
+
         assert_eq!(
             exact["suites"][0]["comparison"]["metrics"][0]["baselineRuns"],
             16
