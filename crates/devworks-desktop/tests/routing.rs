@@ -1525,4 +1525,20 @@ fn a_rootless_project_chat_waits_for_authoritative_scope_before_attaching() {
     )
     .unwrap();
     assert_eq!(scope, ArtifactScope::Project(project));
+
+    click(&mut h, Role::Button, "New Chat");
+    let workspace = h.state().chat.selected_session().unwrap();
+    assert_ne!(workspace.id, session);
+    assert!(workspace.project_id.is_none());
+    assert_eq!(h.state().chat.draft_key(), workspace.id.as_str());
+    assert!(
+        h.state()
+            .chat
+            .draft()
+            .is_none_or(|draft| draft.attachments.is_empty())
+    );
+    assert_eq!(
+        h.state().chat.drafts[session.as_str()].stored(),
+        vec![artifact]
+    );
 }

@@ -1945,7 +1945,7 @@ impl ChatCtl<'_, '_> {
                         self.chat.notice = None;
                         let id = record.id.as_str().to_owned();
                         self.chat.upsert(record.clone());
-                        if self.chat.linked_selected {
+                        if self.chat.linked_selected && reason != Some(StartReason::NewChat) {
                             self.chat.workspace_selection = Some(id.clone());
                         } else {
                             self.chat.select_workspace(Some(id.clone()));
