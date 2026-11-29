@@ -1089,7 +1089,7 @@ fn agent_skill_changes_take_effect_only_through_exact_human_approval() {
             serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
                 "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
                 "proposalId":p["id"],"expectedRevision":p["revision"],"contentDigest":p["contentDigest"],
-                "decision":verdict,"rationale":review_reason(&fx,&app,&user,&p,"Reviewed the exact skill text")}})).unwrap()
+                "decision":verdict,"rationale":review_reason(&fx,&app,&user,p,"Reviewed the exact skill text")}})).unwrap()
         };
         let mut inadequate:Value=serde_json::from_slice(&decision(&proposal,"Approve")).unwrap();
         inadequate["body"]["rationale"]=json!("Approve this skill.");
@@ -1423,7 +1423,7 @@ fn skill_history_shows_why_who_which_session_state_and_approval_outcome() {
             let frame = serde_json::to_vec(&json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,
                 "requestKey":fx.h.ids.next_id(IdKind::Link),"body":{"kind":"approvals.record_human_decision",
                 "proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
-                "decision":verdict,"rationale":review_reason(&fx,&app,&user,&proposal,"Reviewed")}})).unwrap();
+                "decision":verdict,"rationale":review_reason(&fx,&app,&user,proposal,"Reviewed")}})).unwrap();
             applied(app.record_human_decision(&user, &frame).unwrap());
         };
         let history = |revision: u32| -> Vec<Value> {

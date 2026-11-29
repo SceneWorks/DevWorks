@@ -378,6 +378,10 @@ impl ManagedAssignments {
         Ok((input.source, input.routing.digest, input.preparation))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Opening a private assignment requires the exact parent, case and arm"
+    )]
     pub async fn open(
         &self,
         person: &InvocationContext,

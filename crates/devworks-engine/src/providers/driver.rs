@@ -1423,7 +1423,7 @@ impl NativeProviders {
                 read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
                     devworks_core::services::evals::production::prepared_sources(
                         read,
-                        &attempt,
+                        attempt,
                         role,
                         delivery,
                         skill_eligibility.as_ref(),

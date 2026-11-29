@@ -57,6 +57,10 @@ fn add(out: &mut Vec<ContextSourceInput>, kind: &str, id: Id, revision: i64, dig
 
 /// The durable source set is determined while constructing the provider request. An unbound
 /// turn or historical tool material without exact source provenance cannot attest absence.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Capture the exact provider decision and its source scope together"
+)]
 pub fn prepared_sources(
     read: &dyn ReadSnapshot,
     attempt: &StoredInferenceAttempt,

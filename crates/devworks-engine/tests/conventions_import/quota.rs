@@ -418,7 +418,7 @@ fn eval_rollback_restores_convention_metadata_and_resources_through_the_native_o
     ));
     let restored = read(&*f.store, |read| {
         read.conventions()
-            .convention(&id, None, &[original.scope.clone()])
+            .convention(&id, None, std::slice::from_ref(&original.scope))
     })
     .unwrap();
     assert_eq!(restored.title, original.title);

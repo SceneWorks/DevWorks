@@ -145,6 +145,10 @@ fn recorded_session_at_boundary(
         "UserMessage",
     )
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fixtures declare each distinct source and instruction input explicitly"
+)]
 fn recorded_session_with_skill(
     store: &dyn ApplicationStore,
     name: &str,

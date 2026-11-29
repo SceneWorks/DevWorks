@@ -543,12 +543,11 @@ fn native_plan_review_routing(managed_auto: bool) {
         assert!(transcript.iter().any(|entry| entry.kind == "NativeItem"));
         assert!(transcript.iter().any(|entry| entry.kind == "ToolCallRecorded"));
         assert!(transcript.iter().any(|entry| entry.kind == "ToolResponseRecorded"));
-        let requests = wire.requests.lock().unwrap();
-        let classifiers: Vec<_> = requests.iter().filter(|r| {
+        let classifiers = wire.requests.lock().unwrap().iter().filter(|r| {
             let body = r.to_string();
             body.contains("Assigned role: PlanReviewer") && body.contains("Rubric version")
-        }).collect();
-        assert_eq!(classifiers.len(), usize::from(managed_auto));
+        }).count();
+        assert_eq!(classifiers, usize::from(managed_auto));
         if managed_auto {
             let source = serde_json::from_value::<devworks_core::services::router::auto_routing::Source>(
                 automatic.as_ref().unwrap().source.clone()
@@ -564,7 +563,6 @@ fn native_plan_review_routing(managed_auto: bool) {
             assert!(automatic.is_none());
             assert_eq!(serde_json::from_str::<Value>(&pin.intent).unwrap(), json!({"kind":"Tier", "tier":"High"}));
         }
-        drop(requests);
         if managed_auto {
             return;
         }

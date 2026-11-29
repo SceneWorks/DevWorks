@@ -27,10 +27,10 @@ impl EvalSupervisor {
                 if self.ticker.is_stopped() {
                     return Ok(());
                 }
-                if let Some(adoption) = Adoption::from_event(event)? {
-                    if let Err(error) = self.monitor_one(adoption).await {
-                        first_error.get_or_insert(error);
-                    }
+                if let Some(adoption) = Adoption::from_event(event)?
+                    && let Err(error) = self.monitor_one(adoption).await
+                {
+                    first_error.get_or_insert(error);
                 }
             }
             if !more {

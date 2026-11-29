@@ -320,6 +320,10 @@ pub(super) fn apply(
     Ok(observations)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the exact output, producer and report bindings explicit"
+)]
 fn inspect(
     read: &dyn ReadSnapshot,
     definition: &ComparisonDefinition,

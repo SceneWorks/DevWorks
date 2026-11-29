@@ -101,6 +101,10 @@ impl Arm {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Each comparison source carries independent run and grading evidence"
+    )]
     fn add(
         &mut self,
         read: &dyn ReadSnapshot,

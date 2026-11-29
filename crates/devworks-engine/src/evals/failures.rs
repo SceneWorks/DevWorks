@@ -41,6 +41,10 @@ impl EvalSupervisor {
     }
 
     /// Bind an explicit native review to exactly the evidence the reviewer inspected.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Bind the review to its reported instance, evidence and native owner"
+    )]
     pub async fn review_failing_instance(
         &self,
         ctx: &InvocationContext,

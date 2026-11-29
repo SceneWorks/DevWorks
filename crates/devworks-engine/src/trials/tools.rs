@@ -570,7 +570,8 @@ impl Sandbox {
                 return Ok(selection);
             }
         }
-        if args["expectedQueueRevision"] != self.queue_revision.to_string() {
+        let revision = self.queue_revision.to_string();
+        if args["expectedQueueRevision"].as_str() != Some(revision.as_str()) {
             return Err("stale queue revision");
         }
         let filtered = args.get("repositoryId").is_some_and(|v| v != "repo")
