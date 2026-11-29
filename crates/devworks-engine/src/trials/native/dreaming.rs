@@ -196,7 +196,7 @@ impl NativeTrials {
                     arm,
                     &case.frozen,
                     request.repetitions,
-                    Some(OwnerInput::Instruction(InstructionBinding {
+                    Some(OwnerInput::Instruction(Box::new(InstructionBinding {
                         item: request.subject.clone(),
                         content: witness.content.clone(),
                         subject: source.change.subject.clone(),
@@ -206,7 +206,7 @@ impl NativeTrials {
                         proposal: None,
                         preparation: Some(source.preparation.clone()),
                         dreaming: Some(witness),
-                    })),
+                    }))),
                 )
                 .await?;
                 arms.push(self.inputs(ctx, &id).await?.0);

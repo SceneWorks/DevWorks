@@ -70,7 +70,7 @@ struct TierBinding {
     preparation: String,
 }
 enum OwnerInput {
-    Instruction(InstructionBinding),
+    Instruction(Box<InstructionBinding>),
     Tier(TierBinding),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -373,7 +373,7 @@ impl NativeTrials {
             arm,
             case,
             repetitions,
-            Some(OwnerInput::Instruction(InstructionBinding {
+            Some(OwnerInput::Instruction(Box::new(InstructionBinding {
                 dreaming: None,
                 settings: None,
                 preparation,
@@ -383,7 +383,7 @@ impl NativeTrials {
                 proposal: owner_input,
                 skill,
                 skill_controls,
-            })),
+            }))),
         )
         .await
     }
@@ -434,7 +434,7 @@ impl NativeTrials {
             arm,
             case,
             repetitions,
-            Some(OwnerInput::Instruction(InstructionBinding {
+            Some(OwnerInput::Instruction(Box::new(InstructionBinding {
                 dreaming: None,
                 settings: Some(settings),
                 preparation: Some(preparation),
@@ -444,7 +444,7 @@ impl NativeTrials {
                 proposal: None,
                 skill: None,
                 skill_controls: None,
-            })),
+            }))),
         )
         .await
     }
@@ -743,7 +743,7 @@ impl NativeTrials {
             offset = end;
         }
         let (instruction, tier) = match input {
-            Some(OwnerInput::Instruction(bound)) => (Some(bound), None),
+            Some(OwnerInput::Instruction(bound)) => (Some(*bound), None),
             Some(OwnerInput::Tier(bound)) => (None, Some(bound)),
             None => (None, None),
         };
