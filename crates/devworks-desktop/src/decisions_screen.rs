@@ -83,66 +83,68 @@ impl DreamingControls {
         else {
             return;
         };
-        ui.collapsing("Run a proposal evaluation", |ui| {
-            let project = match &p.scope {
-                Some(DataScope::Project { project_id }) => Some(project_id.clone()),
-                _ => {
-                    project_filter(ui, "Trial project", projects, &mut self.project);
-                    self.project
-                        .as_deref()
-                        .and_then(|p| Id::new(p).ok())
-                        .map(ProjectId)
-                }
-            };
-            if project.is_none() {
-                ui.label("Select the project whose trial environment you want to use.");
-            }
-            let label = ui.label("Trial model ID");
-            ui.text_edit_singleline(&mut self.model)
-                .labelled_by(label.id);
-            ui.horizontal(|ui| {
-                ui.label("Repetitions per case and arm");
-                ui.add(egui::DragValue::new(&mut self.repetitions).range(1..=1000));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Maximum output tokens per turn");
-                ui.add(egui::DragValue::new(&mut self.max_tokens).range(1..=4096));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Maximum total baseline and candidate pairs");
-                ui.add(egui::DragValue::new(&mut self.max_pairs).range(1..=1000));
-            });
-            let Some(preparation) = result["preparation"].as_str() else {
-                return;
-            };
-            let model = Id::new(self.model.trim()).ok();
-            for suite in suites {
-                let Some(id) = suite["id"].as_str().and_then(|s| Id::new(s).ok()) else {
-                    continue;
+        egui::CollapsingHeader::new("Run a proposal evaluation")
+            .id_salt((p.id.as_str(), subject.as_str()))
+            .show(ui, |ui| {
+                let project = match &p.scope {
+                    Some(DataScope::Project { project_id }) => Some(project_id.clone()),
+                    _ => {
+                        project_filter(ui, "Trial project", projects, &mut self.project);
+                        self.project
+                            .as_deref()
+                            .and_then(|p| Id::new(p).ok())
+                            .map(ProjectId)
+                    }
                 };
-                let run = ui.add_enabled(
-                    enabled && project.is_some() && model.is_some(),
-                    egui::Button::new(format!("Evaluate with {}", id.as_str())),
-                );
-                if run.clicked()
-                    && let (Some(project), Some(model)) = (project.clone(), model.clone())
-                {
-                    actions.push(Action::EvaluateDreaming(
-                        devworks_engine::trials::native::DreamingComparison {
-                            project,
-                            proposal: p.id.clone(),
-                            subject: subject.clone(),
-                            suite: id,
-                            model,
-                            repetitions: self.repetitions,
-                            max_pairs: self.max_pairs,
-                            expected_preparation: preparation.into(),
-                            max_tokens: self.max_tokens,
-                        },
-                    ));
+                if project.is_none() {
+                    ui.label("Select the project whose trial environment you want to use.");
                 }
-            }
-        });
+                let label = ui.label("Trial model ID");
+                ui.text_edit_singleline(&mut self.model)
+                    .labelled_by(label.id);
+                ui.horizontal(|ui| {
+                    ui.label("Repetitions per case and arm");
+                    ui.add(egui::DragValue::new(&mut self.repetitions).range(1..=1000));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Maximum output tokens per turn");
+                    ui.add(egui::DragValue::new(&mut self.max_tokens).range(1..=4096));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Maximum total baseline and candidate pairs");
+                    ui.add(egui::DragValue::new(&mut self.max_pairs).range(1..=1000));
+                });
+                let Some(preparation) = result["preparation"].as_str() else {
+                    return;
+                };
+                let model = Id::new(self.model.trim()).ok();
+                for suite in suites {
+                    let Some(id) = suite["id"].as_str().and_then(|s| Id::new(s).ok()) else {
+                        continue;
+                    };
+                    let run = ui.add_enabled(
+                        enabled && project.is_some() && model.is_some(),
+                        egui::Button::new(format!("Evaluate with {}", id.as_str())),
+                    );
+                    if run.clicked()
+                        && let (Some(project), Some(model)) = (project.clone(), model.clone())
+                    {
+                        actions.push(Action::EvaluateDreaming(
+                            devworks_engine::trials::native::DreamingComparison {
+                                project,
+                                proposal: p.id.clone(),
+                                subject: subject.clone(),
+                                suite: id,
+                                model,
+                                repetitions: self.repetitions,
+                                max_pairs: self.max_pairs,
+                                expected_preparation: preparation.into(),
+                                max_tokens: self.max_tokens,
+                            },
+                        ));
+                    }
+                }
+            });
     }
 }
 impl DecisionsUi {
