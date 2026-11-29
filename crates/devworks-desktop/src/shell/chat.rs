@@ -1352,14 +1352,12 @@ impl ChatCtl<'_, '_> {
                 .max_by_key(|s| chat::last_activity(s))
                 .map(|s| s.id.as_str().to_owned()),
         };
-        if pick != self.chat.selected
-            || pick
-                .as_ref()
-                .is_some_and(|p| !self.chat.transcripts.contains_key(p))
-        {
-            self.chat.selected = pick.clone();
-            if let Some(id) = pick {
-                self.chat.adopt_new_draft(&id);
+        let changed = pick != self.chat.selected;
+        self.chat.selected = pick.clone();
+        if let Some(id) = pick {
+            // A refresh can load an off-page transcript before the session read verifies it.
+            self.chat.adopt_new_draft(&id);
+            if changed || !self.chat.transcripts.contains_key(&id) {
                 self.load_transcript(&id);
             }
         }
