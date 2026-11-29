@@ -117,7 +117,8 @@ class SchemaRevisionRules(unittest.TestCase):
             'agents.list',
             # DW-72: versioned eval suites and accepted exceptions, introduced at revision 23.
             'evals.suites', 'evals.suite', 'evals.suite_history', 'evals.draft_suite',
-            'evals.propose_suite', 'evals.activate_suite', 'evals.accept_exception'})
+            'evals.propose_suite', 'evals.activate_suite', 'evals.accept_exception',
+            'evals.grade_mcp_command', 'evals.mcp_results'})
         for name in MCP:
             self.assertEqual(carried[name], {8})
         for name in ('addons.read_content', 'addons.run_workflow'):

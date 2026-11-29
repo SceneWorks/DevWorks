@@ -149,6 +149,7 @@ record_kinds! {
     KnowledgeSourceHeads,
     KnowledgeWriteTargets,
     KnowledgeWrites,
+    McpEvalRuns,
     NotificationAudience,
     Notifications,
     OperationAttempts,

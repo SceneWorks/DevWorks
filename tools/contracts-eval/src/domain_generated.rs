@@ -13331,6 +13331,106 @@ impl Check for EvalReportPage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandSource {
+    pub project_id: ProjectId,
+    pub client_id: ActorId,
+    pub command_id: Id,
+    pub event_id: Id,
+    pub sequence: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Label>,
+}
+impl Check for EvalMcpCommandSource {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.client_id.check()?;
+        self.command_id.check()?;
+        self.event_id.check()?;
+        self.sequence.check()?;
+        self.operation.check()?;
+        super::domain_rules::record(
+            "EvalMcpCommandSource",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandRun {
+    pub outcome: EvalOutcome,
+    pub coverage: EvalCoverage,
+    pub instances: Rows<EvalInstanceResult>,
+}
+impl Check for EvalMcpCommandRun {
+    fn check(&self) -> Result<(), String> {
+        self.outcome.check()?;
+        self.coverage.check()?;
+        self.instances.check()?;
+        super::domain_rules::record(
+            "EvalMcpCommandRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandReport {
+    pub id: Id,
+    pub source: EvalMcpCommandSource,
+    pub suite: EvalSuiteSnapshot,
+    pub created_at_ms: Counter,
+    pub measurement_digest: Digest,
+    pub evidence_digest: Digest,
+    pub outcome: EvalOutcome,
+    pub coverage: EvalCoverage,
+    pub run: EvalMcpCommandRun,
+}
+impl Check for EvalMcpCommandReport {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.source.check()?;
+        self.suite.check()?;
+        self.created_at_ms.check()?;
+        self.measurement_digest.check()?;
+        self.evidence_digest.check()?;
+        self.outcome.check()?;
+        self.coverage.check()?;
+        self.run.check()?;
+        super::domain_rules::record(
+            "EvalMcpCommandReport",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandPage {
+    pub items: Rows<EvalMcpCommandReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalMcpCommandPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        super::domain_rules::record(
+            "EvalMcpCommandPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub enum EvalSuiteOrigin {
     Shared,
     Harness,
@@ -22532,6 +22632,13 @@ pub enum DomainQuery {
     McpServerClients { page: PageRequest },
     #[serde(rename = "evals.results")]
     EvalsResults { session_id: Id, page: PageRequest },
+    #[schemars(extend("x-since" = 35))]
+    #[serde(rename = "evals.mcp_results")]
+    EvalsMcpResults {
+        project_id: ProjectId,
+        command_id: Id,
+        page: PageRequest,
+    },
     #[schemars(extend("x-since" = 23))]
     #[serde(rename = "evals.suites")]
     EvalsSuites { page: PageRequest },
@@ -22748,6 +22855,7 @@ impl DomainQuery {
             Self::McpServerStatus { .. } => "mcp_server.status",
             Self::McpServerClients { .. } => "mcp_server.clients",
             Self::EvalsResults { .. } => "evals.results",
+            Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuites { .. } => "evals.suites",
             Self::EvalsSuite { .. } => "evals.suite",
             Self::EvalsSuiteHistory { .. } => "evals.suite_history",
@@ -24000,6 +24108,15 @@ impl Check for DomainQuery {
                 session_id.check()?;
                 page.check()?;
             }
+            Self::EvalsMcpResults {
+                project_id,
+                command_id,
+                page,
+            } => {
+                project_id.check()?;
+                command_id.check()?;
+                page.check()?;
+            }
             Self::EvalsSuites { page } => {
                 page.check()?;
             }
@@ -24573,6 +24690,9 @@ impl Revisioned for DomainQuery {
                 Err("operation predates its introduction".into())
             }
             Self::AddonsInvocation { .. } if revision < 8 => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsMcpResults { .. } if revision < 35 => {
                 Err("operation predates its introduction".into())
             }
             Self::EvalsSuites { .. } if revision < 23 => {
@@ -26607,6 +26727,13 @@ pub enum DomainCommand {
         session_id: Id,
         suite: EvalSuiteSnapshot,
     },
+    #[schemars(extend("x-since" = 35))]
+    #[serde(rename = "evals.grade_mcp_command")]
+    EvalsGradeMcpCommand {
+        project_id: ProjectId,
+        command_id: Id,
+        suite: EvalSuiteSnapshot,
+    },
     #[schemars(extend("x-since" = 23))]
     #[serde(rename = "evals.draft_suite")]
     EvalsDraftSuite {
@@ -26899,6 +27026,7 @@ impl DomainCommand {
             Self::TasksSetFeature { .. } => "tasks.set_feature",
             Self::ArtifactsTag { .. } => "artifacts.tag",
             Self::EvalsGrade { .. } => "evals.grade",
+            Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
             Self::EvalsDraftSuite { .. } => "evals.draft_suite",
             Self::EvalsProposeSuite { .. } => "evals.propose_suite",
             Self::EvalsActivateSuite { .. } => "evals.activate_suite",
@@ -28906,6 +29034,15 @@ impl Check for DomainCommand {
                 session_id.check()?;
                 suite.check()?;
             }
+            Self::EvalsGradeMcpCommand {
+                project_id,
+                command_id,
+                suite,
+            } => {
+                project_id.check()?;
+                command_id.check()?;
+                suite.check()?;
+            }
             Self::EvalsDraftSuite {
                 suite_id,
                 expected_revision,
@@ -29608,6 +29745,9 @@ impl Revisioned for DomainCommand {
                 Err("operation predates its introduction".into())
             }
             Self::AddonsRunWorkflow { .. } if revision < 9 => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsGradeMcpCommand { .. } if revision < 35 => {
                 Err("operation predates its introduction".into())
             }
             Self::EvalsDraftSuite { .. } if revision < 23 => {
@@ -30365,6 +30505,12 @@ pub enum OperationResult {
     EvalsGrade { value: EvalReport },
     #[serde(rename = "evals.results")]
     EvalsResults { value: EvalReportPage },
+    #[schemars(extend("x-since" = 35))]
+    #[serde(rename = "evals.grade_mcp_command")]
+    EvalsGradeMcpCommand { value: EvalMcpCommandReport },
+    #[schemars(extend("x-since" = 35))]
+    #[serde(rename = "evals.mcp_results")]
+    EvalsMcpResults { value: EvalMcpCommandPage },
     #[schemars(extend("x-since" = 23))]
     #[serde(rename = "evals.suites")]
     EvalsSuites { value: EvalSuitePage },
@@ -30864,6 +31010,8 @@ impl OperationResult {
             Self::ArtifactsTag { .. } => "artifacts.tag",
             Self::EvalsGrade { .. } => "evals.grade",
             Self::EvalsResults { .. } => "evals.results",
+            Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
+            Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuites { .. } => "evals.suites",
             Self::EvalsSuite { .. } => "evals.suite",
             Self::EvalsSuiteHistory { .. } => "evals.suite_history",
@@ -31263,6 +31411,8 @@ impl Check for OperationResult {
             Self::ArtifactsTag { value } => value.check()?,
             Self::EvalsGrade { value } => value.check()?,
             Self::EvalsResults { value } => value.check()?,
+            Self::EvalsGradeMcpCommand { value } => value.check()?,
+            Self::EvalsMcpResults { value } => value.check()?,
             Self::EvalsSuites { value } => value.check()?,
             Self::EvalsSuite { value } => value.check()?,
             Self::EvalsSuiteHistory { value } => value.check()?,
@@ -31636,6 +31786,12 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::AddonsInvocation { .. } if revision < 8 => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsGradeMcpCommand { .. } if revision < 35 => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsMcpResults { .. } if revision < 35 => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSuites { .. } if revision < 23 => {

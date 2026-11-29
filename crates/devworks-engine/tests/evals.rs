@@ -391,3 +391,6 @@ fn boot_grades_open_sessions_after_recovering_their_interrupted_activation() {
         app.shutdown().await;
     });
 }
+
+#[path = "evals/mcp.rs"]
+mod mcp;

@@ -2,7 +2,7 @@
 
 2 November 2026 · Candidate schemas, not production service acceptance. This reference is generated from the same explicit source as the native DTOs and coverage register. Read [the normative contracts](domain-operation-contracts.html) for scope, admission, results, faults and recovery. Optional fields use `?T`; all ordinary records/actions reject unknown fields. `Items`, `NonEmpty`, `Rows`, `Page`, text, counters, money and descriptor-bound JSON are defined there.
 
-All 393 qualified operations have typed input/result candidates. Existing input selectors retain their earlier schemas. The host must apply selected operation/mode, current authority and semantic rules; schema validity alone cannot authorize or complete work.
+All 395 qualified operations have typed input/result candidates. Existing input selectors retain their earlier schemas. The host must apply selected operation/mode, current authority and semantic rules; schema validity alone cannot authorize or complete work.
 
 ## Operation families
 
@@ -730,13 +730,15 @@ All 393 qualified operations have typed input/result candidates. Existing input 
 | --- | --- | --- |
 | `evals.grade` | **Command**<br>`sessionId`: `Id`<br>`suite`: `EvalSuiteSnapshot` | `EvalReport` |
 | `evals.results` | **Query**<br>`sessionId`: `Id`<br>`page`: `PageRequest` | `EvalReportPage` |
-| `evals.suites` | **Query**<br>`page`: `PageRequest`<br><br>**Schema revisions** 23 ([revision 23 input](contracts/domain-request.r23.schema.json)) | `EvalSuitePage` |
-| `evals.suite` | **Query**<br>`suiteId`: `Id`<br>`revision`: `?Revision`<br><br>**Schema revisions** 23 ([revision 23 input](contracts/domain-request.r23.schema.json)) | `EvalSuiteRecord` |
-| `evals.suite_history` | **Query**<br>`suiteId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 23 ([revision 23 input](contracts/domain-request.r23.schema.json)) | `EvalSuitePage` |
-| `evals.draft_suite` | **Command**<br>`suiteId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`name`: `Label`<br>`documentation`: `ArtifactRef`<br>`measures`: `NonEmpty<EvalSubjectRef>`<br>`checks`: `NonEmpty<EvalDeterministicCheck>`<br>`resources`: `Items<EvalSuiteResourceInput>`<br>`rationale`: `?Content`<br><br>**Schema revisions** 23 ([revision 23 input](contracts/domain-request.r23.schema.json)) | `EvalSuiteRecord` |
-| `evals.propose_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`contentDigest`: `Digest`<br><br>**Schema revisions** 23 ([revision 23 input](contracts/domain-request.r23.schema.json)) | `ProposalRecord` |
-| `evals.activate_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`targetRevision`: `Revision`<br>`proposalId`: `?Id`<br><br>**Schema revisions** 23 ([revision 23 input](contracts/domain-request.r23.schema.json)) | `EvalSuiteRecord` |
-| `evals.accept_exception` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`checkId`: `Id`<br>`matchedInstance`: `EvalStepSource`<br>`reason`: `Content`<br><br>**Schema revisions** 23 ([revision 23 input](contracts/domain-request.r23.schema.json)) | `EvalSuiteRecord` |
+| `evals.suites` | **Query**<br>`page`: `PageRequest`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuitePage` |
+| `evals.suite` | **Query**<br>`suiteId`: `Id`<br>`revision`: `?Revision`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
+| `evals.suite_history` | **Query**<br>`suiteId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuitePage` |
+| `evals.draft_suite` | **Command**<br>`suiteId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`name`: `Label`<br>`documentation`: `ArtifactRef`<br>`measures`: `NonEmpty<EvalSubjectRef>`<br>`checks`: `NonEmpty<EvalDeterministicCheck>`<br>`resources`: `Items<EvalSuiteResourceInput>`<br>`rationale`: `?Content`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
+| `evals.propose_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`contentDigest`: `Digest`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ProposalRecord` |
+| `evals.activate_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`targetRevision`: `Revision`<br>`proposalId`: `?Id`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
+| `evals.accept_exception` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`checkId`: `Id`<br>`matchedInstance`: `EvalStepSource`<br>`reason`: `Content`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
+| `evals.grade_mcp_command` | **Command**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`suite`: `EvalSuiteSnapshot`<br><br>**Schema revisions** 35 ([revision 35 input](contracts/domain-request.r35.schema.json)) | `EvalMcpCommandReport` |
+| `evals.mcp_results` | **Query**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 35 ([revision 35 input](contracts/domain-request.r35.schema.json)) | `EvalMcpCommandPage` |
 
 ### Watch
 
@@ -4420,13 +4422,54 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `nextCursor` | `?Cursor` |
 | `hasMore` | `bool` |
 
+### EvalMcpCommandSource
+
+| Field | Type |
+| --- | --- |
+| `projectId` | `ProjectId` |
+| `clientId` | `ActorId` |
+| `commandId` | `Id` |
+| `eventId` | `Id` |
+| `sequence` | `Counter` |
+| `operation` | `?Label` |
+
+### EvalMcpCommandRun
+
+| Field | Type |
+| --- | --- |
+| `outcome` | `EvalOutcome` |
+| `coverage` | `EvalCoverage` |
+| `instances` | `Rows<EvalInstanceResult>` |
+
+### EvalMcpCommandReport
+
+| Field | Type |
+| --- | --- |
+| `id` | `Id` |
+| `source` | `EvalMcpCommandSource` |
+| `suite` | `EvalSuiteSnapshot` |
+| `createdAtMs` | `Counter` |
+| `measurementDigest` | `Digest` |
+| `evidenceDigest` | `Digest` |
+| `outcome` | `EvalOutcome` |
+| `coverage` | `EvalCoverage` |
+| `run` | `EvalMcpCommandRun` |
+
+### EvalMcpCommandPage
+
+| Field | Type |
+| --- | --- |
+| `items` | `Rows<EvalMcpCommandReport>` |
+| `nextCursor` | `?Cursor` |
+| `hasMore` | `bool` |
+
 ### EvalSuiteOrigin
 
-`Shared`, `Harness`.
+`Shared`, `Harness`, `Package`.
 
 ### EvalSubjectKind
 
-`Skill`, `Role`, `Convention`, `LessonRule`, `Routing`, `Build`.
+`Skill`, `Role`, `Convention`, `LessonRule`, `Routing`, `Build`, `PackageContribution`.
 
 ### EvalSuitePart
 
@@ -4464,6 +4507,16 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `path` | `RelativePath` |
 | `artifact` | `ArtifactRef` |
 
+### EvalSuitePackage
+
+| Field | Type |
+| --- | --- |
+| `packageId` | `Id` |
+| `version` | `Label` |
+| `manifestDigest` | `Digest` |
+| `contributionId` | `Label` |
+| `directory` | `RelativePath` |
+
 ### EvalSuiteRecord
 
 | Field | Type |
@@ -4487,6 +4540,7 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `author` | `?ActorId` |
 | `rationale` | `?Content` |
 | `approvalOutcome` | `?ApprovalState` |
+| `packageOrigin` | `?EvalSuitePackage` · *revision 34+* |
 
 ### EvalSuitePage
 

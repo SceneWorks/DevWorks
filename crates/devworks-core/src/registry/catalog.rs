@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 393] = [
+pub(super) static CATALOG: [OperationDescriptor; 395] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -10411,6 +10411,58 @@ pub(super) static CATALOG: [OperationDescriptor; 393] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "evals.grade_mcp_command",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.grade_mcp_command",
+        }),
+        modes: &[ModeBinding {
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "evals::GradeMcpCommandInput",
+            decode: decode_evals_grade_mcp_command_command,
+            input_schema: schema_of::<ops::evals::GradeMcpCommandInput>,
+        }],
+        result_type: "EvalMcpCommandReport",
+        result_schema: schema_of::<EvalMcpCommandReport>,
+        completion: true,
+        revisions: &[SchemaRevision(35)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.mcp_results",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.mcp_results",
+        }),
+        modes: &[ModeBinding {
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::McpResultsInput",
+            decode: decode_evals_mcp_results_query,
+            input_schema: schema_of::<ops::evals::McpResultsInput>,
+        }],
+        result_type: "EvalMcpCommandPage",
+        result_schema: schema_of::<EvalMcpCommandPage>,
+        completion: false,
+        revisions: &[SchemaRevision(35)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
         name: "watch.create",
         family: "watch",
         owner: "WatchService",
@@ -10907,10 +10959,12 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "evals.propose_suite" => Some(386),
         "evals.activate_suite" => Some(387),
         "evals.accept_exception" => Some(388),
-        "watch.create" => Some(389),
-        "watch.list" => Some(390),
-        "watch.inspect" => Some(391),
-        "watch.cancel" => Some(392),
+        "evals.grade_mcp_command" => Some(389),
+        "evals.mcp_results" => Some(390),
+        "watch.create" => Some(391),
+        "watch.list" => Some(392),
+        "watch.inspect" => Some(393),
+        "watch.cancel" => Some(394),
         _ => None,
     }
 }
@@ -15065,6 +15119,30 @@ fn decode_evals_accept_exception_command(
         revision,
         v,
         |i| OperationInput::Evals(ops::evals::Input::AcceptException(i)),
+    )
+}
+fn decode_evals_grade_mcp_command_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::GradeMcpCommandInput>(
+        "evals.grade_mcp_command",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::GradeMcpCommand(i)),
+    )
+}
+fn decode_evals_mcp_results_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::McpResultsInput>(
+        "evals.mcp_results",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::McpResults(i)),
     )
 }
 fn decode_watch_create_command(

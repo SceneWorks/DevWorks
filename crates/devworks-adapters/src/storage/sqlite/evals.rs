@@ -1,9 +1,11 @@
 //! Bounded, insert-only eval reports (migration 24).
 use super::conn::db;
-use super::repos::{Snapshot, Unit};
+use super::repos::{EVENT_COLUMNS, Snapshot, Unit, event_of, event_row};
 use super::support::{corrupt, id_of, invalid, page_limit};
 use devworks_core::ports::storage::*;
-use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::protocol::records::IndexRunRecord;
+use devworks_core::protocol::results::OperationResult;
+use devworks_core::protocol::{CONTRACT, Id, ProjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 fn runs<P: rusqlite::Params>(
@@ -65,9 +67,200 @@ fn runs<P: rusqlite::Params>(
         )
         .collect()
 }
+// Actor kind is durable attribution. A denied attempt has no CommandDecided event.
+// Validate the secret-free admission binding in the eval owner, so a legacy or damaged MCP
+// record can still contribute explicit unavailable coverage.
+const MCP_COMMAND_FILTER: &str = "aggregate_kind='command' AND kind='CommandDecided'
+    AND project_id IS NOT NULL AND actor_id IN (SELECT id FROM actors WHERE kind='mcp_client')";
+
+fn mcp_events<P: rusqlite::Params>(
+    conn: &Connection,
+    tail: &str,
+    values: P,
+) -> Result<Vec<EventRecord>, StorageError> {
+    let mut statement = db(conn.prepare_cached(&format!(
+        "SELECT {EVENT_COLUMNS} FROM events WHERE {MCP_COMMAND_FILTER} AND {tail}"
+    )))?;
+    let rows = db(statement.query_map(values, event_row))?;
+    db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+        .into_iter()
+        .map(event_of)
+        .collect()
+}
+
+/// Loop over MCP actors first so a large native history never becomes a candidate scan.
+fn mcp_pending(
+    conn: &Connection,
+    after: i64,
+    through: i64,
+    measurement_digest: &str,
+    limit: u16,
+) -> Result<Vec<EventRecord>, StorageError> {
+    let mut statement = db(conn.prepare_cached(&format!(
+        "SELECT {EVENT_COLUMNS} FROM (SELECT id AS mcp_actor FROM actors WHERE kind='mcp_client')
+         CROSS JOIN events INDEXED BY event_external_eval_candidates
+         WHERE actor_id=mcp_actor AND aggregate_kind='command' AND kind='CommandDecided'
+           AND project_id IS NOT NULL AND seq>?1 AND seq<=?2
+           AND NOT EXISTS (
+             SELECT 1 FROM mcp_eval_runs WHERE measurement_digest=?3
+               AND source_sequence=events.seq AND source_final=1
+           )
+         ORDER BY seq LIMIT ?4"
+    )))?;
+    let rows = db(statement.query_map(
+        params![after, through, measurement_digest, limit],
+        event_row,
+    ))?;
+    db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+        .into_iter()
+        .map(event_of)
+        .collect()
+}
+
+fn mcp_runs<P: rusqlite::Params>(
+    conn: &Connection,
+    tail: &str,
+    values: P,
+) -> Result<Vec<StoredMcpEvalRun>, StorageError> {
+    let mut statement = db(conn.prepare_cached(&format!(
+        "SELECT id,project_id,command_id,source_sequence,measurement_digest,evidence_digest,
+            source_final,report_json FROM mcp_eval_runs WHERE {tail}"
+    )))?;
+    let rows = db(statement.query_map(values, |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get::<_, bool>(6)?,
+            row.get::<_, String>(7)?,
+        ))
+    }))?;
+    db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+        .into_iter()
+        .map(
+            |(id, project, command, sequence, measurement, evidence, source_final, report)| {
+                Ok(StoredMcpEvalRun {
+                    id: id_of(id)?,
+                    project_id: ProjectId(id_of(project)?),
+                    command_id: id_of(command)?,
+                    source_sequence: sequence,
+                    measurement_digest: measurement,
+                    evidence_digest: evidence,
+                    source_final,
+                    report: serde_json::from_str(&report)
+                        .map_err(|_| corrupt("invalid MCP eval report JSON"))?,
+                })
+            },
+        )
+        .collect()
+}
+
 macro_rules! eval_reads {
     ($type:ty) => {
         impl EvalRead for $type {
+            fn mcp_command_event(
+                &self,
+                project: &ProjectId,
+                command: &Id,
+            ) -> Result<Option<EventRecord>, StorageError> {
+                Ok(mcp_events(
+                    self.conn,
+                    "project_id=?1 AND aggregate_id=?2 ORDER BY seq LIMIT 1",
+                    params![project.0.as_str(), command.as_str()],
+                )?
+                .into_iter()
+                .next())
+            }
+
+            fn mcp_command_events(
+                &self,
+                after: i64,
+                through: i64,
+                measurement_digest: &str,
+                limit: u16,
+            ) -> Result<Vec<EventRecord>, StorageError> {
+                page_limit(limit)?;
+                mcp_pending(self.conn, after, through, measurement_digest, limit)
+            }
+
+            fn mcp_index_receipt(
+                &self,
+                event: &EventRecord,
+            ) -> Result<Option<IndexRunRecord>, StorageError> {
+                let Some(operation) = event.payload["operation"].as_str() else {
+                    return Ok(None);
+                };
+                let result: Option<String> = db(db(self.conn.prepare_cached(
+                    "SELECT json_extract(result_json,'$.receipt.decision.result')
+                     FROM command_receipts
+                     WHERE actor_id=?1 AND command_kind=?2 AND payload_digest=?3
+                       AND json_extract(result_json,'$.receipt.commandId')=?4
+                       AND json_extract(result_json,'$.receipt.committedSequence')=?5
+                       AND json_extract(result_json,'$.contract')=?6
+                       AND json_extract(result_json,'$.schemaRevision')=?7
+                       AND json_extract(result_json,'$.receipt.decision.kind')=?8
+                       AND json_extract(result_json,'$.receipt.requestDigest')=?3",
+                ))?
+                .query_row(
+                    params![
+                        event.actor.0.as_str(),
+                        operation,
+                        event.payload["requestDigest"].as_str(),
+                        event.aggregate_id,
+                        event.sequence.to_string(),
+                        CONTRACT,
+                        event.payload["schemaRevision"].as_i64(),
+                        event.payload["decision"].as_str(),
+                    ],
+                    |row| row.get(0),
+                )
+                .optional())?
+                .flatten();
+                let Some(result) =
+                    result.and_then(|r| serde_json::from_str::<OperationResult>(&r).ok())
+                else {
+                    return Ok(None);
+                };
+                Ok(match (operation, result) {
+                    ("indexing.index", OperationResult::IndexingIndex { value })
+                    | ("indexing.reindex", OperationResult::IndexingReindex { value })
+                    | (
+                        "indexing.refresh_overlay",
+                        OperationResult::IndexingRefreshOverlay { value },
+                    ) => Some(value),
+                    _ => None,
+                })
+            }
+
+            fn mcp_eval_run(&self, id: &Id) -> Result<Option<StoredMcpEvalRun>, StorageError> {
+                Ok(mcp_runs(self.conn, "id=?1", [id.as_str()])?
+                    .into_iter()
+                    .next())
+            }
+
+            fn mcp_eval_runs(
+                &self,
+                project: &ProjectId,
+                command: &Id,
+                after: Option<&Id>,
+                limit: u16,
+            ) -> Result<Vec<StoredMcpEvalRun>, StorageError> {
+                page_limit(limit)?;
+                mcp_runs(
+                    self.conn,
+                    "project_id=?1 AND command_id=?2 AND id>?3 ORDER BY id LIMIT ?4",
+                    params![
+                        project.0.as_str(),
+                        command.as_str(),
+                        after.map_or("", Id::as_str),
+                        limit
+                    ],
+                )
+            }
+
             fn eval_run(&self, id: &Id) -> Result<Option<StoredEvalRun>, StorageError> {
                 Ok(runs(self.conn, "id=?1", [id.as_str()])?.into_iter().next())
             }
@@ -95,6 +288,35 @@ eval_reads!(Snapshot<'_>);
 eval_reads!(Unit<'_>);
 
 impl EvalRepository for Unit<'_> {
+    fn insert_mcp_eval_run(&mut self, run: &StoredMcpEvalRun) -> Result<(), StorageError> {
+        let report = serde_json::to_string(&run.report)
+            .map_err(|_| invalid("cannot serialize MCP eval report"))?;
+        if report.len() > MAX_EVAL_REPORT_BYTES
+            || !devworks_core::fingerprint::is_sha256_hex(&run.measurement_digest)
+            || !devworks_core::fingerprint::is_sha256_hex(&run.evidence_digest)
+            || !self
+                .mcp_command_event(&run.project_id, &run.command_id)?
+                .is_some_and(|e| e.sequence == run.source_sequence)
+        {
+            return Err(invalid("MCP eval report evidence or identity"));
+        }
+        db(self.conn.execute(
+            "INSERT INTO mcp_eval_runs (id,project_id,command_id,source_sequence,
+                measurement_digest,evidence_digest,source_final,report_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                run.id.as_str(),
+                run.project_id.0.as_str(),
+                run.command_id.as_str(),
+                run.source_sequence,
+                run.measurement_digest,
+                run.evidence_digest,
+                run.source_final,
+                report
+            ],
+        ))?;
+        Ok(())
+    }
+
     fn insert_eval_run(&mut self, run: &StoredEvalRun) -> Result<(), StorageError> {
         if run.suite_revision < 0
             || run.session_revision < 0
