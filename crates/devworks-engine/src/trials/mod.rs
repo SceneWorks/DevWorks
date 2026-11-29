@@ -59,9 +59,9 @@ pub struct TrialCase {
     /// A finite manifest of plain text files in the frozen base revision.
     pub files: Files,
     /// Exact registered repository IDs and paths permitted through the native plan reviewer's
-    /// code.source reader. Each path names whole immutable UTF-8 bytes in files.
+    /// code.source reader. Each repository owns its own paths and exact whole-file UTF-8 bytes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub source_files: BTreeMap<String, BTreeSet<String>>,
+    pub source_files: BTreeMap<String, Files>,
     /// Additional file destinations available to the agent in this case.
     #[serde(default)]
     pub new_paths: BTreeSet<String>,
@@ -108,7 +108,13 @@ impl FrozenTrial {
             || case.source_files.iter().any(|(repo, paths)| {
                 devworks_core::protocol::Id::new(repo.as_str()).is_err()
                     || paths.is_empty()
-                    || paths.iter().any(|p| !case.files.contains_key(p))
+                    || paths.iter().any(|(path, text)| {
+                        !portable_file(path)
+                            || text.len() > 65536
+                            || case.grade.private_resources.iter().any(
+                                |r| matches!(r, Resource::File(p) if p.eq_ignore_ascii_case(path)),
+                            )
+                    })
             })
         {
             return Err("source files must name exact public repository files");

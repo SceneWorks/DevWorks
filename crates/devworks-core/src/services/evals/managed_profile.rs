@@ -2,6 +2,7 @@
 //! authority: the parent trial owner resolves the profile, source and local stage again.
 use crate::locks::LockExt;
 pub mod assignment;
+pub mod restart;
 use crate::{
     ports::{
         IdKind, IdSource,
@@ -141,6 +142,7 @@ impl IdSource for ProfileIds {
     }
 }
 
+#[derive(Clone)]
 pub struct OpenedProfile {
     pub store: Arc<dyn ApplicationStore>,
     pub ids: Arc<ProfileIds>,
@@ -155,4 +157,10 @@ pub trait ProfileStores: Send + Sync {
         key: &ProfileKey,
         expected: Option<&StoreId>,
     ) -> Result<OpenedProfile, StorageError>;
+}
+
+impl std::fmt::Debug for dyn ProfileStores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProfileStores(..)")
+    }
 }

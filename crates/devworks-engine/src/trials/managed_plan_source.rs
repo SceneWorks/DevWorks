@@ -50,10 +50,10 @@ impl ManagedProfile {
         };
         let case = self.request.case.private_snapshot();
         let hidden = &case.grade.private_resources;
-        let declared = |repo: &Id, path: &str| {
+        let public_bytes = |repo: &Id, path: &str| {
             case.source_files
                 .get(repo.as_str())
-                .is_some_and(|paths| paths.contains(path))
+                .and_then(|files| files.get(path))
         };
         if case.source_files.is_empty() {
             return Err(StorageError::ScopeDenied);
@@ -63,7 +63,7 @@ impl ManagedProfile {
             path,
             ..
         } = selection
-            && !declared(repository_id, &path.0)
+            && public_bytes(repository_id, &path.0).is_none()
         {
             return Err(StorageError::ScopeDenied);
         }
@@ -91,11 +91,8 @@ impl ManagedProfile {
         let location = &value.source;
         let repo = &location.snapshot.repository_id;
         let path = &location.unit_key.0;
-        if !declared(repo, path)
-            || case
-                .files
-                .get(path)
-                .is_none_or(|text| sha256_hex(text.as_bytes()) != location.source_digest.as_str())
+        if public_bytes(repo, path)
+            .is_none_or(|text| sha256_hex(text.as_bytes()) != location.source_digest.as_str())
             || page.view.as_ref().is_none_or(|set| {
                 set.views.is_empty()
                     || set.views.iter().any(|v| !allowed.contains(&v.view_id))

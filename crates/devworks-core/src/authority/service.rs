@@ -1536,8 +1536,61 @@ pub fn mint_resume_grant(
     binding: crate::kernel::run_roots::ResumeBinding,
     bounds: GrantBounds,
 ) -> Result<GrantRecord, AdminError> {
-    use crate::ports::storage::{BlockerFilter, NewGrant};
     require_kind(tx, ctx, &[PrincipalKind::Human])?;
+    issue_resume_grant(
+        tx,
+        ctx,
+        holder,
+        root,
+        binding,
+        bounds,
+        format!("user:{}", ctx.invocation_id().as_str()),
+    )
+}
+
+/// A person may authorize their registered private trial host to consume one exact
+/// RestartContinue hold. The original Human decision stays in the parent store.
+pub(crate) fn project_restart_grant(
+    tx: &mut dyn WriteTransaction,
+    host: &InvocationContext,
+    authorization: &crate::services::evals::managed_profile::restart::AuthorizedRestart,
+) -> Result<GrantRecord, AdminError> {
+    require_kind(tx, host, &[PrincipalKind::Host])?;
+    let request = authorization.target();
+    if tx.store().host_actor != *host.principal()
+        || tx.store().store_id != request.child
+        || tx.store().boot_id.as_ref() != Some(&request.boot)
+        || tx.store().restore_epoch != request.epoch
+    {
+        return Err(AdminError::Invalid("different private profile owner"));
+    }
+    issue_resume_grant(
+        tx,
+        host,
+        host.principal().clone(),
+        request.root.clone(),
+        crate::kernel::run_roots::ResumeBinding {
+            holds: vec![request.hold.clone()],
+            causes: vec![],
+        },
+        GrantBounds {
+            uses: 1,
+            expires_at_ms: authorization.expires_at_ms(),
+        },
+        format!("managed-restart:{}", authorization.digest().as_str()),
+    )
+}
+
+fn issue_resume_grant(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    holder: ActorId,
+    root: RootId,
+    binding: crate::kernel::run_roots::ResumeBinding,
+    bounds: GrantBounds,
+    authority_source: String,
+) -> Result<GrantRecord, AdminError> {
+    use crate::ports::storage::{BlockerFilter, NewGrant};
     if tx.actors().actor_kind(&holder)?.is_none() {
         return Err(AdminError::Invalid("the grant holder is not registered"));
     }
@@ -1592,7 +1645,7 @@ pub fn mint_resume_grant(
             id: id.clone(),
             actor: holder.clone(),
             root_id: root.clone(),
-            authority_source: format!("user:{}", ctx.invocation_id().as_str()),
+            authority_source,
             binding: value.clone(),
             expires_at_ms: Some(bounds.expires_at_ms),
             uses: Some(bounds.uses),

@@ -1058,3 +1058,98 @@ pub fn start_local(
         agent,
     })
 }
+
+/// Materialize the assignment lineage after the supervisor has applied a new Resume
+/// activation. The independent plan reviewer is single-launch and receives a new session.
+pub fn resume_local(
+    tx: &mut dyn WriteTransaction,
+    host: &InvocationContext,
+    local: &LocalWork,
+    source: &FrozenAssignment,
+    started: &StoredActivation,
+    agents: &agents::AgentService,
+    context: impl Fn(StoredSession, &AgentRecord, &StoredActivation) -> InvocationContext,
+) -> Result<LocalWork, StorageError> {
+    if local.root != started.root_id {
+        return Err(StorageError::ScopeDenied);
+    }
+    let primary = agents
+        .materialize_primary(tx, host, &started.id, started.owner_epoch)
+        .map_err(mapped)?;
+    let mut chain = Vec::new();
+    let mut cursor = local.agent.assignment_id.clone();
+    while cursor != primary.assignment_id {
+        let row = tx
+            .runs()
+            .assignment(&cursor)?
+            .ok_or(StorageError::ScopeDenied)?;
+        if row.root_id != local.root
+            || row.execution_id.as_ref() != Some(&started.id)
+            || chain.len() > source.ancestors.len()
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        chain.push(row.id.clone());
+        cursor = row.parent_id.ok_or(StorageError::ScopeDenied)?;
+    }
+    let mut agent = primary;
+    for next in chain.into_iter().rev() {
+        let assigned = if next == local.agent.assignment_id
+            && let Some(IndependentReview::Plan {
+                digest,
+                revision,
+                attempt,
+                ..
+            }) = &source.independent_review
+        {
+            // The old review remains attributed to its original single-launch session.
+            // activate_child supersedes it through the ordinary Work ownership check.
+            if agents
+                .activate_child(tx, host, &next, &started.id, started.owner_epoch)
+                .map_err(mapped)?
+                .is_ok()
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let (target, prior) = crate::services::work::plan_review::next_target(
+                tx,
+                &local.root.0,
+                &started.id,
+                started.owner_epoch,
+            )?
+            .ok_or(StorageError::ScopeDenied)?;
+            if prior.is_some() || target.digest != *digest || target.revision != *revision {
+                return Err(StorageError::ScopeDenied);
+            }
+            let owner = tx
+                .runs()
+                .assignment(&agent.assignment_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let session = tx
+                .sessions()
+                .session(&owner.session_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            agents
+                .delegate_plan_review_with_views(
+                    tx,
+                    &context(session, &agent, started),
+                    &target,
+                    Some(&attempt.source_views),
+                )
+                .map_err(mapped)?
+                .assignment_id
+        } else {
+            next
+        };
+        agent = agents
+            .activate_child(tx, host, &assigned, &started.id, started.owner_epoch)
+            .map_err(mapped)?
+            .map_err(|_| StorageError::ScopeDenied)?;
+    }
+    Ok(LocalWork {
+        activation: started.id.clone(),
+        epoch: started.owner_epoch,
+        agent,
+        ..local.clone()
+    })
+}

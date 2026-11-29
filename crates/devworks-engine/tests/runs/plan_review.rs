@@ -264,7 +264,7 @@ pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
         )?;
         }
         generation.state = GEN_SEALED.into();
-        generation.watermark = 1;
+        generation.watermark = 2;
         tx.indexing().update_generation(&generation)?;
         let mut view = StoredView {
             view_id: id("review-view-1"),

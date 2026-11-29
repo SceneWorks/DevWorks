@@ -5,7 +5,8 @@ mod managed_plan_review;
 mod managed_plan_source;
 #[path = "managed_render.rs"]
 mod managed_render;
-pub use managed_render::ManagedOutbound;
+#[path = "managed_restart.rs"]
+mod managed_restart;
 use super::*;
 use crate::agent_supervisor::AgentLauncher;
 use devworks_core::protocol::provider::ArtifactRef;
@@ -28,6 +29,7 @@ use devworks_core::{
     },
     settings::catalog::MANAGED_AUTO_KEY,
 };
+pub use managed_render::ManagedOutbound;
 
 #[derive(Clone)]
 pub struct ManagedAssignments {
@@ -500,7 +502,22 @@ impl ManagedAssignments {
             }
         })
         .await?;
-        let (local_agent, session, activation, epoch) = local_authority(&opened, &local).await?;
+        self.bind_opened(r, key, input, opened, local, producer)
+            .await
+    }
+
+    async fn bind_opened(
+        &self,
+        r: Request,
+        key: ProfileKey,
+        input: Inputs,
+        opened: OpenedProfile,
+        local: LocalWork,
+        producer: Digest,
+    ) -> Result<ManagedProfile, StorageError> {
+        let source = input.source.clone();
+        let (local_agent, session, activation, epoch, live) =
+            local_authority(&opened, &local).await?;
         let actor = AgentLauncher::turn_context(
             &*opened.store,
             &*opened.ids,
@@ -509,6 +526,11 @@ impl ManagedAssignments {
             activation,
             epoch,
         );
+        if !live {
+            return self
+                .bind_interrupted(r, key, input, opened, local, producer, actor)
+                .await;
+        }
         let rendered = render_native(
             opened.store.clone(),
             opened.artifacts.clone(),
@@ -527,29 +549,41 @@ impl ManagedAssignments {
         let classifier_rendered = digest(&rendered.classifier_rendered);
         let originals = input.original.clone();
         let receipt_key = format!("managed/inputs/{}", key.digest()?.as_str());
+        let restart = store::read(&opened.store, |s| {
+            let row = s
+                .configuration()
+                .current(&ConfigScope::Workspace, "eval.managed.profile")?
+                .ok_or(StorageError::ScopeDenied)?;
+            Ok(row.body.get("restart").cloned())
+        })
+        .await?;
+        let child_key = key.clone();
         let campaign = r.campaign.clone();
         let p = key.project.clone();
-        let binding = json!([
-            opened.store.info().store_id,
-            local.root,
-            local.agent.assignment_id,
-            actor.principal(),
-            actor.session_id(),
-            local.activation,
-            local.epoch,
-            source,
-            input.routing.digest,
-            key.preparation,
-            producer,
-            classifier_material,
-            classifier_rendered,
-            actor_material,
-            r.case.measurement_digest(&r.check),
-            digest(&originals.classifier),
-            digest(&originals.classifier_rendered),
-            digest(&originals.task),
-            display
-        ]);
+        let binding = InputReceipt {
+            child: opened.store.info().store_id,
+            root: local.root.clone(),
+            assignment: local.agent.assignment_id.clone(),
+            principal: actor.principal().clone(),
+            session: actor
+                .session_id()
+                .cloned()
+                .ok_or(StorageError::ScopeDenied)?,
+            activation: local.activation.clone(),
+            epoch: local.epoch,
+            source: source.clone(),
+            routing: input.routing.digest.clone(),
+            preparation: key.preparation.clone(),
+            producer: producer.clone(),
+            classifier: classifier_material.clone(),
+            classifier_rendered: classifier_rendered.clone(),
+            task: actor_material.clone(),
+            measurement: r.case.measurement_digest(&r.check),
+            original_classifier: digest(&originals.classifier),
+            original_classifier_rendered: digest(&originals.classifier_rendered),
+            original_task: digest(&originals.task),
+            display,
+        };
         store::write(&self.parent, WriteOptions::host_state(), move |tx| {
             for context in [
                 originals.classifier,
@@ -561,10 +595,24 @@ impl ManagedAssignments {
             ] {
                 seal_render(tx, &p, &campaign, &context)?;
             }
+            let receipt_key = match restart {
+                Some(restart) => managed_restart::rebound_receipt(
+                    tx,
+                    &child_key,
+                    &restart,
+                    &binding,
+                    &receipt_key,
+                )?,
+                None => receipt_key,
+            };
             match tx.evals().eval_evidence(&p, &campaign, &receipt_key)? {
-                Some(previous) if previous != binding => Err(StorageError::ScopeDenied),
-                Some(_) => Ok(()),
-                None => put(tx, &p, &campaign, receipt_key, binding),
+                Some(previous) => {
+                    if InputReceipt::decode(previous)? != binding {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    Ok(())
+                }
+                None => put(tx, &p, &campaign, receipt_key, json!(binding)),
             }
         })
         .await?;
@@ -589,6 +637,35 @@ impl ManagedAssignments {
     }
 }
 
+// Serde also reads the original positional receipt in this field order.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InputReceipt {
+    child: StoreId,
+    root: devworks_core::protocol::RootId,
+    assignment: AssignmentId,
+    principal: ActorId,
+    session: Id,
+    activation: Id,
+    epoch: i64,
+    source: Digest,
+    routing: Digest,
+    preparation: Digest,
+    producer: Digest,
+    classifier: Digest,
+    classifier_rendered: Digest,
+    task: Digest,
+    measurement: Digest,
+    original_classifier: Digest,
+    original_classifier_rendered: Digest,
+    original_task: Digest,
+    display: Value,
+}
+impl InputReceipt {
+    fn decode(body: Value) -> Result<Self, StorageError> {
+        serde_json::from_value(body).map_err(|_| StorageError::ScopeDenied)
+    }
+}
 pub struct ManagedProfile {
     original_assignment: FrozenAssignment,
     case_material: Digest,
@@ -748,30 +825,31 @@ impl ManagedProfile {
     /// Recovery can inspect a prior boot's retained bytes and journals without dispatching.
     pub async fn revalidate(&self) -> Result<(), StorageError> {
         self.validate_binding().await?;
-        let (activation, epoch, root) = (
-            self.local.activation.clone(),
-            self.local.epoch,
-            self.local.root.clone(),
-        );
+        let local = self.local.clone();
+        let actor = self.actor.clone();
+        let owner = self.opened.ids.clone();
         store::read(&self.opened.store, move |s| {
-            let act = s
-                .runs()
-                .activation(&activation)?
-                .ok_or(StorageError::ScopeDenied)?;
-            let control = devworks_core::services::runs::control_of(s.runs(), &root)?;
-            if Some(&act.boot_id) != s.stamp().boot_id.as_ref()
-                || act.owner_epoch != epoch
-                || act
-                    .lease_until_ms
-                    .is_none_or(|until| until <= s.stamp().now_ms)
-                || act.generation != control.generation
-                || control.desired != devworks_core::ports::storage::DesiredExecution::Enabled
-            {
-                return Err(StorageError::ScopeDenied);
-            }
-            Ok(())
+            check_child_dispatch(s, &local, &actor, &ControlService::new(owner))
         })
         .await
+    }
+
+    /// The parent calls this in the native transaction immediately before a fresh
+    /// dispatch. Receipt replay and final attachment have separate local lifecycle rules.
+    pub fn authorize_dispatch(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
+        self.authorize_parent(tx)?;
+        devworks_core::ports::storage::read_snapshot(
+            &*self.opened.store,
+            &Default::default(),
+            |s| {
+                check_child_dispatch(
+                    s,
+                    &self.local,
+                    &self.actor,
+                    &ControlService::new(self.opened.ids.clone()),
+                )
+            },
+        )
     }
 
     async fn validate_binding(&self) -> Result<(), StorageError> {
@@ -864,10 +942,16 @@ async fn render_native(
         } else {
             base.clone()
         };
-        let classifier = crate::agent_turns::classifier_assignment_context(&*store, &actor, &agent)?;
+        let classifier =
+            crate::agent_turns::classifier_assignment_context(&*store, &actor, &agent)?;
         let classifier_rendered =
             crate::auto_routing::classifier_material(&*store, &actor, classifier.clone())?;
-        Ok(Rendered { classifier, classifier_rendered, base, task })
+        Ok(Rendered {
+            classifier,
+            classifier_rendered,
+            base,
+            task,
+        })
     })
     .await
     .map_err(|_| StorageError::ViewUnavailable)?
@@ -997,6 +1081,62 @@ async fn display_mapping(
     .await
 }
 
+fn check_child_dispatch(
+    s: &dyn devworks_core::ports::storage::ReadSnapshot,
+    local: &LocalWork,
+    actor: &InvocationContext,
+    runs: &ControlService,
+) -> Result<(), StorageError> {
+    use devworks_core::ports::storage::{ActivationPhase, AssignmentState};
+    let act = s
+        .runs()
+        .activation(&local.activation)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let row = s
+        .runs()
+        .assignment(&local.agent.assignment_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let root = s
+        .sessions()
+        .work_root(&local.root)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let session = s
+        .sessions()
+        .session(&row.session_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let authority = s
+        .authority()
+        .principal(&session.agent_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let control = devworks_core::services::runs::control_of(s.runs(), &local.root)?;
+    if act.phase != ActivationPhase::Running
+        || Some(&act.boot_id) != s.stamp().boot_id.as_ref()
+        || act.owner_epoch != local.epoch
+        || act.generation != control.generation
+        || act.lease_until_ms.is_none_or(|v| v <= s.stamp().now_ms)
+        || row.state != AssignmentState::Active
+        || row.execution_id.as_ref() != Some(&act.id)
+        || row.root_id != local.root
+        || session.closed()
+        || session.agent_id != *actor.principal()
+        || Some(&session.id) != actor.session_id()
+        || !authority.active
+        || authority.kind != PrincipalKind::Agent
+        || authority.project_id.as_ref() != Some(&local.project)
+        || !runs
+            .evaluate(
+                s.runs(),
+                &root,
+                &devworks_core::services::runs::Target::Assignment(row.id),
+                act.purpose,
+            )?
+            .eligible
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
+}
+
 async fn local_authority(
     opened: &OpenedProfile,
     local: &LocalWork,
@@ -1006,6 +1146,7 @@ async fn local_authority(
         devworks_core::ports::storage::StoredSession,
         Id,
         i64,
+        bool,
     ),
     StorageError,
 > {
@@ -1028,21 +1169,25 @@ async fn local_authority(
             .authority()
             .principal(&session.agent_id)?
             .ok_or(StorageError::ScopeDenied)?;
-        if !principal.active
+        let live = a.state == AssignmentState::Active && act.phase == ActivationPhase::Running;
+        let interrupted = a.state == AssignmentState::Waiting
+            && act.phase == ActivationPhase::Stopped
+            && act.outcome == Some(devworks_core::ports::storage::ActivationOutcome::Interrupted)
+            && s.stamp().boot_id.as_ref() != Some(&act.boot_id);
+        if !(live || interrupted)
+            || !principal.active
             || principal.kind != PrincipalKind::Agent
             || principal.role.map(|r| r.as_str()) != Some(local.agent.role_id.as_str())
             || principal.project_id.as_ref() != Some(&local.project)
-            || a.state != AssignmentState::Active
             || session.closed()
             || a.execution_id.as_ref() != Some(&local.activation)
             || a.root_id != local.root
             || act.root_id != local.root
             || act.owner_epoch != local.epoch
-            || act.phase != ActivationPhase::Running
         {
             return Err(StorageError::ScopeDenied);
         }
-        Ok((local.agent, session, act.id, act.owner_epoch))
+        Ok((local.agent, session, act.id, act.owner_epoch, live))
     })
     .await
 }

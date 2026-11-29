@@ -2006,11 +2006,11 @@ impl ControlService {
         Ok((after, hold))
     }
 
-    fn continue_(
+    pub(crate) fn continue_(
         &self,
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,
-        command: &AdmittedCommand,
+        resume_grants: &[crate::ports::GrantUse],
         root_id: &RootId,
         expected: i64,
         covered: &[HoldRef],
@@ -2118,8 +2118,7 @@ impl ControlService {
             });
         }
         // Agents and schedules clear a manual-resume hold only with explicit user authority.
-        let grants: Vec<GrantRecord> = command
-            .resume_grants()
+        let grants: Vec<GrantRecord> = resume_grants
             .iter()
             .filter_map(|g| tx.grants().grant(&g.grant_id).ok().flatten())
             .collect();
@@ -2853,7 +2852,7 @@ impl CommandHandler for ControlService {
                     .continue_(
                         tx,
                         ctx,
-                        command,
+                        command.resume_grants(),
                         root_id,
                         expected_control_revision.get(),
                         covered_holds,

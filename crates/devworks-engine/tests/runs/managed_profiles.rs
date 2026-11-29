@@ -94,15 +94,26 @@ fn profile_owner(f: &Fx, files: &Arc<ArtifactService>) -> ManagedAssignments {
 
 #[test]
 fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
-    check_managed_assignment(false);
+    check_managed_assignment(AssignmentProbe::Lineage);
 }
 
 #[test]
 fn deleting_the_original_redirect_version_invalidates_even_with_a_live_successor() {
-    check_managed_assignment(true);
+    check_managed_assignment(AssignmentProbe::DeleteOriginal);
 }
 
-fn check_managed_assignment(delete_original: bool) {
+#[test]
+fn authorized_restart_rebinds_the_same_native_assignment_and_consumes_the_exact_hold() {
+    check_managed_assignment(AssignmentProbe::Restart);
+}
+
+enum AssignmentProbe {
+    Lineage,
+    DeleteOriginal,
+    Restart,
+}
+
+fn check_managed_assignment(probe: AssignmentProbe) {
     let (f, files, host, person) = profile_fixture();
     let b = b"bounded, independently entitled invoice attachment";
     let stage = Arc::new(
@@ -295,6 +306,73 @@ fn check_managed_assignment(delete_original: bool) {
                     1,
                 ))
                 .unwrap();
+            let profile = if matches!(probe, AssignmentProbe::Restart) && arm == Arm::Candidate {
+                let (activation, _) = profile.actor().activation().unwrap();
+                let previous = activation.clone();
+                let identity = profile.store().info().store_id;
+                let assignment = profile.agent().assignment_id.clone();
+                let old_generation = read(&**profile.store(), |s| s.runs().assignment(&assignment))
+                    .unwrap()
+                    .generation;
+                drop(profile);
+                let reopen = || {
+                    run.block_on(owner.open(
+                        &person,
+                        campaign.clone(),
+                        id("managed-change"),
+                        agent.assignment_id.clone(),
+                        &case,
+                        id("check"),
+                        arm,
+                        1,
+                    ))
+                    .unwrap()
+                };
+                let profile = Arc::new(reopen());
+                assert!(run.block_on(profile.revalidate()).is_err());
+                let request = run.block_on(profile.restart_request()).unwrap();
+                assert_eq!(request.child, identity);
+                assert_eq!(request.previous_activation, previous);
+                assert!(
+                    run.block_on(profile.continue_before_first_effect(&host, &request))
+                        .is_err()
+                );
+                let mut stale = request.clone();
+                stale.control_revision += 1;
+                assert!(
+                    run.block_on(profile.continue_before_first_effect(&person, &stale))
+                        .is_err()
+                );
+                // A stopped profile is independently reopenable after the durable hold was displayed.
+                drop(profile);
+                let profile = Arc::new(reopen());
+                let request = run.block_on(profile.restart_request()).unwrap();
+                let resumed = run
+                    .block_on(profile.continue_before_first_effect(&person, &request))
+                    .unwrap();
+                assert!(
+                    run.block_on(profile.continue_before_first_effect(&person, &request))
+                        .is_err()
+                );
+                assert_eq!(resumed.store().info().store_id, identity);
+                assert_eq!(resumed.agent().assignment_id, assignment);
+                let current = resumed.actor().activation().unwrap().0;
+                assert_ne!(current, &previous);
+                let row = read(&**resumed.store(), |s| s.runs().assignment(&assignment)).unwrap();
+                assert_eq!(row.execution_id.as_ref(), Some(current));
+                assert!(row.generation > old_generation);
+                let hold = read(&**resumed.store(), |s| {
+                    s.runs().blocker(&request.hold.hold_id.0)
+                })
+                .unwrap();
+                assert_eq!(
+                    hold.state,
+                    devworks_core::ports::storage::BlockerState::Cleared
+                );
+                resumed
+            } else {
+                profile
+            };
             run.block_on(profile.revalidate()).unwrap();
             let actual =
                 initial_context(&**profile.store(), profile.actor(), profile.agent()).unwrap();
@@ -334,7 +412,7 @@ fn check_managed_assignment(delete_original: bool) {
                     .0,
                 b
             );
-            if delete_original {
+            if matches!(probe, AssignmentProbe::DeleteOriginal) {
                 let profile = Arc::new(profile);
                 let initial = profile.clone();
                 f.tx(move |_, tx| initial.authorize_parent(tx));
@@ -445,8 +523,14 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
         check_plan_profile(change);
     }
 }
+#[test]
+fn an_unsent_plan_reviewer_restarts_in_a_fresh_native_review_session() {
+    check_plan_profile(PlanChange::Restart);
+}
+
 #[derive(Clone, Copy)]
 enum PlanChange {
+    Restart,
     Superseded,
     RevokedView,
     RevokedArtifact,
@@ -573,8 +657,12 @@ fn check_plan_profile(change: PlanChange) {
         source: "Real independent review".into(),
         task: source.brief,
         captured_at_ms: 1,
-        files: [("lib.rs".into(), "fn captured_rebuild_contract() {}".into())].into(),
-        source_files: [("review-repository".into(), ["lib.rs".into()].into())].into(),
+        files: Default::default(),
+        source_files: [(
+            "review-repository".into(),
+            [("lib.rs".into(), "fn captured_rebuild_contract() {}".into())].into(),
+        )]
+        .into(),
         new_paths: Default::default(),
         read_only: true,
         checks_pass: true,
@@ -643,6 +731,59 @@ fn check_plan_profile(change: PlanChange) {
         assert_ne!(p.agent_input(), p.classifier_input());
         run.block_on(p.revalidate()).unwrap();
         profiles.push(Arc::new(p));
+    }
+    if matches!(change, PlanChange::Restart) {
+        let profile = profiles.pop().unwrap();
+        let previous = profile.agent().assignment_id.clone();
+        let session = profile.actor().session_id().unwrap().clone();
+        let case_key = profile.key().clone();
+        drop(profile);
+        let p = Arc::new(
+            run.block_on(owner.open(
+                &person,
+                id("plan-review-test"),
+                id("managed-change"),
+                child.assignment_id.clone(),
+                &case,
+                id("check"),
+                Arm::Candidate,
+                1,
+            ))
+            .unwrap(),
+        );
+        let request = run.block_on(p.restart_request()).unwrap();
+        let resumed = run
+            .block_on(p.continue_before_first_effect(&person, &request))
+            .unwrap();
+        assert_eq!(resumed.key(), &case_key);
+        assert_ne!(resumed.actor().session_id(), Some(&session));
+        assert_ne!(resumed.agent().assignment_id, previous);
+        let status = read(&**resumed.store(), |s| s.runs().assignment(&previous)).unwrap();
+        assert_eq!(
+            status.state,
+            devworks_core::ports::storage::AssignmentState::Superseded
+        );
+        let actor = resumed.actor();
+        let (activation, epoch) = actor.activation().unwrap();
+        let current = read(&**resumed.store(), |s| {
+            devworks_core::services::work::plan_review::owns_attempt(
+                s.work(),
+                &actor.root_id().unwrap().0,
+                actor.assignment_id().unwrap(),
+                actor.session_id().unwrap(),
+                activation,
+                epoch,
+            )
+        });
+        assert!(current);
+        run.block_on(resumed.revalidate()).unwrap();
+        assert!(
+            json!(run.block_on(resumed.agent_context()).unwrap())
+                .to_string()
+                .contains("Preserve the committed invoice.")
+        );
+        run.block_on(app.shutdown());
+        return;
     }
     assert_eq!(profiles[0].agent_input(), profiles[1].agent_input());
     let original = profiles[0].clone();
@@ -800,6 +941,7 @@ fn check_plan_profile(change: PlanChange) {
     f.tx(move |_, tx| child.authorize_parent(tx));
     let parent_store = f.store.clone();
     f.tx(move |_, tx| match change {
+        PlanChange::Restart => unreachable!(),
         PlanChange::Superseded => {
             let mut slot = tx.work().feature_plan(&id("root-f"))?.unwrap();
             let before = slot.revision;
