@@ -52,15 +52,22 @@ impl NativeTrials {
         {
             return Err(StorageError::ViewUnavailable);
         }
-        let observed = Box::pin(self.execute_managed_case(
-            parent,
-            profile.clone(),
-            case,
-            repetition,
-            &binding.task,
-            cancel,
-        ))
-        .await?;
+        let run = || {
+            self.execute_managed_case(
+                parent.clone(),
+                profile.clone(),
+                case,
+                repetition,
+                &binding.task,
+                cancel.clone(),
+            )
+        };
+        // Retain this private boot across a recoverable interruption. The effect journal
+        // knows whether the next pass may start an unsent claim or must replay a receipt.
+        let observed = match Box::pin(run()).await {
+            Err(StorageError::Busy | StorageError::CommitUnknown) => Box::pin(run()).await?,
+            result => result?,
+        };
         let mut result = receipt(manifest, case, &observed.run, id)?;
         result.subject = binding.subject.clone();
         result.subject_revision = binding.setting.clone();
