@@ -14,7 +14,7 @@ use devworks_core::{
     services::{
         UseCases,
         artifacts::ArtifactService,
-        mcp::McpToolMaterial,
+        mcp::{McpSelectionFence, McpToolMaterial},
         packages::{PackageService, policy as package_policy},
     },
 };
@@ -37,7 +37,16 @@ pub struct RegisteredSchemas {
 pub(crate) struct RequestSchemas<'a> {
     registry: &'a RegisteredSchemas,
     context: &'a InvocationContext,
-    mcp: OnceLock<Result<Vec<McpToolMaterial>, ProviderError>>,
+    mcp: OnceLock<Result<(Vec<McpToolMaterial>, McpSelectionFence), ProviderError>>,
+}
+
+impl RequestSchemas<'_> {
+    pub(crate) fn mcp_selection_fence(&self) -> Option<McpSelectionFence> {
+        self.mcp
+            .get()
+            .and_then(|selection| selection.as_ref().ok())
+            .map(|(_, fence)| fence.clone())
+    }
 }
 
 impl SchemaDocuments for RequestSchemas<'_> {
@@ -61,7 +70,7 @@ impl SchemaDocuments for RequestSchemas<'_> {
             return Err(ProviderError::MaterialUnavailable);
         }
         if alias.capability_id.as_str().starts_with("mcp/") {
-            let materials = self
+            let (materials, _) = self
                 .mcp
                 .get_or_init(|| self.registry.selected_mcp_materials(context))
                 .as_ref()
@@ -420,13 +429,13 @@ impl RegisteredSchemas {
     fn selected_mcp_materials(
         &self,
         ctx: &InvocationContext,
-    ) -> Result<Vec<McpToolMaterial>, ProviderError> {
+    ) -> Result<(Vec<McpToolMaterial>, McpSelectionFence), ProviderError> {
         let service = self
             .cases
             .mcp_service()
             .ok_or(ProviderError::MaterialUnavailable)?;
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |snapshot| {
-            service.selected_tool_materials(ctx, snapshot)
+            service.selected_tool_materials_with_fence(ctx, snapshot)
         })
         .map_err(|_| ProviderError::MaterialUnavailable)
     }
@@ -845,6 +854,7 @@ impl SchemaDocuments for RegisteredSchemas {
         if reference.schema_id.as_str().starts_with("mcp/") {
             return self
                 .selected_mcp_materials(ctx)?
+                .0
                 .into_iter()
                 .find(|material| equal(&material.alias.input_schema, reference))
                 .map(|material| material.schema)
@@ -875,7 +885,7 @@ impl SchemaDocuments for RegisteredSchemas {
             });
         }
         if alias.capability_id.as_str().starts_with("mcp/") {
-            return prepare_mcp_tool(&self.selected_mcp_materials(ctx)?, alias);
+            return prepare_mcp_tool(&self.selected_mcp_materials(ctx)?.0, alias);
         }
         let (schema, description) = match self.builtin_document(ctx, &alias.input_schema)? {
             Some((schema, d, selected)) => {

@@ -1542,6 +1542,7 @@ impl OwnedInferenceSource for LazySource {
                 }
                 .map_err(|_| StorageError::ScopeDenied)?;
             }
+            let mcp_selection = registered_schemas.mcp_selection_fence();
             let dream_lease = dream_lease.clone();
             let context = context.clone();
             let captured = captured.clone();
@@ -1553,6 +1554,9 @@ impl OwnedInferenceSource for LazySource {
                 .accounting_fence()
                 .write(owner.store.as_ref(), move |tx| {
                     super::sink::validate(tx, &context, &captured)?;
+                    if let Some(selection) = mcp_selection {
+                        selection.check(tx.configuration())?;
+                    }
                     if let Some(fence) = &context_head_fence {
                         fence.check(tx)?;
                     }

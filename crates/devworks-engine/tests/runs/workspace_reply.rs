@@ -230,7 +230,10 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
         let session = open_home(&f, &app);
         send_workspace(&f, &app, &session, "windowed-home", "Check the selected tools", "watch-model");
         wait_for_replies(&f, 1).await;
-        {
+        let (offered, selection) = read(&*f.store, |snapshot| {
+            catalog.selected_tool_materials_with_fence(&f.user, snapshot)
+        });
+        let deselected = {
             let requests = wire.requests.lock().unwrap();
             let [first, second] = requests.as_slice() else {
                 panic!("expected two tool windows, found {}", requests.len());
@@ -249,7 +252,30 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
             assert!(selected.iter().all(|name| first_tools.contains(name) || second_tools.contains(name)));
             assert!(first.to_string().contains("successive windows"));
             assert!(second.to_string().contains("Check the selected tools"));
-        }
+            offered.iter().find(|tool| second_tools.contains(&tool.alias.wire_name)).unwrap()
+        };
+        let current = selection.clone();
+        f.tx(move |_, tx| current.check(tx.configuration()));
+        // Commit a real selection change between the catalog read and send admission.
+        let remaining = offered.iter()
+            .filter(|tool| tool.server_id == deselected.server_id
+                && tool.capability_id != deselected.capability_id)
+            .map(|tool| &tool.capability_id)
+            .collect::<Vec<_>>();
+        let change = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":8,
+            "requestKey":"deselect-later-window-tool",
+            "body":{"kind":"mcp.select_tools","scope":{"kind":"Workspace"},
+                "serverId":deselected.server_id,"expectedRevision":deselected.server_revision,
+                "expectedCatalogRevision":deselected.catalog_revision,"toolIds":remaining}});
+        applied(&app.command(&f.user, "mcp.select_tools", change.to_string().as_bytes()).unwrap());
+        let admission = f.tx(move |_, tx| Ok(selection.check(tx.configuration())));
+        assert!(matches!(admission, Err(StorageError::ScopeDenied)));
+        let (current, refreshed) = read(&*f.store, |snapshot| {
+            catalog.selected_tool_materials_with_fence(&f.user, snapshot)
+        });
+        assert_eq!(current.len(), 269);
+        assert!(current.iter().all(|tool| tool.capability_id != deselected.capability_id));
+        f.tx(move |_, tx| refreshed.check(tx.configuration()));
         app.shutdown().await;
     });
 }
