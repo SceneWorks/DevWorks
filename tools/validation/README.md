@@ -104,3 +104,28 @@ DEVWORKS_WORKLOAD_STREAM_INPUTS="$workload_run/full" \
 
 These checks establish fixture readiness. Retain separate measurements from the installed
 app for DW-60.
+
+## Record installed macOS startup and idle
+
+Run from an Accessibility-enabled terminal on the named test Mac. Use a fresh copy of
+the signed app from the referenced installer and keep the installer receipt with the
+run. Record competing work on the host and the relevant display and storage conditions.
+
+```sh
+eval "$(dev-host env --local-build --format sh)"
+w01_dir=$(mktemp -d "$TMPDIR/dw-w01.XXXXXX")
+swiftc -warnings-as-errors tools/validation/w01_macos.swift -o "$w01_dir/observe"
+"$w01_dir/observe" "$signed_installed_app" "$signed_installer" "$w01_dir/evidence"
+```
+
+The observer launches 20 fresh processes with one clean profile creation and
+19 reopens of that profile. Its monotonic interactivity upper bound ends when the
+normal Notifications control acknowledges an accessibility action. After a final
+launch and 30 seconds to settle, the observer samples the live app process tree for
+10 minutes. It requests a native window close at the end of each run.
+
+Retain the environment, launch and idle JSONL files, the app logs and the final
+profile shutdown receipt. For idle RSS report the root and sum of all observed
+processes separately. Derive percent of one core from CPU seconds accumulated
+by the tree divided by measured elapsed seconds. Report processes that appeared
+or disappeared between samples when interpreting the CPU total.
