@@ -29,6 +29,9 @@ pub struct ReleasePair {
     pub operating_system: String,
     pub architecture: String,
     pub worker_protocol: u8,
+    /// Case identities the signing authority explicitly releases as public synthetic input.
+    #[serde(default)]
+    pub public_cases: Vec<Digest>,
     pub baseline: ReleaseImage,
     pub candidate: ReleaseImage,
 }
@@ -58,6 +61,9 @@ impl AuthorizedPair {
             crate::framing::parse(signed).map_err(|_| "invalid build authorization")?,
         )
         .map_err(|_| "invalid build authorization")?;
+        if pair.public_cases.is_empty() || pair.public_cases.len() > 128 {
+            return Err("the signed selection must release its public build fixtures");
+        }
         Self::checked(pair, expected.clone())
     }
 
@@ -95,6 +101,7 @@ impl AuthorizedPair {
             operating_system: std::env::consts::OS.into(),
             architecture: std::env::consts::ARCH.into(),
             worker_protocol: 1,
+            public_cases: Vec::new(),
             baseline: pin(installed_length, old.clone(), update.baseline_build.clone()),
             candidate: pin(
                 stage.entrypoint().content.bytes,
@@ -188,6 +195,9 @@ impl AuthorizedPair {
     }
     pub fn proposal(&self) -> Option<&(super::adoption::Change, String)> {
         self.proposal.as_ref()
+    }
+    pub fn permits_public_case(&self, identity: &Digest) -> bool {
+        self.pair.public_cases.contains(identity)
     }
     pub fn revision(&self, role: BuildArm) -> SubjectRevision {
         self.image(role).revision.clone()

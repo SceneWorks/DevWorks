@@ -679,7 +679,8 @@ impl NativeTrials {
         case: &FrozenTrial,
     ) -> Result<(), StorageError> {
         let Some((change, prepared)) = host.authority.proposal().cloned() else {
-            return Ok(());
+            return host.authority.permits_public_case(&case.case_identity()).then_some(())
+                .ok_or_else(||invalid("the frozen input is not authorized for build workers"));
         };
         let arm = arm.clone();
         let case = case.clone();
