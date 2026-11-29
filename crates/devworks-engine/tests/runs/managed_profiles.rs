@@ -357,13 +357,50 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
     }
 }
 
+fn request_source(
+    tx: &mut dyn WriteTransaction,
+    who: &InvocationContext,
+) -> Result<(), StorageError> {
+    use devworks_core::{
+        ports::IdKind,
+        protocol::{AttemptId, provider::TranscriptBody},
+        services::sessions::{
+            transcript::{BatchOutcome, SessionBatch, SessionWriter},
+            turn::batch_of,
+        },
+    };
+    let session = tx.sessions().session(who.session_id().unwrap())?.unwrap();
+    let response = TranscriptBody::AssistantAttempt {
+        request_id: id("scripted-source-request"),
+        attempt_id: AttemptId(id("source-attempt")),
+        interrupted: false,
+        visible_text: r#"{"needsSource":true,"findings":[]}"#.into(),
+    };
+    let batch = batch_of(
+        &session.id,
+        tx.new_id(IdKind::TranscriptBatch),
+        session.context_epoch,
+        session.next_sequence,
+        vec![response],
+        || tx.new_id(IdKind::TranscriptEntry),
+    );
+    match SessionWriter::append_in(tx, who, &SessionBatch::entries(batch))? {
+        BatchOutcome::Accepted(_) => Ok(()),
+        e => panic!("{e:?}"),
+    }
+}
+
 #[test]
 fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession() {
     use devworks_core::services::work::{
         model::{PendingPlan, plan_digest},
         plan_review::next_target,
     };
+    let _native = native_runtime_case();
     let (f, files, host, person) = profile_fixture();
+    let run = runtime();
+    let app = Arc::new(run.block_on(super::plan_review_tests::source_runtime(&f)));
+    super::plan_review_tests::seed_source(&f, &app);
     let reference = files
         .publish_evidence(
             &*f.store,
@@ -384,7 +421,7 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
         )
         .unwrap()
         .0;
-    let draft=serde_json::from_value(json!({"content":reference,"repositoryIds":[],"acceptance":[],"goals":[],"acceptanceTests":[],"requirements":[{"id":"E1","statement":"Recover the invoice after restart","status":"Confirmed","coveredByTaskIds":[]}]})).unwrap();
+    let draft=serde_json::from_value(json!({"content":reference,"repositoryIds":["review-repository"],"acceptance":[],"goals":[],"acceptanceTests":[],"requirements":[{"id":"E1","statement":"Recover the invoice after restart","status":"Confirmed","coveredByTaskIds":[]}]})).unwrap();
     let digest = plan_digest(&draft);
     let pending = serde_json::to_value(PendingPlan {
         digest: digest.clone(),
@@ -412,6 +449,7 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
     let agents = Arc::new(AgentService::new(f.h.ids.clone(), f.service.clone()));
     let child = f.tx({
         let store = f.store.clone();
+        let host = host.clone();
 
         move |_, tx| {
             let parent = agents
@@ -468,7 +506,6 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
     })
     .unwrap();
     let owner = profile_owner(&f, &files);
-    let run = runtime();
     let mut profiles = Vec::new();
     for arm in [Arm::Baseline, Arm::Candidate] {
         let p = run
@@ -497,6 +534,85 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
     assert_eq!(profiles[0].agent_input(), profiles[1].agent_input());
     let original = profiles[0].clone();
     f.tx(move |_, tx| original.authorize_parent(tx));
+    let reviewer = read(&*f.store, |s| {
+        let row = s.runs().assignment(&child.assignment_id)?.unwrap();
+        let session = s.sessions().session(&row.session_id)?.unwrap();
+        let act = s
+            .runs()
+            .activation(row.execution_id.as_ref().unwrap())?
+            .unwrap();
+        Ok(devworks_core::context::HostIngress::new(&*f.store)
+            .context(
+                session.agent_id,
+                PrincipalKind::Agent,
+                id("review-source-turn"),
+                id("agent-turn"),
+                Counter::new(f.store.info().restore_epoch).unwrap(),
+                Revision::new(1).unwrap(),
+            )
+            .with_session(session.id)
+            .with_lineage(
+                Some(ProjectId(id("project-a"))),
+                Some(row.root_id),
+                Some(row.id),
+            )
+            .with_activation(act.id, act.owner_epoch))
+    });
+    assert!(run.block_on(profiles[0].enable_plan_sources()).is_err());
+    let info = f.store.info();
+    let host = devworks_core::context::HostIngress::new(&*f.store).context(
+        info.host_actor,
+        PrincipalKind::Host,
+        id("source-phase"),
+        id("plan-review"),
+        Counter::new(info.restore_epoch).unwrap(),
+        Revision::new(1).unwrap(),
+    );
+    f.tx(move |_, tx| {
+        request_source(tx, &reviewer).expect("native reviewer report");
+        assert_eq!(host.principal(), &tx.store().host_actor);
+        let (review, _) = devworks_core::services::work::plan_review::target_for_assignment(
+            tx.work(),
+            &reviewer.root_id().unwrap().0,
+            reviewer.assignment_id().unwrap(),
+        )?
+        .unwrap();
+        assert_eq!(review.source_views, vec![id("review-view-1")]);
+        assert_eq!(review.session, *reviewer.session_id().unwrap());
+        assert!(
+            devworks_core::services::work::plan_review::report_in(tx.sessions(), &reviewer)?
+                .needs_source
+        );
+        devworks_core::services::work::plan_review::enable_sources_in(tx, &host, &reviewer)
+            .expect("source-phase transition");
+        Ok(())
+    });
+    for p in &profiles {
+        assert!(run.block_on(p.enable_plan_sources()).is_err());
+        let actor = p.actor().clone();
+        write(&**p.store(), move |tx| request_source(tx, &actor)).unwrap();
+        run.block_on(p.enable_plan_sources()).unwrap();
+        let context = run.block_on(p.plan_source_context()).unwrap();
+        assert!(
+            json!(context)
+                .to_string()
+                .contains("Allowed view IDs: review-view-1")
+        );
+        assert!(
+            json!(context)
+                .to_string()
+                .contains("Preserve the committed invoice.")
+        );
+        let query=serde_json::from_value(json!({"protocol":PROTOCOL,"queryId":"managed-review-source","scope":{"kind":"Project","projectId":p.actor().project_id()},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":"lib.rs","startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}})).unwrap();
+        let value = run
+            .block_on(p.read_plan_source(app.clone(), query))
+            .unwrap();
+        assert!(
+            json!(value)
+                .to_string()
+                .contains("captured_rebuild_contract")
+        );
+    }
     f.tx(move |_, tx| {
         let mut slot = tx.work().feature_plan(&id("root-f"))?.unwrap();
         let before = slot.revision;
@@ -511,4 +627,5 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
             Ok(())
         });
     }
+    run.block_on(app.shutdown());
 }

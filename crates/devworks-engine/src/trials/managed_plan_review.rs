@@ -48,7 +48,7 @@ impl ManagedProfile {
         self.revalidate().await?;
         let (_, views) = self.plan_source_authority().await?;
         let ctx = self.actor.clone();
-        let host = AgentLauncher::host_context(&*self.opened.store, &*self.opened.ids);
+        let host = crate::plan_review::review_host(&*self.opened.store, &ctx);
         store::write(&self.opened.store, WriteOptions::host_state(), move |tx| {
             let (review, _) = devworks_core::services::work::plan_review::target_for_assignment(
                 tx.work(),
@@ -67,6 +67,97 @@ impl ManagedProfile {
         .await?;
         self.plan_source_authority().await?;
         self.revalidate().await
+    }
+
+    /// Render the first source-enabled turn from the same session's native assistant
+    /// report and host redirect. Callers retain its existing managed Auto decision and pin.
+    pub async fn plan_source_context(self: &Arc<Self>) -> Result<ProviderContext, StorageError> {
+        use devworks_core::{
+            protocol::provider::{TranscriptBody, UserContent},
+            providers::context::{ContentBlock, Message, MessageRole},
+        };
+        self.revalidate().await?;
+        let (_, views) = self.plan_source_authority().await?;
+        let expected = devworks_core::services::work::plan_review::source_redirect(&views);
+        let ctx = self.actor.clone();
+        let host = self.store().info().host_actor;
+        let transcript=store::read(self.store(),move|s|{
+            if !crate::plan_review::source_enabled(s.work(),&ctx)?{return Err(StorageError::ScopeDenied);}
+            let session=s.sessions().session(ctx.session_id().ok_or(StorageError::ScopeDenied)?)?.ok_or(StorageError::ScopeDenied)?;
+            let mut last=None;
+            let mut result=None;
+            let mut after=0;
+            loop{
+                let rows=s.sessions().entries(&session.id,after,100)?;
+                let more=rows.len()==100;
+                for row in rows{
+                    after=row.sequence;
+                    if row.context_epoch!=session.context_epoch{continue;}
+                    let body:TranscriptBody=serde_json::from_value(row.body).map_err(|_|StorageError::ScopeDenied)?;
+                    match body {
+                        TranscriptBody::AssistantAttempt{visible_text,interrupted:false,..} if row.actor==*ctx.principal() && result.is_none()=>{last=Some((row.entry_id,visible_text));},
+                        TranscriptBody::UserMessage{ref content} if row.actor==host && matches!(content.as_slice(),[UserContent::Text{text}] if *text==expected) && result.is_none()=>{
+                            let (id,text)=last.take().ok_or(StorageError::ScopeDenied)?;
+                            result=Some((id,text,row.entry_id,body));
+                        }
+                        TranscriptBody::NativeItem{..}=>{},
+                        _=>return Err(StorageError::ScopeDenied),
+                    }
+                }
+                if !more{break;}
+            }
+            result.ok_or(StorageError::ScopeDenied)
+        }).await?;
+        let mut context = self.agent_context().await?;
+        let (report, text, redirect, body) = transcript;
+        context.messages.push(Message {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::Text { text, cache: None }],
+        });
+        crate::tool_turn::append_context_fact(
+            &mut context,
+            &**self.store(),
+            self.artifacts(),
+            self.actor(),
+            self.actor().session_id().ok_or(StorageError::ScopeDenied)?,
+            body,
+        )?;
+        context.validate().map_err(|_| StorageError::ScopeDenied)?;
+        let profile = self.clone();
+        let retained = context.clone();
+        store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
+            profile.authorize_parent(tx)?;
+            let current = FrozenAssignment::capture_in(
+                tx,
+                &profile.request.person,
+                &profile.request.assignment,
+            )?;
+            if current.source_redirect.is_none() {
+                return Err(StorageError::ScopeDenied);
+            }
+            let key = format!("managed/source-redirect/{}", profile.key.digest()?.as_str());
+            let record = json!([
+                current.digest()?,
+                current.source_redirect,
+                views,
+                report,
+                redirect,
+                digest(&retained),
+                profile.classifier_input(),
+                profile.agent_input()
+            ]);
+            seal_render(tx, &profile.key.project, &profile.key.campaign, &retained)?;
+            match tx
+                .evals()
+                .eval_evidence(&profile.key.project, &profile.key.campaign, &key)?
+            {
+                Some(existing) if existing != record => Err(StorageError::ScopeDenied),
+                Some(_) => Ok(()),
+                None => put(tx, &profile.key.project, &profile.key.campaign, key, record),
+            }
+        })
+        .await?;
+        Ok(context)
     }
 
     /// Read as the original native reviewer. Only authenticated published source spans can

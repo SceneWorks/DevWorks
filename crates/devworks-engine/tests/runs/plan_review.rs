@@ -155,6 +155,30 @@ fn route(fx: &Fx, app: &devworks_engine::Runtime) {
     );
 }
 
+pub(super) async fn source_runtime(fx: &Fx) -> devworks_engine::Runtime {
+    let mut composed = composition_with(
+        fx,
+        None,
+        Arc::new(FakePower::default()),
+        Arc::new(NativeAuthority {
+            store: fx.store.clone(),
+            clock: fx.h.clock(),
+        }),
+        Arc::new(FakeHost::default()),
+    );
+    composed.indexing = Some(devworks_engine::IndexComposition {
+        parser: Arc::new(devworks_adapters::index::treesitter::TreeSitterParser::new()),
+        source: Arc::new(devworks_adapters::index::NativeSourceTree::new()),
+        fs: Arc::new(NativeFilesystem::new()),
+        settings: Default::default(),
+        config: devworks_engine::IndexingConfig {
+            discover_at_boot: false,
+            ..Default::default()
+        },
+        enrichers: vec![],
+    });
+    boot(composed).await.unwrap()
+}
 pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
     let repo = id("review-repository");
     let location =

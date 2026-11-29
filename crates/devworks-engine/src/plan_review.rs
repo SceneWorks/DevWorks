@@ -266,8 +266,15 @@ pub(crate) async fn enable_sources(
 }
 
 fn host_context(engine: &TurnEngine, ctx: &InvocationContext) -> InvocationContext {
-    let info = engine.store().info();
-    HostIngress::new(engine.store().as_ref()).context(
+    review_host(engine.store().as_ref(), ctx)
+}
+
+pub(crate) fn review_host(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+) -> InvocationContext {
+    let info = store.info();
+    HostIngress::new(store).context(
         info.host_actor,
         PrincipalKind::Host,
         ctx.invocation_id().clone(),
