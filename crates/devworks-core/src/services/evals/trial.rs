@@ -49,6 +49,20 @@ pub struct TrialConfiguration {
     pub operating_system: String,
     pub architecture: String,
 }
+/// Proof recorded by the skill catalog broker for the measured subject.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum TrialSkillEvidence {
+    Absent,
+    Read { instruction_id: Id },
+    Unread { instruction_id: Id },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrialReceipt {
@@ -64,6 +78,8 @@ pub struct TrialReceipt {
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_preparation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_evidence: Option<TrialSkillEvidence>,
     pub subject_revision: SubjectRevision,
     pub snapshot: Digest,
     pub fixture: Digest,

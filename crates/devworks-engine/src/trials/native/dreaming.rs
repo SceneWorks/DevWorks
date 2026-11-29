@@ -159,6 +159,7 @@ impl NativeTrials {
                         content: witness.content.clone(),
                         subject: source.change.subject.clone(),
                         settings: None,
+                        skill: None, skill_controls:None, proposal:None,
                         preparation: Some(source.preparation.clone()),
                         dreaming: Some(witness),
                     })),

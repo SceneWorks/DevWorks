@@ -1361,7 +1361,7 @@ fn seed_authoring_suite(
         tx.instructions().insert_instruction_item(&item)?;
         let parsed=json!({"description":null,"comparison":{"targetMetric":"completion","metrics":[{"checkId":"completion","direction":"higher_is_better",
             "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.1,"minimumSample":2,"minimumCoverage":1.0,"provisional":false}],
-            "caseProjects":{"cases/release.json":{"project":project,"caseIdentity":frozen.case_identity(),"snapshot":frozen.identity(),"fixture":frozen.fixture_digest()}}},
+            "caseProjects":{"cases/release.json":{"project":project,"caseIdentity":frozen.case_identity(),"snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),"checkId":"completion","scorerDigest":frozen.measurement_digest(&id("completion"))}}},
             "measures":[subject],"checks":[{"id":"completion","ruleRef":"release task","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"release"}}],"exceptions":[]});
         let revision=StoredInstructionRevision{instruction_id:item.id.clone(),revision:1,content:json!({}),content_digest:devworks_core::fingerprint::canonical_digest(&parsed).unwrap(),
             state:InstructionRevisionState::Approved,author:owner,origin:json!({"suite":parsed}),resources:json!([{"path":"cases/release.json","sha256":file.sha256,"artifact":file}]),

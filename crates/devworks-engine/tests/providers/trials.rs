@@ -2,6 +2,7 @@
 //! scripted provider stream. Only the isolated workspace runs real local Git.
 use super::*;
 use devworks_core::{
+    fingerprint::sha256_hex,
     protocol::ProjectId,
     services::evals::trial::{load_receipt, load_step},
 };
@@ -199,7 +200,19 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         proven.instructions="Untrusted caller prompt".into();
         let run_bound=|a:TrialArm|{
             let bound=&bound;let owner=&owner;let case=&case;let skill=skill.id.clone();
+            let fixture=&f;
             async move {
+                let revision = read(&*fixture.store, |read| read.instructions().instruction_revision(&skill, a.revision.get())).unwrap();
+                let art = &revision.content;
+                let resource = &revision.resources[0]["artifact"];
+                let read_artifact = |value: &Value| json!({"operation":"artifacts.read","arguments":{"query":{"kind":"Read","artifactId":value["artifactId"],"versionId":value["versionId"]},"limit":1}});
+                fixture.http.lock().unwrap().replies = VecDeque::from([
+                    stream(json!({"operation":"skills.read","arguments":{"instructionId":skill,"revision":a.revision}}), "stop"),
+                    stream(read_artifact(art), "stop"),
+                    stream(json!({"operation":"skills.resources","arguments":{"instructionId":skill,"revision":a.revision,"page":{"limit":10}}}), "stop"),
+                    stream(read_artifact(resource), "stop"),
+                    stream(json!({"answer":"accepted public response"}), "stop"),
+                ]);
                 bound.begin_instruction(owner,a.clone(),skill,case,1,None).await.unwrap();
                 bound.repetition(owner,&a.id,1,Cancellation::new()).await.unwrap()
             }
@@ -220,9 +233,52 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         let requests=f.http.lock().unwrap().requests.clone();
         let inspect=requests.lock().unwrap();
         let actual=std::str::from_utf8(inspect.last().unwrap().body.as_ref().unwrap()).unwrap();
-        assert!(actual.contains("Read the local style guide.") && actual.contains("instruction/guide.md"));
+        let opening=std::str::from_utf8(inspect[inspect.len()-5].body.as_ref().unwrap()).unwrap();
+        assert!(opening.contains("Available skills") && !opening.contains("Read the local style guide."));
+
+        assert!(actual.contains("Available skills") && actual.contains("Read the local style guide.") && actual.contains("Updated resource"));
+        assert!(!actual.contains("instruction/guide.md"));
+        assert!(matches!(new.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Read { .. })));
+        assert!(matches!(old.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Read { .. })));
+
         assert!(!actual.contains("Untrusted caller prompt"));
         drop(inspect);
+        let logical = skill.id.clone();
+        let existing = read(&*f.store, |s| s.instructions().instruction_item(&logical)).unwrap();
+        let mut staged = existing.clone();
+        staged.active_revision = None;
+        staged.present = false;
+        staged.version += 1;
+        write(&*f.store, move |tx| tx.instructions().update_instruction_item(&staged)).unwrap();
+        let (scope, change) = instructions.instruction_trial_change(&owner, &logical, 2).unwrap();
+        let mut empty_arm = arm.clone();
+        empty_arm.id = id("skill-absent");
+        empty_arm.subject = logical.clone();
+        empty_arm.revision = change.baseline.as_ref().unwrap().revision.clone();
+        let proposal = |candidate| devworks_engine::trials::native::ProposalTrial { scope: scope.clone(), change: change.clone(), candidate };
+        bound.begin_instruction(&owner, empty_arm.clone(), logical.clone(), &case, 1, Some(proposal(false))).await.unwrap();
+        let absent = bound.repetition(&owner, &empty_arm.id, 1, Cancellation::new()).await.unwrap();
+        assert_eq!(absent.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Absent));
+        assert_eq!(&absent.subject_revision, change.baseline.as_ref().unwrap());
+        assert_eq!(absent.configuration.instructions_digest, new.configuration.instructions_digest);
+        assert_eq!(absent.passed, Some(true));
+
+        let mut unread_arm = empty_arm;
+        unread_arm.id = id("skill-present-but-unread");
+        unread_arm.revision = change.candidate.revision.clone();
+        bound.begin_instruction(&owner, unread_arm.clone(), logical.clone(), &case, 1, Some(proposal(true))).await.unwrap();
+        let unread = bound.repetition(&owner, &unread_arm.id, 1, Cancellation::new()).await.unwrap();
+        assert_eq!(unread.passed, None);
+        assert!(matches!(unread.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Unread { .. })));
+        assert_eq!(absent.settings.other, unread.settings.other);
+        let mut inactive = read(&*f.store, |s| s.instructions().instruction_item(&logical)).unwrap();
+        inactive.enabled = false;
+        inactive.version += 1;
+        write(&*f.store, move |tx| tx.instructions().update_instruction_item(&inactive)).unwrap();
+        unread_arm.id = id("disabled-skill-proposal");
+        assert!(bound.begin_instruction(&owner, unread_arm, logical, &case, 1, Some(proposal(true))).await.is_err());
+
+        check_effective_role_baseline(&f, &instructions, &owner, &project);
         check_tier_proposal(&f, &owner, &project, &service, &arm, &case).await;
         let mut limited=arm;
         limited.id=id("limited");
@@ -237,6 +293,123 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         assert_eq!(binding.model,limited.model);assert_eq!(binding.request,step.id);
         assert_eq!(read(f.store.as_ref(),|s|s.usage().inference_attempt(&binding.attempt)).unwrap().request_id,step.id);
     });
+}
+
+fn check_effective_role_baseline(
+    fx: &Fx,
+    instructions: &devworks_core::services::instructions::InstructionService,
+    owner: &InvocationContext,
+    project: &ProjectId,
+) {
+    use devworks_core::protocol::{
+        records::{SchemaValue, SettingAssignment},
+        support::{BoundedText, DynamicJson},
+    };
+    use devworks_core::settings::{
+        catalog::{AgentRole, descriptor},
+        service::apply_human_assignments,
+    };
+    let role = AgentRole::Worker;
+    let save = |text: &'static str| {
+        let owner = owner.clone();
+        write(&*fx.store, move |tx| {
+            apply_human_assignments(
+                tx,
+                &owner,
+                &ConfigScope::Workspace,
+                &[SettingAssignment {
+                    key: BoundedText(role.instructions_key().into()),
+                    value: SchemaValue {
+                        schema: descriptor(role.instructions_key()).unwrap().schema_ref(),
+                        value: DynamicJson(json!(text)),
+                    },
+                }],
+                json!({"kind":"Saved"}),
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    };
+    save("Inherited worker instructions before direct edit");
+    instructions.sync().unwrap();
+    let scope = ConfigScope::Project(project.clone());
+    let logical = devworks_core::services::instructions::role_item_id(role, &scope);
+    let scoped = scope.clone();
+    let id = logical.clone();
+    write(&*fx.store, move |tx| {
+        let mut item = StoredInstructionItem {
+            id: id.clone(),
+            kind: InstructionKind::Role,
+            name: role.as_str().into(),
+            scope: scoped,
+            origin: InstructionOrigin::Role,
+            root_path: None,
+            source_path: None,
+            latest_revision: 0,
+            active_revision: None,
+            enabled: true,
+            materialized_digest: None,
+            observed_digest: None,
+            present: true,
+            version: 1,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            confined_project: None,
+        };
+        tx.instructions().insert_instruction_item(&item)?;
+        let candidate = StoredInstructionRevision {
+            instruction_id: id,
+            revision: 1,
+            content: json!({}),
+            content_digest: sha256_hex(b"candidate role"),
+            state: InstructionRevisionState::Proposed,
+            author: tx.store().host_actor.clone(),
+            origin: json!({}),
+            resources: json!([]),
+            applicability: vec![],
+            approval_id: None,
+            created_at_ms: 0,
+            decided_at_ms: None,
+            confined_project: None,
+        };
+        tx.instructions().insert_instruction_revision(&candidate)?;
+        item.latest_revision = 1;
+        item.version = 2;
+        tx.instructions().update_instruction_item(&item)
+    })
+    .unwrap();
+    let (_, initial) = instructions
+        .instruction_trial_change(owner, &logical, 1)
+        .unwrap();
+    let before = instructions
+        .proposal_trial_instruction(owner, &scope, &initial, false)
+        .unwrap();
+    assert_eq!(
+        before.text,
+        "Inherited worker instructions before direct edit"
+    );
+    save("Inherited worker instructions after direct edit");
+    assert!(
+        instructions
+            .proposal_trial_instruction(owner, &scope, &initial, false)
+            .is_err()
+    );
+    let (_, current) = instructions
+        .instruction_trial_change(owner, &logical, 1)
+        .unwrap();
+    let after = instructions
+        .proposal_trial_instruction(owner, &scope, &current, false)
+        .unwrap();
+    assert_eq!(
+        after.text,
+        "Inherited worker instructions after direct edit"
+    );
+    assert_ne!(before.digest, after.digest);
+    assert_eq!(
+        Some(after.digest),
+        current.baseline.map(|revision| revision.content)
+    );
 }
 
 /// Exercise both policies with native pool selection and inference accounting.

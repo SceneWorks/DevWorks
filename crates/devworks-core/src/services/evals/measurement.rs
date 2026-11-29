@@ -37,6 +37,10 @@ pub struct SuiteCaseProject {
     pub snapshot: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixture: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorer_digest: Option<Digest>,
 }
 
 pub(crate) fn parse(
@@ -72,8 +76,19 @@ pub(crate) fn parse(
             "comparison.json must name distinct case identities backed by suite case files".into(),
         );
     }
-    if checks.iter().any(|check| !criteria.metrics.iter().any(|metric|
-        metric.check_id == check.id && matches!(metric.source, MetricSource::RecordedCheck))) {
+    for case in criteria.case_projects.values() {
+        match (&case.check_id, &case.scorer_digest) {
+            (None, None) => {} // Historical suites remain readable.
+            (Some(check), Some(_)) if case.snapshot.is_some() && case.fixture.is_some()
+                && checks.iter().any(|defined| &defined.id == check) => {}
+            _ => return Err("each native case must bind its snapshot, fixture, defined check and scorer together".into()),
+        }
+    }
+    if checks.iter().any(|check| {
+        !criteria.metrics.iter().any(|metric| {
+            metric.check_id == check.id && matches!(metric.source, MetricSource::RecordedCheck)
+        })
+    }) {
         return Err("comparison.json must cover every recorded check".into());
     }
     if criteria.metrics.iter().any(|metric| {
@@ -93,6 +108,12 @@ pub struct ResolvedSuite {
     pub measures: Vec<EvalSubjectRef>,
     pub case_projects: BTreeMap<String, SuiteCaseProject>,
     pub unknown_case_projects: usize,
+}
+
+impl SuiteCaseProject {
+    pub fn permits(&self, check: &Id, scorer: &Digest) -> bool {
+        self.check_id.as_ref() == Some(check) && self.scorer_digest.as_ref() == Some(scorer)
+    }
 }
 
 fn digest(value: &Value) -> Result<Digest, StorageError> {
