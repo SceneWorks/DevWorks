@@ -62,8 +62,15 @@ fn inspect() -> Value {
 }
 struct Script<F>(F);
 impl<F: Fn(TrialTurn) -> Result<Value, &'static str> + Sync> TrialInference for Script<F> {
-    async fn generate(&self, turn: TrialTurn, _: Cancellation) -> Result<String, &'static str> {
-        (self.0)(turn).map(|v| v.to_string())
+    async fn generate(
+        &self,
+        turn: TrialTurn,
+        _: Cancellation,
+    ) -> Result<TrialResponse, &'static str> {
+        (self.0)(turn).map(|v| TrialResponse {
+            text: v.to_string(),
+            inference: None,
+        })
     }
 }
 async fn run(

@@ -7,6 +7,8 @@ mod repository_analysis;
 mod rubric;
 #[path = "providers/systemone.rs"]
 mod systemone;
+#[path = "providers/trials.rs"]
+mod trials;
 use common::*;
 use devworks_adapters::fs::{
     NativeFilesystem, artifacts::NativeArtifactFiles, sources::HostArtifactSources,

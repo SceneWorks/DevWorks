@@ -88,6 +88,9 @@ impl Sandbox {
             dirty: false,
         })
     }
+    pub fn git_version(&self) -> &str {
+        &self.repo.git_version
+    }
     pub fn delivered(&self) -> bool {
         self.complete && !self.dirty && self.integrated.as_ref() == Some(&self.repo.head)
     }
@@ -111,10 +114,20 @@ impl Sandbox {
         } else if obj.len() == 1
             && let Some(name) = obj.get("describe").and_then(Value::as_str)
         {
-            binding(name).ok_or("tool unavailable").map(|(d,m)| {
-                let rev=d.revisions[0];
-                json!({"name":name,"revision":rev.0,"schema":d.binding(m).expect("registered mode").input_schema(rev).to_value()})
-            })
+            if let Some((descriptor, mode)) = binding(name) {
+                if step.resolve(Resource::Tool(name.to_owned()), private) {
+                    let revision = descriptor.revisions[0];
+                    let schema = descriptor
+                        .binding(mode)
+                        .expect("registered mode")
+                        .input_schema(revision);
+                    Ok(json!({"name":name,"revision":revision.0,"schema":schema.to_value()}))
+                } else {
+                    Err("resource unavailable")
+                }
+            } else {
+                Err("tool unavailable")
+            }
         } else if obj.len() == 2
             && let (Some(name), Some(args)) = (
                 obj.get("operation").and_then(Value::as_str),
@@ -340,4 +353,37 @@ impl Sandbox {
         self.dirty = self.repo.dirty().inspect_err(|e| step.fatal = Some(e))?;
         Ok(json!({"written":path}))
     }
+}
+
+pub(super) fn tool_digest() -> devworks_core::protocol::provider::Digest {
+    static DIGEST: std::sync::OnceLock<devworks_core::protocol::provider::Digest> =
+        std::sync::OnceLock::new();
+    DIGEST
+        .get_or_init(|| {
+            let schemas: Vec<_> = CAPABILITIES
+                .iter()
+                .map(|(name, mode)| {
+                    let descriptor = registry::find(name).expect("registered trial operation");
+                    let revision = descriptor.revisions[0];
+                    json!([
+                        name,
+                        mode.as_str(),
+                        revision.0,
+                        descriptor
+                            .binding(*mode)
+                            .unwrap()
+                            .input_schema(revision)
+                            .to_value()
+                    ])
+                })
+                .collect();
+            sha256_hex(
+                json!([schemas, include_str!("tools.rs")])
+                    .to_string()
+                    .as_bytes(),
+            )
+            .try_into()
+            .expect("SHA-256")
+        })
+        .clone()
 }

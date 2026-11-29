@@ -1,6 +1,7 @@
 //! Host-only, repeatable software delivery trials. Only public snapshot data, admitted
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
+pub mod native;
 mod repository;
 mod tools;
 
@@ -153,6 +154,7 @@ pub struct TrialStep {
     pub action: Value,
     pub observation: Value,
     pub resolved: Vec<Resource>,
+    pub inference: Option<devworks_core::services::evals::trial::TrialInferenceEvidence>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,6 +164,7 @@ pub struct TrialRun {
     pub score: Option<f64>,
     pub passed: Option<bool>,
     pub unavailable: Option<String>,
+    pub git_version: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,24 +184,30 @@ pub struct TrialReport {
 
 /// The inference adapter receives only this projection. The request ID binds the caller's
 /// campaign/arm identity, frozen snapshot, repetition and turn for accounted replay.
-pub struct TrialTurn {
+struct TrialTurn {
     pub request_id: Id,
+    #[cfg(test)]
     pub repetition: u16,
     pub turn: u8,
     pub prompt: String,
 }
-pub trait TrialInference: Sync {
+struct TrialResponse {
+    pub text: String,
+    pub inference: Option<devworks_core::services::evals::trial::TrialInferenceEvidence>,
+}
+trait TrialInference: Sync {
     fn generate(
         &self,
         turn: TrialTurn,
         cancel: Cancellation,
-    ) -> impl Future<Output = Result<String, &'static str>> + Send;
+    ) -> impl Future<Output = Result<TrialResponse, &'static str>> + Send;
 }
 
 /// Run explicitly from the live evaluation owner. Ordinary tests supply scripted responses.
 /// The caller provides an absolute trusted Git executable and the host's private temporary
 /// directory factory. Neither reaches the agent.
-pub async fn run_trials(
+#[cfg(test)]
+async fn run_trials(
     campaign: &Id,
     snapshot: &FrozenTrial,
     repetitions: u16,
@@ -212,40 +221,68 @@ pub async fn run_trials(
     }
     let mut runs = Vec::with_capacity(usize::from(repetitions));
     for repetition in 1..=repetitions {
-        let mut run = TrialRun {
-            repetition,
-            steps: vec![],
-            score: None,
-            passed: None,
-            unavailable: None,
-        };
-        let result = if cancel.is_cancelled() {
-            Err("cancelled")
-        } else {
-            execute(
+        runs.push(
+            run_one(
                 campaign,
                 snapshot,
+                repetition,
                 git.clone(),
                 storage.clone(),
                 inference,
                 &cancel,
-                &mut run,
             )
-            .await
-        };
-        match result {
-            Ok((passed, total)) => {
-                run.score = Some(passed as f64 / total as f64);
-                run.passed = Some(passed == total);
-            }
-            Err(reason) => run.unavailable = Some(reason.into()),
-        }
-        runs.push(run);
+            .await,
+        );
     }
+    Ok(summarize(snapshot, runs))
+}
+
+async fn run_one(
+    campaign: &Id,
+    snapshot: &FrozenTrial,
+    repetition: u16,
+    git: PathBuf,
+    storage: Arc<dyn GitTransportFiles>,
+    inference: &impl TrialInference,
+    cancel: &Cancellation,
+) -> TrialRun {
+    let mut run = TrialRun {
+        repetition,
+        steps: vec![],
+        git_version: None,
+        score: None,
+        passed: None,
+        unavailable: None,
+    };
+    let result = if cancel.is_cancelled() {
+        Err("cancelled")
+    } else {
+        execute(
+            campaign,
+            snapshot,
+            git.clone(),
+            storage.clone(),
+            inference,
+            cancel,
+            &mut run,
+        )
+        .await
+    };
+    match result {
+        Ok((passed, total)) => {
+            run.score = Some(passed as f64 / total as f64);
+            run.passed = Some(passed == total);
+        }
+        Err(reason) => run.unavailable = Some(reason.into()),
+    }
+    run
+}
+
+fn summarize(snapshot: &FrozenTrial, runs: Vec<TrialRun>) -> TrialReport {
     let scored = runs.iter().filter(|r| r.passed.is_some()).count();
     let passed = runs.iter().filter(|r| r.passed == Some(true)).count();
     let unavailable = runs.len() - scored;
-    Ok(TrialReport {
+    TrialReport {
         source: snapshot.case.source.clone(),
         captured_at_ms: snapshot.case.captured_at_ms,
         snapshot_id: snapshot.identity.clone(),
@@ -265,7 +302,7 @@ pub async fn run_trials(
         },
         detection_limit: LIMITATION.into(),
         runs,
-    })
+    }
 }
 
 async fn execute(
@@ -283,6 +320,7 @@ async fn execute(
         tokio::task::spawn_blocking(move || Sandbox::open(&git, storage.as_ref(), &opening))
             .await
             .map_err(|_| "trial setup unavailable")??;
+    run.git_version = Some(sandbox.git_version().to_string());
     let scenario = sandbox.scenario(&case);
     let mut history = vec![];
     for turn in 1..=MAX_TURNS {
@@ -299,20 +337,39 @@ async fn execute(
         if prompt.len() > 512 * 1024 {
             return Err("trial context limit");
         }
-        let raw = inference
+        let response = inference
             .generate(
                 TrialTurn {
                     request_id: request_id.clone(),
+                    #[cfg(test)]
                     repetition: run.repetition,
                     turn,
                     prompt,
                 },
                 cancel.clone(),
             )
-            .await?;
+            .await;
+        let raw = match response {
+            Ok(response) => response,
+            Err(reason) => {
+                run.steps.push(TrialStep {
+                    turn,
+                    request_id,
+                    action: Value::Null,
+                    observation: json!({"unavailable":reason}),
+                    resolved: vec![],
+                    inference: None,
+                });
+                return Err(reason);
+            }
+        };
         if cancel.is_cancelled() {
             return Err("cancelled");
         }
+        let TrialResponse {
+            text: raw,
+            inference: binding,
+        } = raw;
         if raw.len() > 65536 {
             return Err("trial response exceeds bound");
         }
@@ -341,6 +398,7 @@ async fn execute(
             action: action.clone(),
             observation: observation.clone(),
             resolved,
+            inference: binding,
         });
         if contaminated {
             return Err("contaminated");

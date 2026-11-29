@@ -19,6 +19,7 @@ pub(super) struct Repository {
     remote: PathBuf,
     home: PathBuf,
     pub head: String,
+    pub git_version: String,
     pub base: String,
     pub pushed: Option<String>,
 }
@@ -51,6 +52,7 @@ impl Repository {
             remote,
             home,
             head: String::new(),
+            git_version: String::new(),
             base: String::new(),
             pushed: None,
         };
@@ -73,6 +75,7 @@ impl Repository {
                 "--object-format=sha1",
             ],
         )?;
+        repo.git_version = repo.git(&repo.work, &["--version"])?.trim().to_owned();
         for (name, content) in files {
             repo.create_file(name, content)?;
         }

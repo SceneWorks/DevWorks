@@ -1,0 +1,134 @@
+//! Read-only projections of immutable isolated trial evidence. Only the trusted evaluation
+//! executor records these rows. A reader must establish the human's project scope first.
+//! A trial run and its steps have their own identities, independent of chat transcripts.
+use crate::{
+    ports::storage::{EvalRead, StorageError},
+    protocol::{ActorId, Id, ProjectId, Revision, provider::Digest},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubjectRevision {
+    pub revision: Revision,
+    pub content: Digest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrialSettings {
+    pub models: Digest,
+    pub tools: Digest,
+    pub budgets: Digest,
+    pub environment: Digest,
+    pub other: Digest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrialConfiguration {
+    pub requested_model: Id,
+    pub effective_models: Vec<Id>,
+    pub instructions_digest: Digest,
+    pub max_output_tokens: u32,
+    pub max_turns: u8,
+    pub temperature: Option<f64>,
+    pub read_only: bool,
+    pub git_version: Option<String>,
+    pub operating_system: String,
+    pub architecture: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrialReceipt {
+    pub id: Id,
+    pub project: ProjectId,
+    pub owner: ActorId,
+    pub repetition: u16,
+    pub subject: Id,
+    pub subject_revision: SubjectRevision,
+    pub snapshot: Digest,
+    pub fixture: Digest,
+    pub settings: TrialSettings,
+    pub configuration: TrialConfiguration,
+    pub isolation_verified: bool,
+    pub check_id: Id,
+    pub measurement: Digest,
+    pub score: Option<f64>,
+    pub passed: Option<bool>,
+    pub unavailable: Option<String>,
+    pub detection_limit: String,
+    pub steps: Vec<Id>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrialStepEvidence {
+    pub id: Id,
+    pub run: Id,
+    pub turn: u8,
+    pub action: Value,
+    pub observation: Value,
+    pub resolved: Vec<Value>,
+    pub inference: Option<TrialInferenceEvidence>,
+}
+impl TrialStepEvidence {
+    /// Only the final assistant answer. Tool arguments, outcomes, and grading evidence
+    /// are not interchangeable with the answer being judged.
+    pub fn visible_output(&self) -> Option<&str> {
+        if self.observation.get("finished")?.as_bool()? && self.action.as_object()?.len() == 1 {
+            self.action.get("answer")?.as_str()
+        } else {
+            None
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrialInferenceEvidence {
+    pub request: Id,
+    pub attempt: Id,
+    pub model: Id,
+    pub upstream: String,
+    pub reported_model: Option<String>,
+    pub connection: Id,
+    pub account_revision: Revision,
+    pub endpoint_profile: String,
+    pub effective_effort: Option<String>,
+}
+
+pub fn load_receipt(
+    read: &dyn EvalRead,
+    project: &ProjectId,
+    run: &Id,
+) -> Result<Option<TrialReceipt>, StorageError> {
+    let result: Option<TrialReceipt> =
+        crate::services::evals::rubric::recorded(read, project, run, "trial/receipt")?;
+    if result
+        .as_ref()
+        .is_some_and(|r| &r.project != project || &r.id != run)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(result)
+}
+pub fn load_step(
+    read: &dyn EvalRead,
+    project: &ProjectId,
+    run: &Id,
+    step: &Id,
+) -> Result<Option<TrialStepEvidence>, StorageError> {
+    let result: Option<TrialStepEvidence> = crate::services::evals::rubric::recorded(
+        read,
+        project,
+        run,
+        &format!("trial/step/{}", step.as_str()),
+    )?;
+    if result
+        .as_ref()
+        .is_some_and(|r| &r.run != run || &r.id != step)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(result)
+}
