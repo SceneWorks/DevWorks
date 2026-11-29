@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Source,
     [Parameter(Mandatory)][ValidateSet('76', '78', '79', '80', '82')][int]$ExpectedSchema,
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
-    [switch]$ProbeIncomingMcp
+    [switch]$ProbeIncomingMcp,
+    [switch]$ManagedRelease
 )
 
 . (Join-Path $PSScriptRoot 'windows-test-installer.ps1')
@@ -15,7 +16,9 @@ if ($runtime::OSArchitecture.ToString() -ine $Architecture -or $runtime::Process
     throw "Expected native $Architecture Windows and PowerShell"
 }
 $signTool = Get-TestSignTool $Architecture
-$msiName = "DevWorks-Test-windows-$Architecture.msi"
+$msiName = if ($ManagedRelease) { "DevWorks-0.1.0-windows-$Architecture.msi" } else {
+    "DevWorks-Test-windows-$Architecture.msi"
+}
 $msi = Join-Path $Package $msiName
 $signed = Get-Content -LiteralPath (Join-Path $Package 'signed.json') -Raw | ConvertFrom-Json -AsHashtable
 if ($signed.source -cne $Source -or $signed.architecture -cne $Architecture -or
@@ -30,27 +33,60 @@ try {
     $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($database)
 }
 
-$layout = Get-TestInstallLayout
+$layout = Get-TestInstallLayout -ManagedRelease:$ManagedRelease
 $profile = $layout.profile
 $clean = $layout.machine + $layout.installed + $layout.shortcut + $profile + $layout.currentUser
+if ($ManagedRelease) { $clean += Join-Path (Split-Path -Parent $layout.installed) '.DevWorks-updates' }
 if ((Test-Path -LiteralPath $clean) -contains $true) {
     throw 'Expected a clean Windows user profile for MSI qualification'
 }
 $work = Split-Path -Parent $Output
+if ($ManagedRelease) {
+    New-Item -ItemType Directory -Path $layout.installed -Force | Out-Null
+    $foreign = Join-Path $layout.installed 'current'
+    [IO.File]::WriteAllText($foreign, 'foreign state', [Text.Encoding]::ASCII)
+    Invoke-TestMsi $msi '/i' (Join-Path $work 'foreign-install.log') -ExpectedExitCode 1603
+    if ([IO.File]::ReadAllText($foreign) -cne 'foreign state' -or
+        @(Get-TestProductContexts (Get-TestProductCode $msi)).Count -ne 0) {
+        throw 'A rejected bootstrap changed a foreign managed install'
+    }
+    Remove-Item -LiteralPath $foreign
+    Remove-Item -LiteralPath $layout.installed
+}
 Invoke-TestMsi $msi '/i' (Join-Path $work 'install.log')
 $productCode = Confirm-TestInstallScope $msi $layout
-foreach ($name in $script:payloadNames) {
-    $path = Join-Path $layout.installed $name
+$image = $layout.installed
+$imageNames = $script:payloadNames
+$launcher = Join-Path $layout.installed $layout.launcher
+if ($ManagedRelease) {
+    $pointer = Join-Path $layout.installed 'current'
+    $digest = [IO.File]::ReadAllText($pointer, [Text.Encoding]::ASCII)
+    if ($digest -cne $signed.payload['devworks-desktop.exe'].sha256 -or
+        (Get-VerifiedTestSignature $launcher $signTool).sha256 -cne $digest) {
+        throw 'The stable launcher or initial version pointer does not match the signed image'
+    }
+    $image = Join-Path $layout.installed "versions\$digest"
+    $imageNames = @('devworks-desktop.exe', 'devworks-pdf-worker.exe', 'pdf-notices.zip')
+    Assert-ExactFiles $image $imageNames
+    Invoke-TestMsi $msi '/i' (Join-Path $work 'repair.log') -ExpectedExitCode 1603 -Properties @('REINSTALL=ALL')
+    if ([IO.File]::ReadAllText($pointer) -cne $digest -or
+        (Get-Sha256 $launcher) -cne $digest -or (Get-Sha256 (Join-Path $image 'devworks-desktop.exe')) -cne $digest) {
+        throw 'A rejected repair rewrote the managed installer state'
+    }
+}
+foreach ($name in $imageNames) {
+    $path = Join-Path $image $name
     $hash = if ($name.EndsWith('.exe')) {
         $null = Get-TestPeSubsystem $path $target.machine
         (Get-VerifiedTestSignature $path $signTool).sha256
     } else { Get-Sha256 $path }
     if ($hash -cne $signed.payload[$name].sha256) { throw "Installed bytes differ for $name" }
 }
-$desktop = Join-Path $layout.installed 'devworks-desktop.exe'
-$launcher = Join-Path $layout.installed 'devworks-test-launcher.exe'
-if ((Get-TestPeSubsystem $launcher $target.machine) -ne 2 -or (Get-TestPeSubsystem $desktop $target.machine) -ne 3) {
-    throw 'Expected a GUI Start launcher and a console-capable desktop for diagnostics'
+$desktop = Join-Path $image 'devworks-desktop.exe'
+$desktopSubsystem = if ($ManagedRelease) { 2 } else { 3 }
+if ((Get-TestPeSubsystem $launcher $target.machine) -ne 2 -or
+    (Get-TestPeSubsystem $desktop $target.machine) -ne $desktopSubsystem) {
+    throw 'Installed Start launcher or desktop subsystem differs from the requested mode'
 }
 
 Start-Process -FilePath $layout.shortcut
@@ -84,13 +120,16 @@ if ($process.ExitCode -ne 0 -or (Get-Item -LiteralPath $png).Length -le 64 -or
     (Get-Content -LiteralPath $stderr -Raw) -notmatch 'devworks: window closed') {
     throw 'The installed desktop did not boot the real runtime and render a frame'
 }
-$evidenceText = & $desktop --release-evidence
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read the installed runtime identity' }
+$releaseJson = Join-Path $work 'release-evidence.json'
+$releaseProbe = Start-Process -FilePath $desktop -ArgumentList '--release-evidence' -PassThru -RedirectStandardOutput $releaseJson
+if (-not $releaseProbe.WaitForExit(25000) -or $releaseProbe.ExitCode -ne 0) {
+    throw 'Cannot read the installed runtime identity'
+}
+$evidenceText = Get-Content -LiteralPath $releaseJson -Raw -Encoding utf8
 $evidence = $evidenceText | ConvertFrom-Json -AsHashtable
 if ($evidence.target -cne $target.rust -or $evidence.build -cne $Source -or
-    $evidence.migrations.Count -ne $ExpectedSchema) { throw 'Unexpected installed build or migration catalogue' }
-$releaseJson = Join-Path $work 'release-evidence.json'
-$evidenceText | Set-Content -LiteralPath $releaseJson -Encoding utf8NoBOM
+    $evidence.migrations.Count -ne $ExpectedSchema -or
+    ($ManagedRelease -and $evidence.version -cne '0.1.0')) { throw 'Unexpected installed build or migration catalogue' }
 @'
 import json
 import sqlite3
@@ -154,8 +193,22 @@ $sentinel = Join-Path $profile 'retain-on-uninstall.txt'
 $before = Get-Sha256 $sentinel
 $profileDatabase = Join-Path $profile 'workspace.sqlite'
 $databaseBefore = Get-Sha256 $profileDatabase
+if ($ManagedRelease) {
+    $imageArchive = Join-Path $work 'managed-image.zip'
+    Compress-Archive -LiteralPath ($imageNames | ForEach-Object { Join-Path $image $_ }) -DestinationPath $imageArchive
+    $laterDigest = 'a' * 64
+    $laterVersion = Join-Path $layout.installed "versions\$laterDigest"
+    New-Item -ItemType Directory -Path $laterVersion | Out-Null
+    $laterFile = Join-Path $laterVersion 'update-owned.txt'
+    [IO.File]::WriteAllText($laterFile, 'retained update-owned bytes')
+    [IO.File]::WriteAllText($pointer, $laterDigest, [Text.Encoding]::ASCII)
+}
 Invoke-TestMsi $msi '/x' (Join-Path $work 'uninstall.log')
 Assert-TestInstallRemoved $layout $productCode
+if ($ManagedRelease -and ((Test-Path -LiteralPath $image) -or
+    [IO.File]::ReadAllText($laterFile) -cne 'retained update-owned bytes')) {
+    throw 'Uninstall crossed the boundary between the bootstrap and update-owned files'
+}
 if ((Get-Sha256 $sentinel) -cne $before -or (Get-Sha256 $profileDatabase) -cne $databaseBefore) {
     throw 'Uninstall changed the test data'
 }
@@ -184,6 +237,13 @@ $signed.qualification = [ordered]@{
 }
 if ($ProbeIncomingMcp) {
     $signed.qualification.closedDesktopMcpBridge = 'passed'
+}
+if ($ManagedRelease) {
+    Copy-Item -LiteralPath @($imageArchive, $releaseJson) -Destination $Output
+    $signed.qualification.managedUpdateImageSha256 = Get-Sha256 $imageArchive
+    $signed.qualification.managedInitialVersion = $digest
+    $signed.qualification.foreignInstallAndRepairRefused = $true
+    $signed.qualification.uninstallPreservedUpdateOwnedFiles = $true
 }
 $signed | ConvertTo-Json -Depth 8 |
     Set-Content -LiteralPath (Join-Path $Output 'qualification.json') -Encoding utf8NoBOM
