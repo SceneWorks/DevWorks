@@ -230,7 +230,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         publish(BuildArm::Candidate, &candidate).unwrap(),
     ];
     assert_ne!(images[0].sha256, images[1].sha256);
-    drop(baseline);
+
     let launches = Arc::new(AtomicUsize::new(0));
     let service = |substitute| {
         executor().with_builds(BuildTrials::scripted(
@@ -293,7 +293,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         &images[0].sha256,
         &proposal,
         project.clone(),
-        &images,
+        grant.baseline.byte_length,
     )
     .unwrap();
     assert!(
@@ -302,21 +302,46 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             &images[1].sha256,
             &proposal,
             project.clone(),
-            &images
+            grant.baseline.byte_length
         )
         .is_err()
     );
+    let mut staged_image = updater.trial_entrypoint(&selected).unwrap();
+    let images = [
+        f.artifacts
+            .publish_build_image(
+                &*f.store,
+                &owner,
+                &update_authority,
+                BuildArm::Baseline,
+                &mut baseline.as_slice(),
+            )
+            .unwrap(),
+        f.artifacts
+            .publish_build_image(
+                &*f.store,
+                &owner,
+                &update_authority,
+                BuildArm::Candidate,
+                staged_image.as_mut(),
+            )
+            .unwrap(),
+    ];
+    drop(baseline);
     assert!(updater.pending_approval().unwrap().is_none());
     let replacement = || {
         let (updater, other) =
             build_update_stage::select(&f, &workspace, &candidate, &grant, &proposal, true);
-        assert_eq!(json!(other.change),json!(selected.change));
+        assert_eq!(json!(other.change()), json!(selected.change()));
         assert_eq!(
-            other.stage.manifest.archive,
-            selected.stage.manifest.archive
+            other.stage().manifest.archive,
+            selected.stage().manifest.archive
         );
-        assert_ne!(other.stage.manifest_digest, selected.stage.manifest_digest);
-        assert_ne!(other.preparation, selected.preparation);
+        assert_ne!(
+            other.stage().manifest_digest,
+            selected.stage().manifest_digest
+        );
+        assert_ne!(other.preparation(), selected.preparation());
         let review = updater
             .review(&workspace, &proposal)
             .unwrap()
@@ -492,7 +517,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         for arm in &receipts {
             assert_eq!(
                 arm.proposal_preparation.as_ref(),
-                Some(&selected.preparation)
+                Some(&selected.preparation().to_owned())
             );
             assert_eq!(arm.verified_subject.as_ref().unwrap().name.0, "DevWorks");
         }
@@ -508,8 +533,8 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             .record_proposal_comparison(
                 &workspace,
                 ConfigScope::Workspace,
-                selected.change.clone(),
-                selected.preparation.clone(),
+                selected.change().clone(),
+                selected.preparation().to_owned(),
                 project.clone(),
                 definition,
                 vec![NativeTrialPair {

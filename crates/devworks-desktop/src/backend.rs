@@ -26,6 +26,15 @@ use tokio::sync::watch;
 /// Wakes the frame loop from another thread (egui `request_repaint`).
 pub type Waker = Box<dyn Fn() + Send + Sync>;
 
+#[derive(Clone, serde::Serialize)]
+pub struct BuildEvaluationInput {
+    pub project: ProjectId,
+    pub model: Id,
+    pub suite: Option<Id>,
+    pub repetitions: u16,
+    pub max_output_tokens: u32,
+}
+
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
     /// Boot-local automatic scheduling state. The native implementation never reads the store
@@ -128,8 +137,7 @@ pub trait Backend: Send + Sync {
     fn evaluate_app_update(
         &self,
         _proposal: &Id,
-        _project: devworks_core::protocol::ProjectId,
-        _experiment: &Id,
+        _input: BuildEvaluationInput,
         _received: ControlEpoch,
     ) -> Result<devworks_core::services::update::UpdateStatus, String> {
         Err("Build evaluation is unavailable.".into())

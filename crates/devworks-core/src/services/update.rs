@@ -61,10 +61,21 @@ pub struct UpdateStatus {
 /// Scoped native input for a trial of an already verified release.
 #[non_exhaustive]
 pub struct BuildEvaluationCandidate {
-    pub change: adoption::Change,
-    pub preparation: String,
-    pub baseline_build: String,
-    pub stage: StagedRelease,
+    pub(crate) change: adoption::Change,
+    pub(crate) preparation: String,
+    pub(crate) baseline_build: String,
+    pub(crate) stage: StagedRelease,
+}
+impl BuildEvaluationCandidate {
+    pub fn change(&self) -> &adoption::Change {
+        &self.change
+    }
+    pub fn preparation(&self) -> &str {
+        &self.preparation
+    }
+    pub fn stage(&self) -> &StagedRelease {
+        &self.stage
+    }
 }
 
 #[derive(Default)]
@@ -232,6 +243,16 @@ impl UpdateService {
                 stage: stage.clone(),
             })
         })
+    }
+
+    /// Reopen only the entrypoint of the exact signed stage selected by the update owner.
+    pub fn trial_entrypoint(
+        &self,
+        selected: &BuildEvaluationCandidate,
+    ) -> Result<Box<dyn std::io::Read + Send>, StorageError> {
+        self.source
+            .trial_entrypoint(&selected.stage)
+            .map_err(|_| StorageError::ViewUnavailable)
     }
 
     fn qualifies(&self, state: &UpdateState, now: i64) -> bool {

@@ -88,6 +88,7 @@ pub mod repository_deletion;
 pub mod repository_delivery;
 pub mod route;
 pub mod routing;
+pub mod running_image;
 pub mod screen;
 pub mod settings_ops;
 pub mod settings_screen;

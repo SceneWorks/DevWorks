@@ -263,6 +263,35 @@ impl ReleaseSource for NativeReleaseSource {
         Ok(staged)
     }
 
+    fn trial_entrypoint(
+        &self,
+        expected: &StagedRelease,
+    ) -> Result<Box<dyn Read + Send>, ReleaseError> {
+        let stage = self.open_stage(expected)?;
+        let manifest = &expected.manifest;
+        let entry = manifest.entrypoint();
+        let mut reader = stage
+            .open_member(ARCHIVE, manifest.archive.bytes)
+            .map_err(storage)?
+            .reader;
+        for item in &manifest.files {
+            if item.path == entry.path {
+                // The artifact publisher verifies the signed size and SHA-256 of this open stream.
+                return Ok(Box::new(reader.take(item.content.bytes)));
+            }
+            if io::copy(
+                &mut reader.by_ref().take(item.content.bytes),
+                &mut io::sink(),
+            )
+            .map_err(|_| rejected("The staged archive could not be read."))?
+                != item.content.bytes
+            {
+                return Err(rejected("The staged archive is incomplete."));
+            }
+        }
+        Err(rejected("The signed staged executable is unavailable."))
+    }
+
     fn retain(&self, keep: &[&str]) {
         let Ok(root) =
             ArchiveDirectory::open(&self.root, None).and_then(|profile| profile.child(STAGING))

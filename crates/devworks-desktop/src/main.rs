@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod running_image;
+use devworks_desktop::running_image;
 
 struct App {
     shell: Shell,

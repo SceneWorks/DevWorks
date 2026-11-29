@@ -607,9 +607,13 @@ impl NativeTrials {
                         owner: ctx.principal().clone(),
                         project: project.clone(),
                         arm,
-                        build_preparation: build
-                            .as_ref()
-                            .and_then(|_| self.builds.as_ref()?.authority.preparation.clone()),
+                        build_preparation: build.as_ref().and_then(|_| {
+                            self.builds
+                                .as_ref()?
+                                .authority
+                                .preparation()
+                                .map(str::to_owned)
+                        }),
                         build,
                         instruction: instruction.clone(),
                         tier: tier.clone(),

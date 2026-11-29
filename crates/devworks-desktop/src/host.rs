@@ -1268,8 +1268,7 @@ impl Backend for DesktopBackend {
     fn evaluate_app_update(
         &self,
         proposal: &Id,
-        project: devworks_core::protocol::ProjectId,
-        experiment: &Id,
+        input: crate::backend::BuildEvaluationInput,
         received: ControlEpoch,
     ) -> Result<UpdateStatus, String> {
         if !self.host.runtime.control_quiet_since(received) {
@@ -1289,14 +1288,15 @@ impl Backend for DesktopBackend {
             .host
             .ctx
             .clone()
-            .with_lineage(Some(project.clone()), None, None);
+            .with_lineage(Some(input.project.clone()), None, None);
         crate::build_evaluation::run(
             &self.host.runtime,
             &self.host.async_runtime,
             &self.host.ctx,
             &ctx,
             proposal,
-            experiment,
+            input,
+            &self.host.updates,
             selected,
             image,
         )?;

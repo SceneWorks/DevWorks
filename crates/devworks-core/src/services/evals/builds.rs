@@ -38,8 +38,8 @@ pub struct ReleasePair {
 pub struct AuthorizedPair {
     pair: ReleasePair,
     identity: Digest,
-    pub preparation:Option<String>,
-    staged_release:Option<super::trial::StagedBuild>,
+    preparation: Option<String>,
+    staged_release: Option<super::trial::StagedBuild>,
 }
 impl AuthorizedPair {
     pub fn verify(
@@ -62,13 +62,13 @@ impl AuthorizedPair {
     }
 
     /// Bind a verified, current stage to the kernel-measured baseline and the two
-    /// exact project-visible artifact references selected for this evaluation.
+    /// lengths of the opened installed image and signed candidate entrypoint.
     pub fn from_verified_update(
         update: &crate::services::update::BuildEvaluationCandidate,
         running_image: &Digest,
         proposal: &Id,
         project: ProjectId,
-        images: &[ArtifactRef; 2],
+        installed_length: u64,
     ) -> Result<Self, &'static str> {
         let old = update
             .change
@@ -77,20 +77,16 @@ impl AuthorizedPair {
             .ok_or("installed build unavailable")?;
         let stage = &update.stage.manifest;
         if &old.content != running_image
-            || images[0].sha256 != old.content
-            || images[1].sha256 != update.change.candidate.content
-            || images[1].byte_length.get() as u64 != stage.entrypoint().content.bytes
             || stage.entrypoint().content.sha256 != update.change.candidate.content.as_str()
         {
             return Err("selected images differ from the running app or signed stage");
         }
-        let pin =
-            |reference: &ArtifactRef, revision: SubjectRevision, source: String| ReleaseImage {
-                source_commit: source,
-                revision,
-                byte_length: reference.byte_length.get() as u64,
-                media_type: reference.media_type.clone(),
-            };
+        let pin = |byte_length: u64, revision: SubjectRevision, source: String| ReleaseImage {
+            source_commit: source,
+            revision,
+            byte_length,
+            media_type: "application/octet-stream".into(),
+        };
         let pair = ReleasePair {
             schema: "devworks-build-trial-pair/v1".into(),
             repository: stage.product.clone(),
@@ -99,20 +95,25 @@ impl AuthorizedPair {
             operating_system: std::env::consts::OS.into(),
             architecture: std::env::consts::ARCH.into(),
             worker_protocol: 1,
-            baseline: pin(&images[0], old.clone(), update.baseline_build.clone()),
+            baseline: pin(installed_length, old.clone(), update.baseline_build.clone()),
             candidate: pin(
-                &images[1],
+                stage.entrypoint().content.bytes,
                 update.change.candidate.clone(),
                 stage.build.clone(),
             ),
         };
-        let identity = crate::fingerprint::sha256_hex(&serde_json::to_vec(&(
-            "verified-update-build-trial-v1",
-            proposal,
-            &update.preparation,
-            &update.stage.manifest_digest,
-            &pair,
-        )).map_err(|_|"invalid package identity")?).try_into().map_err(|_|"invalid package identity")?;
+        let identity = crate::fingerprint::sha256_hex(
+            &serde_json::to_vec(&(
+                "verified-update-build-trial-v1",
+                proposal,
+                &update.preparation,
+                &update.stage.manifest_digest,
+                &pair,
+            ))
+            .map_err(|_| "invalid package identity")?,
+        )
+        .try_into()
+        .map_err(|_| "invalid package identity")?;
         let mut selection = Self::checked(pair, identity)?;
         selection.preparation = Some(update.preparation.clone());
         selection.staged_release = Some(
@@ -140,7 +141,12 @@ impl AuthorizedPair {
         {
             return Err("incompatible build authorization");
         }
-        Ok(Self {pair,identity,preparation:None,staged_release:None})
+        Ok(Self {
+            pair,
+            identity,
+            preparation: None,
+            staged_release: None,
+        })
     }
 
     pub(crate) fn image(&self, role: BuildArm) -> &ReleaseImage {
@@ -172,13 +178,16 @@ impl AuthorizedPair {
             return Err(StorageError::ScopeDenied);
         }
         Ok(BuildEvidence {
-            staged_release:self.staged_release.clone(),
+            staged_release: self.staged_release.clone(),
             role,
             authorization: self.identity.clone(),
             source_commit: pin.source_commit.clone(),
             artifact,
             worker_protocol: self.pair.worker_protocol,
         })
+    }
+    pub fn preparation(&self) -> Option<&str> {
+        self.preparation.as_deref()
     }
     pub fn revision(&self, role: BuildArm) -> SubjectRevision {
         self.image(role).revision.clone()
