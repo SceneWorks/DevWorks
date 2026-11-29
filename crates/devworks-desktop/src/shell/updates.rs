@@ -168,7 +168,7 @@ impl Panel {
 
                     if let Some(update) = &status.current {
                         ui.collapsing("Evaluate the staged build", |ui| {
-                            ui.label("Both builds run against disposable copies of the selected project’s approved fixtures.");
+                            ui.label("Both builds use the same public fixture. With no applicable approved suite, DevWorks runs a built-in diagnostic.");
                             ui.label("Trial project ID");
                             ui.text_edit_singleline(&mut self.evaluation_project);
                             ui.label("Model ID");

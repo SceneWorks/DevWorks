@@ -70,7 +70,7 @@ impl FrozenMeasurement {
             ) && !expected.share_with_build_workers
             {
                 return Err(
-                    "The approved case does not release its public fixture to build workers."
+                    "The approved suite keeps this case private. A public build fixture requires shareWithBuildWorkers in the approved comparison.json."
                         .into(),
                 );
             }
