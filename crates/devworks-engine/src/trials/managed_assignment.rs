@@ -1165,11 +1165,17 @@ async fn local_authority(
             .authority()
             .principal(&session.agent_id)?
             .ok_or(StorageError::ScopeDenied)?;
-        let live = a.state == AssignmentState::Active && act.phase == ActivationPhase::Running;
-        let interrupted = a.state == AssignmentState::Waiting
-            && act.phase == ActivationPhase::Stopped
-            && act.outcome == Some(devworks_core::ports::storage::ActivationOutcome::Interrupted)
-            && s.stamp().boot_id.as_ref() != Some(&act.boot_id);
+        let same_boot = s.stamp().boot_id.as_ref() == Some(&act.boot_id);
+        let running = a.state == AssignmentState::Active && act.phase == ActivationPhase::Running;
+        let live = same_boot && running;
+        // Opening does not itself recover a previous boot. Use its sealed receipt until
+        // the restart owner fences and reconciles the old activation.
+        let interrupted = !same_boot
+            && (running
+                || (a.state == AssignmentState::Waiting
+                    && act.phase == ActivationPhase::Stopped
+                    && act.outcome
+                        == Some(devworks_core::ports::storage::ActivationOutcome::Interrupted)));
         if !(live || interrupted)
             || !principal.active
             || principal.kind != PrincipalKind::Agent
