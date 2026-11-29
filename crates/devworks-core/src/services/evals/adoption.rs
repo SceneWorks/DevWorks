@@ -49,6 +49,12 @@ pub(crate) enum Reader<'a> {
     Snapshot(&'a dyn ReadSnapshot),
     Write(&'a mut dyn WriteTransaction),
 }
+#[derive(Clone, Copy)]
+pub(crate) struct ManagedReview<'a> {
+    pub viewer: &'a crate::context::InvocationContext,
+    pub proposal: &'a Id,
+    pub artifacts: Option<&'a crate::services::artifacts::ArtifactService>,
+}
 impl Reader<'_> {
     fn running_image(&self) -> Option<Digest> {
         match self {
@@ -72,14 +78,48 @@ impl Reader<'_> {
         &mut self,
         owner: &crate::context::InvocationContext,
         assignment: &crate::protocol::AssignmentId,
+        artifacts: Option<&crate::services::artifacts::ArtifactService>,
     ) -> Result<Option<Digest>, StorageError> {
-        use super::managed_profile::assignment::FrozenAssignment;
+        use super::managed_profile::assignment::{FrozenAssignment, IndependentReview};
         let captured = match self {
             Self::Snapshot(s) => FrozenAssignment::capture(*s, owner, assignment),
             Self::Write(t) => FrozenAssignment::capture_in(*t, owner, assignment),
         };
         match captured {
-            Ok(source) => source.digest().map(Some),
+            Ok(source) => {
+                if let Some(files) = artifacts {
+                    let review: Box<dyn Iterator<Item = &_>> = match &source.independent_review {
+                        Some(IndependentReview::Plan { draft, .. }) => {
+                            Box::new(std::iter::once(&draft.content))
+                        }
+                        Some(IndependentReview::Code(code)) => Box::new(
+                            code.input
+                                .source_artifacts
+                                .iter()
+                                .map(|file| &file.reference),
+                        ),
+                        None => Box::new(std::iter::empty()),
+                    };
+                    let stored = self.artifacts();
+                    for reference in source
+                        .redirects
+                        .iter()
+                        .flat_map(|r| &r.attachments)
+                        .chain(
+                            source
+                                .ancestors
+                                .iter()
+                                .filter_map(|a| a.checkpoint.as_ref().map(|c| &c.record.content)),
+                        )
+                        .chain(review)
+                    {
+                        if !files.exact_bytes_available(stored, reference)? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                source.digest().map(Some)
+            }
             Err(
                 StorageError::ScopeDenied
                 | StorageError::ViewUnavailable
@@ -122,10 +162,10 @@ impl Reader<'_> {
 fn namespace(change: &Change, suite: Option<&Id>) -> String {
     format!("eval.proposal.{}", digest(&json!([change, suite])))
 }
-fn managed_namespace(change: &Change, suite: &Id, proposal: &Id) -> String {
+fn managed_namespace(change: &Change, suite: &Id, proposal: &Id, binding: &Digest) -> String {
     format!(
         "eval.proposal.{}",
-        digest(&json!([change, suite, proposal]))
+        digest(&json!([change, suite, proposal, binding]))
     )
 }
 
@@ -455,7 +495,7 @@ pub fn attach_comparison(
         "binding":definition.binding()?,"evidenceDigest":evidence.evidence_digest(),"measurement": definition.measurement,
         "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label});
     let namespace = if let Some(proof) = managed {
-        let key = managed_namespace(change, &item.id, proof.proposal());
+        let key = managed_namespace(change, &item.id, proof.proposal(), proof.proposal_binding());
         body["managedTrialProvenance"] = proof.displayed_provenance();
         body["managedProof"] = json!(proof);
         key
@@ -642,15 +682,22 @@ pub(crate) fn evaluate_for(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
     change: &Change,
-    reviewed: Option<(&crate::context::InvocationContext, &Id)>,
+    reviewed: Option<ManagedReview<'_>>,
 ) -> Result<Value, StorageError> {
     let suites = applicable(read, scope, &change.subject)?;
     let prepared = fingerprint(read, scope, change, &suites)?;
     let managed_subject = super::managed_profile::measures_managed_auto(&change.subject);
+    let managed_review = match reviewed {
+        Some(review) if managed_subject => {
+            settings::managed_proposal_binding(read.config(), review.proposal)?
+                .map(|binding| (review.proposal, binding))
+        }
+        _ => None,
+    };
     let mut results = Vec::new();
     for (item, rev) in &suites {
-        let key = match reviewed {
-            Some((_, proposal)) if managed_subject => managed_namespace(change, &item.id, proposal),
+        let key = match &managed_review {
+            Some((proposal, binding)) => managed_namespace(change, &item.id, proposal, binding),
             _ => namespace(change, Some(&item.id)),
         };
         let stored = read.config().current(scope, &key)?;
@@ -662,9 +709,14 @@ pub(crate) fn evaluate_for(
                 .as_mut()
                 .and_then(|body| body.as_object_mut()?.remove("managedProof"));
             let supported = match (reviewed, proof) {
-                (Some((owner, id)), Some(proof)) => {
+                (Some(review), Some(proof)) if review.artifacts.is_some() => {
                     match serde_json::from_value::<managed::Proof>(proof) {
-                        Ok(proof) => proof.is_current(read, owner, id)?,
+                        Ok(proof) => proof.is_current(
+                            read,
+                            review.viewer,
+                            review.proposal,
+                            review.artifacts,
+                        )?,
                         Err(_) => false,
                     }
                 }
@@ -777,6 +829,20 @@ mod tests {
             );
             assert!(accepts(&human, "Reviewed change"));
             assert!(!accepts(&human, " "));
+            let managed = |outcome| {
+                json!({
+                    "label": outcome,
+                    "subject": {"subject":{"kind":"Routing", "name":crate::settings::catalog::MANAGED_AUTO_KEY}},
+                })
+            };
+            let managed_human = review(vec![managed(label)], false).unwrap();
+            let bound = decision_reason(&managed_human, "Reviewed change", false).unwrap();
+            assert!(accepts(&managed_human, &bound));
+            assert!(!accepts(&managed_human, "Reviewed change"));
+            assert!(!accepts(
+                &review(vec![managed("changed")], false).unwrap(),
+                &bound
+            ));
             let agent = review(vec![result], true).unwrap();
             let needs_override = matches!(label, "regressed" | "unvalidated");
             let reason = decision_reason(&agent, "Reviewed change", needs_override).unwrap();

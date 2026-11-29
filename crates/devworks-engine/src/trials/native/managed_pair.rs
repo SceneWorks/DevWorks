@@ -103,6 +103,7 @@ impl NativeTrials {
             result.isolation_verified = true;
             result.managed = Some(ManagedTrialEvidence {
                 profile: profile.key().clone(),
+                proposal_binding: binding.proposal_binding.clone(),
                 source: profile.source_digest().clone(),
                 routing: profile.routing_digest().clone(),
                 assignment_producer: profile.assignment_producer().clone(),

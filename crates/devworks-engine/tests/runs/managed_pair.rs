@@ -427,11 +427,35 @@ async fn qualify(directory: &Path, worker: bool) {
             )
             .await
             .unwrap();
+        #[cfg(feature = "test-support")]
+        if index == 0 {
+            use devworks_engine::trials::native::managed_effect::ManagedInterruption;
+            trials.interrupt_managed_once(ManagedInterruption::BeforeDispatch);
+            assert!(matches!(
+                trials
+                    .repetition(&owner, &arms[0], 1, Cancellation::new())
+                    .await,
+                Err(StorageError::Busy)
+            ));
+            assert_eq!(wire.requests.lock().unwrap().len(), previous_requests);
+        }
         let baseline = trials
             .repetition(&owner, &arms[0], 1, Cancellation::new())
             .await
             .unwrap();
         assert_eq!(wire.requests.lock().unwrap().len() - previous_requests, 1);
+        #[cfg(feature = "test-support")]
+        if index == 0 {
+            use devworks_engine::trials::native::managed_effect::ManagedInterruption;
+            trials.interrupt_managed_once(ManagedInterruption::BeforeAcknowledgement);
+            assert!(matches!(
+                trials
+                    .repetition(&owner, &arms[1], 1, Cancellation::new())
+                    .await,
+                Err(StorageError::CommitUnknown)
+            ));
+            assert_eq!(wire.requests.lock().unwrap().len() - previous_requests, 2);
+        }
         let candidate_run = || trials.repetition(&owner, &arms[1], 1, Cancellation::new());
         let (candidate, duplicate) = tokio::join!(candidate_run(), candidate_run());
         let candidate = candidate.unwrap();
@@ -517,6 +541,22 @@ async fn qualify(directory: &Path, worker: bool) {
     let rationale =
         adoption::decision_reason(review, "Approve the observed matched results.", false).unwrap();
     if worker {
+        let path = read(&*f.store, |s| s.artifacts().blob(task.sha256.as_str()))
+            .map(|blob| f.h.root.join(blob.relative_path))
+            .unwrap();
+        let hidden = path.with_extension("removed-for-approval-check");
+        std::fs::rename(&path, &hidden).unwrap();
+        let missing = preview(&f, &app, &f.user, &proposal);
+        assert_eq!(
+            missing["reviewedContent"]["evaluation"]["overrideRequired"],
+            true
+        );
+        assert!(matches!(
+            decision(&decide(&f, &app, &f.user, &reviewed, &rationale)),
+            DomainDecision::Refused { .. }
+        ));
+        std::fs::rename(&hidden, &path).unwrap();
+        assert_eq!(preview(&f, &app, &f.user, &proposal), reviewed);
         f.tx(|_, tx| {
             let mut suite = tx
                 .instructions()
@@ -540,7 +580,8 @@ async fn qualify(directory: &Path, worker: bool) {
     } else {
         applied(&decide(&f, &app, &f.user, &reviewed, &rationale));
     }
-    assert_eq!(preview(&f, &app, &f.user, &proposal)["state"], "Approved");
+    let approved = preview(&f, &app, &f.user, &proposal);
+    assert_eq!(approved["state"], "Approved");
     app.shutdown().await;
     drop(trials);
     drop(app);
@@ -549,6 +590,18 @@ async fn qualify(directory: &Path, worker: bool) {
     h.wait_released();
     let config = sqlite_config(&h);
     let store = SqliteStore::open(config).unwrap();
+    let history = read(&store, |snapshot| {
+        snapshot
+            .decisions()
+            .human_decision(ApprovalSource::Settings, &proposal)
+    })
+    .unwrap();
+    assert_eq!(
+        history
+            .reviewed_snapshot
+            .pointer("/reviewedContent/evaluation"),
+        approved.pointer("/reviewedContent/evaluation")
+    );
     for (_, baseline, candidate) in observed {
         for receipt in [baseline, candidate] {
             let reopened = read(&store, |snapshot| {

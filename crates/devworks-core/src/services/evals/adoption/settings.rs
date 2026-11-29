@@ -100,6 +100,31 @@ pub fn trial_value(
     resolve_trial_value(snapshot.configuration(), ctx, id, key, candidate)
 }
 
+/// Identity of the precise pending proposal, independent of equivalent effective changes.
+pub fn managed_proposal_binding(
+    read: &dyn ConfigurationRead,
+    id: &Id,
+) -> Result<Option<Digest>, StorageError> {
+    let Some(proposal) = read.proposal(id)?.filter(|p| {
+        p.scope == ConfigScope::Workspace
+            && p.namespace == "settings"
+            && p.state == ProposalState::Pending
+    }) else {
+        return Ok(None);
+    };
+    let Some(content) = proposal.body["contentDigest"].as_str() else {
+        return Ok(None);
+    };
+    if !crate::fingerprint::is_lower_hex(content, 64) {
+        return Ok(None);
+    }
+    Ok(Some(Digest(digest(&json!([
+        id,
+        proposal.revision,
+        content
+    ])))))
+}
+
 /// Recheck a prepared settings subject inside the parent provider claim's transaction.
 pub fn validate_managed_preparation(
     tx: &mut dyn WriteTransaction,
@@ -174,11 +199,22 @@ pub(crate) fn review_for(
     p: &ProposalRecord,
     human: bool,
     viewer: &crate::context::InvocationContext,
+    artifacts: Option<&crate::services::artifacts::ArtifactService>,
 ) -> Result<Option<Value>, StorageError> {
     let current = model::current_layer(read.config(), &p.scope)?;
     let entries = crate::settings::service::proposal_entries(p)?;
     let plan = model::plan(&current, &entries);
-    plan_review(read, &current, &plan, human, Some((viewer, &p.id)))
+    plan_review(
+        read,
+        &current,
+        &plan,
+        human,
+        Some(ManagedReview {
+            viewer,
+            proposal: &p.id,
+            artifacts,
+        }),
+    )
 }
 
 pub(crate) fn plan_review(
@@ -186,7 +222,7 @@ pub(crate) fn plan_review(
     current: &Layer,
     plan: &Plan,
     human: bool,
-    reviewed: Option<(&crate::context::InvocationContext, &Id)>,
+    reviewed: Option<ManagedReview<'_>>,
 ) -> Result<Option<Value>, StorageError> {
     let subjects = changes(read.config(), current, plan)?;
     let evidence = subjects

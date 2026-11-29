@@ -49,6 +49,7 @@ pub(crate) fn matched_pair(
     if base.profile.arm != Arm::Baseline
         || cand.profile.arm != Arm::Candidate
         || base.profile != candidate_key
+        || base.proposal_binding != cand.proposal_binding
         || base.child_store == cand.child_store
         || base.policy_enabled == cand.policy_enabled
         || base.source != cand.source

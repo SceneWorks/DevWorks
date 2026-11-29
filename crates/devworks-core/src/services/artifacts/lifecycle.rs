@@ -1504,3 +1504,33 @@ impl crate::providers::materialize::ExactArtifacts for ArtifactService {
             .map_err(|_| crate::providers::ProviderError::MaterialUnavailable)
     }
 }
+
+impl ArtifactService {
+    /// Revalidate an already authorized immutable reference without exposing its contents.
+    /// The caller owns the live metadata and entitlement checks in this snapshot or write.
+    pub(crate) fn exact_bytes_available(
+        &self,
+        artifacts: &dyn crate::ports::storage::ArtifactRead,
+        reference: &ArtifactRef,
+    ) -> Result<bool, StorageError> {
+        let Some(version) = artifacts.version(&reference.version_id)?.filter(|version| {
+            version.live()
+                && version.artifact_id == reference.artifact_id
+                && version.blob_digest == reference.sha256.as_str()
+                && version.byte_count == reference.byte_length.get()
+                && version.media_type == reference.media_type
+        }) else {
+            return Ok(false);
+        };
+        Ok(self
+            .files
+            .read_range(
+                &version.blob_digest,
+                &version.blob_generation,
+                reference.byte_length.get() as u64,
+                0,
+                0,
+            )
+            .is_ok())
+    }
+}

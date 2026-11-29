@@ -48,6 +48,7 @@ pub struct BuildEvidence {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedTrialEvidence {
     pub profile: super::managed_profile::ProfileKey,
+    pub proposal_binding: Digest,
     pub source: Digest,
     pub routing: Digest,
     pub assignment_producer: Digest,

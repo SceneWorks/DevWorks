@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Proof {
     proposal: Id,
+    proposal_binding: Digest,
     project: ProjectId,
     owner: ActorId,
     evaluator: Digest,
@@ -21,6 +22,9 @@ pub(super) struct Proof {
 impl Proof {
     pub(super) fn proposal(&self) -> &Id {
         &self.proposal
+    }
+    pub(super) fn proposal_binding(&self) -> &Digest {
+        &self.proposal_binding
     }
 
     pub(super) fn displayed_provenance(&self) -> Value {
@@ -55,6 +59,7 @@ impl Proof {
             };
             let current = proof.get_or_insert_with(|| Self {
                 proposal: native.profile.proposal.clone(),
+                proposal_binding: native.proposal_binding.clone(),
                 project: native.profile.project.clone(),
                 owner: owner.principal().clone(),
                 evaluator: native.evaluation_producer.clone(),
@@ -62,6 +67,7 @@ impl Proof {
                 sources: Vec::new(),
             });
             if current.proposal != native.profile.proposal
+                || current.proposal_binding != native.proposal_binding
                 || current.project != native.profile.project
                 || current.evaluator != native.evaluation_producer
                 || current.task != native.task
@@ -78,7 +84,7 @@ impl Proof {
             }
         }
         if let Some(proof) = &proof
-            && !proof.is_current(&mut Reader::Write(tx), owner, &proof.proposal)?
+            && !proof.is_current(&mut Reader::Write(tx), owner, &proof.proposal, None)?
         {
             return Ok(None);
         }
@@ -90,8 +96,11 @@ impl Proof {
         read: &mut Reader<'_>,
         owner: &InvocationContext,
         proposal: &Id,
+        artifacts: Option<&crate::services::artifacts::ArtifactService>,
     ) -> Result<bool, StorageError> {
         if &self.proposal != proposal
+            || super::settings::managed_proposal_binding(read.config(), proposal)?.as_ref()
+                != Some(&self.proposal_binding)
             || &self.owner != owner.principal()
             || read.running_image().as_ref() != Some(&self.evaluator)
             || !task_is_current(read.artifacts(), &self.project, &self.task)?
@@ -99,8 +108,17 @@ impl Proof {
         {
             return Ok(false);
         }
+        if let Some(files) = artifacts
+            && !files.exact_bytes_available(read.artifacts(), &self.task.artifact)?
+        {
+            return Ok(false);
+        }
         for (assignment, expected) in &self.sources {
-            if read.assignment_source(owner, assignment)?.as_ref() != Some(expected) {
+            if read
+                .assignment_source(owner, assignment, artifacts)?
+                .as_ref()
+                != Some(expected)
+            {
                 return Ok(false);
             }
         }

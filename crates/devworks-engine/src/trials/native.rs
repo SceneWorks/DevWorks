@@ -81,6 +81,7 @@ struct ManagedBinding {
     subject: Id,
     setting: SubjectRevision,
     preparation: Digest,
+    proposal_binding: Digest,
     source: Digest,
     routing: Digest,
     evaluator: Digest,
@@ -421,45 +422,59 @@ impl NativeTrials {
             task.0,
             task.1,
         )?;
-        let (subject, values, settings, preparation, evaluator) = store::read(&self.store, {
-            let (ctx, controls, case) = (ctx.clone(), controls.clone(), case.clone());
-            move |read| {
-                let evaluator = read.running_image().ok_or(StorageError::ViewUnavailable)?;
-                let (scope, change, baseline) = adoption::settings::trial_value(
-                    read,
-                    &ctx,
-                    &controls.subject,
-                    MANAGED_AUTO_KEY,
-                    false,
-                )?;
-                let (candidate_scope, _, candidate) = adoption::settings::trial_value(
-                    read,
-                    &ctx,
-                    &controls.subject,
-                    MANAGED_AUTO_KEY,
-                    true,
-                )?;
-                if scope != ConfigScope::Workspace
-                    || candidate_scope != scope
-                    || baseline == candidate
-                {
-                    return Err(StorageError::ScopeDenied);
+        let (subject, values, settings, preparation, proposal_binding, evaluator) =
+            store::read(&self.store, {
+                let (ctx, controls, case) = (ctx.clone(), controls.clone(), case.clone());
+                move |read| {
+                    let evaluator = read.running_image().ok_or(StorageError::ViewUnavailable)?;
+                    let (scope, change, baseline) = adoption::settings::trial_value(
+                        read,
+                        &ctx,
+                        &controls.subject,
+                        MANAGED_AUTO_KEY,
+                        false,
+                    )?;
+                    let (candidate_scope, _, candidate) = adoption::settings::trial_value(
+                        read,
+                        &ctx,
+                        &controls.subject,
+                        MANAGED_AUTO_KEY,
+                        true,
+                    )?;
+                    if scope != ConfigScope::Workspace
+                        || candidate_scope != scope
+                        || baseline == candidate
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    authorize_case(read, &scope, &change.subject, &controls, &case)?;
+                    let preparation =
+                        Digest::try_from(adoption::preparation(read, &scope, &change)?)
+                            .map_err(invalid)?;
+                    let proposal_binding = adoption::settings::managed_proposal_binding(
+                        read.configuration(),
+                        &controls.subject,
+                    )?
+                    .ok_or(StorageError::ScopeDenied)?;
+                    let values = [
+                        baseline.as_bool().ok_or(StorageError::ScopeDenied)?,
+                        candidate.as_bool().ok_or(StorageError::ScopeDenied)?,
+                    ];
+                    let settings = [
+                        change.baseline.ok_or(StorageError::ViewUnavailable)?,
+                        change.candidate,
+                    ];
+                    Ok((
+                        change.source_id,
+                        values,
+                        settings,
+                        preparation,
+                        proposal_binding,
+                        evaluator,
+                    ))
                 }
-                authorize_case(read, &scope, &change.subject, &controls, &case)?;
-                let preparation = Digest::try_from(adoption::preparation(read, &scope, &change)?)
-                    .map_err(invalid)?;
-                let values = [
-                    baseline.as_bool().ok_or(StorageError::ScopeDenied)?,
-                    candidate.as_bool().ok_or(StorageError::ScopeDenied)?,
-                ];
-                let settings = [
-                    change.baseline.ok_or(StorageError::ViewUnavailable)?,
-                    change.candidate,
-                ];
-                Ok((change.source_id, values, settings, preparation, evaluator))
-            }
-        })
-        .await?;
+            })
+            .await?;
         let campaign = campaign(ctx, &controls.id);
         let (source, routing, current_preparation) = self
             .managed_assignments
@@ -495,6 +510,7 @@ impl NativeTrials {
                     subject: subject.clone(),
                     setting,
                     preparation: preparation.clone(),
+                    proposal_binding: proposal_binding.clone(),
                     source: source.clone(),
                     routing: routing.clone(),
                     evaluator: evaluator.clone(),

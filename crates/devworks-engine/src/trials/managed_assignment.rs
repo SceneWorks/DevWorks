@@ -1495,6 +1495,11 @@ impl ManagedProfile {
                     && binding.source == self.source
                     && binding.routing == self.routing.digest =>
             {
+                let proposal =
+                    adoption::settings::managed_proposal_binding(tx.configuration(), &k.proposal)?;
+                if proposal.as_ref() != Some(&binding.proposal_binding) {
+                    return Err(StorageError::ScopeDenied);
+                }
                 Some((&scorer, &binding.task))
             }
             None if manifest.managed == Some(k.arm) => None,
