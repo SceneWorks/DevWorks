@@ -68,7 +68,7 @@ fn export(path: &Path, captured: i64, title: &str) {
 
 /// The schema revision that carries the DW-54 import additions; revisions 1 and 2 stay as
 /// published.
-const CURRENT: u32 = 19;
+const CURRENT: u32 = 34;
 
 fn config_body() -> Value {
     json!({"source":{"rootId":"work-import-inbox","relative":"source.ndjson"},
@@ -226,24 +226,27 @@ fn native_v1_import_deduplicates_preserves_history_and_never_adopts_source_work(
         },
     )
     .unwrap();
-    match query(
-        b,
-        "imports.history",
-        CURRENT,
-        json!({"workId":work,"page":{"limit":10}}),
-    )
-    .unwrap()
-    {
-        OperationResult::ImportsHistory { value } => {
-            assert!(value.items.0.iter().any(|r| r.kind.0 == "Comment"
-                && r.evidence.0["source"]["body"] == "Original historical comment"));
-            assert!(
-                !serde_json::to_string(&value)
-                    .unwrap()
-                    .contains("Outside selection")
-            );
+    // The signed installers used revision 1, and the previous feature build used 19.
+    for revision in [1, 19, CURRENT] {
+        match query(
+            b,
+            "imports.history",
+            revision,
+            json!({"workId":work,"page":{"limit":10}}),
+        )
+        .unwrap()
+        {
+            OperationResult::ImportsHistory { value } => {
+                assert!(value.items.0.iter().any(|r| r.kind.0 == "Comment"
+                    && r.evidence.0["source"]["body"] == "Original historical comment"));
+                assert!(
+                    !serde_json::to_string(&value)
+                        .unwrap()
+                        .contains("Outside selection")
+                );
+            }
+            other => panic!("unexpected history {other:?}"),
         }
-        other => panic!("unexpected history {other:?}"),
     }
     let old = apply_frame(b, &cfg, &preview, 1);
     let rejected = ops::accepted_decision(b.command("imports.apply", &old));
@@ -309,16 +312,6 @@ fn native_runtime_accepts_export_from_frozen_mariadb_schema_when_supplied() {
     };
     assert!(project.iter().any(|row| row.kind.0 == "Session"
         && row.evidence.0["source"]["transcriptAvailability"].is_string()));
-    assert!(
-        query(
-            b,
-            "imports.history",
-            1,
-            json!({"workId":local("Item",ITEM),"page":{"limit":20}}),
-        )
-        .is_err(),
-        "imports.history is not negotiable at the published revision 1"
-    );
     let history = match query(
         b,
         "imports.history",

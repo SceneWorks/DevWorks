@@ -17,7 +17,10 @@ use devworks_desktop::{
     documents_ops, documents_screen::Change, frame, ops, route::Route, shell::Shell,
 };
 use eframe::egui::accesskit::Role;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use std::sync::Arc;
 
 fn open_tab(h: &mut Harness<'_, Shell>) {
@@ -52,6 +55,20 @@ fn wait_for_index(h: &mut Harness<'_, Shell>) {
                     .is_some_and(|count| count.get() > 0)
             })
     });
+}
+
+/// Waits out a background access re-check: while it runs the detail pane shows only
+/// "Checking access to retained sources…" (DW-463), so its text and controls are absent.
+fn wait_for_access(h: &mut Harness<'_, Shell>) {
+    step_until(
+        h,
+        "the document detail is shown after its access check",
+        |shell| {
+            let docs = &shell.knowledge.documents;
+            !docs.validating_access && docs.detail.is_some()
+        },
+    );
+    h.step();
 }
 
 fn resolve(b: &dyn devworks_desktop::backend::Backend, citation: Citation) -> String {
@@ -119,6 +136,26 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
     assert!(activity.indexed_at_ms.is_some());
     assert_eq!(activity.chunk_count.as_ref().unwrap().get(), 1);
     assert!(activity.attempts.0.is_empty());
+
+    // The two distributed installers used 10 and 13 for these document shapes.
+    // Read the same indexed version through both wire histories.
+    for (revision, has_activity) in [(10, false), (25, false), (13, true), (28, true)] {
+        let request = frame::fixture::at_revision(
+            documents_ops::read(&*backend, original.clone(), None),
+            revision,
+        );
+        let (
+            OperationResult::DocumentsRead {
+                value: DocumentResult::Current(detail),
+            },
+            _,
+        ) = ops::query_result(backend.query("documents.read", &request)).unwrap()
+        else {
+            panic!("expected exact document detail at revision {revision}");
+        };
+        assert_eq!(detail.index_activity.is_some(), has_activity);
+        assert_eq!(detail.inspection.is_some(), has_activity);
+    }
 
     type_search(&mut h, "botanical");
     let result = h.state().knowledge.documents.results.as_ref().unwrap();
@@ -215,11 +252,19 @@ fn dropped_source_is_shared_and_moved_by_the_real_scope_controls() {
         .expect("dropped original");
     click(&mut h, Role::Button, "Index document");
     wait_for_index(&mut h);
+    wait_for_access(&mut h);
     assert!(has_text(&h, "Owner · Archive A"));
+    // Pick while the popup is open: a settle here can run a refresh that re-checks access,
+    // which hides the picker for a frame and closes its popup.
+    wait_for_access(&mut h);
     h.get_by_role_and_label(Role::ComboBox, "Destination project")
         .click();
-    settle(&mut h);
-    h.get_by_label("Archive B").click();
+    h.step();
+    h.step();
+    h.query_all_by_label("Archive B")
+        .find(|n| n.accesskit_node().role() != Role::ComboBox)
+        .expect("Archive B in the destination picker")
+        .click();
     settle(&mut h);
     click(&mut h, Role::Button, "Share document");
     assert!(has_text(&h, "Document shared."));

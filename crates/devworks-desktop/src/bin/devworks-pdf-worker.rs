@@ -146,6 +146,7 @@ fn serve(mut input: File, mut output: File, fault: Option<Fault>) -> io::Result<
         }
     }
     let control = ExtractionControl {
+        clock: &devworks_core::ports::SystemMonotonicClock,
         deadline: Instant::now() + Duration::from_secs(WORKER_SECONDS),
         cancelled: &|| false,
     };

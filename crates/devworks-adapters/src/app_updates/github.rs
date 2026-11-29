@@ -52,7 +52,7 @@ pub(super) fn discover(
         let exchange = transport.send_with_headers(&request).map_err(|_| {
             ReleaseError::rejected("The DevWorks release feed could not be reached.")
         })?;
-        let control = ResponseControl::observe(&exchange, now, 0).map_err(|_| {
+        let control = ResponseControl::observe(&exchange, now, 0, false).map_err(|_| {
             ReleaseError::rejected("GitHub returned invalid release response headers.")
         })?;
         let next = next_page(&control.links, number)?;

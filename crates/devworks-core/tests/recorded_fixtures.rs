@@ -53,6 +53,12 @@ fn ok<T>(_: &T) -> Result<(), String> {
 }
 /// `<schema>.rN` is schema revision N's document of `<schema>`; a plain name is revision 1.
 fn entry_revision(entry: &str) -> (&str, u32) {
+    if let Some((base, alias)) = entry.rsplit_once(".compat")
+        && let Some((wire, _)) = alias.split_once("to")
+        && let Ok(revision) = wire.parse()
+    {
+        return (base, revision);
+    }
     entry
         .rsplit_once(".r")
         .and_then(|(base, r)| Some((base, r.parse::<u32>().ok().filter(|r| *r >= 2)?)))
@@ -359,7 +365,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2249), 2249);
+    assert_eq!(run("domain-fixtures.json", 2495), 2495);
 }
 
 #[test]
@@ -460,15 +466,29 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // .entity_bundle, .entity_graph, .claim_bundle, .expand_frontier, .query, .tagged_lessons and
     // approvals.review_queue); addons.invoke and addons.invocation arrive at revision 8;
     // router.catalog revision 4 (offeredEfforts) adds one.
-    // Document detail and exact citation opening cover seven revision-10 and one revision-11
+    // Document detail and exact citation opening cover seven revision-25 and one revision-26
     // bindings alongside the original revision-1 document operations.
-    // Document re-extraction adds one revision-12 admission, and activity adds seven at revision 13.
+    // Document re-extraction adds one revision-27 admission, and activity adds seven at revision 28.
     // This also counts revision-3 job and session inputs and revision-4 SystemOne inputs.
-    // DW-434 moves the DW-54 import and DW-55 retention additions off the published revisions
-    // 1 and 2 to revision 19: imports.settings and imports.sync lose revisions 1 and 2,
-    // imports.history and imports.cancel lose revision 1, the three maintenance operations
-    // swap revision 1 for 19, and the four import operations gain 19, a net change of -2.
-    assert_eq!(admitted.len(), 738);
+    // Dreaming revision 24 covers ten command and query bindings.
+    // Coordinator document transfers introduce three bindings at revision 29.
+    // DW-F7 adds 26 bindings: sixteen analysis bindings at revision 3, eight database
+    // bindings at revisions 9 and 10, and two package contributions at revision 9.
+    // GitHub synchronization and native remote watchers add nine negotiated bindings.
+    // DW-41 negotiates the seven review bindings at revision 15.
+    // DW-F14 negotiates watch.create, .list, .inspect and .cancel at revision 18.
+    // DW-181 negotiates artifacts.save and artifacts.list at revision 19.
+    // DW-182 negotiates runs.start, .pause, .continue, .inspect and .eligibility at revision 20.
+    // DW-183 introduces agents.list at revision 21.
+    // DW-184 negotiates resources.holders and .waiters at revision 22.
+    // DW-175 introduces sessions.append_screen_context at revision 23.
+    // DW-249 negotiates knowledge.search at revision 30 (retrieval mode and work limit).
+    // DW-250 negotiates knowledge.search at revision 31 (token budget).
+    // DW-456 negotiates reviews.list at revision 32 (repository review history).
+    // DW-458 negotiates six operations returning SessionRecord at revision 33.
+    // DW-485 adds canonical revision 34 for imports and maintenance, revision 35 for
+    // repository documentation, and operation-specific installer compatibility bindings.
+    assert_eq!(admitted.len(), 840);
 }
 
 #[test]
@@ -604,7 +624,9 @@ fn every_gated_envelope_member_is_refused_before_its_revision() {
             "artifact-command-request/workspace",
             "artifact-query-request/tags",
             "artifact-query-request/workspace",
+            "git-command-request/barrier",
             "git-command-request/coveredWorkIds",
+            "git-command-request/taskIntegration",
             "graph-read-request/current",
             "graph-read-request/depth",
             "graph-read-request/internalModule",

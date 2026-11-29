@@ -10,7 +10,7 @@ use crate::services::process::{
     LaunchRequest, ProcessSupervisor,
 };
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliError {
@@ -43,6 +43,10 @@ impl ContainerRunner {
             filesystem,
             protected_roots,
         }
+    }
+
+    pub(super) fn monotonic_clock(&self) -> &dyn crate::ports::MonotonicClock {
+        self.processes.monotonic_clock()
     }
 
     pub fn run(
@@ -84,7 +88,13 @@ impl ContainerRunner {
         if timeout.is_zero() || timeout > Duration::from_secs(3600) || max_output > 1_048_576 {
             return Err(CliError::Refused("container CLI bounds are invalid".into()));
         }
-        let deadline = Instant::now() + timeout;
+        let clock = self.monotonic_clock();
+        let end = clock.monotonic_now() + timeout;
+        let deadline = crate::ports::MonotonicDeadline::new(clock, end);
+        let stop_at = crate::ports::MonotonicDeadline::new(
+            clock,
+            end - (timeout / 5).min(Duration::from_secs(1)),
+        );
         let policy = LaunchPolicy {
             fs: &*self.filesystem,
             roots: &self.protected_roots,
@@ -109,11 +119,9 @@ impl ContainerRunner {
                 other => CliError::Refused(format!("container CLI launch refused: {other:?}")),
             })?;
         let Some((stdout, stderr)) = self.processes.take_output(&process) else {
-            let _ = self.processes.cancel(
-                &process,
-                Duration::ZERO,
-                deadline.saturating_duration_since(Instant::now()),
-            );
+            let _ = self
+                .processes
+                .cancel(&process, Duration::ZERO, deadline.remaining(clock));
             return Err(CliError::Unknown("container CLI output unavailable".into()));
         };
         // Keep the streams separate: successful engine JSON on stdout must remain parseable
@@ -142,7 +150,7 @@ impl ContainerRunner {
                 (stdout, stderr),
                 [sink(&stdout_bytes), sink(&stderr_bytes)],
                 CapturePolicy {
-                    stop_at: deadline - (timeout / 5).min(Duration::from_secs(1)),
+                    stop_at,
                     term_grace: Duration::ZERO,
                     stop_wait: CaptureWait::Until(deadline),
                     drain_wait: CaptureWait::Until(deadline),

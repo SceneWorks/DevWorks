@@ -30,6 +30,7 @@ use tokio::sync::watch;
 pub struct TurnEngine {
     pub(crate) store: Arc<dyn ApplicationStore>,
     pub(crate) clock: Arc<dyn devworks_core::ports::Clock>,
+    pub(crate) code_reviews: Option<Arc<devworks_core::services::reviews::ReviewService>>,
     pub(crate) artifacts: Arc<ArtifactService>,
     pub(crate) providers: Option<Arc<NativeProviders>>,
     pub(crate) inference_router: Option<Arc<devworks_core::services::router::InferenceRouter>>,
@@ -653,8 +654,13 @@ impl TurnEngine {
         if old_skills.is_some() {
             base.instructions.pop();
         }
-        // An assignment's context starts with its role's instructions, captured when the work
-        // began; a role changed since is adopted here, like changed guidance and skills.
+        // Lesson rules precede the skill catalog: a changed rule set is adopted here too.
+        let old_lessons = base.lesson_stamp.take();
+        if old_lessons.is_some() {
+            base.instructions.pop();
+        }
+        // An assignment or Home reply starts with its role's instructions. Adopt a role change
+        // here alongside changed guidance and skills.
         let mut role_changed = false;
         if let Some(role) = self.current_role_prefix(ctx)?
             && let Some(rebound) = with_role(&base.instructions, role)
@@ -663,7 +669,11 @@ impl TurnEngine {
             role_changed = true;
         }
         let rebound = self.bind_provider_instructions(ctx, base, targets)?;
-        if !role_changed && rebound.instruction_stamps == old && rebound.skill_stamp == old_skills {
+        if !role_changed
+            && rebound.instruction_stamps == old
+            && rebound.skill_stamp == old_skills
+            && rebound.lesson_stamp == old_lessons
+        {
             return Ok(source.artifact);
         }
         // Recorded in the transaction that publishes the epoch: a refused or failed transition
@@ -696,34 +706,47 @@ impl TurnEngine {
                 context: converted,
                 omitted,
                 adoption,
+                previous_lessons: old_lessons,
             },
         )
     }
 
-    /// The current role instructions of the agent assignment `ctx` runs, as the role prefix of
-    /// its provider context (empty when the role has no instructions); `None` outside an agent
-    /// assignment.
+    /// The current role prefix for an assignment or Home reply. An empty prefix represents a
+    /// role with no instructions.
     fn current_role_prefix(
         &self,
         ctx: &InvocationContext,
     ) -> Result<Option<Vec<devworks_core::providers::context::TextBlock>>, StorageError> {
-        let Some(assignment) = ctx.assignment_id() else {
+        let assignment = ctx.assignment_id();
+        let home = ctx.workspace_reply().is_some();
+        if !home && assignment.is_none() {
             return Ok(None);
-        };
+        }
         devworks_core::ports::storage::read_snapshot(
             self.store.as_ref(),
             &devworks_core::ports::storage::ReadOptions::default(),
             |read| {
-                let Some(source) = read.runs().agent_assignment_context(assignment)? else {
-                    return Ok(None);
+                let (role, project) = if home {
+                    (
+                        devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator,
+                        None,
+                    )
+                } else {
+                    let Some(source) = read
+                        .runs()
+                        .agent_assignment_context(assignment.expect("assignment outside Home"))?
+                    else {
+                        return Ok(None);
+                    };
+                    let role =
+                        devworks_core::settings::catalog::AgentRole::parse(source.role_id.as_str())
+                            .ok_or_else(|| StorageError::InvalidRecord("assignment role".into()))?;
+                    (role, Some(source.project_id))
                 };
-                let role =
-                    devworks_core::settings::catalog::AgentRole::parse(source.role_id.as_str())
-                        .ok_or_else(|| StorageError::InvalidRecord("assignment role".into()))?;
                 let text = devworks_core::settings::service::role_instructions(
                     read.configuration(),
                     role,
-                    Some(&source.project_id),
+                    project.as_ref(),
                 )
                 .map_err(|failure| match failure {
                     devworks_core::settings::service::Failure::Storage(e) => e,
@@ -840,6 +863,39 @@ impl TurnEngine {
             };
             bundles.push(self.effective_instructions(ctx, repository, &scope)?);
         }
+        // Effective lesson rules of the session's project and general knowledge, as harness
+        // context ahead of the skill catalog; their delivery is recorded by the transaction
+        // that publishes this context (KNOW-06).
+        let base = match ctx.session_id() {
+            Some(session) => {
+                // A rule restricted to tools applies only when the session is offered one.
+                let offered: Vec<String> = match self.providers() {
+                    Some(providers) => providers
+                        .schemas()
+                        .selected_agent_tools(ctx)?
+                        .into_iter()
+                        .flat_map(|tool| [tool.wire_name, tool.capability_id.as_str().to_owned()])
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let selection = devworks_core::ports::storage::read_snapshot(
+                    self.store.as_ref(),
+                    &devworks_core::ports::storage::ReadOptions::default(),
+                    |read| {
+                        devworks_core::services::knowledge::session_lesson_rules(
+                            read, session, &offered,
+                        )
+                    },
+                )?;
+                devworks_core::providers::instructions::bind_lessons(
+                    base,
+                    &selection.rules,
+                    selection.truncated,
+                )
+                .map_err(|e| StorageError::InvalidRecord(format!("lesson binding: {e:?}")))?
+            }
+            None => base,
+        };
         let base = match crate::instruction_guard::InstructionGuard::new(self.store.clone(), None)
             .with_skills(self.instructions.clone())
             .current_skills(self.skill_project(ctx)?.as_ref())?

@@ -132,7 +132,7 @@ impl GitService {
             .map_err(|error| StorageError::InvalidRecord(error.to_string()))?;
         body["kind"] = json!("repository_docs.generate");
         let frame = serde_json::to_vec(&json!({
-            "mode": "Command", "protocol": "1.0-draft.1", "schemaRevision": 14,
+            "mode": "Command", "protocol": "1.0-draft.1", "schemaRevision": 35,
             "requestKey": crate::fingerprint::sha256_hex(format!("repository-docs:{}", event.id.0.as_str()).as_bytes()),
             "body": body
         })).map_err(|error| StorageError::InvalidRecord(error.to_string()))?;

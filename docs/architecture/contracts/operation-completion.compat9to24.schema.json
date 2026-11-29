@@ -1,0 +1,1144 @@
+{
+  "$comment": "Architecture candidate only. Schema validation is followed by typed range, cross-field and authority validation. Not a public v1 SDK.",
+  "$defs": {
+    "ApprovalState": {
+      "enum": [
+        "Pending",
+        "Approved",
+        "Rejected",
+        "Superseded",
+        "Expired"
+      ],
+      "type": "string"
+    },
+    "ArtifactRef": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "$ref": "#/$defs/Id"
+        },
+        "byteLength": {
+          "$ref": "#/$defs/Counter"
+        },
+        "mediaType": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Digest"
+        },
+        "versionId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "artifactId",
+        "versionId",
+        "sha256",
+        "byteLength",
+        "mediaType"
+      ],
+      "type": "object"
+    },
+    "Counter": {
+      "description": "Canonical decimal 0..9223372036854775807. Typed range validation required.",
+      "pattern": "^(0|[1-9][0-9]{0,18})$",
+      "type": "string"
+    },
+    "DataScope": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "Workspace",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "Project",
+              "type": "string"
+            },
+            "projectId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Digest": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "DomainErrorCode": {
+      "enum": [
+        "NotFound",
+        "RevisionConflict",
+        "InvalidArgument",
+        "PermissionDenied",
+        "UnsupportedCapability",
+        "UnsupportedTarget",
+        "CredentialsRequired",
+        "ApprovalRequired",
+        "ContinueRequired",
+        "DependencyBlocked",
+        "CapacityWait",
+        "BudgetHold",
+        "SchemaMismatch",
+        "SourceChanged",
+        "ViewUnavailable",
+        "CursorExpired",
+        "LeaseLost",
+        "Conflict",
+        "Cancelled",
+        "ExternalFailure",
+        "OutcomeUnknown",
+        "StorageUnavailable"
+      ],
+      "type": "string"
+    },
+    "DomainFault": {
+      "additionalProperties": false,
+      "properties": {
+        "blockerIds": {
+          "$ref": "#/$defs/List_Id_0_128"
+        },
+        "code": {
+          "$ref": "#/$defs/DomainErrorCode"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "currentRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnosticId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expectedRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry": {
+          "$ref": "#/$defs/RetryAdvice"
+        },
+        "revisionDimension": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionDimension"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetKind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "retry",
+        "correlationId",
+        "blockerIds"
+      ],
+      "type": "object"
+    },
+    "DreamConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "batchLimit": {
+          "$ref": "#/$defs/Limit"
+        },
+        "effort": {
+          "$ref": "#/$defs/EffortName",
+          "x-since": 9
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "instructions": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "maxElapsedMs": {
+          "$ref": "#/$defs/PositiveCounter",
+          "x-since": 9
+        },
+        "maxMicroUsd": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 9
+        },
+        "maxTokens": {
+          "$ref": "#/$defs/PositiveCounter",
+          "x-since": 9
+        },
+        "maxTurns": {
+          "$ref": "#/$defs/PositiveCounter",
+          "x-since": 9
+        },
+        "minimumIntervalMs": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 9
+        },
+        "modelId": {
+          "$ref": "#/$defs/Id",
+          "x-since": 9
+        },
+        "scheduleId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "instructions",
+        "batchLimit"
+      ],
+      "type": "object"
+    },
+    "DreamRevertConflict": {
+      "additionalProperties": false,
+      "properties": {
+        "actionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "currentRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "targetId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "actionId",
+        "targetId",
+        "expectedRevision"
+      ],
+      "type": "object"
+    },
+    "DreamRevertOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "applied": {
+          "$ref": "#/$defs/List_Id_0_500"
+        },
+        "conflicts": {
+          "$ref": "#/$defs/List_DreamRevertConflict_0_500"
+        },
+        "remaining": {
+          "$ref": "#/$defs/Counter"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "runId",
+        "applied",
+        "conflicts",
+        "remaining"
+      ],
+      "type": "object"
+    },
+    "DreamRevertResult": {
+      "$ref": "#/$defs/DreamRevertOutcome",
+      "x-since": 9
+    },
+    "DreamRun": {
+      "additionalProperties": false,
+      "properties": {
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "$ref": "#/$defs/DreamRunDetail",
+          "x-since": 9
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "proposalIds": {
+          "$ref": "#/$defs/List_Id_0_128"
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "scope": {
+          "$ref": "#/$defs/DataScope"
+        },
+        "state": {
+          "$ref": "#/$defs/OperationState"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "scope",
+        "state",
+        "proposalIds"
+      ],
+      "type": "object"
+    },
+    "DreamRunDetail": {
+      "additionalProperties": false,
+      "properties": {
+        "baseInstructionRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "canContinue": {
+          "type": "boolean"
+        },
+        "connectionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "continuedFrom": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "costMicroUsd": {
+          "$ref": "#/$defs/Counter"
+        },
+        "endedAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "initiator": {
+          "$ref": "#/$defs/Id"
+        },
+        "inputTokens": {
+          "$ref": "#/$defs/Counter"
+        },
+        "journalDigest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modelId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outputTokens": {
+          "$ref": "#/$defs/Counter"
+        },
+        "projectInstructionRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settingsRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "startedAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "status": {
+          "$ref": "#/$defs/DreamRunStatus"
+        },
+        "trigger": {
+          "$ref": "#/$defs/DreamRunTrigger"
+        },
+        "usageUncertain": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "status",
+        "trigger",
+        "initiator",
+        "startedAtMs",
+        "settingsRevision",
+        "inputTokens",
+        "outputTokens",
+        "costMicroUsd",
+        "usageUncertain",
+        "canContinue"
+      ],
+      "type": "object"
+    },
+    "DreamRunStatus": {
+      "enum": [
+        "Queued",
+        "Running",
+        "Disabled",
+        "Busy",
+        "TooSoon",
+        "NoSignal",
+        "Blocked",
+        "BudgetExhausted",
+        "Partial",
+        "Failed",
+        "Cancelled",
+        "OutcomeUnknown",
+        "ScheduledFanout",
+        "Completed"
+      ],
+      "type": "string"
+    },
+    "DreamRunTrigger": {
+      "enum": [
+        "Manual",
+        "Scheduled",
+        "Resume"
+      ],
+      "type": "string"
+    },
+    "DreamSettingsRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "config": {
+          "$ref": "#/$defs/DreamConfig"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "scope": {
+          "$ref": "#/$defs/DataScope"
+        }
+      },
+      "required": [
+        "scope",
+        "revision",
+        "config"
+      ],
+      "type": "object"
+    },
+    "EffortName": {
+      "enum": [
+        "Default",
+        "Minimal",
+        "Low",
+        "Medium",
+        "High",
+        "XHigh",
+        "Max"
+      ],
+      "type": "string"
+    },
+    "Id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "InstructionRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "applicability": {
+          "$ref": "#/$defs/List_Text1To256_0_128"
+        },
+        "approvalOutcome": {
+          "$ref": "#/$defs/ApprovalState",
+          "x-since": 8
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "author": {
+          "$ref": "#/$defs/Id",
+          "x-since": 8
+        },
+        "content": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "lessonIds": {
+          "$ref": "#/$defs/List_Id_0_128",
+          "x-since": 8
+        },
+        "name": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "rationale": {
+          "$ref": "#/$defs/Text0To65536",
+          "x-since": 8
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "scope": {
+          "$ref": "#/$defs/DataScope"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id",
+          "x-since": 8
+        },
+        "sourcePath": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegisteredPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/InstructionState",
+          "x-since": 8
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "name",
+        "scope",
+        "content",
+        "approved",
+        "applicability"
+      ],
+      "type": "object"
+    },
+    "InstructionState": {
+      "enum": [
+        "Draft",
+        "Proposed",
+        "Approved",
+        "Rejected"
+      ],
+      "type": "string"
+    },
+    "Limit": {
+      "maximum": 500,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "List_DreamRevertConflict_0_500": {
+      "items": {
+        "$ref": "#/$defs/DreamRevertConflict"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_DreamRun_0_500": {
+      "items": {
+        "$ref": "#/$defs/DreamRun"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_Id_0_128": {
+      "items": {
+        "$ref": "#/$defs/Id"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_Id_0_500": {
+      "items": {
+        "$ref": "#/$defs/Id"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_InstructionRecord_0_500": {
+      "items": {
+        "$ref": "#/$defs/InstructionRecord"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_Text1To256_0_128": {
+      "items": {
+        "$ref": "#/$defs/Text1To256"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "OperationResult": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.run",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/DreamRun"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.runs",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/Page20"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.report",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/DreamRun"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.settings",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/DreamSettingsRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.instructions",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/Page21"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.propose",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ProposalRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.revert",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/DreamRevertResult"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dreaming.review",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ProposalRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "OperationState": {
+      "enum": [
+        "IntentRecorded",
+        "Preflighted",
+        "Dispatching",
+        "ObservedComplete",
+        "Failed",
+        "OutcomeUnknown",
+        "NeedsInput",
+        "RetryPending",
+        "CancelledBeforeDispatch"
+      ],
+      "type": "string"
+    },
+    "Page20": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_DreamRun_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "Page21": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_InstructionRecord_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "PositiveCounter": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^[1-9][0-9]{0,18}$",
+      "type": "string"
+    },
+    "ProposalRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "contentDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "operationKind": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "state": {
+          "$ref": "#/$defs/ApprovalState"
+        },
+        "summary": {
+          "$ref": "#/$defs/Text0To65536"
+        },
+        "targetId": {
+          "$ref": "#/$defs/Id"
+        },
+        "targetRevision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "contentDigest",
+        "state",
+        "operationKind",
+        "targetId",
+        "targetRevision",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "Protocol": {
+      "enum": [
+        "1.0-draft.1"
+      ],
+      "type": "string"
+    },
+    "RegisteredPath": {
+      "additionalProperties": false,
+      "properties": {
+        "relative": {
+          "$ref": "#/$defs/RelativePath"
+        },
+        "rootId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "rootId",
+        "relative"
+      ],
+      "type": "object"
+    },
+    "RelativePath": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^(?![A-Za-z]:)(?:(?!\\.{1,2}(?:[/\\\\]|$))[^/\\\\\\u0000]+)(?:[/\\\\](?:(?!\\.{1,2}(?:[/\\\\]|$))[^/\\\\\\u0000]+))*$",
+      "type": "string"
+    },
+    "RetryAdvice": {
+      "enum": [
+        "Never",
+        "SameCommand",
+        "AfterBlockerClears",
+        "ResolveReceipt",
+        "ReconcileOperation",
+        "RefreshAndNewRequest"
+      ],
+      "type": "string"
+    },
+    "Revision": {
+      "description": "Positive signed-64-bit counter; typed upper-bound validation required.",
+      "pattern": "^[1-9][0-9]{0,18}$",
+      "type": "string"
+    },
+    "RevisionDimension": {
+      "enum": [
+        "work",
+        "control",
+        "blocker",
+        "operation",
+        "policy",
+        "scope",
+        "plan",
+        "authority",
+        "configuration",
+        "registry",
+        "workflow",
+        "queue",
+        "store",
+        "source",
+        "artifact",
+        "reference",
+        "review",
+        "claim",
+        "schedule",
+        "connection",
+        "package"
+      ],
+      "type": "string"
+    },
+    "Text0To65536": {
+      "maxLength": 65536,
+      "minLength": 0,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    },
+    "Text1To256": {
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    },
+    "Text1To4096": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    }
+  },
+  "$id": "urn:devworks:architecture:1.0-draft.1:operation-completion.compat9to24",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Succeeded",
+          "type": "string"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "result": {
+          "$ref": "#/$defs/OperationResult"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "kind",
+        "protocol",
+        "operationId",
+        "revision",
+        "result"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "fault": {
+          "$ref": "#/$defs/DomainFault"
+        },
+        "kind": {
+          "const": "Failed",
+          "type": "string"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "kind",
+        "protocol",
+        "operationId",
+        "revision",
+        "fault"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "const": "OutcomeUnknown",
+          "type": "string"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "kind",
+        "protocol",
+        "operationId",
+        "revision",
+        "correlationId"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "OperationCompletion"
+}

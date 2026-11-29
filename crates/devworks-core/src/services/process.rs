@@ -44,7 +44,6 @@ use crate::authority::shell::{
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::fingerprint::sha256_hex;
 use crate::locks::LockExt;
-use crate::ports::IdKind;
 use crate::ports::process::{
     NativeIdentity, Probe, ProcessError, ProcessHost, ProcessSpec, ProcessTree,
 };
@@ -52,6 +51,7 @@ use crate::ports::storage::{
     ApplicationStore, NewEvent, NewProcess, ProcessFilter, ProcessPhase, ReadOptions, StorageError,
     StoredProcess, WriteOptions, WriteTransaction, read_snapshot, run_write,
 };
+use crate::ports::{IdKind, MonotonicClock, MonotonicDeadline, SystemMonotonicClock};
 use crate::protocol::{ActorId, EventId, Id, OperationId, ProjectId, RootId};
 use crate::services::resources::{
     DispatchFailure, ReconcileCause, ReconcileReport, ResourceService,
@@ -175,13 +175,13 @@ pub struct CaptureStream {
 #[derive(Clone, Copy)]
 pub enum CaptureWait {
     For(Duration),
-    Until(Instant),
+    Until(MonotonicDeadline),
 }
 impl CaptureWait {
-    fn remaining(self, now: Instant) -> Duration {
+    fn remaining(self, clock: &dyn MonotonicClock) -> Duration {
         match self {
             Self::For(duration) => duration,
-            Self::Until(deadline) => deadline.saturating_duration_since(now),
+            Self::Until(deadline) => deadline.remaining(clock),
         }
     }
 }
@@ -189,8 +189,8 @@ impl CaptureWait {
 /// When [`ProcessSupervisor::run_captured`] stops the tree and how long each wait may take.
 #[derive(Clone, Copy)]
 pub struct CapturePolicy {
-    /// The tree is stopped once this instant passes without an exit.
-    pub stop_at: Instant,
+    /// The tree is stopped once this deadline passes without an exit.
+    pub stop_at: MonotonicDeadline,
     /// Grace between the polite stop and the forced kill of that timeout stop.
     pub term_grace: Duration,
     /// How long the timeout stop may take to verify the tree gone.
@@ -324,6 +324,7 @@ pub struct ProcessSupervisor {
     store: Arc<dyn ApplicationStore>,
     host: Arc<dyn ProcessHost>,
     resources: Arc<ResourceService>,
+    clock: Arc<dyn MonotonicClock>,
     live: Mutex<HashMap<String, Arc<Mutex<Live>>>>,
     /// Cancellation can arrive after the durable launch intent but before native registration.
     /// Access this while holding `live`, so registration cannot slip between lookup and marking.
@@ -346,9 +347,19 @@ impl ProcessSupervisor {
             store,
             host,
             resources,
+            clock: Arc::new(SystemMonotonicClock),
             live: Mutex::new(HashMap::new()),
             pending_cancel: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub(crate) fn monotonic_clock(&self) -> &dyn MonotonicClock {
+        self.clock.as_ref()
     }
 
     fn entry(&self, id: &Id) -> Option<Arc<Mutex<Live>>> {
@@ -673,6 +684,7 @@ impl ProcessSupervisor {
         streams: [CaptureStream; 2],
         policy: CapturePolicy,
     ) -> Result<CapturedExit, CaptureFault> {
+        let clock = self.clock.as_ref();
         let (drained_tx, drained_rx) = std::sync::mpsc::channel();
         let [stdout, stderr] = streams;
         for (mut pipe, mut stream) in [(pipes.0, stdout), (pipes.1, stderr)] {
@@ -699,20 +711,16 @@ impl ProcessSupervisor {
             if let Ok(Some(outcome)) = self.poll(p) {
                 break outcome;
             }
-            if Instant::now() >= policy.stop_at {
+            if policy.stop_at.expired(clock) {
                 timed_out = true;
-                match self.cancel(
-                    p,
-                    policy.term_grace,
-                    policy.stop_wait.remaining(Instant::now()),
-                ) {
+                match self.cancel(p, policy.term_grace, policy.stop_wait.remaining(clock)) {
                     Ok(outcome) => break outcome,
                     Err(failure) => return Err(CaptureFault::StopNotRecorded(failure.error)),
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let exited_at = Instant::now();
+        let exited_at = self.clock.monotonic_now();
         let (exit_code, signal) = match outcome {
             StopOutcome::Reaped {
                 exit_code, signal, ..
@@ -723,7 +731,7 @@ impl ProcessSupervisor {
         // a worker blocked forever; its tree remains under the process owner.
         for _ in 0..2 {
             if drained_rx
-                .recv_timeout(policy.drain_wait.remaining(Instant::now()))
+                .recv_timeout(policy.drain_wait.remaining(clock))
                 .is_err()
             {
                 let _ = self.cancel(p, Duration::ZERO, policy.drain_stop_wait);
@@ -797,12 +805,16 @@ impl ProcessSupervisor {
         p: &OwnedProcess,
         timeout: Duration,
     ) -> Result<Option<StopOutcome>, StorageError> {
-        let start = Instant::now();
+        let start = self.clock.monotonic_now();
+        let native = SystemMonotonicClock;
+        let native_start = native.monotonic_now();
         loop {
             if let Some(o) = self.poll(p)? {
                 return Ok(Some(o));
             }
-            if start.elapsed() >= timeout {
+            if self.clock.elapsed_since(start) >= timeout
+                || native.elapsed_since(native_start) >= timeout
+            {
                 return Ok(None);
             }
             std::thread::sleep(POLL);
@@ -823,7 +835,10 @@ impl ProcessSupervisor {
         grace: Duration,
         bound: Duration,
     ) -> Result<StopOutcome, StopFailure> {
-        let start = Instant::now();
+        let clock = self.clock.as_ref();
+        let start = clock.monotonic_now();
+        let grace_until = MonotonicDeadline::new(clock, start + grace.min(bound));
+        let bound_until = MonotonicDeadline::new(clock, start + bound);
         let entry = {
             let live = self.live.locked();
             let entry = live.get(p.id.as_str()).cloned();
@@ -878,8 +893,6 @@ impl ProcessSupervisor {
         if let Err(e) = &cooperative {
             observed = e.to_string();
         }
-        let grace_until = start + grace.min(bound);
-        let bound_until = start + bound;
         let mut killed = false;
         while status.is_none() {
             match live.tree.poll() {
@@ -890,8 +903,7 @@ impl ProcessSupervisor {
                 Ok(_) => {}
                 Err(e) => observed = e.to_string(),
             }
-            let now = Instant::now();
-            if killed || now >= grace_until || matches!(cooperative, Ok(false)) {
+            if killed || grace_until.expired(clock) || matches!(cooperative, Ok(false)) {
                 // The forced stop is repeated while the tree is not empty: a member that forked
                 // as the previous signal was delivered may have a child it missed.
                 graceful = false;
@@ -900,7 +912,7 @@ impl ProcessSupervisor {
                     observed = e.to_string();
                 }
             }
-            if now >= bound_until {
+            if bound_until.expired(clock) {
                 break;
             }
             std::thread::sleep(POLL);
@@ -970,7 +982,9 @@ impl ProcessSupervisor {
     /// serving one lease. Every matching tree is stopped natively even when recording an earlier
     /// one failed; each result is reported as for [`Self::cancel`].
     pub fn stop(&self, scope: &StopScope, grace: Duration, bound: Duration) -> Vec<StopResult> {
-        let start = Instant::now();
+        let start = self.clock.monotonic_now();
+        let native = SystemMonotonicClock;
+        let native_start = native.monotonic_now();
         let matching: Vec<Id> = {
             let map = self.live.locked();
             let mut ids: Vec<Id> = map
@@ -997,7 +1011,11 @@ impl ProcessSupervisor {
         };
         let mut out = Vec::new();
         for id in matching {
-            let remaining = bound.saturating_sub(start.elapsed());
+            let elapsed = self
+                .clock
+                .elapsed_since(start)
+                .max(native.elapsed_since(native_start));
+            let remaining = bound.saturating_sub(elapsed);
             let p = OwnedProcess {
                 id: id.clone(),
                 identity: NativeIdentity {

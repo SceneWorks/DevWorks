@@ -92,15 +92,16 @@ pub struct KnowledgeComposition {
 /// the retry policy (none: the default), the coordinator launcher (none until the agent
 /// supervisor exists: accepted activations then stay pending and are held at the next boot),
 /// further lifecycle hooks ([`crate::boot`] always composes the schedules' own hooks first) and
-/// the scheduled-inference dispatch port (none until the coordinator turn pipeline exists: a
-/// scheduled inference run then fails before dispatch with a visible reason).
+/// the scheduled-inference dispatch port (none: the runtime's native pipeline, which runs each
+/// scheduled inference run as an agent turn of the job's principal through the router and the
+/// gateway).
 #[derive(Clone)]
 pub struct RunComposition {
     pub scope: Option<Arc<dyn ExecutionScope>>,
     pub config: Option<ControlConfig>,
     pub launcher: Option<Arc<dyn ActivationLauncher>>,
     pub hooks: Arc<dyn devworks_core::services::runs::recovery::LifecycleHooks>,
-    pub inference: Arc<dyn devworks_core::services::jobs::runner::InferenceJobs>,
+    pub inference: Option<Arc<dyn devworks_core::services::jobs::runner::InferenceJobs>>,
 }
 impl Default for RunComposition {
     fn default() -> Self {
@@ -109,7 +110,7 @@ impl Default for RunComposition {
             config: None,
             launcher: None,
             hooks: Arc::new(devworks_core::services::runs::recovery::NoLifecycleHooks),
-            inference: Arc::new(devworks_core::services::jobs::runner::NoInferencePipeline),
+            inference: None,
         }
     }
 }
@@ -280,19 +281,12 @@ impl CoreServices {
                 Arc::new(InferenceRouter::new(ids.clone(), clock.clone(), directory))
             })
         });
-        let sessions = app.sessions.as_ref().map(|p| {
-            let service = SessionService::new(ids.clone(), store.clone());
-            Arc::new(match &p.coordinator {
-                Some(coordinator) => service.with_coordinator(coordinator.clone()),
-                None => service,
-            })
-        });
         let history = app
             .history
             .then(|| Arc::new(HistoryService::new(ids.clone())));
-        let mcp = app
-            .mcp
-            .then(|| Arc::new(McpClientService::new(ids.clone())));
+        let mcp = app.mcp.then(|| {
+            Arc::new(McpClientService::new(ids.clone()).with_monotonic_clock(clock.clone()))
+        });
         let mut artifacts = ArtifactService::new(
             a.files.clone(),
             a.sources.clone(),
@@ -304,6 +298,15 @@ impl CoreServices {
             artifacts = artifacts.with_project_previews(custody.clone());
         }
         let artifacts = Arc::new(artifacts);
+        // The host's screen-context notices publish their text through the one artifact service.
+        let sessions = app.sessions.as_ref().map(|p| {
+            let service =
+                SessionService::new(ids.clone(), store.clone()).with_artifacts(artifacts.clone());
+            Arc::new(match &p.coordinator {
+                Some(coordinator) => service.with_coordinator(coordinator.clone()),
+                None => service,
+            })
+        });
         let resources = Arc::new(ResourceService::new(ids.clone(), clock.clone()));
         let control = {
             let service = match &r.scope {
@@ -333,7 +336,9 @@ impl CoreServices {
             KnowledgeService::new(ids.clone(), clock.clone(), k.files.clone())
                 .with_summaries(store.clone(), artifacts.clone()),
         );
-        let agents = Arc::new(AgentService::new(ids.clone(), control.clone()));
+        let agents = Arc::new(
+            AgentService::new(ids.clone(), control.clone()).with_monotonic_clock(clock.clone()),
+        );
         // The shared web tools: fetched pages become artifacts and every search and fetch is
         // recorded through the one diagnostics service.
         let web_ports = web.and_then(|factory| match &connections {

@@ -49,7 +49,7 @@ pub fn authorize_source(b: &dyn Backend, version: ArtifactRef) -> Vec<u8> {
         b,
         version,
         None,
-        Negotiate::pinned(10, "Exact source authority only"),
+        Negotiate::pinned(25, "Exact source authority only"),
     )
 }
 
@@ -83,7 +83,7 @@ pub fn import(
     let digest = devworks_core::fingerprint::sha256_hex(save_frame);
     frame::with_request_key(
         b,
-        Negotiate::pinned(10, "Stable import replay after upload"),
+        Negotiate::pinned(25, "Stable import replay after upload"),
         &format!("document-import-{digest}"),
         || {
             let (replace_document_id, expected_revision) = plan.replacement.unzip();

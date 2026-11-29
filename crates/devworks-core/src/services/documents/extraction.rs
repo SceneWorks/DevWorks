@@ -73,6 +73,8 @@ impl ExtractionInput<'_> {
 pub struct ExtractionControl<'a> {
     pub cancelled: &'a (dyn Fn() -> bool + Send + Sync),
     pub deadline: Instant,
+    /// The source that created `deadline`, shared by the caller and document processor.
+    pub clock: &'a dyn crate::ports::MonotonicClock,
 }
 
 impl ExtractionControl<'_> {
@@ -80,7 +82,7 @@ impl ExtractionControl<'_> {
         if (self.cancelled)() {
             return Err(ExtractionError::Cancelled);
         }
-        if Instant::now() >= self.deadline {
+        if self.clock.monotonic_now() >= self.deadline {
             return Err(ExtractionError::Deadline);
         }
         Ok(())

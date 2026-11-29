@@ -84,6 +84,13 @@ pub enum AttemptSelection {
 }
 
 impl AttemptSelection {
+    pub fn session_pin(&self) -> Option<&PinFence> {
+        match self.route() {
+            Self::Conversation { pin, .. } => pin.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn classifier_binding(&self) -> Option<(i64, i64)> {
         match self.route() {
             Self::TierClassifier {

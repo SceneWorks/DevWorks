@@ -1,10 +1,10 @@
 {
   "status": "All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage",
-  "date": "2026-11-19",
-  "catalogSha256": "bc40b60c7aa42c6c983bee986ebc50f890326f8ba904f293060a1b5978a6660a",
+  "date": "2026-11-24",
+  "catalogSha256": "5961f5dcf366c1bfd169585c8e420cc34dc517ed0509aa35001be13bab59479d",
   "familyCount": 50,
-  "operationCount": 393,
-  "concreteInputCandidates": 393,
+  "operationCount": 398,
+  "concreteInputCandidates": 398,
   "domainInputsPending": 0,
   "families": [
     {
@@ -1387,7 +1387,7 @@
             "pointer": "/kind",
             "equals": "issues.publish"
           },
-          "resultValueType": "GitLink",
+          "resultValueType": "GithubIssueLinkResult",
           "queryReplySchema": null,
           "commandReplySchema": "domain-command-reply.schema.json",
           "completionSchema": "operation-completion.schema.json",
@@ -1399,11 +1399,19 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 3,
+              "inputSchema": "domain-request.r3.schema.json",
+              "resultSchema": "operation-result.r3.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r3.schema.json",
+              "completionSchema": "operation-completion.r3.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "External",
-          "semanticRules": "Reconcile saved remote identity after an uncertain create; no duplicate publish.",
+          "semanticRules": "Reconcile saved remote identity after an uncertain create without duplicate publication. The native operation requires revision 3 for the exact issue URL and issue identity. Revision 1 retains the recorded legacy result shape and refuses native mutation before recording or dispatching an effect.",
           "familyRules": "Clear standalone issues may implement immediately under explicit Start. Remote publish/link preserves exact issue/repository identity and conflict observations.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -1433,7 +1441,7 @@
             "pointer": "/kind",
             "equals": "issues.link"
           },
-          "resultValueType": "GitLink",
+          "resultValueType": "GithubIssueLinkResult",
           "queryReplySchema": null,
           "commandReplySchema": "domain-command-reply.schema.json",
           "completionSchema": "operation-completion.schema.json",
@@ -1445,11 +1453,19 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 3,
+              "inputSchema": "domain-request.r3.schema.json",
+              "resultSchema": "operation-result.r3.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r3.schema.json",
+              "completionSchema": "operation-completion.r3.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "",
+          "semanticRules": "Link an existing authenticated issue to this local work and preserve both identities. The native operation requires revision 3 for the exact issue URL and issue identity. Revision 1 retains the recorded legacy result shape and refuses native mutation before recording or dispatching an effect.",
           "familyRules": "Clear standalone issues may implement immediately under explicit Start. Remote publish/link preserves exact issue/repository identity and conflict observations.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -2718,6 +2734,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 20,
+              "inputSchema": "command-request.schema.json",
+              "resultSchema": "operation-result.r20.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r20.schema.json",
+              "completionSchema": "operation-completion.r20.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -2764,6 +2788,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 20,
+              "inputSchema": "command-request.schema.json",
+              "resultSchema": "operation-result.r20.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r20.schema.json",
+              "completionSchema": "operation-completion.r20.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -2810,6 +2842,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 20,
+              "inputSchema": "command-request.schema.json",
+              "resultSchema": "operation-result.r20.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r20.schema.json",
+              "completionSchema": "operation-completion.r20.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -2902,6 +2942,14 @@
               "queryReplySchema": "domain-query-reply.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 20,
+              "inputSchema": "query-request.r3.schema.json",
+              "resultSchema": "operation-result.r20.schema.json",
+              "queryReplySchema": "domain-query-reply.r20.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Existing host authority contract",
@@ -2992,6 +3040,14 @@
               "inputSchema": "query-request.schema.json",
               "resultSchema": "operation-result.schema.json",
               "queryReplySchema": "domain-query-reply.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 20,
+              "inputSchema": "query-request.r3.schema.json",
+              "resultSchema": "operation-result.r20.schema.json",
+              "queryReplySchema": "domain-query-reply.r20.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -3522,6 +3578,53 @@
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
           "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 21,
+          "operation": "agents.list",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "agents.list",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "agents.list"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "agents.list"
+          },
+          "resultValueType": "AgentPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 21,
+              "inputSchema": "domain-request.r21.schema.json",
+              "resultSchema": "operation-result.r21.schema.json",
+              "queryReplySchema": "domain-query-reply.r21.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "A person or the host lists one project's coordinator and worker assignments, only the live ones (ready, active or waiting) on request, in assignment ID order, with each one's work item, parent, role, state and session.",
+          "familyRules": "Assignment ownership and parent scope are host-derived. Root cap is ten with no global cap. Inbox observation and acknowledgment confer no approval.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         }
       ]
     },
@@ -3571,6 +3674,14 @@
               "inputSchema": "domain-request.r2.schema.json",
               "resultSchema": "operation-result.r2.schema.json",
               "queryReplySchema": "domain-query-reply.r2.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 33,
+              "inputSchema": "domain-request.r32.schema.json",
+              "resultSchema": "operation-result.r33.schema.json",
+              "queryReplySchema": "domain-query-reply.r33.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -3627,11 +3738,19 @@
               "queryReplySchema": "domain-query-reply.r2.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 33,
+              "inputSchema": "domain-request.r32.schema.json",
+              "resultSchema": "operation-result.r33.schema.json",
+              "queryReplySchema": "domain-query-reply.r33.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "",
+          "semanticRules": "Revision 33 reports projectId for project sessions and acceptsInput for open sessions that can accept new conversation input. A retired assignment can retain an open transcript.",
           "familyRules": "Session identity, context epoch and native continuation belong to service. Query or conversation creation never starts/resumes work.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -3791,6 +3910,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r3.schema.json",
               "completionSchema": "operation-completion.r3.schema.json"
+            },
+            {
+              "revision": 33,
+              "inputSchema": "session-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r33.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r33.schema.json",
+              "completionSchema": "operation-completion.r33.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -3891,6 +4018,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r2.schema.json",
               "completionSchema": "operation-completion.r2.schema.json"
+            },
+            {
+              "revision": 33,
+              "inputSchema": "domain-request.r32.schema.json",
+              "resultSchema": "operation-result.r33.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r33.schema.json",
+              "completionSchema": "operation-completion.r33.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -3945,11 +4080,74 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r2.schema.json",
               "completionSchema": "operation-completion.r2.schema.json"
+            },
+            {
+              "revision": 33,
+              "inputSchema": "domain-request.r32.schema.json",
+              "resultSchema": "operation-result.r33.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r33.schema.json",
+              "completionSchema": "operation-completion.r33.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
           "semanticRules": "Closes selected conversation at a safe boundary; active root work requires ordinary root stop/pause controls, never silent termination.",
+          "familyRules": "Session identity, context epoch and native continuation belong to service. Query or conversation creation never starts/resumes work.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 23,
+          "operation": "sessions.append_screen_context",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "sessions.append_screen_context",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "sessions.append_screen_context"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "HostMaintenance",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "sessions.append_screen_context"
+          },
+          "resultValueType": "SessionRecord",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "inputSchema": "domain-request.r23.schema.json",
+              "resultSchema": "operation-result.r23.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r23.schema.json",
+              "completionSchema": "operation-completion.r23.schema.json"
+            },
+            {
+              "revision": 33,
+              "inputSchema": "domain-request.r32.schema.json",
+              "resultSchema": "operation-result.r33.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r33.schema.json",
+              "completionSchema": "operation-completion.r33.schema.json"
+            }
+          ],
+          "authority": "HostMaintenance",
+          "effect": "Local",
+          "semanticRules": "The host appends one bounded notice describing the screen the user is on to an open conversation: the text is stored as a host artifact and the transcript entry names it, in one unit of work. Only the host may append it; agents and other callers are refused, and a closed or unknown session is refused without a partial write.",
           "familyRules": "Session identity, context epoch and native continuation belong to service. Query or conversation creation never starts/resumes work.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -7647,7 +7845,7 @@
             "pointer": "/kind",
             "equals": "knowledge.search"
           },
-          "resultValueType": "Page<KnowledgeClaim>",
+          "resultValueType": "KnowledgeSearchResult",
           "queryReplySchema": "domain-query-reply.schema.json",
           "commandReplySchema": null,
           "completionSchema": null,
@@ -7683,11 +7881,27 @@
               "queryReplySchema": "domain-query-reply.r8.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 30,
+              "inputSchema": "domain-request.r29.schema.json",
+              "resultSchema": "operation-result.r30.schema.json",
+              "queryReplySchema": "domain-query-reply.r30.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 31,
+              "inputSchema": "domain-request.r31.schema.json",
+              "resultSchema": "operation-result.r31.schema.json",
+              "queryReplySchema": "domain-query-reply.r31.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Scoped lexical search, newest first: a project scope reads that project and general (workspace) Knowledge, a workspace scope only general Knowledge; scope applies before any candidate is materialized. Every word of text must appear (Unicode case-folded) in the claim or its subject entity. Lifecycle Active by default (revision 1: Active only). Cursors bind the query and the revisions of every scope read. Schema revision 2: lifecycle states, entry kinds, source and stale filters; claims carry provenance, lifecycle, verification and lesson state.",
+          "semanticRules": "Scoped search: a project scope reads that project and general (workspace) Knowledge, a workspace scope only general Knowledge; scope applies to every candidate source before any candidate is materialized. Without words, newest first. With words, three sources are fused by reciprocal rank into a head (k 400, each source at most 200 candidates), ordered by how many of the word and meaning sources list a claim, then the fused score: word matches (every word of text appears, Unicode case-folded, in the claim or its subject entity), meaning matches (the nearest claim vectors in the selected embedding space, when the read scopes have vectors in it) and graph matches (claims whose subject or object is one of the entityLimit entities whose text best matches a word). After the head, every other match follows in its source's own order (word, then graph, then meaning matches), so each matching claim is listed once. Lifecycle Active by default (revision 1: Active only). Cursors bind the query, the retrieval inputs and the revisions of every scope read. Schema revision 2: lifecycle states, entry kinds, source and stale filters; claims carry provenance, lifecycle, verification and lesson state. Schema revision 30: the page reports its listing's retrieval mode (Hybrid with meaning matches, otherwise LexicalOnly; a listing keeps its first page's mode) and workLimited, true when fusion ranked only the head (a source had more candidates than its cap, or more entities matched than entityLimit). Schema revision 31: budgetTokens bounds a page by the approximate tokens of its claims' text (predicate, value and normalized text; characters divided by 4, rounded up): the page holds the best-ranked claims that fit, always at least one, and its cursor continues with the next claim, so the budget changes only where a page ends. Without budgetTokens (and at earlier revisions, which cannot pass it) an agent, package, MCP client or schedule gets the scope's knowledge.searchTokenBudget setting (at most the maximum) and a person or the host acting for them gets no token bound. A budget below 1000 or above the scope's knowledge.searchTokenBudgetMax setting is refused: InvalidArgument, targetKind budgetTokens, targetId the allowed range as <min>-<max>. page.limit and claimLimit still bound the page. The page reports approximateTokens and the budgetTokens that applied.",
           "familyRules": "Typed authored claims/entities/evidence with scope before traversal/ranking. Revisioned contradiction/retraction preserved; no raw internal SQL.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -7811,7 +8025,7 @@
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Atomic entity/claim/evidence validation; client IDs resolve within batch; claims need object or value, not neither. Preserve provenance and contradictory claims.",
+          "semanticRules": "Atomic entity/claim/evidence validation; client IDs resolve within batch; claims need object or value, not neither. Preserve provenance and contradictory claims. Evidence citing a file of a registered repository uses sourceRef repo:<repository-id>/<path> (repository-relative, / separators); it is stored normalized (empty and . segments dropped, .. refused) and its source revision is the file's content digest in the repository's published index baseline, replacing any stated sourceRevision. A file that published baseline does not hold, or a repository outside the write scope, is recorded without a source revision (noted evidence_not_indexed). An index publication that changes or deletes a cited file marks the claims citing it stale.",
           "familyRules": "Typed authored claims/entities/evidence with scope before traversal/ranking. Revisioned contradiction/retraction preserved; no raw internal SQL.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -8027,7 +8241,7 @@
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Append attributed state/evidence; never erase contradiction or overwrite a newer authored revision. Schema revision 2: the source revision verified against; a later observed source revision marks the claim stale until verified again.",
+          "semanticRules": "Append attributed state/evidence; never erase contradiction or overwrite a newer authored revision. Schema revision 2: the source revision verified against; a later observed source revision marks the claim stale until verified again. A repository file citation (repo:<repository-id>/<path>) is verified at its observed published index digest, never at a stated sourceRevision.",
           "familyRules": "Typed authored claims/entities/evidence with scope before traversal/ranking. Revisioned contradiction/retraction preserved; no raw internal SQL.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -9101,11 +9315,20 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r9.schema.json",
-              "completionSchema": "operation-completion.r9.schema.json"
+              "commandReplySchema": "domain-command-reply.compat9to24.schema.json",
+              "completionSchema": "operation-completion.compat9to24.schema.json"
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r24.schema.json",
+              "completionSchema": "operation-completion.r24.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -9155,9 +9378,18 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
-              "queryReplySchema": "domain-query-reply.r9.schema.json",
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
+              "queryReplySchema": "domain-query-reply.compat9to24.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": "domain-query-reply.r24.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -9209,9 +9441,18 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
-              "queryReplySchema": "domain-query-reply.r9.schema.json",
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
+              "queryReplySchema": "domain-query-reply.compat9to24.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": "domain-query-reply.r24.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -9269,11 +9510,20 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
-              "queryReplySchema": "domain-query-reply.r9.schema.json",
-              "commandReplySchema": "domain-command-reply.r9.schema.json",
-              "completionSchema": "operation-completion.r9.schema.json"
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
+              "queryReplySchema": "domain-query-reply.compat9to24.schema.json",
+              "commandReplySchema": "domain-command-reply.compat9to24.schema.json",
+              "completionSchema": "operation-completion.compat9to24.schema.json"
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": "domain-query-reply.r24.schema.json",
+              "commandReplySchema": "domain-command-reply.r24.schema.json",
+              "completionSchema": "operation-completion.r24.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -9337,11 +9587,20 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
-              "queryReplySchema": "domain-query-reply.r9.schema.json",
-              "commandReplySchema": "domain-command-reply.r9.schema.json",
-              "completionSchema": "operation-completion.r9.schema.json"
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
+              "queryReplySchema": "domain-query-reply.compat9to24.schema.json",
+              "commandReplySchema": "domain-command-reply.compat9to24.schema.json",
+              "completionSchema": "operation-completion.compat9to24.schema.json"
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": "domain-query-reply.r24.schema.json",
+              "commandReplySchema": "domain-command-reply.r24.schema.json",
+              "completionSchema": "operation-completion.r24.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -9391,11 +9650,20 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r9.schema.json",
-              "completionSchema": "operation-completion.r9.schema.json"
+              "commandReplySchema": "domain-command-reply.compat9to24.schema.json",
+              "completionSchema": "operation-completion.compat9to24.schema.json"
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r24.schema.json",
+              "completionSchema": "operation-completion.r24.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -9453,11 +9721,20 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r9.schema.json",
-              "completionSchema": "operation-completion.r9.schema.json"
+              "commandReplySchema": "domain-command-reply.compat9to24.schema.json",
+              "completionSchema": "operation-completion.compat9to24.schema.json"
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r24.schema.json",
+              "completionSchema": "operation-completion.r24.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -9507,11 +9784,20 @@
             },
             {
               "revision": 9,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r9.schema.json",
+              "shapeRevision": 24,
+              "inputSchema": "domain-request.compat9to24.schema.json",
+              "resultSchema": "operation-result.compat9to24.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r9.schema.json",
-              "completionSchema": "operation-completion.r9.schema.json"
+              "commandReplySchema": "domain-command-reply.compat9to24.schema.json",
+              "completionSchema": "operation-completion.compat9to24.schema.json"
+            },
+            {
+              "revision": 24,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r24.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r24.schema.json",
+              "completionSchema": "operation-completion.r24.schema.json"
             }
           ],
           "authority": "HumanDecision",
@@ -9568,19 +9854,37 @@
             },
             {
               "revision": 10,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r10.schema.json",
+              "shapeRevision": 25,
+              "inputSchema": "domain-request.compat10to25.schema.json",
+              "resultSchema": "operation-result.compat10to25.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r10.schema.json",
-              "completionSchema": "operation-completion.r10.schema.json"
+              "commandReplySchema": "domain-command-reply.compat10to25.schema.json",
+              "completionSchema": "operation-completion.compat10to25.schema.json"
             },
             {
               "revision": 13,
-              "inputSchema": "domain-request.r12.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
+              "shapeRevision": 28,
+              "inputSchema": "domain-request.compat13to28.schema.json",
+              "resultSchema": "operation-result.compat13to28.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r13.schema.json",
-              "completionSchema": "operation-completion.r13.schema.json"
+              "commandReplySchema": "domain-command-reply.compat13to28.schema.json",
+              "completionSchema": "operation-completion.compat13to28.schema.json"
+            },
+            {
+              "revision": 25,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r25.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r25.schema.json",
+              "completionSchema": "operation-completion.r25.schema.json"
+            },
+            {
+              "revision": 28,
+              "inputSchema": "domain-request.r27.schema.json",
+              "resultSchema": "operation-result.r28.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r28.schema.json",
+              "completionSchema": "operation-completion.r28.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -9630,17 +9934,35 @@
             },
             {
               "revision": 10,
-              "inputSchema": "domain-request.r9.schema.json",
-              "resultSchema": "operation-result.r10.schema.json",
-              "queryReplySchema": "domain-query-reply.r10.schema.json",
+              "shapeRevision": 25,
+              "inputSchema": "domain-request.compat10to25.schema.json",
+              "resultSchema": "operation-result.compat10to25.schema.json",
+              "queryReplySchema": "domain-query-reply.compat10to25.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             },
             {
               "revision": 13,
-              "inputSchema": "domain-request.r12.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
-              "queryReplySchema": "domain-query-reply.r13.schema.json",
+              "shapeRevision": 28,
+              "inputSchema": "domain-request.compat13to28.schema.json",
+              "resultSchema": "operation-result.compat13to28.schema.json",
+              "queryReplySchema": "domain-query-reply.compat13to28.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 25,
+              "inputSchema": "domain-request.r24.schema.json",
+              "resultSchema": "operation-result.r25.schema.json",
+              "queryReplySchema": "domain-query-reply.r25.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 28,
+              "inputSchema": "domain-request.r27.schema.json",
+              "resultSchema": "operation-result.r28.schema.json",
+              "queryReplySchema": "domain-query-reply.r28.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -9692,17 +10014,35 @@
             },
             {
               "revision": 10,
+              "shapeRevision": 25,
               "inputSchema": "artifact-query-request.r3.schema.json",
-              "resultSchema": "operation-result.r10.schema.json",
-              "queryReplySchema": "domain-query-reply.r10.schema.json",
+              "resultSchema": "operation-result.compat10to25.schema.json",
+              "queryReplySchema": "domain-query-reply.compat10to25.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             },
             {
               "revision": 13,
+              "shapeRevision": 28,
               "inputSchema": "artifact-query-request.r3.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
-              "queryReplySchema": "domain-query-reply.r13.schema.json",
+              "resultSchema": "operation-result.compat13to28.schema.json",
+              "queryReplySchema": "domain-query-reply.compat13to28.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 25,
+              "inputSchema": "artifact-query-request.r3.schema.json",
+              "resultSchema": "operation-result.r25.schema.json",
+              "queryReplySchema": "domain-query-reply.r25.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 28,
+              "inputSchema": "artifact-query-request.r3.schema.json",
+              "resultSchema": "operation-result.r28.schema.json",
+              "queryReplySchema": "domain-query-reply.r28.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -9797,19 +10137,37 @@
             },
             {
               "revision": 10,
+              "shapeRevision": 25,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r10.schema.json",
+              "resultSchema": "operation-result.compat10to25.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r10.schema.json",
-              "completionSchema": "operation-completion.r10.schema.json"
+              "commandReplySchema": "domain-command-reply.compat10to25.schema.json",
+              "completionSchema": "operation-completion.compat10to25.schema.json"
             },
             {
               "revision": 13,
+              "shapeRevision": 28,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
+              "resultSchema": "operation-result.compat13to28.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r13.schema.json",
-              "completionSchema": "operation-completion.r13.schema.json"
+              "commandReplySchema": "domain-command-reply.compat13to28.schema.json",
+              "completionSchema": "operation-completion.compat13to28.schema.json"
+            },
+            {
+              "revision": 25,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r25.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r25.schema.json",
+              "completionSchema": "operation-completion.r25.schema.json"
+            },
+            {
+              "revision": 28,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r28.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r28.schema.json",
+              "completionSchema": "operation-completion.r28.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -9859,19 +10217,37 @@
             },
             {
               "revision": 10,
+              "shapeRevision": 25,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r10.schema.json",
+              "resultSchema": "operation-result.compat10to25.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r10.schema.json",
-              "completionSchema": "operation-completion.r10.schema.json"
+              "commandReplySchema": "domain-command-reply.compat10to25.schema.json",
+              "completionSchema": "operation-completion.compat10to25.schema.json"
             },
             {
               "revision": 13,
+              "shapeRevision": 28,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
+              "resultSchema": "operation-result.compat13to28.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r13.schema.json",
-              "completionSchema": "operation-completion.r13.schema.json"
+              "commandReplySchema": "domain-command-reply.compat13to28.schema.json",
+              "completionSchema": "operation-completion.compat13to28.schema.json"
+            },
+            {
+              "revision": 25,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r25.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r25.schema.json",
+              "completionSchema": "operation-completion.r25.schema.json"
+            },
+            {
+              "revision": 28,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r28.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r28.schema.json",
+              "completionSchema": "operation-completion.r28.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -9921,11 +10297,20 @@
             },
             {
               "revision": 12,
-              "inputSchema": "domain-request.r12.schema.json",
-              "resultSchema": "operation-result.r11.schema.json",
+              "shapeRevision": 27,
+              "inputSchema": "domain-request.compat12to27.schema.json",
+              "resultSchema": "operation-result.compat12to27.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r11.schema.json",
-              "completionSchema": "operation-completion.r11.schema.json"
+              "commandReplySchema": "domain-command-reply.compat12to27.schema.json",
+              "completionSchema": "operation-completion.compat12to27.schema.json"
+            },
+            {
+              "revision": 27,
+              "inputSchema": "domain-request.r27.schema.json",
+              "resultSchema": "operation-result.r26.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r26.schema.json",
+              "completionSchema": "operation-completion.r26.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -10021,19 +10406,37 @@
             },
             {
               "revision": 10,
+              "shapeRevision": 25,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r10.schema.json",
+              "resultSchema": "operation-result.compat10to25.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r10.schema.json",
-              "completionSchema": "operation-completion.r10.schema.json"
+              "commandReplySchema": "domain-command-reply.compat10to25.schema.json",
+              "completionSchema": "operation-completion.compat10to25.schema.json"
             },
             {
               "revision": 13,
+              "shapeRevision": 28,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
+              "resultSchema": "operation-result.compat13to28.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r13.schema.json",
-              "completionSchema": "operation-completion.r13.schema.json"
+              "commandReplySchema": "domain-command-reply.compat13to28.schema.json",
+              "completionSchema": "operation-completion.compat13to28.schema.json"
+            },
+            {
+              "revision": 25,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r25.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r25.schema.json",
+              "completionSchema": "operation-completion.r25.schema.json"
+            },
+            {
+              "revision": 28,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r28.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r28.schema.json",
+              "completionSchema": "operation-completion.r28.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -10083,19 +10486,37 @@
             },
             {
               "revision": 10,
+              "shapeRevision": 25,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r10.schema.json",
+              "resultSchema": "operation-result.compat10to25.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r10.schema.json",
-              "completionSchema": "operation-completion.r10.schema.json"
+              "commandReplySchema": "domain-command-reply.compat10to25.schema.json",
+              "completionSchema": "operation-completion.compat10to25.schema.json"
             },
             {
               "revision": 13,
+              "shapeRevision": 28,
               "inputSchema": "artifact-command-request.r3.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
+              "resultSchema": "operation-result.compat13to28.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r13.schema.json",
-              "completionSchema": "operation-completion.r13.schema.json"
+              "commandReplySchema": "domain-command-reply.compat13to28.schema.json",
+              "completionSchema": "operation-completion.compat13to28.schema.json"
+            },
+            {
+              "revision": 25,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r25.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r25.schema.json",
+              "completionSchema": "operation-completion.r25.schema.json"
+            },
+            {
+              "revision": 28,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r28.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r28.schema.json",
+              "completionSchema": "operation-completion.r28.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -10108,7 +10529,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 11,
+          "introducedRevision": 26,
           "operation": "documents.resolve_citation",
           "inputSchema": "domain-request.schema.json",
           "variant": "documents.resolve_citation",
@@ -10138,9 +10559,18 @@
           "schemaRevisions": [
             {
               "revision": 11,
-              "inputSchema": "domain-request.r11.schema.json",
-              "resultSchema": "operation-result.r11.schema.json",
-              "queryReplySchema": "domain-query-reply.r11.schema.json",
+              "shapeRevision": 26,
+              "inputSchema": "domain-request.compat11to26.schema.json",
+              "resultSchema": "operation-result.compat11to26.schema.json",
+              "queryReplySchema": "domain-query-reply.compat11to26.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 26,
+              "inputSchema": "domain-request.r26.schema.json",
+              "resultSchema": "operation-result.r26.schema.json",
+              "queryReplySchema": "domain-query-reply.r26.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -10148,6 +10578,174 @@
           "authority": "Scoped",
           "effect": "ReadOnly",
           "semanticRules": "Resolve a managed citation only under current artifact authority. Require the exact retained version, source digest and length, extraction revision, block identity, locator and passage digest.",
+          "familyRules": "All imported versions retained until explicit deletion. Exact version/page/locator citations; missing current source never selects an older version.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 29,
+          "operation": "documents.transfer_propose",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "documents.transfer_propose",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "documents.transfer_propose"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "documents.transfer_propose"
+          },
+          "resultValueType": "DocumentTransferRecord",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 14,
+              "shapeRevision": 29,
+              "inputSchema": "domain-request.compat14to29.schema.json",
+              "resultSchema": "operation-result.compat14to29.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat14to29.schema.json",
+              "completionSchema": "operation-completion.compat14to29.schema.json"
+            },
+            {
+              "revision": 29,
+              "inputSchema": "domain-request.r29.schema.json",
+              "resultSchema": "operation-result.r29.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r29.schema.json",
+              "completionSchema": "operation-completion.r29.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "The current source coordinator records its project need. Pin current document, owner, both primary assignments and authority generations, and notify the exact current destination coordinator atomically.",
+          "familyRules": "All imported versions retained until explicit deletion. Exact version/page/locator citations; missing current source never selects an older version.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 29,
+          "operation": "documents.transfer_respond",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "documents.transfer_respond",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "documents.transfer_respond"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "documents.transfer_respond"
+          },
+          "resultValueType": "DocumentTransferRecord",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 14,
+              "shapeRevision": 29,
+              "inputSchema": "domain-request.compat14to29.schema.json",
+              "resultSchema": "operation-result.compat14to29.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat14to29.schema.json",
+              "completionSchema": "operation-completion.compat14to29.schema.json"
+            },
+            {
+              "revision": 29,
+              "inputSchema": "domain-request.r29.schema.json",
+              "resultSchema": "operation-result.r29.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r29.schema.json",
+              "completionSchema": "operation-completion.r29.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Only the pinned current destination coordinator decides. Revalidate both parties and the document, then share for joint need, move for exclusive destination need, or decline. Consume the proposal and record the receipt with the document mutation.",
+          "familyRules": "All imported versions retained until explicit deletion. Exact version/page/locator citations; missing current source never selects an older version.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 29,
+          "operation": "documents.transfer_status",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "documents.transfer_status",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "documents.transfer_status"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "documents.transfer_status"
+          },
+          "resultValueType": "DocumentTransferRecord",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 14,
+              "shapeRevision": 29,
+              "inputSchema": "domain-request.compat14to29.schema.json",
+              "resultSchema": "operation-result.compat14to29.schema.json",
+              "queryReplySchema": "domain-query-reply.compat14to29.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 29,
+              "inputSchema": "domain-request.r29.schema.json",
+              "resultSchema": "operation-result.r29.schema.json",
+              "queryReplySchema": "domain-query-reply.r29.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "ReadOnly",
+          "semanticRules": "Return the exact transfer outcome only to one of its authorized coordinator participants. A transfer receipt does not grant document content access.",
           "familyRules": "All imported versions retained until explicit deletion. Exact version/page/locator citations; missing current source never selects an older version.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -10220,6 +10818,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r4.schema.json",
               "completionSchema": "operation-completion.r4.schema.json"
+            },
+            {
+              "revision": 19,
+              "inputSchema": "artifact-command-request.r3.schema.json",
+              "resultSchema": "operation-result.r19.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r19.schema.json",
+              "completionSchema": "operation-completion.r19.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -10288,6 +10894,14 @@
               "inputSchema": "artifact-query-request.r3.schema.json",
               "resultSchema": "operation-result.r4.schema.json",
               "queryReplySchema": "domain-query-reply.r4.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 19,
+              "inputSchema": "artifact-query-request.r3.schema.json",
+              "resultSchema": "operation-result.r19.schema.json",
+              "queryReplySchema": "domain-query-reply.r19.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -12788,6 +13402,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 16,
+              "inputSchema": "git-command-request.r16.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r15.schema.json",
+              "completionSchema": "operation-completion.r15.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -12842,6 +13464,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r2.schema.json",
               "completionSchema": "operation-completion.r2.schema.json"
+            },
+            {
+              "revision": 16,
+              "inputSchema": "git-command-request.r16.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r15.schema.json",
+              "completionSchema": "operation-completion.r15.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -12888,6 +13518,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 17,
+              "inputSchema": "git-command-request.r17.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r15.schema.json",
+              "completionSchema": "operation-completion.r15.schema.json"
             }
           ],
           "authority": "Existing host authority contract",
@@ -12987,11 +13625,27 @@
               "queryReplySchema": "domain-query-reply.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 15,
+              "inputSchema": "domain-request.r15.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": "domain-query-reply.r15.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 32,
+              "inputSchema": "domain-request.r32.schema.json",
+              "resultSchema": "operation-result.r31.schema.json",
+              "queryReplySchema": "domain-query-reply.r31.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "",
+          "semanticRules": "Revision 32 adds an optional registered repository filter. A project must currently include the registration. The filter selects records with saved PR source evidence from that repository before paging. The page limit counts review records, and its cursor binds the repository, project and work root.",
           "familyRules": "Exact heads/policies and independent verified-read evidence. Actionable findings require resolution; changed heads invalidate readiness.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -13031,6 +13685,14 @@
               "inputSchema": "domain-request.schema.json",
               "resultSchema": "operation-result.schema.json",
               "queryReplySchema": "domain-query-reply.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 15,
+              "inputSchema": "domain-request.r15.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": "domain-query-reply.r15.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -13079,11 +13741,19 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 15,
+              "inputSchema": "domain-request.r15.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r15.schema.json",
+              "completionSchema": "operation-completion.r15.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "Journaled",
-          "semanticRules": "Use supported repository-configured GitHub source identity/adapter and exact barrier heads/policy. Explicit completed evidence including zero findings is required. Failure/unavailability or finite deadline expiry admits one independent verified-read in-app fallback per repository/PR/head/policy/cycle. Fallback does not waive required checks or branch protection and does not itself spend a fix cycle. Preserve late external actionable findings. No role grants approval/mutation rights.",
+          "semanticRules": "Use supported repository-configured GitHub source identity/adapter and exact barrier heads/policy. Explicit completed evidence including zero findings is required. Failure/unavailability or finite deadline expiry admits one independent verified-read in-app fallback per repository/PR/head/policy/cycle. Fallback does not waive required checks or branch protection and does not itself spend a fix cycle. Preserve late external actionable findings. No role grants approval/mutation rights. Revision 15 can request a single independent review of an exact local task diff or submit candidate repair evidence to the last completed round. Verifying a candidate does not start a review or change the head attributed to the reviewer.",
           "familyRules": "Exact heads/policies and independent verified-read evidence. Actionable findings require resolution; changed heads invalidate readiness.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -13123,6 +13793,14 @@
               "inputSchema": "domain-request.schema.json",
               "resultSchema": "operation-result.schema.json",
               "queryReplySchema": "domain-query-reply.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 15,
+              "inputSchema": "domain-request.r15.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": "domain-query-reply.r15.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -13171,6 +13849,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 15,
+              "inputSchema": "domain-request.r15.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r15.schema.json",
+              "completionSchema": "operation-completion.r15.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -13217,6 +13903,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 15,
+              "inputSchema": "domain-request.r15.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r15.schema.json",
+              "completionSchema": "operation-completion.r15.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -13263,11 +13957,19 @@
               "queryReplySchema": "domain-query-reply.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 15,
+              "inputSchema": "domain-request.r15.schema.json",
+              "resultSchema": "operation-result.r15.schema.json",
+              "queryReplySchema": "domain-query-reply.r15.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Require current exact-head completed source evidence with complete findings coverage, explicit zero-findings outcome when empty and all actionable findings resolved. Preserve late external findings and policy/head invalidation; absence of comments or unrelated passing checks never qualifies. Fallback replaces only the DevWorks review source.",
+          "semanticRules": "Require current exact-head completed source evidence with complete findings coverage, explicit zero-findings outcome when empty and all actionable findings resolved. Preserve late external findings and policy/head invalidation; absence of comments or unrelated passing checks never qualifies. Fallback replaces only the DevWorks review source. Revision 15 also projects exact local review or qualified post-cap evidence. Final merge still requires current separate delivery gates.",
           "familyRules": "Exact heads/policies and independent verified-read evidence. Actionable findings require resolution; changed heads invalidate readiness.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -13513,6 +14215,14 @@
               "queryReplySchema": "domain-query-reply.schema.json",
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 3,
+              "inputSchema": "domain-request.r3.schema.json",
+              "resultSchema": "operation-result.r3.schema.json",
+              "queryReplySchema": "domain-query-reply.r3.schema.json",
+              "commandReplySchema": "domain-command-reply.r3.schema.json",
+              "completionSchema": "operation-completion.r3.schema.json"
             }
           ],
           "authority": "HumanConfiguration",
@@ -13593,7 +14303,7 @@
             "pointer": "/kind",
             "equals": "github.poll_status"
           },
-          "resultValueType": "Page<GithubObservation>",
+          "resultValueType": "GithubPollStatusResult",
           "queryReplySchema": "domain-query-reply.schema.json",
           "commandReplySchema": null,
           "completionSchema": null,
@@ -13603,6 +14313,14 @@
               "inputSchema": "domain-request.schema.json",
               "resultSchema": "operation-result.schema.json",
               "queryReplySchema": "domain-query-reply.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 3,
+              "inputSchema": "domain-request.r3.schema.json",
+              "resultSchema": "operation-result.r3.schema.json",
+              "queryReplySchema": "domain-query-reply.r3.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -14020,11 +14738,19 @@
               "queryReplySchema": "domain-query-reply.r2.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 22,
+              "inputSchema": "domain-request.r22.schema.json",
+              "resultSchema": "operation-result.r21.schema.json",
+              "queryReplySchema": "domain-query-reply.r21.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Schema revision 2: records carry scope, physical, labels, occupancy, purpose, priority, queue position, lifecycle times, end reason, unreachable ownership and the owning project, work, assignment and session.",
+          "semanticRules": "Schema revision 2: records carry scope, physical, labels, occupancy, purpose, priority, queue position, lifecycle times, end reason, unreachable ownership and the owning project, work, assignment and session. Schema revision 22: project_id names the project whose resource resource_id is, so a workspace caller can read a project resource; a project-bound caller may name only its own project.",
           "familyRules": "Canonical physical keys and host-owned leases/fences. Uncertain running resources cannot be released as free.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -14074,11 +14800,19 @@
               "queryReplySchema": "domain-query-reply.r2.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 22,
+              "inputSchema": "domain-request.r22.schema.json",
+              "resultSchema": "operation-result.r21.schema.json",
+              "queryReplySchema": "domain-query-reply.r21.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Schema revision 2: records carry scope, physical, labels, occupancy, purpose, priority, queue position, lifecycle times, end reason, unreachable ownership and the owning project, work, assignment and session.",
+          "semanticRules": "Schema revision 2: records carry scope, physical, labels, occupancy, purpose, priority, queue position, lifecycle times, end reason, unreachable ownership and the owning project, work, assignment and session. Schema revision 22: project_id names the project whose resource resource_id is, so a workspace caller can read a project resource; a project-bound caller may name only its own project.",
           "familyRules": "Canonical physical keys and host-owned leases/fences. Uncertain running resources cannot be released as free.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -19869,10 +20603,28 @@
               "completionSchema": null
             },
             {
+              "revision": 2,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat2to34.schema.json",
+              "resultSchema": "operation-result.compat2to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat2to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
               "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
-              "queryReplySchema": "domain-query-reply.r19.schema.json",
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat19to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -19923,12 +20675,30 @@
               "completionSchema": "operation-completion.schema.json"
             },
             {
-              "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
+              "revision": 2,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat2to34.schema.json",
+              "resultSchema": "operation-result.compat2to34.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r19.schema.json",
-              "completionSchema": "operation-completion.r19.schema.json"
+              "commandReplySchema": "domain-command-reply.compat2to34.schema.json",
+              "completionSchema": "operation-completion.compat2to34.schema.json"
+            },
+            {
+              "revision": 19,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat19to34.schema.json",
+              "completionSchema": "operation-completion.compat19to34.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Configuration",
@@ -19977,12 +20747,30 @@
               "completionSchema": "operation-completion.schema.json"
             },
             {
-              "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
+              "revision": 2,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat2to34.schema.json",
+              "resultSchema": "operation-result.compat2to34.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r19.schema.json",
-              "completionSchema": "operation-completion.r19.schema.json"
+              "commandReplySchema": "domain-command-reply.compat2to34.schema.json",
+              "completionSchema": "operation-completion.compat2to34.schema.json"
+            },
+            {
+              "revision": 19,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat19to34.schema.json",
+              "completionSchema": "operation-completion.compat19to34.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -20031,10 +20819,28 @@
               "completionSchema": null
             },
             {
+              "revision": 2,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat2to34.schema.json",
+              "resultSchema": "operation-result.compat2to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat2to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
               "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
-              "queryReplySchema": "domain-query-reply.r19.schema.json",
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat19to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -20085,10 +20891,28 @@
               "completionSchema": null
             },
             {
+              "revision": 2,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat2to34.schema.json",
+              "resultSchema": "operation-result.compat2to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat2to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
               "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
-              "queryReplySchema": "domain-query-reply.r19.schema.json",
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat19to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -20103,7 +20927,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 19,
+          "introducedRevision": 34,
           "operation": "imports.settings",
           "inputSchema": "domain-request.schema.json",
           "variant": "imports.settings",
@@ -20132,10 +20956,37 @@
           "completionSchema": null,
           "schemaRevisions": [
             {
+              "revision": 1,
+              "shapeRevision": 1,
+              "inputSchema": "domain-request.compat1to1.schema.json",
+              "resultSchema": "operation-result.compat1to1.schema.json",
+              "queryReplySchema": "domain-query-reply.compat1to1.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 2,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat2to34.schema.json",
+              "resultSchema": "operation-result.compat2to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat2to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
               "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
-              "queryReplySchema": "domain-query-reply.r19.schema.json",
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat19to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -20150,7 +21001,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 19,
+          "introducedRevision": 34,
           "operation": "imports.history",
           "inputSchema": "domain-request.schema.json",
           "variant": "imports.history",
@@ -20179,10 +21030,28 @@
           "completionSchema": null,
           "schemaRevisions": [
             {
+              "revision": 1,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat1to34.schema.json",
+              "resultSchema": "operation-result.compat1to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat1to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
               "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
-              "queryReplySchema": "domain-query-reply.r19.schema.json",
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat19to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -20197,7 +21066,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 19,
+          "introducedRevision": 34,
           "operation": "imports.cancel",
           "inputSchema": "domain-request.schema.json",
           "variant": "imports.cancel",
@@ -20226,12 +21095,30 @@
           "completionSchema": "operation-completion.schema.json",
           "schemaRevisions": [
             {
-              "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
+              "revision": 1,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat1to34.schema.json",
+              "resultSchema": "operation-result.compat1to34.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r19.schema.json",
-              "completionSchema": "operation-completion.r19.schema.json"
+              "commandReplySchema": "domain-command-reply.compat1to34.schema.json",
+              "completionSchema": "operation-completion.compat1to34.schema.json"
+            },
+            {
+              "revision": 19,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat19to34.schema.json",
+              "completionSchema": "operation-completion.compat19to34.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -20244,7 +21131,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 19,
+          "introducedRevision": 34,
           "operation": "imports.sync",
           "inputSchema": "domain-request.schema.json",
           "variant": "imports.sync",
@@ -20273,12 +21160,39 @@
           "completionSchema": "operation-completion.schema.json",
           "schemaRevisions": [
             {
-              "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
+              "revision": 1,
+              "shapeRevision": 1,
+              "inputSchema": "domain-request.compat1to1.schema.json",
+              "resultSchema": "operation-result.compat1to1.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r19.schema.json",
-              "completionSchema": "operation-completion.r19.schema.json"
+              "commandReplySchema": "domain-command-reply.compat1to1.schema.json",
+              "completionSchema": "operation-completion.compat1to1.schema.json"
+            },
+            {
+              "revision": 2,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat2to34.schema.json",
+              "resultSchema": "operation-result.compat2to34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat2to34.schema.json",
+              "completionSchema": "operation-completion.compat2to34.schema.json"
+            },
+            {
+              "revision": 19,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat19to34.schema.json",
+              "completionSchema": "operation-completion.compat19to34.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -20482,7 +21396,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 19,
+          "introducedRevision": 34,
           "operation": "maintenance.inspect",
           "inputSchema": "domain-request.schema.json",
           "variant": "maintenance.inspect",
@@ -20511,10 +21425,28 @@
           "completionSchema": null,
           "schemaRevisions": [
             {
+              "revision": 1,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat1to34.schema.json",
+              "resultSchema": "operation-result.compat1to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat1to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
               "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
-              "queryReplySchema": "domain-query-reply.r19.schema.json",
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": "domain-query-reply.compat19to34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -20529,7 +21461,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 19,
+          "introducedRevision": 34,
           "operation": "maintenance.scheduled_prune",
           "inputSchema": "domain-request.schema.json",
           "variant": "maintenance.scheduled_prune",
@@ -20558,12 +21490,30 @@
           "completionSchema": "operation-completion.schema.json",
           "schemaRevisions": [
             {
-              "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
+              "revision": 1,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat1to34.schema.json",
+              "resultSchema": "operation-result.compat1to34.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r19.schema.json",
-              "completionSchema": "operation-completion.r19.schema.json"
+              "commandReplySchema": "domain-command-reply.compat1to34.schema.json",
+              "completionSchema": "operation-completion.compat1to34.schema.json"
+            },
+            {
+              "revision": 19,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat19to34.schema.json",
+              "completionSchema": "operation-completion.compat19to34.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "HostMaintenance",
@@ -20576,7 +21526,7 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 19,
+          "introducedRevision": 34,
           "operation": "maintenance.cancel",
           "inputSchema": "domain-request.schema.json",
           "variant": "maintenance.cancel",
@@ -20605,12 +21555,30 @@
           "completionSchema": "operation-completion.schema.json",
           "schemaRevisions": [
             {
-              "revision": 19,
-              "inputSchema": "domain-request.r19.schema.json",
-              "resultSchema": "operation-result.r19.schema.json",
+              "revision": 1,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat1to34.schema.json",
+              "resultSchema": "operation-result.compat1to34.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r19.schema.json",
-              "completionSchema": "operation-completion.r19.schema.json"
+              "commandReplySchema": "domain-command-reply.compat1to34.schema.json",
+              "completionSchema": "operation-completion.compat1to34.schema.json"
+            },
+            {
+              "revision": 19,
+              "shapeRevision": 34,
+              "inputSchema": "domain-request.compat19to34.schema.json",
+              "resultSchema": "operation-result.compat19to34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat19to34.schema.json",
+              "completionSchema": "operation-completion.compat19to34.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "HumanMaintenance",
@@ -20667,11 +21635,20 @@
             },
             {
               "revision": 14,
-              "inputSchema": "domain-request.r14.schema.json",
-              "resultSchema": "operation-result.r13.schema.json",
+              "shapeRevision": 35,
+              "inputSchema": "domain-request.compat14to35.schema.json",
+              "resultSchema": "operation-result.compat14to35.schema.json",
               "queryReplySchema": null,
-              "commandReplySchema": "domain-command-reply.r13.schema.json",
-              "completionSchema": "operation-completion.r13.schema.json"
+              "commandReplySchema": "domain-command-reply.compat14to35.schema.json",
+              "completionSchema": "operation-completion.compat14to35.schema.json"
+            },
+            {
+              "revision": 35,
+              "inputSchema": "domain-request.r35.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -21016,11 +21993,27 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r8.schema.json",
               "completionSchema": "operation-completion.r8.schema.json"
+            },
+            {
+              "revision": 9,
+              "inputSchema": "domain-request.r9.schema.json",
+              "resultSchema": "operation-result.r9.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r9.schema.json",
+              "completionSchema": "operation-completion.r9.schema.json"
+            },
+            {
+              "revision": 18,
+              "inputSchema": "domain-request.r18.schema.json",
+              "resultSchema": "operation-result.r18.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r18.schema.json",
+              "completionSchema": "operation-completion.r18.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "External",
-          "semanticRules": "Exactly one source. A process is launched through the process.execute domain service (same bindings, preflight, native grant and output bounds) and the watcher answers before it exits. A probe runs its command through the same service every interval, backing off after each run whose exit code and output do not meet its condition, until one does; it ends TimedOut at its maximum lifetime (max_lifetime_ms, else the watch.maxLifetimeMs setting, 24 hours by default). A timer fires at an absolute time or after a delay. A `matching` rule is a regular expression over a launched process's output or over a file (a file watcher needs one): the first match completes the watcher, or with `each` every match is reported in intermediate events coalesced to at most one per minimum interval, each carrying its match count, until the source ends (a file watcher ends at its maximum lifetime or when cancelled). Process and probe commands pass the shell preflight at creation. Requires an owning session; the settled outcome is delivered to that session's input as a host-only watcher message. Reviewer roles may create only observing watchers (timers) and cannot launch a process through a watcher.",
+          "semanticRules": "Exactly one source. A process is launched through the process.execute domain service (same bindings, preflight, native grant and output bounds) and the watcher answers before it exits. A probe runs its command through the same service every interval, backing off after each run whose exit code and output do not meet its condition, until one does; it ends TimedOut at its maximum lifetime (max_lifetime_ms, else the watch.maxLifetimeMs setting, 24 hours by default). A timer fires at an absolute time or after a delay. A GitHub watcher observes an exact bound workflow run or the current pull request head checks, within the shared account polling budget, and resumes on restart. A `matching` rule is a regular expression over a launched process's output or over a file (a file watcher needs one): the first match completes the watcher, or with `each` every match is reported in intermediate events coalesced to at most one per minimum interval, each carrying its match count, until the source ends (a file watcher ends at its maximum lifetime or when cancelled). Process and probe commands pass the shell preflight at creation. Requires an owning session; the settled outcome is delivered to that session's input as a host-only watcher message. Reviewer roles may create only observing watchers and cannot launch a process through a watcher. Revision 18 adds read-only attachment by PID and birth token and watches for a direct delegated assignment.",
           "familyRules": "Watchers observe a source on an agent's behalf and wake its session with the observed outcome; no agent polling. Watcher messages are a host-only input class no agent or package can create. Launching (a process or a probe command) and stopping reuse the process.execute and process.cancel services and their authority; reviewer roles may create observing watchers but cannot launch or stop processes through a watcher. Outcomes are only what the process supervisor or the host clock observed.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -21061,6 +22054,22 @@
               "inputSchema": "domain-request.r8.schema.json",
               "resultSchema": "operation-result.r8.schema.json",
               "queryReplySchema": "domain-query-reply.r8.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 9,
+              "inputSchema": "domain-request.r9.schema.json",
+              "resultSchema": "operation-result.r9.schema.json",
+              "queryReplySchema": "domain-query-reply.r9.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 18,
+              "inputSchema": "domain-request.r18.schema.json",
+              "resultSchema": "operation-result.r18.schema.json",
+              "queryReplySchema": "domain-query-reply.r18.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -21110,6 +22119,22 @@
               "queryReplySchema": "domain-query-reply.r8.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 9,
+              "inputSchema": "domain-request.r9.schema.json",
+              "resultSchema": "operation-result.r9.schema.json",
+              "queryReplySchema": "domain-query-reply.r9.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 18,
+              "inputSchema": "domain-request.r18.schema.json",
+              "resultSchema": "operation-result.r18.schema.json",
+              "queryReplySchema": "domain-query-reply.r18.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
@@ -21157,6 +22182,22 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r8.schema.json",
               "completionSchema": "operation-completion.r8.schema.json"
+            },
+            {
+              "revision": 9,
+              "inputSchema": "domain-request.r9.schema.json",
+              "resultSchema": "operation-result.r9.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r9.schema.json",
+              "completionSchema": "operation-completion.r9.schema.json"
+            },
+            {
+              "revision": 18,
+              "inputSchema": "domain-request.r18.schema.json",
+              "resultSchema": "operation-result.r18.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r18.schema.json",
+              "completionSchema": "operation-completion.r18.schema.json"
             }
           ],
           "authority": "Scoped",

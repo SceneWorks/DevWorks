@@ -1,10 +1,10 @@
 """Generate architecture DTO source from explicit domain_spec; never app code."""
 from pathlib import Path
 import json,re,subprocess
-from domain_spec import TYPES,OPS,LEGACY_RESULTS,FAMILY_RULES
+from domain_spec import ALIASES, TYPES,OPS,LEGACY_RESULTS,FAMILY_RULES
 from input_alternatives import alternatives
 from versioned_result import generate as gen_versioned
-from variant_revision import containing as variant_types, method as variant_method, calls as variant_calls
+from variant_revision import containing as variant_types, enum_variants, method as variant_method, calls as variant_calls
 ROOT=Path(__file__).resolve().parents[2]; OUT=ROOT/'tools/contracts-eval/src/domain_generated.rs'
 def pascal(s): return ''.join(p[:1].upper()+p[1:] for p in re.split('[._-]',s))
 def rust(t):
@@ -68,16 +68,25 @@ def checkfields(fs,base='self.',indent='        '):
  return '\n'.join(indent+f'{base}{n}.check()?;' for n in fs)
 lines=['//! Generated architecture DTOs. Edit domain_spec.py and regenerate; no services.',
  'use super::domain_support::*;',
- 'use crate::{Id,Revision,Counter,ProjectId,RootId,ActorId,AssignmentId,OperationId,QueryId,RequestKey,CommandId,EventId,StoreId,ResourceId,CorrelationId,Protocol,ReadStamp,OperationState,RootControl,Activation,Blockers,EligibilityTarget,Purpose,Event,CommandReply};',
+ 'use crate::{Id,Revision,Counter,ProjectId,RootId,ActorId,AssignmentId,OperationId,QueryId,RequestKey,CommandId,EventId,StoreId,ResourceId,CorrelationId,Protocol,ReadStamp,OperationState,RootControl,Activation,Blockers,EligibilityTarget,Purpose,Event,CommandReply,HoldId,Cause};',
  'use crate::provider::{Digest,ArtifactRef,SchemaRef,TranscriptPage};',
  'use crate::data_delivery::{DataScope,ViewSelection,Coverage,GitOid,GraphPage,RetrievalPage,DeliveryBarrier,DeliverySnapshot,ArtifactTags,Citation,RepositorySnapshot,ResolvedViewSet};',
  'use serde::{Serialize,Deserialize}; use schemars::JsonSchema;', '']
+lines += [
+ 'pub const SCHEMA_ALIASES: &[(&str, u32, u32)] = &[',
+ *[f'    ("{name}", {wire}, {shape}),' for name,pairs in ALIASES.items() for wire,shape in pairs.items()],
+ '];',
+ 'fn aliased_schema_revision(operation: &str, wire: u32) -> Option<u32> {',
+ '    SCHEMA_ALIASES.iter().find_map(|&(name, alias, shape)| (name == operation && wire == alias).then_some(shape))',
+ '}', ''
+]
 for name,d in TYPES.items():
  if d['kind']=='record':
   lines += [REC+record_attrs(d)+f'pub struct {name} {{',fields(d['fields'],since=d.get('since'),one=d.get('exactlyOne',())),'}',f'impl Check for {name} {{ fn check(&self)->Result<(),String>{{',checkfields(d['fields']),f'    super::domain_rules::record("{name}", &serde_json::to_value(self).map_err(|e|e.to_string())?)?;', '    Ok(()) } }','']
   if name in RC:lines += [f'impl Revisioned for {name} {{fn retain_revision(&mut self,revision:u32){{',*retain(d['fields'],d.get('since',{}),'self.'),'}',variant_method(d,variant_types(TYPES)),'}','']
  elif d['kind']=='enum':
-  lines += [ATTR+f'pub enum {name} {{',*['    '+pascal(v)+',' if v[0].isupper() else '    #[serde(rename = "'+v+'")] '+pascal(v)+',' for v in d['values']],'}',f'impl Check for {name} {{fn check(&self)->Result<(),String>{{Ok(())}}}}','']
+  lines += [ATTR+f'pub enum {name} {{',*enum_variants(d,pascal),'}',f'impl Check for {name} {{fn check(&self)->Result<(),String>{{Ok(())}}}}','']
+  if name in RC:lines += [f'impl Revisioned for {name} {{fn retain_revision(&mut self,_revision:u32){{}}',variant_method(d,variant_types(TYPES)),'}','']
  elif d['kind']=='versioned':
   lines += [gen_versioned(name,d,TYPES),'']
  else:
@@ -120,7 +129,7 @@ for mode in ['Query','Command']:
    fs=opfields(d,mode);since=opsince(d,mode);gated={k:t for k,t in fs.items() if k in since or tokens(t)&RC}
    if gated:arms.append(f' Self::{pascal(n)} {{'+','.join(gated)+',..} => {'+''.join(retain(gated,since,'','*'))+'},')
  introduced=[(n,d['introducedRevision']) for n,d in OPS.items() if included(d,mode) and d.get('introducedRevision',1)>1]
- lines += [f'impl Revisioned for Domain{mode} {{fn retain_revision(&mut self,{"revision" if arms else "_"}:u32){{',*([ 'match self {',*arms,' _ => {}','}'] if arms else []),'}', f'fn check_revision(&self,{"revision"}:u32)->Result<(),String>{{match self{{',*[f'Self::{pascal(n)} {{..}} if revision<{r}=>Err("operation predates its introduction".into()),' for n,r in introduced],*[f'Self::{pascal(n)} {{ {member},.. }} if revision>={rev} && {member}.is_none()=>Err("required current input member is absent: {member}".into()),' for n,d in OPS.items() if included(d,mode) for member,rev in d.get('requiredSince',{}).items()],*[f'Self::{pascal(n)} {{'+','.join(k for k,t in opfields(d,mode).items() if tokens(t)&variant_types(TYPES))+',..}=>{'+variant_calls(opfields(d,mode),variant_types(TYPES),'')+'Ok(())},' for n,d in OPS.items() if included(d,mode) and any(tokens(t)&variant_types(TYPES) for t in opfields(d,mode).values())],'_=>Ok(())}}','}','']
+ lines += [f'impl Revisioned for Domain{mode} {{fn retain_revision(&mut self,{"revision" if arms else "_"}:u32){{',*([ 'let revision = aliased_schema_revision(self.operation(), revision).unwrap_or(revision);', 'match self {',*arms,' _ => {}','}'] if arms else []),'}', f'fn check_revision(&self,{"revision"}:u32)->Result<(),String>{{let alias=aliased_schema_revision(self.operation(),revision); let revision=alias.unwrap_or(revision);match self{{',*[f'Self::{pascal(n)} {{..}} if revision<{r} && alias.is_none()=>Err("operation predates its introduction".into()),' for n,r in introduced],*[f'Self::{pascal(n)} {{ {member},.. }} if revision>={rev} && {member}.is_none()=>Err("required current input member is absent: {member}".into()),' for n,d in OPS.items() if included(d,mode) for member,rev in d.get('requiredSince',{}).items()],*[f'Self::{pascal(n)} {{'+','.join(k for k,t in opfields(d,mode).items() if tokens(t)&variant_types(TYPES))+',..}=>{'+variant_calls(opfields(d,mode),variant_types(TYPES),'')+'Ok(())},' for n,d in OPS.items() if included(d,mode) and any(tokens(t)&variant_types(TYPES) for t in opfields(d,mode).values())],'_=>Ok(())}}','}','']
 lines += [ATTR+'#[serde(tag="mode", rename_all_fields="camelCase", deny_unknown_fields)]',
  'pub enum DomainRequest { Query {protocol:Protocol, query_id:QueryId, body:DomainQuery}, Command {protocol:Protocol, request_key:RequestKey, body:DomainCommand} }',
  'impl DomainRequest {pub fn validate(&self)->Result<(),String>{match self{Self::Query{body,..}=>body.check(),Self::Command{body,..}=>body.check()}} pub fn operation(&self)->&\'static str{match self{Self::Query{body,..}=>body.operation(),Self::Command{body,..}=>body.operation()}}}',
@@ -136,7 +145,7 @@ lines += ['} super::domain_rules::result(self.operation(), &serde_json::to_value
 # HistoryPage is a support type with its own revision-2 member (the tail checkpoint);
 # TranscriptPage leaves out or maps the transcript entries introduced at revision 8.
 projected=[n for n,t in results.items() if tokens(t)&(RC|{'HistoryPage','GraphPage','TranscriptPage'})]
-lines += ['impl Revisioned for OperationResult {fn retain_revision(&mut self,revision:u32){match self{',*[f' Self::{pascal(n)} {{value}}=>value.retain_revision(revision),' for n in projected],*([' _ => {}'] if len(projected)<len(results) else []),'}}', 'fn check_revision(&self,revision:u32)->Result<(),String>{match self{',*[f'Self::{pascal(n)} {{..}} if revision<{d["introducedRevision"]}=>Err("operation result predates its introduction".into()),' for n,d in OPS.items() if d.get('introducedRevision',1)>1],*[f'Self::{pascal(n)} {{value}}=>value.check_revision(revision),' for n,t in results.items() if TYPES.get(t,{}).get('kind')=='versioned' or t=='GraphPage' or tokens(t) & variant_types(TYPES)],'_=>Ok(())}}','}','']
+lines += ['impl Revisioned for OperationResult {fn retain_revision(&mut self,revision:u32){let revision=aliased_schema_revision(self.operation(),revision).unwrap_or(revision);match self{',*[f' Self::{pascal(n)} {{value}}=>value.retain_revision(revision),' for n in projected],*([' _ => {}'] if len(projected)<len(results) else []),'}}', 'fn check_revision(&self,revision:u32)->Result<(),String>{let alias=aliased_schema_revision(self.operation(),revision); let revision=alias.unwrap_or(revision);match self{',*[f'Self::{pascal(n)} {{..}} if revision<{d["introducedRevision"]} && alias.is_none()=>Err("operation result predates its introduction".into()),' for n,d in OPS.items() if d.get('introducedRevision',1)>1],*[f'Self::{pascal(n)} {{value}}=>value.check_revision(revision),' for n,t in results.items() if TYPES.get(t,{}).get('kind')=='versioned' or t=='GraphPage' or tokens(t) & variant_types(TYPES)],'_=>Ok(())}}','}','']
 # Generic receipts preserve admitted/rejected/unknown command distinctions. Outcome
 # variants cannot mint human authority or make an external uncertainty successful.
 lines += [TAG+'''pub enum DomainDecision {

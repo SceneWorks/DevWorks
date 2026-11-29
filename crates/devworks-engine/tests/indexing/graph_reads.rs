@@ -509,8 +509,12 @@ struct ControlledFiles {
     checks: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl ControlledFiles {
-    /// Mode 1 cancels at the third control check, mode 2 stalls there past the deadline.
-    fn new(inner: Arc<NativeArtifactFiles>, cancel: Cancellation) -> Self {
+    /// Mode 1 cancels at the third control check, mode 2 reaches the deadline there.
+    fn new(
+        inner: Arc<NativeArtifactFiles>,
+        cancel: Cancellation,
+        clock: Arc<SimulatedClock>,
+    ) -> Self {
         use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
         let files = devworks_test_support::FaultFiles::over(inner);
         // Only the open reaches the controlled reader; ranges and project-cache custody stay refused.
@@ -525,7 +529,7 @@ impl ControlledFiles {
             let check = c.fetch_add(1, Ordering::SeqCst);
             match m.load(Ordering::SeqCst) {
                 1 if check == 2 => cancel.cancel(),
-                2 if check == 2 => std::thread::sleep(Duration::from_millis(1100)),
+                2 if check == 2 => clock.monotonic.advance(Duration::from_secs(1)),
                 _ => {}
             }
         });
@@ -551,21 +555,23 @@ fn native_source_verification_obeys_cancel_deadline_and_work_bounds_without_pois
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "bounded source"]);
     let cancellation = Cancellation::new();
+    let clock = Arc::new(SimulatedClock::over(h.clock.clone()));
     let files = ControlledFiles::new(
         Arc::new(NativeArtifactFiles::new(
             h.root.clone(),
             h.root.with_extension("cache"),
         )),
         cancellation.clone(),
+        clock.clone(),
     );
     let mut composed = composition(&h, store.clone(), "git");
+    composed.clock = clock.clone();
     composed.artifacts = ArtifactComposition::new(
         files.files.clone(),
         Arc::new(HostArtifactSources::new(h.clock(), h.ids.clone())),
         Arc::new(NativeFilesystem::new()),
     );
     let app = executor.block_on(boot(composed)).unwrap();
-    let artifacts = app.artifacts().clone();
     let ctx = principal(&*store, "user", PrincipalKind::Human);
     base_directory(&store, &ctx, &src);
     let repository = discovered(&app, &ctx).remove(0);
@@ -580,20 +586,9 @@ fn native_source_verification_obeys_cancel_deadline_and_work_bounds_without_pois
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }));
-    let service = devworks_core::services::graph::GraphService::new(
-        store.clone(),
-        h.clock(),
-        h.ids.clone(),
-        artifacts,
-    );
-    let gateway = devworks_core::gateway::Gateway {
-        authority: &Authority,
-        store: &*store,
-        ids: &*h.ids,
-    };
     let mut frame = json!({"protocol":"1.0-draft.1","schemaRevision":3,"queryId":"bounded-source","scope":{"kind":"Workspace"},"view":{"kind":"Published","repositoryIds":[repository]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":repository,"path":"README","startLine":"0","endLine":"0"}},"limits":{"maxResults":100,"maxVisited":2,"deadlineMs":30000}});
-    let work = gateway
-        .query(&ctx, "code.source", frame.to_string().as_bytes(), &service)
+    let work = app
+        .query(&ctx, "code.source", frame.to_string().as_bytes())
         .unwrap();
     assert!(
         matches!(&work,DomainQueryReply::Rejected{fault,..}if fault.target_kind.as_ref().is_some_and(|kind|kind.0=="graph_visited_limit")),
@@ -602,13 +597,12 @@ fn native_source_verification_obeys_cancel_deadline_and_work_bounds_without_pois
     frame["limits"]["maxVisited"] = json!(100000);
     files.checks.store(0, std::sync::atomic::Ordering::SeqCst);
     files.mode.store(1, std::sync::atomic::Ordering::SeqCst);
-    let cancelled = gateway
+    let cancelled = app
         .query_with(
             &ctx,
             "code.source",
             frame.to_string().as_bytes(),
-            &service,
-            ReadOptions {
+            &ReadOptions {
                 cancellation: Some(cancellation),
                 deadline_ms: None,
             },
@@ -622,8 +616,8 @@ fn native_source_verification_obeys_cancel_deadline_and_work_bounds_without_pois
     files.checks.store(0, std::sync::atomic::Ordering::SeqCst);
     files.mode.store(2, std::sync::atomic::Ordering::SeqCst);
     frame["limits"]["deadlineMs"] = json!(1000);
-    let deadline = gateway
-        .query(&ctx, "code.source", frame.to_string().as_bytes(), &service)
+    let deadline = app
+        .query(&ctx, "code.source", frame.to_string().as_bytes())
         .unwrap();
     assert!(
         matches!(&deadline,DomainQueryReply::Rejected{fault,..}if fault.target_kind.as_ref().is_some_and(|kind|kind.0=="graph_deadline")),
@@ -631,14 +625,69 @@ fn native_source_verification_obeys_cancel_deadline_and_work_bounds_without_pois
     );
     assert!(files.checks.load(std::sync::atomic::Ordering::SeqCst) >= 3);
     files.mode.store(0, std::sync::atomic::Ordering::SeqCst);
-    frame["limits"]["deadlineMs"] = json!(30000);
-    let recovered = gateway
-        .query(&ctx, "code.source", frame.to_string().as_bytes(), &service)
+    let recovered = app
+        .query(&ctx, "code.source", frame.to_string().as_bytes())
         .unwrap();
     assert!(
         matches!(recovered, DomainQueryReply::Result { .. }),
         "{recovered:?}"
     );
+
+    // Move time after real query preparation and before the prepared answer reads its
+    // first repository. Starting a fresh budget there would publish a complete answer.
+    struct AtAnswer {
+        service: devworks_core::services::graph::GraphService,
+        clock: Arc<SimulatedClock>,
+    }
+    impl devworks_core::ports::QueryHandler for AtAnswer {
+        fn prepare(
+            &self,
+            ctx: &InvocationContext,
+            query: &devworks_core::gateway::AdmittedQuery,
+            env: &devworks_core::ports::Preparation<'_>,
+        ) -> Result<Option<devworks_core::ports::Prepared>, devworks_core::protocol::DomainFault>
+        {
+            devworks_core::ports::QueryHandler::prepare(&self.service, ctx, query, env)
+        }
+        fn query(
+            &self,
+            ctx: &InvocationContext,
+            query: &devworks_core::gateway::AdmittedQuery,
+            snapshot: &dyn ReadSnapshot,
+        ) -> Result<devworks_core::ports::QueryAnswer, devworks_core::protocol::DomainFault>
+        {
+            self.clock.monotonic.advance(Duration::from_secs(1));
+            devworks_core::ports::QueryHandler::query(&self.service, ctx, query, snapshot)
+        }
+    }
+    let at_answer = AtAnswer {
+        service: devworks_core::services::graph::GraphService::new(
+            store.clone(),
+            clock.clone(),
+            h.ids.clone(),
+            app.artifacts().clone(),
+        ),
+        clock,
+    };
+    let gateway = devworks_core::gateway::Gateway {
+        authority: &Authority,
+        store: &*store,
+        ids: &*h.ids,
+    };
+    frame["query"] = json!({"kind":"Overview","repositoryId":repository});
+    let answer = gateway
+        .query(
+            &ctx,
+            "code.overview",
+            frame.to_string().as_bytes(),
+            &at_answer,
+        )
+        .unwrap();
+    let DomainQueryReply::Result { result, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    let value = serde_json::to_value(result).unwrap();
+    assert_eq!(value["value"]["completion"], "Deadline", "{value}");
     executor.block_on(app.shutdown());
     let _ = std::fs::remove_dir_all(src);
 }
@@ -1893,6 +1942,47 @@ fn neighbour_work(files: usize, calls: usize) -> (Vec<(&'static str, StoreWork)>
     }
     let _ = std::fs::remove_dir_all(src);
     (work, edges)
+}
+
+/// The store work a request is measured with is its own: a reader on another thread that opened
+/// its snapshot before the measurement (as a task the runtime's bounded shutdown abandoned can)
+/// adds no snapshot, step or page to it.
+#[test]
+fn counted_work_excludes_a_background_reader_on_the_same_store() {
+    let h = Harness::new();
+    let counted = h.open_counted();
+    let store = counted.store.clone();
+    let stats = |s: &dyn ReadSnapshot| s.diagnostics().diagnostic_stats();
+    let (_, alone) = counted.count(|| read(&*store, stats));
+    let (opened, opened_rx) = std::sync::mpsc::channel();
+    let (start, start_rx) = std::sync::mpsc::channel::<()>();
+    let (done, done_rx) = std::sync::mpsc::channel();
+    let background = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            read(&*store, move |s| {
+                opened.send(()).unwrap();
+                start_rx.recv().unwrap();
+                for _ in 0..200 {
+                    s.diagnostics().diagnostic_stats()?;
+                }
+                done.send(()).unwrap();
+                Ok(())
+            })
+        })
+    };
+    opened_rx.recv().unwrap();
+    let (_, shared) = counted.count(|| {
+        start.send(()).unwrap();
+        done_rx.recv().unwrap();
+        read(&*store, stats)
+    });
+    background.join().unwrap();
+    assert_eq!(
+        (shared.snapshots, shared.read_steps, shared.read_pages),
+        (alone.snapshots, alone.read_steps, alone.read_pages),
+        "{alone:?} {shared:?}"
+    );
 }
 
 #[test]

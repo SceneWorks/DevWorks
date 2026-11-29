@@ -108,6 +108,10 @@ impl AdmittedQuery {
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
     }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
+    }
 }
 
 /// A new command that passed admission, authority and the in-transaction receipt lookup.
@@ -146,6 +150,10 @@ impl AdmittedCommand {
     /// The schema revision the command negotiated; its receipt is recorded under it.
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
+    }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
     }
     /// Effective effect class (action-dependent bindings already classified).
     pub fn effect(&self) -> EffectClass {
@@ -527,27 +535,27 @@ impl Gateway<'_> {
         });
         // Publication point: authority that was revoked or narrowed while the answer was being
         // prepared denies the output. Checked on a fresh snapshot, after the answer exists.
+        let recheck = handler.publication_check(&admitted);
         let scoped_worktree = ctx.worktree().is_some()
             && checkout::applies(ctx)
             && (graph_request::is_graph_read(&admitted.input) || operation == "indexing.status");
-        let recheck = handler.publication_check(&admitted);
         if let Ok(Some((Ok(answer), _))) = &answered
-            && (scoped_worktree
-                || recheck.is_some()
+            && (recheck.is_some()
+                || scoped_worktree
                 || !authorization.fences().is_empty()
                 || !authorization.authority_grants().is_empty())
         {
             let fresh = if recheck.is_some() {
                 read_options.clone()
             } else {
-                ReadOptions::default()
+                options.clone()
             };
             let holds = read_snapshot(self.store, &fresh, |s| {
-                if !crate::authority::authorization_holds_with(
+                if !(crate::authority::authorization_holds_with(
                     s,
                     &authorization,
                     &crate::authority::AuthorityFencesOnly,
-                )? || scoped_worktree && !checkout::live_custody(s, ctx)?
+                )? && (!scoped_worktree || checkout::live_custody(s, ctx)?))
                 {
                     return Ok((false, None));
                 }
@@ -1694,6 +1702,12 @@ impl ArtifactRead for HandlerTx<'_> {
     }
     fn project_exists(&self, project: &ProjectId) -> Result<bool, StorageError> {
         self.inner.borrow_mut().artifacts().project_exists(project)
+    }
+    fn live_claim_text_digest(&self, claim: &Id) -> Result<Option<String>, StorageError> {
+        self.inner
+            .borrow_mut()
+            .artifacts()
+            .live_claim_text_digest(claim)
     }
     fn subject_exists(
         &self,

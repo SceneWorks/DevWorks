@@ -2,6 +2,7 @@
 //! request another page; this client performs no automatic retry or pagination loop.
 use super::response::ResponseControl;
 use crate::ports::http::{HttpExchange, HttpRequest};
+use crate::ports::secrets::Secret;
 use crate::ports::storage::ApplicationStore;
 use crate::services::git::github::{Fault, GitHubClient};
 use serde_json::Value;
@@ -106,7 +107,25 @@ pub struct ApiPage {
     pub control: ResponseControl,
     pub value: Option<Value>,
     pub next_page: Option<String>,
+    throttled_by_body: bool,
 }
+impl ApiPage {
+    pub(super) fn throttled(&self) -> bool {
+        self.throttled_by_body
+            || self.status == 429
+            || self.status == 403
+                && (self.control.remaining == Some(0) || self.control.retry_after_supplied)
+    }
+
+    pub(super) fn shared_backoff(&self) -> Option<i64> {
+        if self.status == 403 && !self.throttled() {
+            None
+        } else {
+            self.control.backoff_until_ms
+        }
+    }
+}
+
 impl std::fmt::Debug for ApiPage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiPage")
@@ -128,6 +147,85 @@ impl GitHubClient {
         now_ms: i64,
         minimum_poll_ms: i64,
     ) -> Result<ApiPage, Fault> {
+        self.observe_authenticated_page(
+            endpoint,
+            page,
+            validators,
+            now_ms,
+            minimum_poll_ms,
+            self.token(store)?,
+        )
+    }
+
+    /// Executes a bound mutation document. Only journaled owners select the document and
+    /// supply the exact saved resource IDs; an ambiguous transport result is never retried here.
+    pub(super) fn graphql_mutation(
+        &self,
+        token: Secret,
+        document: &'static str,
+        input: Value,
+    ) -> Result<Value, Fault> {
+        self.graphql_document(token, document, serde_json::json!({"input": input}))
+    }
+
+    pub(crate) fn graphql_query(
+        &self,
+        token: Secret,
+        document: &'static str,
+        variables: Value,
+    ) -> Result<Value, Fault> {
+        graphql_data(self.graphql_document(token, document, variables)?)
+    }
+
+    pub(super) fn observe_graphql_query(
+        &self,
+        token: Secret,
+        document: &'static str,
+        variables: Value,
+        now_ms: i64,
+        minimum_poll_ms: i64,
+    ) -> Result<ApiPage, Fault> {
+        let request = graphql_request(token, document, variables)?;
+        let response = self
+            .http
+            .send_with_headers(&request)
+            .map_err(|_| Fault::Unavailable)?;
+        let endpoint = Endpoint::new("https://api.github.com/graphql", None)?;
+        decode(&endpoint, response, now_ms, minimum_poll_ms, true)
+    }
+
+    fn graphql_document(
+        &self,
+        token: Secret,
+        document: &'static str,
+        variables: Value,
+    ) -> Result<Value, Fault> {
+        let request = graphql_request(token, document, variables)?;
+        let response = self.http.send(&request).map_err(|_| Fault::Ambiguous)?;
+        if !response.success() {
+            return Err(Fault::Rejected(response.status));
+        }
+        serde_json::from_slice(&response.body).map_err(|_| Fault::Ambiguous)
+    }
+
+    pub(super) fn observe_sign_in(
+        &self,
+        store: &dyn ApplicationStore,
+        endpoint: &Endpoint,
+        now_ms: i64,
+    ) -> Result<ApiPage, Fault> {
+        self.observe_authenticated_page(endpoint, None, None, now_ms, 0, self.sign_in_token(store)?)
+    }
+
+    pub(super) fn observe_authenticated_page(
+        &self,
+        endpoint: &Endpoint,
+        page: Option<&str>,
+        validators: Option<&Validators>,
+        now_ms: i64,
+        minimum_poll_ms: i64,
+        token: Secret,
+    ) -> Result<ApiPage, Fault> {
         if now_ms < 0 || minimum_poll_ms < 0 || now_ms.checked_add(minimum_poll_ms).is_none() {
             return Err(Fault::InvalidResponse);
         }
@@ -137,15 +235,39 @@ impl GitHubClient {
         )?
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .secret_header("Authorization", self.token(store)?);
+        .secret_header("Authorization", token);
         request.timeout_ms = 15_000;
         request.max_response_bytes = 8 * 1024 * 1024;
         let response = self
             .http
             .send_with_headers(&request)
             .map_err(|_| Fault::Unavailable)?;
-        decode(endpoint, response, now_ms, minimum_poll_ms)
+        decode(endpoint, response, now_ms, minimum_poll_ms, false)
     }
+}
+
+fn graphql_request(
+    token: Secret,
+    document: &'static str,
+    variables: Value,
+) -> Result<HttpRequest, Fault> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "query": document,
+        "variables": variables,
+    }))
+    .map_err(|_| Fault::InvalidResponse)?;
+    let mut request = HttpRequest::post("https://api.github.com/graphql", "application/json", body)
+        .secret_header("Authorization", token);
+    request.timeout_ms = 15_000;
+    request.max_response_bytes = 524_288;
+    Ok(request)
+}
+
+pub(super) fn graphql_data(value: Value) -> Result<Value, Fault> {
+    if value.get("errors").is_some() {
+        return Err(Fault::InvalidResponse);
+    }
+    value.get("data").cloned().ok_or(Fault::InvalidResponse)
 }
 
 fn decode(
@@ -153,15 +275,36 @@ fn decode(
     response: HttpExchange,
     now_ms: i64,
     minimum_poll_ms: i64,
+    graphql: bool,
 ) -> Result<ApiPage, Fault> {
-    let control = ResponseControl::observe(&response, now_ms, minimum_poll_ms)
-        .map_err(|_| Fault::InvalidResponse)?;
     let status = response.response.status;
-    let value = if response.response.success() && status != 204 {
+    let success_body = response.response.success() && status != 204;
+    let value: Option<Value> = if success_body {
         Some(serde_json::from_slice(&response.response.body).map_err(|_| Fault::InvalidResponse)?)
+    } else if status == 403 {
+        serde_json::from_slice(&response.response.body).ok()
     } else {
         None
     };
+    let secondary_limit = |error: &Value| {
+        error["message"].as_str().is_some_and(|message| {
+            message
+                .to_ascii_lowercase()
+                .contains("secondary rate limit")
+        })
+    };
+    let throttled_by_body = value.as_ref().is_some_and(|body| {
+        (status == 403 && secondary_limit(body))
+            || (graphql
+                && matches!(status, 200 | 403)
+                && body["errors"].as_array().is_some_and(|errors| {
+                    errors
+                        .iter()
+                        .any(|error| error["type"] == "RATE_LIMITED" || secondary_limit(error))
+                }))
+    });
+    let control = ResponseControl::observe(&response, now_ms, minimum_poll_ms, throttled_by_body)
+        .map_err(|_| Fault::InvalidResponse)?;
     let next_page = if status == 200 {
         next_link(endpoint, &control.links)?
     } else {
@@ -170,8 +313,9 @@ fn decode(
     Ok(ApiPage {
         status,
         control,
-        value,
+        value: value.filter(|_| success_body),
         next_page,
+        throttled_by_body,
     })
 }
 
@@ -325,6 +469,40 @@ mod tests {
         }
     }
     #[test]
+    fn graphql_body_rate_limits_share_backoff_without_confusing_permission_errors() {
+        let page = |status, body: Value| {
+            decode(
+                &Endpoint::new("https://api.github.com/graphql", None).unwrap(),
+                HttpExchange {
+                    response: HttpResponse {
+                        status,
+                        body: body.to_string().into_bytes(),
+                    },
+                    headers: Vec::new(),
+                },
+                100_000,
+                15_000,
+                true,
+            )
+            .unwrap()
+        };
+        for status in [200, 403] {
+            let limited = page(
+                status,
+                serde_json::json!({"errors": [{"type":"RATE_LIMITED"}]}),
+            );
+            assert!(limited.throttled());
+            assert_eq!(limited.shared_backoff(), Some(160_000));
+        }
+        let denied = page(
+            403,
+            serde_json::json!({"message": "Resource not accessible"}),
+        );
+        assert!(!denied.throttled());
+        assert_eq!(denied.shared_backoff(), None);
+    }
+
+    #[test]
     fn conditional_not_modified_and_throttled_responses_preserve_metadata_without_parsing_error_bodies()
      {
         for status in [304, 403, 429] {
@@ -342,6 +520,7 @@ mod tests {
                 },
                 100_000,
                 60_000,
+                false,
             )
             .unwrap();
             assert_eq!(result.status, status);

@@ -1,6 +1,8 @@
 //! A query's work and memory budget covers every phase, including linking and ranking.
 use crate::ports::storage::Cancellation;
+use crate::ports::{MonotonicClock, SystemMonotonicClock};
 use crate::protocol::data::QueryLimits;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// An engineering memory bound, reported as partial coverage when reached. A client can
@@ -8,6 +10,7 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct Budget {
+    clock: Arc<dyn MonotonicClock>,
     started: Instant,
     deadline: Duration,
     max_visited: u32,
@@ -19,9 +22,15 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    /// Default for standalone parity probes and tests.
     pub fn new(limits: &QueryLimits) -> Self {
+        Self::with_clock(limits, Arc::new(SystemMonotonicClock))
+    }
+
+    pub fn with_clock(limits: &QueryLimits, clock: Arc<dyn MonotonicClock>) -> Self {
         Self {
-            started: Instant::now(),
+            started: clock.monotonic_now(),
+            clock,
             deadline: Duration::from_millis(limits.deadline_ms.into()),
             max_visited: limits.max_visited,
             visited: 0,
@@ -45,7 +54,7 @@ impl Budget {
             self.exhausted = Some("graph_cancelled");
             return false;
         }
-        if self.started.elapsed() >= self.deadline {
+        if self.clock.elapsed_since(self.started) >= self.deadline {
             self.exhausted = Some("graph_deadline");
             return false;
         }
@@ -127,6 +136,31 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::ManualMonotonicClock;
+
+    #[test]
+    fn a_phase_keeps_its_original_deadline_and_cancellation_wins_at_expiry() {
+        let clock = Arc::new(ManualMonotonicClock::default());
+        let started = clock.monotonic_now();
+        let limits = QueryLimits {
+            max_results: 1,
+            max_visited: 10,
+            deadline_ms: 5,
+        };
+        clock.advance(Duration::from_millis(4));
+        let mut budget = Budget::with_clock(&limits, clock.clone());
+        budget.start_at(started, None);
+        assert!(budget.visit());
+        let cancellation = Cancellation::new();
+        let mut cancelled = Budget::with_clock(&limits, clock.clone());
+        cancelled.start_at(started, Some(cancellation.clone()));
+        cancellation.cancel();
+        clock.advance(Duration::from_millis(1));
+        assert!(!budget.visit());
+        assert_eq!(budget.exhausted, Some("graph_deadline"));
+        assert!(!cancelled.visit());
+        assert_eq!(cancelled.exhausted, Some("graph_cancelled"));
+    }
 
     #[test]
     fn a_partial_materialization_preserves_the_global_limit_and_terminal_failures() {

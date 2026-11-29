@@ -1,10 +1,13 @@
 //! Reject unreviewed persistent owning shapes before preparing any deletion authority.
-use super::super::workspace_archive::schema_digest;
+use super::super::conn::db;
+use devworks_core::fingerprint::sha256_hex;
 use devworks_core::ports::storage::StorageError;
 use rusqlite::Connection;
 
+type Definitions = Vec<(String, String, String, Option<String>)>;
+
 /// SHA-256 of the persistent schema (every `main.sqlite_schema` row) whose ownership the project
-/// purge policy documents under `docs/architecture/validation/project-purge/` were reviewed
+/// purge policy documents under `project_purge/policy/` were reviewed
 /// against. A test rebuilds that schema from `MIGRATIONS` and fails when it no longer matches, so
 /// any schema change, including a new column on an existing table, needs a deliberate policy
 /// review before purge accepts it.
@@ -62,35 +65,63 @@ use rusqlite::Connection;
 /// scope key. Workspace runs and ordinary repository index views keep their independent ownership.
 /// Migration 68 adds database_sensitive_policies. Rules follow the workspace or shared schema
 /// source. Project purge removes only the project's existing access to that shared source.
-/// Migration 69 adds source-import settings and history owned by the workspace and mapping and
-/// retry rows owned by the mapped project. Earlier DW-F12 installers used migration numbers
-/// 67–76 for the same SQL now at versions 69–78; policy filenames retain the original numbers.
-/// Migration 70 adds workspace-owned retention receipts containing opaque record witnesses,
-/// a diagnostics retention generation, and lookup indexes. Only workspace operations can own
-/// the new records. Retention adds no project ownership edge.
-/// Migration 71 records workspace archive grants, proposals and distinct restore histories.
-/// Effect provenance is historical evidence with no foreign key to active project rows.
-/// Migration 72 records workspace-wide update discovery and approval with no project ownership edge.
-/// Migration 73 adds retrieval preferences and three per-version document index tables. The
+/// Migration 69 rebuilds watchers to bind a GitHub source and preserves their existing project
+/// and session owners. The source is an observation selector and adds no ownership reference.
+/// Migration 70 gives watchers external process and direct child identities. The owning
+/// project and session are retained unchanged.
+/// Migration 71 adds retrieval preferences and three per-version document index tables. The
 /// document lineage propagates from the managed artifact version to its extraction and text.
 /// Explicit version tombstones remove derived rows, and project purge classifies each row.
-/// Migration 74 adds a published lexical row per extracted block. It is classified through
+/// Migration 72 adds a published lexical row per extracted block. It is classified through
 /// that block's retained version. FTS5 segments follow the projection and are maintained
 /// by the virtual table when a canonical lexical row changes.
-/// Migrations 75 and 76 add derivative embedding runs, vectors, and vision units and keys.
+/// Migrations 73 and 74 add derivative embedding runs, vectors, and vision units and keys.
 /// Each follows its exact extraction or version and has a separate ownership entry.
-/// Migration 77 indexes existing embedding preparation rows and keeps the publication time on
+/// Migration 75 indexes existing embedding preparation rows and keeps the publication time on
 /// the exact document index version. Both tables retain their existing purge policies, so a
 /// retained document keeps its publication time after its previous owner's events are purged.
-/// Migration 78 adds scoped Dreaming settings, immutable instruction revisions and run and
+/// Migration 76 adds scoped Dreaming settings, immutable instruction revisions and run and
 /// action records, plus scoped source observations. A project's settings and runs belong to
 /// that project; action evidence follows
 /// its parent run. Workspace/base records remain independent.
-/// Migration 79 adds coordinator document transfer proposals, the exact SQL the DW-62 candidate
-/// published at 77; its policy filename keeps that number. Guarded purge owns each deletion,
-/// with custody tied to either participating project and to the retained artifact.
+/// Migration 77 adds document transfer proposals. Their custody follows both participating
+/// projects and the retained artifact, as recorded in the document-transfers policy. It uses
+/// plain foreign keys so the guarded purge deletes every reviewed row explicitly.
+/// Migration 78 adds knowledge_claim_vectors (schema78 extension): the rebuildable vector of a
+/// claim's text follows its claim (claim_id in ownedClaims), so a project's purge removes the
+/// vectors of its claims and keeps every other. It adds one foreign key to knowledge_claims
+/// and one to the shared embedding_spaces row, which it does not own; a row without a vector
+/// records an unusable provider vector. It also adds the partial expression index
+/// artifacts_knowledge_embedding_input on artifacts (no table, column or ownership edge); the
+/// Host KnowledgeEmbeddingInput artifacts it finds are deleted with the project's claims
+/// (ownedKnowledgeInferenceArtifacts).
+/// Migration 79 adds workspace-owned import configurations and run history, and project-owned
+/// mappings and retry rows. Purge selects both project-owned tables by their mapped project.
+/// Migration 80 adds workspace-owned retention previews, a diagnostics retention generation
+/// and lookup indexes. It adds no project ownership edge.
+/// Migration 81 adds workspace archive grants, proposals and restore history. The archived
+/// effect and receipt evidence has no foreign key to an active project.
+/// Migration 82 adds workspace-owned update discovery and approval state.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "76e25e71de8d2007567e1e41341320e8a937809dbc38b6dd5cace378c4f19e78";
+    "5574026e9e4e629a602b6df9af4822600c3dcf900c89123ee49cc0db25398884";
+
+fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
+    let mut statement = db(conn.prepare(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite_stat%' \
+         ORDER BY type,name,tbl_name",
+    ))?;
+    db(statement.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    }))?
+    .map(db)
+    .collect()
+}
+
+fn schema_digest(conn: &Connection) -> Result<String, StorageError> {
+    let encoded = serde_json::to_string(&definitions(conn)?)
+        .map_err(|_| StorageError::IncompatibleSchema("cannot encode the store schema".into()))?;
+    Ok(sha256_hex(encoded.as_bytes()))
+}
 
 pub(super) fn verify(conn: &Connection) -> Result<(), StorageError> {
     // A later build must extend the ownership policy deliberately, rather than blessing a newly
@@ -122,7 +153,7 @@ mod tests {
             actual, REVIEWED_SCHEMA_SHA256,
             "the schema built from MIGRATIONS changed, so project purge refuses every store. \
              Review each new or changed table, column, index and trigger against the purge \
-             ownership policy (docs/architecture/validation/project-purge/ and the policy \
+             ownership policy (project_purge/policy/ and the policy \
              documents loaded in project_purge/classification.rs), add a policy document for any \
              new owning shape, then set REVIEWED_SCHEMA_SHA256 in \
              crates/devworks-adapters/src/storage/sqlite/project_purge/schema.rs to {actual}."
@@ -143,7 +174,7 @@ mod tests {
         }
         let baseline: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/architecture/validation/project-purge/schema-baseline.json"
+            "/src/storage/sqlite/project_purge/policy/schema-baseline.json"
         )))
         .unwrap();
         let mut stale = Vec::new();
@@ -197,7 +228,7 @@ mod tests {
         assert!(
             stale.is_empty(),
             "schema-baseline.json lists schema objects the migrations dropped; remove them from \
-             docs/architecture/validation/project-purge/schema-baseline.json: {stale:#?}"
+             crates/devworks-adapters/src/storage/sqlite/project_purge/policy/schema-baseline.json: {stale:#?}"
         );
     }
 }

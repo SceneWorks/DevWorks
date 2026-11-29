@@ -369,6 +369,7 @@ pub fn safe_url(url: &str) -> String {
 
 impl Live {
     pub fn new(session: Id, profile: Profile, process: OwnedProcess, cdp: Cdp) -> Self {
+        let started = cdp.monotonic_clock().monotonic_now();
         Self {
             session,
             profile,
@@ -390,12 +391,15 @@ impl Live {
             egress_proxy: None,
             artifact_prefix: format!("{ARTIFACT_ORIGIN}/{}/", unguessable()),
             next_artifact: 0,
-            started: Instant::now(),
+            started,
         }
     }
 
     fn at(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        self.cdp
+            .monotonic_clock()
+            .elapsed_since(self.started)
+            .as_millis() as u64
     }
 
     fn call(
@@ -1556,12 +1560,15 @@ impl Live {
             // A same-document navigation: no new document to wait for.
             return Ok(());
         };
-        let deadline = Instant::now() + bounds.navigation;
+        let deadline = crate::ports::MonotonicDeadline::new(
+            self.cdp.monotonic_clock(),
+            self.cdp.monotonic_clock().monotonic_now() + bounds.navigation,
+        );
         while !self.targets[i].loaded.contains(&loader) {
             if closing() {
                 return Err(ActionError::Closing);
             }
-            if Instant::now() >= deadline || self.targets[i].crashed {
+            if deadline.expired(self.cdp.monotonic_clock()) || self.targets[i].crashed {
                 // The navigation was dispatched; the snapshot shows what is there now.
                 break;
             }
@@ -2219,8 +2226,11 @@ impl Live {
         action: Value,
         bounds: &Bounds,
     ) -> Result<Vec<u8>, CdpError> {
-        let deadline = Instant::now() + bounds.settle;
-        while Instant::now() < deadline {
+        let deadline = crate::ports::MonotonicDeadline::new(
+            self.cdp.monotonic_clock(),
+            self.cdp.monotonic_clock().monotonic_now() + bounds.settle,
+        );
+        while !deadline.expired(self.cdp.monotonic_clock()) {
             self.pump(Duration::from_millis(25), bounds)?;
         }
         let t = &self.targets[i];

@@ -1,7 +1,9 @@
 //! Manually scoped backup and restore through the real native gateway and SQLite owners.
 mod common;
 use common::*;
-use devworks_core::ports::storage::{ArchiveAction, ArchivePhase, Cancellation, WorkspaceArchive};
+use devworks_core::ports::storage::{
+    ArchiveAction, ArchivePhase, Cancellation, StoredWorkspaceArchive, WorkspaceArchive,
+};
 use devworks_core::protocol::CommandReply;
 use devworks_core::protocol::results::{DomainDecision, OperationCompletion, OperationResult};
 use devworks_desktop::backend::Backend;
@@ -12,7 +14,7 @@ use eframe::egui::accesskit::Role;
 use rusqlite::Connection;
 use serde_json::json;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn storage_title(root: &Root) -> String {
     Connection::open(root.0.join("workspace.sqlite"))
@@ -34,20 +36,19 @@ fn active_checkpoint(app: &Engine) -> i64 {
         .unwrap()
 }
 
-fn await_quiet(app: &Engine, root: &Root) {
-    let deadline = Instant::now() + SETTLE_BOUND;
-    loop {
-        let start = root.write_progress();
-        std::thread::sleep(Duration::from_millis(300));
-        if root.write_progress() == start {
-            return;
+fn published_backup(b: &dyn Backend, root: &Root) -> StoredWorkspaceArchive {
+    wait_progressing(root, "workspace backup publication", || {
+        let archive = b
+            .workspace_archive_status()
+            .unwrap()
+            .current
+            .ok_or("backup not visible")?;
+        match archive.phase {
+            ArchivePhase::Published => Ok(archive),
+            ArchivePhase::Queued => Err("copying the checkpoint and its managed files".to_owned()),
+            phase => panic!("backup stopped in {phase:?}: {:?}", archive.detail),
         }
-        assert!(
-            Instant::now() < deadline,
-            "native app storage never settled"
-        );
-        assert!(active_checkpoint(app) > 0);
-    }
+    })
 }
 
 fn make_backup(b: &dyn Backend, destination: &Path) -> Vec<u8> {
@@ -161,7 +162,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         &[],
     );
     let saved = ops::saved_artifact(b.command("artifacts.save", &save)).expect("save real file");
-    await_quiet(&app, &root);
+    wait_for_screen_help(&app, &root, "code-exploration", "code-exploration");
     let destination = root.dir("export");
 
     let unconfirmed = make_backup(b, &destination);
@@ -171,17 +172,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     ));
 
     let (op, backup) = accepted_backup(b, &destination);
-    let deadline = Instant::now() + SETTLE_BOUND;
-    let record = loop {
-        if let Some(record) = b.workspace_archive_status().unwrap().current {
-            assert_ne!(record.phase, ArchivePhase::Failed, "{:?}", record.detail);
-            if record.phase == ArchivePhase::Published {
-                break record;
-            }
-        }
-        assert!(Instant::now() < deadline, "backup must publish");
-        std::thread::sleep(Duration::from_millis(35));
-    };
+    let record = published_backup(b, &root);
     assert!(record.manifest.is_some());
     assert!(matches!(
         b.command("workspace.backup", &backup),
@@ -207,34 +198,27 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         .unwrap_err();
     assert!(rejected.contains("schema"), "{rejected}");
 
-    // Preserve the captured authored data in an exact schema-77 bundle so restore must
-    // obtain separate approval to run the compiled Dreaming (0078) and transfer (0079) migrations.
+    // Retain the captured project, artifacts and archive state at the canonical predecessor.
+    // Restore must obtain separate approval to add the app update state.
+    let current_schema = metadata.checkpoint.schema_version;
     {
         let external = Connection::open(bundle.join("workspace.sqlite")).unwrap();
         external
-            .execute_batch(
-                "DROP VIEW unexpected_archive_view;
-             DROP TABLE document_transfers;
-             DROP TRIGGER dreaming_source_observed;
-             DROP TRIGGER dreaming_source_replaced;
-             DROP TRIGGER dreaming_repository_published;
-             DROP INDEX dreaming_knowledge_events;
-             DROP INDEX dreaming_review_events;
-             DROP INDEX dreaming_claim_scope;
-             DROP INDEX dreaming_proposal_target;
-             DROP TABLE dreaming_reversions;
-             DROP TABLE dreaming_actions;
-             DROP TABLE dreaming_runs;
-             DROP TABLE dreaming_source_changes;
-             DROP TABLE dreaming_instruction_revisions;
-             DROP TABLE dreaming_scope_state;
-             DELETE FROM schema_migrations WHERE version IN (78,79);
-             PRAGMA user_version=77;",
+            .execute_batch("DROP VIEW unexpected_archive_view; DROP TABLE app_update_state;")
+            .unwrap();
+        let removed = metadata.checkpoint.migrations.pop().unwrap();
+        assert_eq!(removed.version, 82, "canonical app update state migration");
+        assert_eq!(removed.version, current_schema);
+        external
+            .execute(
+                "DELETE FROM schema_migrations WHERE version=?1",
+                [removed.version],
             )
             .unwrap();
-        let removed = [(); 2].map(|()| metadata.checkpoint.migrations.pop().unwrap().version);
-        assert_eq!(removed, [79, 78]);
         let previous = metadata.checkpoint.migrations.last().unwrap();
+        external
+            .pragma_update(None, "user_version", previous.version)
+            .unwrap();
         metadata.checkpoint.schema_version = previous.version;
         metadata.checkpoint.minimum_reader = previous.minimum_reader;
         metadata.checkpoint.minimum_writer = previous.minimum_writer;
@@ -369,7 +353,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         .expect("qualified native restore result");
     assert!(matches!(completion, OperationCompletion::Succeeded {
         result: OperationResult::WorkspaceRestore { value }, ..
-    } if value.schema_version.get() == 79 && value.id == proposal.id));
+    } if value.schema_version.get() == current_schema && value.id == proposal.id));
     assert_eq!(storage_title(&root), "Checkpoint authorship");
     let prior = root
         .0
@@ -541,16 +525,12 @@ fn cross_profile_restore_installs_graph_capture_without_an_artifact_version() {
         rusqlite::params![digest,generation,bytes.len() as i64],
     ).unwrap();
     drop(db);
-    await_quiet(&app, &source);
+    wait_for_screen_help(&app, &source, "code-exploration", "code-exploration");
     let export = source.dir("export");
     let backend = app.backend();
     let (op, _) = accepted_backup(backend.as_ref(), &export);
     let bundle = export.join(format!("devworks-backup-{}", op.0.as_str()));
-    let end = Instant::now() + SETTLE_BOUND;
-    while !bundle.join("manifest.json").exists() {
-        assert!(Instant::now() < end, "graph snapshot did not publish");
-        std::thread::sleep(Duration::from_millis(35));
-    }
+    published_backup(backend.as_ref(), &source);
     assert!(
         read_manifest(&bundle)
             .checkpoint

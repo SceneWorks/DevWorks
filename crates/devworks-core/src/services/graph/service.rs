@@ -190,7 +190,7 @@ impl QueryHandler for GraphService {
         env: &Preparation<'_>,
     ) -> Result<Option<Prepared>, DomainFault> {
         let result = (|| {
-            let started = Instant::now();
+            let started = self.clock.monotonic_now();
             let request = request(ctx, query)?;
             let deadline = self
                 .clock
@@ -315,7 +315,7 @@ impl QueryHandler for GraphService {
                         cancellation: env.cancellation.cloned(),
                     },
                     |read| {
-                        let mut budget = Budget::new(&request.limits);
+                        let mut budget = Budget::with_clock(&request.limits, self.clock.clone());
                         budget.start_at(started, env.cancellation.cloned());
                         let prepared_source = (|| {
                             let cursors =
@@ -489,7 +489,7 @@ impl GraphService {
             .map(|c| cursors.decode(c))
             .transpose()?
             .unwrap_or_default();
-        let mut budget = Budget::new(&request.limits);
+        let mut budget = Budget::with_clock(&request.limits, self.clock.clone());
         budget.start_at(prepared.started, prepared.cancellation.clone());
         let metadata = Metadata {
             read,
@@ -504,7 +504,7 @@ impl GraphService {
             encoded_bytes: Cell::new(0),
         };
         let mut reader = selected.map(|s| {
-            let mut b = Budget::new(&request.limits);
+            let mut b = Budget::with_clock(&request.limits, self.clock.clone());
             b.start_at(prepared.started, prepared.cancellation.clone());
             if let Some(prior) = &prepared.source_budget {
                 b.absorb_usage(prior);

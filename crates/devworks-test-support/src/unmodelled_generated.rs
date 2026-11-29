@@ -4,6 +4,9 @@
 //! method answers `unmodelled()`, except those `tools/core-codegen/stubs.py` gives behaviour.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 use crate::{Unmodelled, unmodelled};
+use devworks_core::kernel::document_evidence::ExtractedBlock;
+use devworks_core::kernel::document_evidence::VisionTarget;
+use devworks_core::kernel::document_evidence::VisionUnit;
 use devworks_core::ports::GrantUse;
 use devworks_core::ports::storage::AgentMessageHistoryFilter;
 use devworks_core::ports::storage::ArtifactScope;
@@ -33,11 +36,9 @@ use devworks_core::protocol::ProjectId;
 use devworks_core::protocol::Revision;
 use devworks_core::protocol::RootId;
 use devworks_core::protocol::provider::ArtifactRef;
+use devworks_core::protocol::records::DocumentTransferState;
 use devworks_core::protocol::records::SchemaObject;
 use devworks_core::protocol::records::SchemaRelation;
-use devworks_core::services::documents::extraction::ExtractedBlock;
-use devworks_core::services::documents::vision::VisionTarget;
-use devworks_core::services::documents::vision::VisionUnit;
 use serde_json::Value;
 use std::path::Path;
 
@@ -90,6 +91,9 @@ impl AnalysisRepository for Unmodelled {
 }
 impl ArtifactRead for Unmodelled {
     fn project_exists(&self, _: &ProjectId) -> Result<bool, StorageError> {
+        unmodelled()
+    }
+    fn live_claim_text_digest(&self, _: &Id) -> Result<Option<String>, StorageError> {
         unmodelled()
     }
     fn subject_exists(&self, _: &ProjectId, _: &SubjectKey) -> Result<bool, StorageError> {
@@ -942,6 +946,9 @@ impl DiagnosticRepository for Unmodelled {
     }
 }
 impl DocumentRead for Unmodelled {
+    fn document_transfer(&self, _: &Id) -> Result<Option<StoredDocumentTransfer>, StorageError> {
+        unmodelled()
+    }
     fn document_corpus_digest(
         &self,
         _: &ArtifactScope,
@@ -1007,6 +1014,21 @@ impl DocumentRead for Unmodelled {
     }
 }
 impl DocumentRepository for Unmodelled {
+    fn insert_document_transfer(
+        &mut self,
+        _: &Id,
+        _: &DocumentTransferProposal,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn resolve_document_transfer(
+        &mut self,
+        _: &Id,
+        _: &Revision,
+        _: &DocumentTransferState,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
     fn document_extraction_by_key(
         &self,
         _: &Id,
@@ -1384,6 +1406,39 @@ impl EvalRepository for Unmodelled {
     }
 }
 impl GitRead for Unmodelled {
+    fn code_review(&self, _: &Id) -> Result<Option<StoredCodeReview>, StorageError> {
+        unmodelled()
+    }
+    fn code_reviews(
+        &self,
+        _: Option<&devworks_core::protocol::ProjectId>,
+        _: Option<&RootId>,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredCodeReview>, StorageError> {
+        unmodelled()
+    }
+    fn code_reviews_for_repository(
+        &self,
+        _: &Id,
+        _: Option<&devworks_core::protocol::ProjectId>,
+        _: Option<&RootId>,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredCodeReview>, StorageError> {
+        unmodelled()
+    }
+    fn code_finding(&self, _: &Id) -> Result<Option<StoredCodeFinding>, StorageError> {
+        unmodelled()
+    }
+    fn code_findings(
+        &self,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredCodeFinding>, StorageError> {
+        unmodelled()
+    }
     fn git_worktree_for_branch(
         &self,
         _: &Id,
@@ -1422,6 +1477,20 @@ impl GitRead for Unmodelled {
     }
 }
 impl GitRepository for Unmodelled {
+    fn put_code_review(
+        &mut self,
+        _: &StoredCodeReview,
+        _: Option<i64>,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn put_code_finding(
+        &mut self,
+        _: &StoredCodeFinding,
+        _: Option<i64>,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
     fn insert_git_worktree(&mut self, _: &StoredGitWorktree) -> Result<(), StorageError> {
         Err(StorageError::InvalidRecord(
             "Git test store not configured".into(),
@@ -1434,6 +1503,16 @@ impl GitRepository for Unmodelled {
     }
 }
 impl GithubRead for Unmodelled {
+    fn github_triage_case(
+        &self,
+        _: &GithubIssueKey,
+        _: &ProjectId,
+    ) -> Result<Option<StoredGithubTriageCase>, StorageError> {
+        unmodelled()
+    }
+    fn github_index_target(&self, _: &Id) -> Result<Option<StoredGithubIndexTarget>, StorageError> {
+        unmodelled()
+    }
     fn github_adjudication_owner(
         &self,
         _: &Id,
@@ -1469,6 +1548,14 @@ impl GithubRead for Unmodelled {
         &self,
         _: &Id,
     ) -> Result<Option<StoredGithubRepositoryBinding>, StorageError> {
+        unmodelled()
+    }
+    fn github_bound_registrations(
+        &self,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
         unmodelled()
     }
     fn github_repository_binding_history(
@@ -1523,6 +1610,14 @@ impl GithubRead for Unmodelled {
     ) -> Result<Vec<StoredGithubObservation>, StorageError> {
         unmodelled()
     }
+    fn github_open_pulls(
+        &self,
+        _: &Id,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<StoredGithubObservation>, StorageError> {
+        unmodelled()
+    }
     fn github_poll_cursor(
         &self,
         _: &Id,
@@ -1546,6 +1641,14 @@ impl GithubRead for Unmodelled {
         unmodelled()
     }
     fn github_intake_clock(&self) -> Result<GithubIntakeClock, StorageError> {
+        unmodelled()
+    }
+    fn github_issues_for_work(
+        &self,
+        _: &RootId,
+        _: &Id,
+        _: u16,
+    ) -> Result<Vec<StoredGithubIssueIntake>, StorageError> {
         unmodelled()
     }
     fn github_obligation_revision(&self, _: &GithubIssueKey) -> Result<i64, StorageError> {
@@ -1582,6 +1685,16 @@ impl GithubRead for Unmodelled {
     }
 }
 impl GithubRepository for Unmodelled {
+    fn put_github_triage_case(
+        &mut self,
+        _: &StoredGithubTriageCase,
+        _: Option<i64>,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn put_github_index_target(&mut self, _: &StoredGithubIndexTarget) -> Result<(), StorageError> {
+        unmodelled()
+    }
     fn retire_github_work_link(
         &mut self,
         _: &StoredGithubObligationRetirement,
@@ -1657,6 +1770,14 @@ impl GithubRepository for Unmodelled {
         &mut self,
         _: &StoredGithubResolution,
     ) -> Result<StoredGithubResolution, StorageError> {
+        unmodelled()
+    }
+    fn retry_github_resolution(
+        &mut self,
+        _: &StoredGithubResolution,
+        _: &OperationId,
+        _: &OperationId,
+    ) -> Result<(), StorageError> {
         unmodelled()
     }
     fn insert_github_resolution_witness(
@@ -2352,9 +2473,33 @@ impl KnowledgeRead for Unmodelled {
     fn knowledge_claims(
         &self,
         _: &ClaimQuery,
-        _: Option<(i64, &str)>,
+        _: Option<(ClaimRank, &str)>,
         _: u16,
-    ) -> Result<Vec<StoredClaim>, StorageError> {
+    ) -> Result<Vec<RankedClaim>, StorageError> {
+        unmodelled()
+    }
+    fn knowledge_candidates(
+        &self,
+        _: &ClaimQuery,
+        _: &ClaimCandidateRead<'_>,
+    ) -> Result<ClaimCandidates, StorageError> {
+        unmodelled()
+    }
+    fn knowledge_claims_by_id(&self, _: &[Id]) -> Result<Vec<StoredClaim>, StorageError> {
+        unmodelled()
+    }
+    fn knowledge_vector_coverage(&self, _: &[String], _: &Id) -> Result<(i64, i64), StorageError> {
+        unmodelled()
+    }
+    fn pending_knowledge_vector_scopes(&self, _: &Id) -> Result<Vec<KnowledgeScope>, StorageError> {
+        unmodelled()
+    }
+    fn pending_knowledge_claim_vectors(
+        &self,
+        _: &KnowledgeScope,
+        _: &Id,
+        _: u16,
+    ) -> Result<Vec<(Id, String)>, StorageError> {
         unmodelled()
     }
     fn knowledge_claims_about(
@@ -2487,6 +2632,14 @@ impl KnowledgeRead for Unmodelled {
     fn knowledge_source_head(&self, _: &str) -> Result<Option<String>, StorageError> {
         unmodelled()
     }
+    fn knowledge_basis_sources(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: u16,
+    ) -> Result<Vec<String>, StorageError> {
+        unmodelled()
+    }
     fn knowledge_source_claims(
         &self,
         _: &KnowledgeScope,
@@ -2543,6 +2696,13 @@ impl KnowledgeRepository for Unmodelled {
         _: &StoredEntity,
         _: Option<i64>,
     ) -> Result<StoredEntity, StorageError> {
+        unmodelled()
+    }
+    fn insert_knowledge_claim_vectors(
+        &mut self,
+        _: &Id,
+        _: &[(Id, String, Vec<f32>)],
+    ) -> Result<usize, StorageError> {
         unmodelled()
     }
     fn put_knowledge_claim(
@@ -3466,9 +3626,21 @@ impl RunRead for Unmodelled {
     fn work_inherited_requirements(&self, _: &RootId) -> Result<Vec<Id>, StorageError> {
         unmodelled()
     }
+    fn session_assignment_live(&self, _: &RootId, _: &Id) -> Result<Option<bool>, StorageError> {
+        unmodelled()
+    }
     fn assignments(
         &self,
         _: &RootId,
+        _: bool,
+        _: Option<&AssignmentId>,
+        _: u16,
+    ) -> Result<Vec<StoredAssignment>, StorageError> {
+        unmodelled()
+    }
+    fn project_assignments(
+        &self,
+        _: &ProjectId,
         _: bool,
         _: Option<&AssignmentId>,
         _: u16,
@@ -3490,6 +3662,13 @@ impl RunRead for Unmodelled {
         &self,
         _: &RootId,
         _: i64,
+        _: u16,
+    ) -> Result<Vec<StoredInstruction>, StorageError> {
+        unmodelled()
+    }
+    fn latest_instructions(
+        &self,
+        _: &RootId,
         _: u16,
     ) -> Result<Vec<StoredInstruction>, StorageError> {
         unmodelled()
@@ -4176,6 +4355,15 @@ impl WatcherRead for Unmodelled {
     ) -> Result<Vec<StoredWatchEvent>, StorageError> {
         unmodelled()
     }
+    fn delivered_watch_events(
+        &self,
+        _: &Id,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<StoredWatchEvent>, StorageError> {
+        unmodelled()
+    }
 }
 impl WatcherRepository for Unmodelled {
     fn insert_watcher(&mut self, _: &StoredWatcher) -> Result<(), StorageError> {
@@ -4190,7 +4378,7 @@ impl WatcherRepository for Unmodelled {
     fn deliver_watch_event(&mut self, _: &Id, _: i64, _: i64) -> Result<bool, StorageError> {
         unmodelled()
     }
-    fn carry_watch_events(&mut self, _: &Id, _: &Id) -> Result<u64, StorageError> {
+    fn carry_watch_events(&mut self, _: &Id, _: &Id, _: i64) -> Result<u64, StorageError> {
         unmodelled()
     }
     fn release_watch_events(

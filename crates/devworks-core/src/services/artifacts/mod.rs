@@ -389,6 +389,25 @@ pub(crate) fn visible_in(
                     && version.media_type == source.media_type
             }));
     }
+    // A claim's captured embedding input is the claim's text: readable only by its owner while
+    // the claim is live with exactly that text (a deletion or a new text retires it); the
+    // ordinary scope and owner rules below still apply.
+    if artifact.provenance["principalKind"] == "Host"
+        && DerivedKind::KnowledgeEmbeddingInput.is_in(&artifact.provenance)
+    {
+        let derived = &artifact.provenance["derived"];
+        let (Some(claim), Some(text)) = (
+            derived["knowledgeClaimId"]
+                .as_str()
+                .and_then(|s| crate::protocol::Id::new(s).ok()),
+            derived["textDigest"].as_str(),
+        ) else {
+            return Ok(false);
+        };
+        if read.live_claim_text_digest(&claim)?.as_deref() != Some(text) {
+            return Ok(false);
+        }
+    }
     if database_intent(artifact) {
         return Ok(false);
     }
@@ -661,6 +680,17 @@ pub(crate) fn retained_convention(
                     .is_some_and(|s| !s.is_empty())
                 && derived["inputIndex"].as_u64().is_some_and(|n| n < 32)
         }
+        DerivedKind::KnowledgeEmbeddingInput => {
+            id("requestId")
+                && digest("contextDigest")
+                && digest("inputDigest")
+                && id("knowledgeClaimId")
+                && digest("textDigest")
+                && derived["embeddingSpace"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                && derived["inputIndex"].as_u64().is_some_and(|n| n < 32)
+        }
         DerivedKind::DocumentEmbeddingOutput | DerivedKind::DocumentVisionOutput => {
             id("requestId")
                 && id("attemptId")
@@ -782,6 +812,9 @@ fn label(title: &str) -> BoundedText<1, 256> {
 
 /// The schema revision that introduced artifact tags (ART-02).
 pub const TAGS_SINCE: SchemaRevision = SchemaRevision(2);
+/// The schema revision that returns the artifact, reference and live-version identities that
+/// `artifacts.tag` and `artifacts.delete` expect.
+pub const IDENTITIES_SINCE: SchemaRevision = SchemaRevision(19);
 
 /// The wire record of `a` at version `v` for a caller that negotiated `revision`. Tags are read
 /// (and their stored form validated) only for a caller that can receive them.
@@ -827,7 +860,16 @@ fn record(
     } else {
         None
     };
+    let identities = revision >= IDENTITIES_SINCE;
+    let versions_digest = if identities {
+        Some(Digest(versions_digest(&read.versions(&a.id)?)))
+    } else {
+        None
+    };
     Ok(ArtifactRecord {
+        revision: identities.then(|| rev(a.revision)),
+        reference_revision: identities.then(|| rev(a.reference_revision)),
+        versions_digest,
         tested_repository: tested_repository(v, revision)?,
         artifact: version_ref(v),
         name: label(&a.title),

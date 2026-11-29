@@ -1,8 +1,8 @@
 """Validate every registered input/result and old candidates without executing effects."""
-import argparse,copy,datetime,hashlib,json,platform,subprocess,tempfile
+import argparse,datetime,hashlib,json,platform,subprocess,tempfile
 from pathlib import Path
 import jsonschema
-from domain_spec import OPS,LEGACY_RESULTS,TYPES,REVISIONS
+from domain_spec import OPS,LEGACY_RESULTS,TYPES,REVISIONS,all_revisions
 ROOT=Path(__file__).resolve().parents[2];D=ROOT/'docs/architecture';C=D/'contracts'
 p=argparse.ArgumentParser();p.add_argument('--binary',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--date',default=datetime.date.today().isoformat(),help='Report date (default: the run date)');a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
 files=[C/'fixtures.json',C/'provider-package-fixtures.json',D/'validation/provider-package-contracts/actual-frame-fixtures.json',C/'data-delivery-fixtures.json',C/'domain-fixtures.json']
@@ -15,6 +15,21 @@ assert run.returncode==0 and native['allPassed'],[(c['id'],c['error']) for c in 
 validators={}
 for path in C.glob('*.schema.json'):
  s=json.loads(path.read_text());jsonschema.Draft202012Validator.check_schema(s);validators[path.name.removesuffix('.schema.json')]=jsonschema.Draft202012Validator(s)
+coverage=json.loads((C/'family-coverage.json').read_text());bindings=[o for f in coverage['families'] for o in f['operations']]
+operations = {binding['operation']: binding for binding in bindings}
+
+def fixture_schema(entry, value):
+    """Use the registered document when a request negotiates a revision with no shape change."""
+    if entry in validators:
+        return entry
+    envelope, separator, revision = entry.rpartition('.r')
+    if envelope != 'domain-request' or not separator or not revision.isdecimal():
+        raise ValueError(f'no generated schema for fixture entry {entry}')
+    selected = operations[value['body']['kind']]
+    document = next(binding['inputSchema'] for binding in selected['schemaRevisions']
+                    if binding['revision'] == int(revision))
+    return document.removesuffix('.schema.json')
+
 def unique(pairs):
  d={}
  for k,v in pairs:
@@ -23,14 +38,25 @@ def unique(pairs):
  return d
 results=[]
 for case,actual in zip(fixtures,native['cases'],strict=True):
- try:
-  value=json.loads(case['raw'],object_pairs_hook=unique)
-  valid=validators[case['entry']].is_valid(value)
- except ValueError:valid=False
- assert valid==case['schemaValid'],('schema expectation',case['id'],valid)
- if actual['typedValid']:validators[case['entry']].validate(actual['normalized'])
- results.append({'id':case['id'],'entry':case['entry'],'schemaValid':valid,'typedValid':actual['typedValid'],'passed':actual['passed']})
-coverage=json.loads((C/'family-coverage.json').read_text());bindings=[o for f in coverage['families'] for o in f['operations']]
+    entry = case['entry']
+    schema = entry
+    try:
+        value = json.loads(case['raw'], object_pairs_hook=unique)
+    except ValueError:
+        valid = False
+    else:
+        schema = fixture_schema(entry, value)
+        valid = validators[schema].is_valid(value)
+        if schema != entry:
+            # An unchanged document inherits a lower envelope minimum. Keep the fixture's
+            # negotiated revision floor, even when its generated body shape is shared.
+            wire = value.get('schemaRevision', 1)
+            valid = valid and type(wire) is int and wire >= int(entry.rpartition('.r')[2])
+    assert valid==case['schemaValid'],('schema expectation',case['id'],valid)
+    if actual['typedValid']:
+        validators[schema].validate(actual['normalized'])
+    results.append({'id':case['id'],'entry':entry,'schema':schema,
+                    'schemaValid':valid,'typedValid':actual['typedValid'],'passed':actual['passed']})
 assert len(bindings)==len(OPS)+len(LEGACY_RESULTS) and coverage['domainInputsPending']==0
 catalog={f['family']+'.'+op for f in json.loads((D/'devworks-capability-catalog.json').read_text())['families'] for op in f['operations']}
 assert {b['operation'] for b in bindings}==catalog==set(OPS)|set(LEGACY_RESULTS)
@@ -42,25 +68,85 @@ def select(pointer,value):
 def selected(b,value):
  constraint=b['selectionConstraint']
  return not constraint or select(constraint['pointer'],value)==constraint['equals']
-positive=[(c,json.loads(c['raw'])) for c in fixtures if c['typedValid']]
-checks=[]
-for b in bindings:
- assert [r['revision'] for r in b['schemaRevisions']]==REVISIONS.get(b['operation'],[1]),b['operation']
- # Every negotiated schema revision has its own conforming input and result fixtures.
- for rv in b['schemaRevisions']:
-  entry=rv['inputSchema'].removesuffix('.schema.json');result_entry=rv['resultSchema'].removesuffix('.schema.json')
-  matching=[(c,v) for c,v in positive if c['entry']==entry and selected(b,v) and v.get('schemaRevision',1)==rv['revision']]
-  assert matching,(b['operation'],rv['revision'])
-  if entry=='domain-request':assert {v['mode'] for _,v in matching}==set(b['requestModes']),b['operation']
-  outputs=[(c,v) for c,v in positive if c['entry']==result_entry and v['kind']==b['operation']]
-  assert outputs,(b['operation'],rv['revision'])
-  assert all(validators[result_entry].is_valid(v) for _,v in outputs)
-  other=next((v for c,v in positive if c['entry']==entry and b['selectionConstraint'] and not selected(b,v)),None)
-  if b['selectionConstraint'] and entry=='domain-request':assert other is not None
-  # A catalog-qualified result cannot be substituted under another selected operation.
-  another=next(v for c,v in positive if c['entry']=='operation-result' and v['kind']!=b['operation'])
-  assert another['kind']!=b['resultSelectionConstraint']['equals']
-  checks.append({'operation':b['operation'],'schemaRevision':rv['revision'],'inputSchema':rv['inputSchema'],'resultSchema':rv['resultSchema'],'inputFixtureIds':[c['id'] for c,_ in matching], 'resultFixtureIds':[c['id'] for c,_ in outputs], 'modes':b['requestModes'],'wrongOperationPayloadChecked':other is not None,'wrongResultTagRejected':True})
+def envelope(entry):
+    return entry.partition('.')[0]
+
+positive = [(c, json.loads(c['raw'])) for c in fixtures if c['typedValid']]
+input_examples = {}
+result_examples = {}
+for case, value in positive:
+    if not isinstance(value, dict):
+        continue
+    entry = envelope(case['entry'])
+    input_examples.setdefault(entry, []).append((case, value))
+    if entry == 'operation-result':
+        result_examples.setdefault(value['kind'], []).append((case, value))
+
+checks = []
+binding_results = []
+result_candidates = []
+for binding in bindings:
+    operation = binding['operation']
+    assert [r['revision'] for r in binding['schemaRevisions']] == all_revisions(operation), operation
+    for revision in binding['schemaRevisions']:
+        wire = revision['revision']
+        entry = revision['inputSchema'].removesuffix('.schema.json')
+        result_entry = revision['resultSchema'].removesuffix('.schema.json')
+        input_type = envelope(entry)
+
+        # Fixtures can share an older document or a request envelope. Validate their exact
+        # negotiated revision, selector and input mode against the currently bound document.
+        matching = [
+            (case, value) for case, value in input_examples[input_type]
+            if selected(binding, value) and value.get('schemaRevision', 1) == wire
+            and validators[entry].is_valid(value)
+        ]
+        assert matching, (operation, wire, 'input')
+        if input_type == 'domain-request':
+            assert {value['mode'] for _, value in matching} == set(binding['requestModes']), (operation, wire)
+
+        outputs = [
+            (case, value) for case, value in result_examples[operation]
+            if validators[result_entry].is_valid(value)
+        ]
+        assert outputs, (operation, wire, 'result')
+        # A wire shape can be shared across revisions; run its result through the exact
+        # negotiated revision's strict reader, even when the schema file is shared.
+        result_readers = (result_entry if 'shapeRevision' in revision else
+                          f'operation-result.r{wire}' if wire > 1 else 'operation-result')
+        result_id = f'binding-result-r{wire}-{operation}'
+        candidates = []
+        for i, (case, _) in enumerate(outputs):
+            replay_id = f'{result_id}-{i}'
+            binding_results.append({**case, 'id': replay_id, 'entry': result_readers})
+            candidates.append((replay_id, case['id'], case['entry'] == result_entry))
+        result_candidates.append(candidates)
+
+        other = next((value for case, value in input_examples[input_type]
+                      if case['entry'] == entry and binding['selectionConstraint']
+                      and not selected(binding, value)), None)
+        if binding['selectionConstraint'] and entry == 'domain-request':
+            assert other is not None
+        another = next(value for _, value in input_examples['operation-result'] if value['kind'] != operation)
+        assert another['kind'] != binding['resultSelectionConstraint']['equals']
+        checks.append({'operation':operation,'schemaRevision':wire,'inputSchema':revision['inputSchema'],'resultSchema':revision['resultSchema'],'inputFixtureIds':[c['id'] for c,_ in matching], 'resultFixtureIds':[],
+                       'modes':binding['requestModes'],'wrongOperationPayloadChecked':other is not None,'wrongResultTagRejected':True})
+
+with tempfile.TemporaryDirectory(prefix='devworks-domain-binding-') as temp:
+    path = Path(temp)/'results.json'
+    path.write_text(json.dumps(binding_results))
+    run = subprocess.run([str(a.binary.resolve()), 'check', str(path)], text=True, capture_output=True)
+    replay = json.loads(run.stdout)
+assert run.returncode in {0, 1} and len(replay['cases']) == len(binding_results)
+readers = {case['id']: case for case in replay['cases']}
+for check, candidates in zip(checks, result_candidates, strict=True):
+    for replay_id, fixture_id, recorded_for_document in candidates:
+        outcome = readers[replay_id]
+        if outcome['passed']:
+            check['resultFixtureIds'].append(fixture_id)
+        elif recorded_for_document:
+            raise AssertionError((check['operation'], check['schemaRevision'], fixture_id, outcome['error']))
+    assert check['resultFixtureIds'], (check['operation'], check['schemaRevision'], 'typed result')
 # Exact selector equality classes are disclosed aliases, not falsely called isolation.
 aliases={}
 for b in bindings:
@@ -73,7 +159,7 @@ scenario=subprocess.run([str(a.binary.resolve()),'scenario-check',str(C/'provide
 scenarios=json.loads(scenario.stdout);assert scenarios['allPassed']
 (a.output/'scenario-results.json').write_text(scenario.stdout+'\n')
 (a.output/'native-results.json').write_text(json.dumps(native,indent=2)+'\n')
-sources=[*files,C/'family-coverage.json',C/'manifest.json',D/'devworks-capability-catalog.json',ROOT/'tools/contracts-eval/Cargo.lock',ROOT/'tools/contracts-eval/domain_spec.py',ROOT/'tools/contracts-eval/domain-spec.json',ROOT/'tools/contracts-eval/build_domain_contracts.py',ROOT/'tools/contracts-eval/versioned_result.py',ROOT/'tools/contracts-eval/variant_revision.py',ROOT/'tools/contracts-eval/build_register.py',ROOT/'tools/contracts-eval/build_domain_reference.py',ROOT/'tools/contracts-eval/make_domain_fixtures.py',ROOT/'tools/contracts-eval/verify_domain_contracts.py',*sorted((ROOT/'tools/contracts-eval/src').glob('*.rs')),*sorted(C.glob('*.schema.json'))]
+sources=[*files,C/'family-coverage.json',C/'manifest.json',D/'devworks-capability-catalog.json',ROOT/'tools/contracts-eval/Cargo.lock',ROOT/'tools/contracts-eval/domain_spec.py',ROOT/'tools/contracts-eval/domain-spec.json',ROOT/'tools/contracts-eval/build_domain_contracts.py',ROOT/'tools/contracts-eval/versioned_result.py',ROOT/'tools/contracts-eval/variant_revision.py',ROOT/'tools/contracts-eval/build_register.py',ROOT/'tools/contracts-eval/build_domain_reference.py',ROOT/'tools/contracts-eval/make_domain_fixtures.py',ROOT/'tools/contracts-eval/installer-wire-fixtures.json',ROOT/'tools/contracts-eval/verify_domain_contracts.py',*sorted((ROOT/'tools/contracts-eval/src').glob('*.rs')),*sorted(C.glob('*.schema.json'))]
 new=json.loads(files[-1].read_text())
 report={'date':a.date,'status':'Candidate schema/typed/binding checks passed; no production service, authority, source behavioral parity or platform acceptance',
  'host':platform.platform(),'schemaFiles':len(validators),'domainTypeDefinitions':len(TYPES),'catalogOperations':len(bindings),'inputCandidates':len(bindings),'revisionBindings':len(checks),'revisionedOperations':sorted(REVISIONS),'inputsPending':0,'qualifiedResultTags':len(bindings),

@@ -47,7 +47,7 @@ fn submit(
 ) -> CommandReply<DomainDecision> {
     input["kind"] = json!(operation);
     let revision = match operation {
-        "repository_docs.generate" => 14,
+        "repository_docs.generate" => 35,
         operation if operation.starts_with("analysis.") => 3,
         _ => 1,
     };

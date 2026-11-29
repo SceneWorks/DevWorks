@@ -433,6 +433,7 @@ impl NativeDreaming {
             instructions: self.instructions(lease)?,
             instruction_stamps: vec![],
             skill_stamp: None,
+            lesson_stamp: None,
             messages: vec![self.initial_message(lease, run)?],
             parameters: GenerationParameters::default(),
         };
@@ -762,7 +763,7 @@ impl JournaledEffect for DeferredSweep {
         true
     }
 
-    fn resumes_after_observation(&self) -> bool {
+    fn resumes_after_observation(&self, _operation: &OperationRecord) -> bool {
         true
     }
 
