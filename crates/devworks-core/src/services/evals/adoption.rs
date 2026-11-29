@@ -376,8 +376,17 @@ pub fn attach_contrast(
     >,
 ) -> Result<(), StorageError> {
     authorize_publication(tx, owner, scope)?;
+    let project = &contrast
+        .runs()
+        .next()
+        .ok_or(StorageError::ViewUnavailable)?
+        .project_id;
+    if scope.project_id().is_some_and(|bound| bound != project) {
+        return Err(StorageError::ScopeDenied);
+    }
+    super::authorize_regrade(tx, owner, Some(project))?;
     if contrast.runs().any(|r| {
-        Some(&r.project_id) != scope.project_id()
+        &r.project_id != project
             || r.proposal_preparation.as_deref() != Some(prepared)
             || r.verified_subject
                 .as_ref()
@@ -391,11 +400,27 @@ pub fn attach_contrast(
     {
         return Err(StorageError::InvalidRecord("paired contrast requires the same subject and frozen preparation without an applicable suite".into()));
     }
+    let display = if scope.project_id().is_some() {
+        json!(contrast)
+    } else {
+        // Retain the linked evidence with the project that owns the steps. The shared
+        // proposal exposes counts and an exact digest; claim text can include private work.
+        save(
+            tx,
+            &ConfigScope::Project(project.clone()),
+            &format!("eval.contrast.{}", contrast.evidence_digest().as_str()),
+            json!(contrast),
+        )?;
+        let (baseline, candidate) = contrast.run_counts();
+        json!({"evidenceDigest":contrast.evidence_digest(),"baselineRunCount":baseline,
+            "candidateRunCount":candidate,"supportedClaims":contrast.claims().iter().filter(|c|c.supported).count(),
+            "totalClaims":contrast.claims().len(),"label":contrast.label()})
+    };
     save(
         tx,
         scope,
         &namespace(change, None),
-        json!({"preparation":prepared,"contrast":contrast}),
+        json!({"preparation":prepared,"contrast":display}),
     )
 }
 
