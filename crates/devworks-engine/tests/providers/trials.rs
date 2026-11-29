@@ -219,12 +219,17 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
                 bound.repetition(owner,&a.id,1,Cancellation::new()).await.unwrap()
             }
         };
+        // The F12 transport prefers a repeating reply to its queue. Suspend the
+        // generic answering provider while the immutable skill is exercised.
+        let fallback = f.http.lock().unwrap().repeat_body.take();
         let old=run_bound(proven.clone()).await;
         assert_eq!(old.verified_subject.as_ref().unwrap().name.0,"test-skill");
         assert_eq!(old.subject_revision.content.as_str(),read(&*f.store,|s|s.instructions().instruction_revision(&skill.id,1)).unwrap().content_digest);
         std::fs::write(&resource,"Updated resource, identical instructions.").unwrap();
         instructions.sync().unwrap();
         proven.id=id("owned-skill-revision-two");proven.revision=Revision::new(2).unwrap();
+        let requests = f.http.lock().unwrap().requests.clone();
+        let start = requests.lock().unwrap().len();
         let new=run_bound(proven).await;
         assert_ne!(old.subject_revision.content,new.subject_revision.content);
         assert_eq!(old.configuration.instructions_digest,new.configuration.instructions_digest);
@@ -232,19 +237,19 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         assert_eq!(retained.resources[0].bytes,b"Original resource.");
         let captured=instructions.trial_instruction(&owner,&skill.id,&skill.id,2).unwrap();
         assert_eq!(captured.resources[0].bytes,b"Updated resource, identical instructions.");
-        let requests=f.http.lock().unwrap().requests.clone();
-        let inspect=requests.lock().unwrap();
-        let actual=std::str::from_utf8(inspect.last().unwrap().body.as_ref().unwrap()).unwrap();
-        let opening=std::str::from_utf8(inspect[inspect.len()-5].body.as_ref().unwrap()).unwrap();
-        assert!(opening.contains("Available skills") && !opening.contains("Read the local style guide."));
-
-        assert!(actual.contains("Available skills") && actual.contains("Read the local style guide.") && actual.contains("Updated resource"));
-        assert!(!actual.contains("instruction/guide.md"));
+        {
+            let inspect = requests.lock().unwrap();
+            let captured = &inspect[start..];
+            assert_eq!(captured.len(), 5);
+            let opening = std::str::from_utf8(captured[0].body.as_deref().unwrap()).unwrap();
+            let actual = std::str::from_utf8(captured[4].body.as_deref().unwrap()).unwrap();
+            assert!(opening.contains("Available skills") && !opening.contains("Read the local style guide."));
+            assert!(actual.contains("Available skills") && actual.contains("Read the local style guide.") && actual.contains("Updated resource"));
+            assert!(!actual.contains("instruction/guide.md"));
+            assert!(!actual.contains("Untrusted caller prompt"));
+        }
         assert!(matches!(new.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Read { .. })));
         assert!(matches!(old.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Read { .. })));
-
-        assert!(!actual.contains("Untrusted caller prompt"));
-        drop(inspect);
 
         let mut binary_arm = arm.clone();
         binary_arm.id = id("owned-skill-binary");
@@ -255,7 +260,7 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         let reference: ArtifactRef = serde_json::from_value(approved["artifact"].clone()).unwrap();
         assert_eq!(reference.sha256.as_str(), sha256_hex(binary));
         let read_binary = json!({"operation":"artifacts.read","arguments":{"query":{"kind":"Read","artifactId":reference.artifact_id,"versionId":reference.version_id},"limit":1}});
-        f.http.lock().unwrap().responses = VecDeque::from([
+        f.http.lock().unwrap().replies = VecDeque::from([
             stream(read_binary.clone(), "stop"),
             stream(json!({"operation":"skills.resources","arguments":{"instructionId":skill.id,"revision":binary_arm.revision,"page":{"limit":10}}}), "stop"),
             stream(read_binary, "stop"),
@@ -299,6 +304,7 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
             Err(devworks_core::services::artifacts::lifecycle::StreamRefusal::NotFound)
         ));
 
+        f.http.lock().unwrap().repeat_body = fallback;
         let logical = skill.id.clone();
         let live_folder = resource.parent().unwrap();
         std::fs::rename(live_folder, live_folder.with_file_name(".captured-skill-fixture")).unwrap();
