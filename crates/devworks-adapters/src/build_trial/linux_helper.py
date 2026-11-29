@@ -127,7 +127,8 @@ def execute(image, public, input_bytes, max_output, *, timeout=25, cancel_on=Non
         command = sandbox_command(image, public, policy, libraries if libraries is not None else runtime_files(image))
         # Use a pipe for stdout; never give the child a writable host file or a socket.
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, env={}, close_fds=True,
+                                 stderr=None if sys.argv[1:] == ["--host-preflight"] else subprocess.DEVNULL,
+                                 env={}, close_fds=True,
                                  pass_fds=(image.fileno(), public.fileno(), policy.fileno()),
                                  start_new_session=True, preexec_fn=limits)
         output = bytearray()
@@ -157,8 +158,9 @@ def execute(image, public, input_bytes, max_output, *, timeout=25, cancel_on=Non
                         if not selector.select(3) or os.read(child.stdout.fileno(), 1):
                             raise RuntimeError("cancelled worker failed teardown")
                         return bytes(output)
-            if child.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
-                raise RuntimeError("native confinement or worker unavailable")
+            status = child.wait(timeout=max(0.01, deadline - time.monotonic()))
+            if status != 0:
+                raise RuntimeError(f"trusted native isolation probe exited {status}")
         finally:
             if child.poll() is None:
                 child.kill()

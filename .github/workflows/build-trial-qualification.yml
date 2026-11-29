@@ -36,9 +36,13 @@ jobs:
           rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
+      - name: Qualify the native namespace, descriptor, network, and cancellation controls
+        run: python3 -I tools/ci/build-trial/qualify.py --host-preflight
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
         with:
           shared-key: test-desktop
           save-if: 'false'
+      - name: Verify the desktop runtime drives native process pipes
+        run: cargo test --locked -p devworks-engine --test providers build_trials::native_runtime_drives_qualification_process_pipes -- --exact
       - name: Run the two managed binaries through native trials and paired comparison
         run: python3 -I tools/ci/build-trial/qualify.py

@@ -43,7 +43,43 @@ def exercise_session(source, target, session_root, common_test):
                         "DEVWORKS_TRIAL_SESSION_QUALIFICATION": str(session_root)})
 
 
+def host_preflight():
+    # Fast, benign architecture and process probe before either complete application build.
+    # The application-specific dependency mounts are still qualified again at each actual launch.
+    import struct
+    adapter = Path("crates/devworks-adapters/src/build_trial")
+    subprocess.run(["/usr/bin/bwrap", "--version"], check=True)  # dev-host: allow-path system sandbox utility
+    if platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0:
+        raise RuntimeError("native preflight requires unprivileged Linux x86-64")
+    for key in ["kernel/apparmor_restrict_unprivileged_userns", "user/max_user_namespaces"]:
+        value = Path("/proc/sys", key)  # dev-host: allow-path read-only Linux kernel capability metadata
+        if value.exists():
+            print(key, value.read_text().strip(), flush=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        compiled = []
+        for name, flags in [("static-canary", ["-static"]), ("dynamic-canary", [])]:
+            binary = Path(scratch, name)
+            subprocess.run(["cc", "-Os", *flags, adapter / "canary.c", "-o", binary], check=True)
+            compiled.append(binary.read_bytes())
+        payload = b"".join(struct.pack(">Q", len(image)) + hashlib.sha256(image).digest() + image
+                          for image in compiled)
+        # Only the checked-in canary runs. The embedded production launcher selects the boundary.
+        result = subprocess.run(["/usr/bin/python3", "-I", "-S", "-B", adapter / "linux_helper.py", "--host-preflight"],
+                                input=payload, stdout=subprocess.PIPE, timeout=60, check=True)
+        if len(result.stdout) < 4:
+            raise RuntimeError("native preflight did not produce a launcher proof")
+        size, = struct.unpack(">I", result.stdout[:4])
+        proof = json.loads(result.stdout[4:4 + size])
+        if (proof["executable"] != hashlib.sha256(compiled[1]).hexdigest()
+                or result.stdout[4 + size:] != b"isolated"):
+            raise RuntimeError("native preflight failed the measured dynamic canary")
+        print("Native host preflight passed", proof, flush=True)
+
+
 def main():
+    if sys.argv[1:] == ["--host-preflight"]:
+        host_preflight()
+        return
     sessions_only = sys.argv[1:] == ["--sessions-only"]
     if sys.argv[1:] and not sessions_only:
         raise RuntimeError("unrecognized qualification mode")
