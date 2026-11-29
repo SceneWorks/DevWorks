@@ -72,6 +72,22 @@ pub fn trial_role(
     role: AgentRole,
     candidate: bool,
 ) -> Result<(ConfigScope, Change, String), StorageError> {
+    let (scope, change, value) =
+        trial_value(snapshot, ctx, id, role.instructions_key(), candidate)?;
+    let text = value
+        .as_str()
+        .ok_or(StorageError::ViewUnavailable)?
+        .to_owned();
+    Ok((scope, change, text))
+}
+
+pub fn trial_value(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &crate::context::InvocationContext,
+    id: &Id,
+    key: &str,
+    candidate: bool,
+) -> Result<(ConfigScope, Change, Value), StorageError> {
     let p = snapshot
         .configuration()
         .proposal(id)?
@@ -97,19 +113,21 @@ pub fn trial_role(
     let plan = model::plan(&current, &crate::settings::service::proposal_entries(&p)?);
     let change = changes(snapshot.configuration(), &current, &plan)?
         .into_iter()
-        .find(|c| {
-            matches!(c.subject.kind, EvalSubjectKind::Role) && c.subject.name.0 == role.as_str()
+        .find(|c| match &c.subject.kind {
+            EvalSubjectKind::Role => AgentRole::parse(&c.subject.name.0)
+                .is_some_and(|role| role.instructions_key() == key),
+            EvalSubjectKind::Routing => c.subject.name.0 == key,
+            _ => false,
         })
         .ok_or(StorageError::ViewUnavailable)?;
     let mut layers = model::current_chain(snapshot.configuration(), &p.scope)?;
     if candidate {
         layers[0].values = plan.values;
     }
-    let text = model::effective_values(&layers)
-        .remove(role.instructions_key())
-        .and_then(|v| v.as_str().map(str::to_owned))
+    let value = model::effective_values(&layers)
+        .remove(key)
         .ok_or(StorageError::ViewUnavailable)?;
-    Ok((p.scope, change, text))
+    Ok((p.scope, change, value))
 }
 
 pub(crate) fn review_for(

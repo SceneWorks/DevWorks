@@ -223,6 +223,7 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         assert!(actual.contains("Read the local style guide.") && actual.contains("instruction/guide.md"));
         assert!(!actual.contains("Untrusted caller prompt"));
         drop(inspect);
+        check_tier_proposal(&f, &owner, &project, &service, &arm, &case).await;
         let mut limited=arm;
         limited.id=id("limited");
         service.begin(&owner,limited.clone(),&case,1).await.unwrap();
@@ -236,4 +237,116 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         assert_eq!(binding.model,limited.model);assert_eq!(binding.request,step.id);
         assert_eq!(read(f.store.as_ref(),|s|s.usage().inference_attempt(&binding.attempt)).unwrap().request_id,step.id);
     });
+}
+
+/// Exercise both policies with native pool selection and inference accounting.
+async fn check_tier_proposal(
+    fx: &Fx,
+    owner: &InvocationContext,
+    project: &ProjectId,
+    service: &NativeTrials,
+    arm: &TrialArm,
+    case: &FrozenTrial,
+) {
+    use devworks_core::protocol::{
+        records::{SchemaValue, SettingAssignment},
+        support::{BoundedText, DynamicJson},
+    };
+    use devworks_core::services::evals::adoption::settings::trial_value;
+    use devworks_core::settings::{
+        catalog::descriptor,
+        model::current_layer,
+        service::{apply_human_assignments, stage_proposal},
+    };
+    const KEY: &str = "routing.tierHigh.members";
+    let writer = owner.clone();
+    let roles = devworks_core::authority::service::HostRoles {
+        store: fx.store.clone(),
+    };
+    let proposal = write(fx.store.as_ref(), move |tx| {
+        let assignment = |models| SettingAssignment {
+            key: BoundedText(KEY.into()),
+            value: SchemaValue {
+                schema: descriptor(KEY).unwrap().schema_ref(),
+                value: DynamicJson(models),
+            },
+        };
+        let scope = ConfigScope::Workspace;
+        apply_human_assignments(
+            tx,
+            &writer,
+            &scope,
+            &[assignment(json!(["model"]))],
+            json!({"kind":"Saved"}),
+        )
+        .unwrap();
+        let mut second = tx.router().route_model(&id("model"))?.unwrap();
+        second.id = id("alternate-model");
+        second.position += 1;
+        tx.router().put_route_model(&second, None)?;
+        let at = current_layer(tx.configuration(), &scope)?.revision;
+        Ok(stage_proposal(
+            tx,
+            &writer,
+            &roles,
+            &scope,
+            at,
+            &[assignment(json!(["alternate-model", "model"]))],
+        )
+        .unwrap()
+        .id)
+    })
+    .unwrap();
+    let (_, change, _) = read(&*fx.store, |s| trial_value(s, owner, &proposal, KEY, true));
+    let cursor = || read(&*fx.store, |s| s.router().tier_cursor("High"));
+    let initial = cursor();
+    for (candidate, label, models) in [
+        (false, "existing-tier", ["model", "model"]),
+        (true, "proposed-tier", ["alternate-model", "model"]),
+    ] {
+        let revision = if candidate {
+            &change.candidate
+        } else {
+            change.baseline.as_ref().unwrap()
+        };
+        let policy = TrialArm {
+            id: id(label),
+            subject: change.source_id.clone(),
+            subject_field: SubjectField::Model,
+            revision: revision.revision.clone(),
+            // The proposed tier must supply the selected model independently.
+            model: id("unavailable-caller-input"),
+            ..arm.clone()
+        };
+        service
+            .begin_settings_tier(
+                owner,
+                policy.clone(),
+                proposal.clone(),
+                KEY.into(),
+                candidate,
+                case,
+                2,
+            )
+            .await
+            .unwrap();
+        let result = service
+            .run(owner, &policy.id, Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(result.receipts.len(), models.len());
+        for (receipt, model) in result.receipts.iter().zip(models) {
+            assert_eq!(receipt.passed, Some(true), "{receipt:?}");
+            assert_eq!(receipt.configuration.requested_model, id(model));
+            assert_eq!(receipt.subject_revision, *revision);
+            assert_eq!(receipt.verified_subject.as_ref().unwrap().name.0, KEY);
+            assert!(receipt.proposal_preparation.is_some());
+            let step = read(&*fx.store, |s| {
+                load_step(s.evals(), project, &receipt.id, &receipt.steps[0])
+            })
+            .unwrap();
+            assert_eq!(step.inference.unwrap().model, id(model));
+        }
+    }
+    assert_eq!(cursor(), initial);
 }
