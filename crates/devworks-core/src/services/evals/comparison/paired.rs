@@ -32,11 +32,19 @@ pub struct TrialRun {
     pub subject_revision: SubjectRevision,
     pub snapshot: Digest,
     pub fixture: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_identity: Option<Digest>,
     pub settings: TrialSettings,
     pub isolation_verified: bool,
 }
 
 impl TrialRun {
+    /// Durable producer receipt identity. The producer must seal this only after verifying
+    /// isolation, the effective settings and the terminal transcript boundary.
+    pub fn receipt_binding(&self) -> Result<Digest, StorageError> {
+        digest("eval-session-trial-receipt-v1", self)
+    }
+
     pub(super) fn matches(
         &self,
         subject: &SubjectComparison,
@@ -65,7 +73,18 @@ impl TrialRun {
         let Some(session) = read.sessions().session(&self.transcript.session_id)? else {
             return Ok(false);
         };
-        Ok(session.revision == self.transcript.revision.get()
+        let Some(project) = &session.project_id else {
+            return Ok(false);
+        };
+        let expected = self.receipt_binding()?;
+        let recorded: Option<Digest> = super::super::rubric::recorded(
+            read.evals(),
+            project,
+            &session.id,
+            "trial/session-attestation",
+        )?;
+        Ok(recorded.as_ref() == Some(&expected)
+            && session.revision == self.transcript.revision.get()
             && session.last_durable_sequence() == self.transcript.sequence.get()
             && super::super::automatic::automatically_eligible(read.runs(), &session)?)
     }
@@ -204,6 +223,11 @@ pub(super) fn check_bounds(
     candidate: usize,
     claims: usize,
 ) -> Result<(), StorageError> {
+    if baseline == 0 || candidate == 0 {
+        return Err(invalid(
+            "paired contrast is missing a genuine run in one or both arms",
+        ));
+    }
     if baseline > MAX_RUNS_PER_ARM || candidate > MAX_RUNS_PER_ARM || claims > MAX_CLAIMS {
         return Err(invalid("paired contrast exceeds its run or claim limit"));
     }

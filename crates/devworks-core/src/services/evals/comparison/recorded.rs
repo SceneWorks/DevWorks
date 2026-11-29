@@ -23,6 +23,7 @@ pub(super) struct MetricArm {
     counts: Counts,
     groups: BTreeMap<GroupKey, Group>,
     pub scores: Vec<Option<f64>>,
+    pub run_coverage: Vec<(i64, i64)>,
     pub incompatible_measurement: bool,
 }
 
@@ -47,6 +48,8 @@ impl MetricArm {
             mark_unavailable(&mut counts);
         }
         self.scores.push(counts.score());
+        self.run_coverage
+            .push((counts.total(), counts.passed + counts.failed));
         self.counts.add(&counts);
     }
 
@@ -100,6 +103,7 @@ impl Arm {
 
     fn add(
         &mut self,
+        read: &dyn ReadSnapshot,
         source: WorkSource,
         report: Option<Report>,
         prior: Option<Report>,
@@ -118,11 +122,11 @@ impl Arm {
             report: report.as_ref().map(|report| report.id.clone()),
             evidence: report.as_ref().map(|report| report.evidence.clone()),
             measurement: report.as_ref().map(|report| report.measurement.clone()),
-            measurement_binding: report.as_ref().map(|report| report.binding.clone()),
+            measurement_binding: report.as_ref().and_then(|report| report.binding.clone()),
             prior_report: prior.as_ref().map(|prior| prior.id.clone()),
             prior_evidence: prior.as_ref().map(|prior| prior.evidence.clone()),
             prior_measurement: prior.as_ref().map(|prior| prior.measurement.clone()),
-            prior_measurement_binding: prior.map(|prior| prior.binding),
+            prior_measurement_binding: prior.and_then(|prior| prior.binding),
             native_trial: None,
             transcript: report
                 .as_ref()
@@ -150,15 +154,22 @@ impl Arm {
                     .push(instance);
             }
         }
-        let exact = !production
-            || report.as_ref().is_some_and(|report| {
-                production_attribution(
-                    report,
-                    &definition.subject,
-                    subject_revision,
-                    &mut self.revisions,
-                )
-            });
+        let exact = if !production {
+            true
+        } else if let Some(report) = &report {
+            let (exact, missing_identity) = production_attribution(
+                read,
+                &source,
+                report,
+                &definition.subject,
+                subject_revision,
+                &mut self.revisions,
+            )?;
+            self.non_comparable |= missing_identity;
+            exact
+        } else {
+            false
+        };
 
         for (check, arm) in &mut self.metrics {
             let mut run = Counts::default();
@@ -194,6 +205,8 @@ impl Arm {
                 mark_unavailable(&mut run);
             }
             arm.scores.push(run.score());
+            arm.run_coverage
+                .push((run.total(), run.passed + run.failed));
             arm.counts.add(&run);
         }
         Ok(())
@@ -245,31 +258,71 @@ fn add_group(
 }
 
 fn production_attribution(
+    read: &dyn ReadSnapshot,
+    source: &WorkSource,
     report: &Report,
     subject: &SubjectComparison,
     revision: &SubjectRevision,
     observed: &mut Revisions,
-) -> bool {
+) -> Result<(bool, bool), StorageError> {
+    let WorkSource::Session { session_id } = source else {
+        return Ok((false, false));
+    };
+    let Some(session) = read.sessions().session(session_id)? else {
+        return Ok((false, true));
+    };
     let mut found = false;
     let mut matched = true;
+    let mut missing_identity = false;
+    let mut verified = std::collections::HashMap::new();
     for instance in &report.instances {
-        if instance.source.is_none() {
+        let Some(step) = &instance.source else {
             continue;
-        }
+        };
         let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
             matched = false;
             continue;
         };
         found = true;
-        matched &= sources.0.iter().any(|source| {
-            subject.is_recorded_kind(&source.kind.0)
-                && source.source_id == subject.source_id
-                && source.revision == revision.revision
-                && source.disposition.0 == "Included"
-        });
         record_revisions(observed, &sources.0);
+        let key = (step.sequence.get(), step.entry_id.clone());
+        let verified_step = if let Some(verified_step) = verified.get(&key) {
+            *verified_step
+        } else {
+            let valid = if let Some(entry) = super::paired::transcript_step(read.sessions(), step)?
+            {
+                let (_, material) = super::super::attribution::revision_evidence(
+                    read.sessions(),
+                    &session,
+                    &entry,
+                )?;
+                matches_material(&material, subject, revision)
+            } else {
+                false
+            };
+            verified.insert(key, valid);
+            valid
+        };
+        matched &= verified_step;
+        missing_identity |= !verified_step;
     }
-    found && matched
+    Ok((found && matched, missing_identity || !found))
+}
+
+pub(super) fn matches_material(
+    material: &[crate::services::sessions::transcript::ContextSourceInput],
+    subject: &SubjectComparison,
+    revision: &SubjectRevision,
+) -> bool {
+    material.iter().any(|source| {
+        subject.is_recorded_kind(&source.kind)
+            && source.source_id == subject.source_id
+            && source.source_revision == revision.revision.get()
+            && source
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.sha256 == revision.content)
+    })
 }
 
 pub(super) fn record_revisions(observed: &mut Revisions, sources: &[EvalRevisionSource]) {
@@ -288,30 +341,32 @@ pub(super) fn revision_changes(
     baseline: &Arm,
     candidate: &Arm,
 ) -> Vec<RecordedRevisionChange> {
-    baseline
+    let keys: std::collections::BTreeSet<_> = baseline
         .revisions
-        .iter()
-        .filter_map(|((kind, source), baseline)| {
+        .keys()
+        .chain(candidate.revisions.keys())
+        .collect();
+    keys.into_iter()
+        .filter_map(|key @ (kind, source)| {
             if subject.is_recorded_kind(kind) && source == subject.source_id.as_str() {
                 return None;
             }
-            let candidate = candidate.revisions.get(&(kind.clone(), source.clone()))?;
-            let revisions = |versions: &HashSet<i64>| {
-                let mut versions: Vec<_> = versions.iter().copied().collect();
+            let baseline_versions = baseline.revisions.get(key);
+            let candidate_versions = candidate.revisions.get(key);
+            let revisions = |versions: Option<&HashSet<i64>>| {
+                let mut versions: Vec<_> = versions.into_iter().flatten().copied().collect();
                 versions.sort_unstable();
                 versions
                     .into_iter()
                     .map(|version| Revision::new(version).expect("recorded revision"))
                     .collect()
             };
-            baseline
-                .is_disjoint(candidate)
-                .then(|| RecordedRevisionChange {
-                    kind: BoundedText(kind.clone()),
-                    source_id: Id::new(source).expect("recorded id"),
-                    baseline: revisions(baseline),
-                    candidate: revisions(candidate),
-                })
+            (baseline_versions != candidate_versions).then(|| RecordedRevisionChange {
+                kind: BoundedText(kind.clone()),
+                source_id: Id::new(source).expect("recorded id"),
+                baseline: revisions(baseline_versions),
+                candidate: revisions(candidate_versions),
+            })
         })
         .collect()
 }
@@ -380,6 +435,8 @@ pub(super) fn collect_trial(
                     )
             });
             let matched = measured_boundary
+                && run.case_identity.is_some()
+                && run.case_identity == case.case_identity
                 && run.matches(
                     &definition.subject,
                     candidate,
@@ -395,6 +452,7 @@ pub(super) fn collect_trial(
                 &definition.subject.baseline
             };
             arm.add(
+                read,
                 source,
                 report,
                 None,
@@ -485,6 +543,7 @@ pub(super) fn collect_production(
             &definition.subject.baseline
         };
         arm.add(
+            read,
             run.source.clone(),
             report,
             prior,
@@ -530,7 +589,7 @@ enum Boundary {
 
 struct Report {
     id: Id,
-    binding: Digest,
+    binding: Option<Digest>,
     evidence: Digest,
     measurement: Digest,
     suite: EvalSuiteSnapshot,
@@ -546,7 +605,7 @@ impl Report {
             Boundary::Session(..) => Some(&measurement.session_evaluator),
             Boundary::McpCommand(..) => measurement.mcp_evaluator.as_ref(),
         };
-        &self.binding == binding
+        self.binding.as_ref() == Some(binding)
             && expected == Some(&self.measurement)
             && measurement.suite_id == self.suite.id
             && measurement.suite_revision == self.suite.revision
@@ -573,9 +632,10 @@ fn load(
     let id = &grade.report_id;
     match source {
         WorkSource::Session { session_id } => {
-            let row = read
+            let mut row = read
                 .eval_run(id)?
                 .ok_or_else(|| invalid("unknown recorded eval report"))?;
+            let binding = super::super::take_grading_receipt(&mut row.report)?;
             let report = super::super::stored_report(row.report)?;
             if &report.id != id
                 || row.session_id != *session_id
@@ -594,7 +654,7 @@ fn load(
             }
             Ok(Report {
                 id: report.id,
-                binding: grade.measurement_binding.clone(),
+                binding: binding.clone(),
                 evidence: report.evidence_digest,
                 measurement: report.measurement_digest,
                 suite: report.suite,
@@ -605,7 +665,7 @@ fn load(
                     .flat_map(|run| run.instances.0)
                     .collect(),
                 boundary: Boundary::Session(row.session_revision, row.session_sequence),
-                finalized: true,
+                finalized: binding.is_some(),
             })
         }
         WorkSource::NativeTrial { .. } => {
@@ -615,9 +675,10 @@ fn load(
             project_id,
             command_id,
         } => {
-            let row = read
+            let mut row = read
                 .mcp_eval_run(id)?
                 .ok_or_else(|| invalid("unknown recorded MCP eval report"))?;
+            let binding = super::super::take_grading_receipt(&mut row.report)?;
             let report: EvalMcpCommandReport = serde_json::from_value(row.report)
                 .map_err(|_| invalid("stored MCP eval report"))?;
             report.check().map_err(StorageError::InvalidRecord)?;
@@ -636,7 +697,7 @@ fn load(
             }
             Ok(Report {
                 id: report.id,
-                binding: grade.measurement_binding.clone(),
+                binding: binding.clone(),
                 evidence: report.evidence_digest,
                 measurement: report.measurement_digest,
                 suite: report.suite,

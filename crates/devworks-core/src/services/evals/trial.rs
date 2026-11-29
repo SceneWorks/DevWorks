@@ -65,6 +65,10 @@ pub struct TrialReceipt {
     pub isolation_verified: bool,
     pub check_id: Id,
     pub measurement: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_binding: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_identity: Option<Digest>,
     pub score: Option<f64>,
     pub passed: Option<bool>,
     pub unavailable: Option<String>,

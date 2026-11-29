@@ -405,12 +405,15 @@ fn report(
     evidence: Evidence,
     suite: &EvalSuiteSnapshot,
     now: i64,
+    binding: Option<&Digest>,
 ) -> Result<EvalMcpCommandReport, StorageError> {
     let measurement = measurement_digest(suite)?;
-    let id = canonical_digest(&json!({
-        "evaluator":EVALUATOR,"measurement":measurement,"evidence":evidence.digest,
-    }))
-    .map_err(|_| invalid("MCP evaluation identity"))?;
+    let mut identity =
+        json!({"evaluator":EVALUATOR,"measurement":measurement,"evidence":evidence.digest});
+    if let Some(binding) = binding {
+        identity["gradingBinding"] = json!(binding);
+    }
+    let id = canonical_digest(&identity).map_err(|_| invalid("MCP evaluation identity"))?;
     let instances: Vec<_> = suite
         .checks
         .0
@@ -446,7 +449,8 @@ fn report(
     Ok(report)
 }
 
-fn stored(row: StoredMcpEvalRun) -> Result<EvalMcpCommandReport, StorageError> {
+fn stored(mut row: StoredMcpEvalRun) -> Result<EvalMcpCommandReport, StorageError> {
+    super::take_grading_receipt(&mut row.report)?;
     let report: EvalMcpCommandReport =
         serde_json::from_value(row.report).map_err(|_| invalid("stored MCP eval report"))?;
     report.check().map_err(StorageError::InvalidRecord)?;
@@ -504,7 +508,7 @@ pub(super) fn prepare(
         &input.command_id,
     )?;
     let evidence = evidence(&event, EvidenceRead::Snapshot(snapshot))?;
-    Ok(report(evidence, &input.suite, now)?)
+    Ok(report(evidence, &input.suite, now, None)?)
 }
 
 pub(super) fn persist(
@@ -512,6 +516,7 @@ pub(super) fn persist(
     report: &EvalMcpCommandReport,
     event: &EventRecord,
     automatic: bool,
+    binding: Option<&Digest>,
 ) -> Result<EvalMcpCommandReport, StorageError> {
     let current = evidence(event, EvidenceRead::Transaction(tx))?;
     if current.digest.as_str() != report.evidence_digest.as_str() || (automatic && current.live) {
@@ -534,7 +539,7 @@ pub(super) fn persist(
         measurement_digest: report.measurement_digest.as_str().to_owned(),
         evidence_digest: report.evidence_digest.as_str().to_owned(),
         source_final: current.source_final,
-        report: serde_json::to_value(report).map_err(|_| invalid("MCP eval report"))?,
+        report: super::encode_report(report, binding)?,
     })?;
     Ok(report.clone())
 }
@@ -596,6 +601,52 @@ impl EvalService {
         measurement_digest(suite)
     }
 
+    /// Host-authorized regrading of one finalized external command under an exact measurement.
+    pub fn regrade_mcp_for_comparison(
+        &self,
+        store: &dyn ApplicationStore,
+        project: &ProjectId,
+        command: &Id,
+        suite: &EvalSuiteSnapshot,
+        measurement: &super::comparison::MeasurementRevision,
+        prior: &Id,
+    ) -> Result<Option<EvalMcpCommandReport>, StorageError> {
+        suite.check().map_err(StorageError::InvalidRecord)?;
+        let binding = measurement.validate_recorded(suite, &measurement_digest(suite)?, true)?;
+        let prepared = read_snapshot(store, &Default::default(), |snapshot| {
+            let prior = snapshot
+                .evals()
+                .mcp_eval_run(prior)?
+                .ok_or_else(|| invalid("unknown prior MCP eval report"))?;
+            if &prior.project_id != project || &prior.command_id != command {
+                return Err(StorageError::ScopeDenied);
+            }
+            let event = snapshot
+                .evals()
+                .mcp_command_event(project, command)?
+                .ok_or_else(|| invalid("unknown MCP command"))?;
+            let captured = evidence(&event, EvidenceRead::Snapshot(snapshot))?;
+            if captured.live
+                || !captured.source_final
+                || captured.digest.as_str() != prior.evidence_digest
+                || event.sequence != prior.source_sequence
+            {
+                return Ok(None);
+            }
+            let report = report(captured, suite, self.clock.now_ms().get(), Some(&binding))?;
+            Ok(Some((event, report)))
+        })?;
+        let Some((event, report)) = prepared else {
+            return Ok(None);
+        };
+        match run_write(store, WriteOptions::observed(), move |tx| {
+            persist(tx, &report, &event, true, Some(&binding)).map(Some)
+        }) {
+            Err(StorageError::RevisionConflict(_)) => Ok(None),
+            result => result,
+        }
+    }
+
     /// Grade one durable candidate found by the supervisor. A live effect is revisited on
     /// a later sweep. Stop and evidence fences match those for native recorded sessions.
     pub fn grade_mcp_automatically(
@@ -617,7 +668,7 @@ impl EvalService {
             if evidence.live {
                 return Ok(None);
             }
-            let report = report(evidence, suite, self.clock.now_ms().get())?;
+            let report = report(evidence, suite, self.clock.now_ms().get(), None)?;
             Ok(snapshot
                 .evals()
                 .mcp_eval_run(&report.id)?
@@ -637,7 +688,7 @@ impl EvalService {
             if tx.evals().mcp_eval_run(&report.id)?.is_some() {
                 return Ok(false);
             }
-            persist(tx, &report, &event, true)?;
+            persist(tx, &report, &event, true, None)?;
             Ok(true)
         })
     }

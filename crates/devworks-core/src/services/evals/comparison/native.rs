@@ -132,6 +132,7 @@ pub fn paired_trial_contrast(
 pub(super) fn collect_trial(
     read: &dyn ReadSnapshot,
     definition: &ComparisonDefinition,
+    measurement: &Digest,
     settings: &TrialSettings,
     cases: &[FrozenCase],
     project: &ProjectId,
@@ -173,7 +174,10 @@ pub(super) fn collect_trial(
                     settings,
                 );
             trials.mismatch |= !matched;
-            let compatible = Some(&receipt.measurement) == case.trial_measurement.as_ref();
+            let compatible = Some(&receipt.measurement) == case.trial_measurement.as_ref()
+                && receipt.measurement_binding.as_ref() == Some(measurement)
+                && receipt.case_identity.is_some()
+                && receipt.case_identity == case.case_identity;
             arm.non_comparable |= !compatible;
             observe_trial(arm, definition, receipt, matched && compatible)?;
         }
@@ -270,7 +274,7 @@ fn observe_trial(
         report: None,
         evidence: Some(evidence),
         measurement: Some(receipt.measurement),
-        measurement_binding: None,
+        measurement_binding: receipt.measurement_binding,
         prior_report: None,
         prior_evidence: None,
         prior_measurement: None,

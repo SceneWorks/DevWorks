@@ -2,7 +2,7 @@
 use super::paired::transcript_step;
 use super::recorded::{Arm, MetricArm};
 use super::*;
-use crate::protocol::provider::{TranscriptBody, UserContent};
+use crate::protocol::provider::TranscriptBody;
 use crate::protocol::records::EvalRevisionContext;
 use crate::protocol::support::BoundedText;
 use crate::services::evals::{
@@ -56,9 +56,6 @@ pub(super) fn apply(
     candidate: &mut Arm,
     selections: &[RubricSelection],
 ) -> Result<Vec<JudgeObservation>, StorageError> {
-    if selections.len() > MAX_RUNS_PER_ARM * 2 {
-        return Err(invalid("too many rubric outputs for one comparison"));
-    }
     let metrics = definition
         .metrics
         .iter()
@@ -70,10 +67,16 @@ pub(super) fn apply(
         })
         .collect::<HashMap<_, _>>();
     let mut grades = HashMap::new();
+    let mut runs = HashMap::<_, BTreeMap<_, Vec<_>>>::new();
     let sources = [&baseline.evidence, &candidate.evidence]
         .iter()
         .flat_map(|arm| arm.reports.iter().map(|report| &report.source))
         .collect::<HashSet<_>>();
+    if selections.len() > sources.len() * metrics.len() {
+        return Err(invalid(
+            "rubric outputs exceed the selected runs and declared metrics",
+        ));
+    }
     for selection in selections {
         if !sources.contains(&selection.source)
             || !metrics.contains_key(&selection.metric_id)
@@ -84,6 +87,61 @@ pub(super) fn apply(
             return Err(invalid(
                 "rubric output does not identify one selected run and declared judged metric",
             ));
+        }
+        runs.entry((&selection.project_id, &selection.rubric_run))
+            .or_default()
+            .entry(selection.sample_index)
+            .or_default()
+            .push(selection);
+    }
+
+    // Keep one manifest and one instance's ballots in memory. Each output only retains the
+    // report projection it uses, with shared calibration read once per configuration.
+    let mut calibration = HashMap::new();
+    let mut measured = HashMap::new();
+    let source_data: HashMap<_, _> = [(false, &baseline.evidence), (true, &candidate.evidence)]
+        .into_iter()
+        .flat_map(|(candidate, arm)| {
+            arm.reports
+                .iter()
+                .map(move |report| (&report.source, (candidate, report)))
+        })
+        .collect();
+    let production = matches!(definition.design, ComparisonDesign::Production);
+    for ((project, run), instances) in runs {
+        let manifest = rubric::manifest(read.evals(), project, run)?;
+        for (sample_index, selections) in instances {
+            let report = rubric::report_with_agreement(
+                read.evals(),
+                &manifest,
+                sample_index,
+                |project, config| {
+                    let key = (project.clone(), config.to_owned());
+                    if let Some(value) = calibration.get(&key) {
+                        return Ok(*value);
+                    }
+                    let value = read.evals().rubric_agreement(project, config)?;
+                    calibration.insert(key, value);
+                    Ok(value)
+                },
+            )?;
+            for selection in selections {
+                let (candidate, provenance) = source_data[&selection.source];
+                measured.insert(
+                    (selection.source.clone(), selection.metric_id.clone()),
+                    inspect(
+                        read,
+                        definition,
+                        provenance,
+                        candidate,
+                        production,
+                        metrics[&selection.metric_id],
+                        selection,
+                        &manifest,
+                        &report,
+                    )?,
+                );
+            }
         }
     }
 
@@ -109,11 +167,13 @@ pub(super) fn apply(
                 }
             }
         }
-        for (candidate, arm) in [(false, &mut *baseline), (true, &mut *candidate)] {
+        for arm in [&mut *baseline, &mut *candidate] {
             let mut scores = MetricArm::default();
             scores.incompatible_measurement = mismatched_pair;
             for provenance in &arm.evidence.reports {
-                let Some(selection) = grades.get(&(&provenance.source, &metric.check_id)) else {
+                let Some((observation, revisions, outcome)) =
+                    measured.remove(&(provenance.source.clone(), metric.check_id.clone()))
+                else {
                     scores.observe(
                         &Counts::single(EvalOutcome::EvidenceUnavailable, 1),
                         None,
@@ -122,15 +182,6 @@ pub(super) fn apply(
                     );
                     continue;
                 };
-                let (observation, revisions, outcome) = inspect(
-                    read,
-                    definition,
-                    provenance,
-                    candidate,
-                    production,
-                    configuration,
-                    selection,
-                )?;
                 scores.incompatible_measurement |= observation
                     .configuration
                     .as_ref()
@@ -160,8 +211,9 @@ fn inspect(
     production: bool,
     configuration: &Digest,
     selection: &RubricSelection,
+    manifest: &rubric::Manifest,
+    report: &rubric::InstanceReport,
 ) -> Result<(JudgeObservation, Vec<EvalRevisionSource>, EvalOutcome), StorageError> {
-    let manifest = rubric::manifest(read.evals(), &selection.project_id, &selection.rubric_run)?;
     if manifest.run.project != selection.project_id
         || manifest.run.id != selection.rubric_run
         || manifest.run.rubric.id != selection.metric_id
@@ -201,12 +253,6 @@ fn inspect(
         None
     };
     let source_verified = revisions.is_some();
-    let report = rubric::report(
-        read.evals(),
-        &selection.project_id,
-        &selection.rubric_run,
-        selection.sample_index,
-    )?;
     let split = report
         .splits
         .get(index)
@@ -215,6 +261,7 @@ fn inspect(
     let verdict = split.majority(report.rubric.judge.votes);
     let actual_configuration = report
         .configuration
+        .clone()
         .map(Digest::try_from)
         .transpose()
         .map_err(invalid)?;
@@ -235,13 +282,13 @@ fn inspect(
     Ok((
         JudgeObservation {
             selection: selection.clone(),
-            instance: report.instance,
-            population: report.population,
+            instance: report.instance.clone(),
+            population: report.population.clone(),
             population_size: report.population_size,
             sample_size: report.sample_size,
             configuration: actual_configuration,
             split,
-            calibration: report.calibration,
+            calibration: report.calibration.clone(),
             blind: report.blind,
             verdict,
             source_verified,
@@ -318,25 +365,18 @@ fn verify_output(
                     interrupted: false,
                     ..
                 } => Some(visible_text.as_str()),
-                TranscriptBody::UserMessage { content } => match content.as_slice() {
-                    [UserContent::Text { text }] => Some(text.as_str()),
-                    _ => None,
-                },
+
                 _ => None,
             };
             if visible != Some(output.text.as_str()) {
                 return Ok(None);
             }
-            let context = attribution::revision_context(read.sessions(), &session, &entry)?;
+            let (context, material) =
+                attribution::revision_evidence(read.sessions(), &session, &entry)?;
             let EvalRevisionContext::Exact { sources, .. } = context else {
                 return Ok((!production).then(Vec::new));
             };
-            let matches = sources.0.iter().any(|source| {
-                source.source_id == subject.source_id
-                    && subject.is_recorded_kind(&source.kind.0)
-                    && source.revision == revision.revision
-                    && source.disposition.0 == "Included"
-            });
+            let matches = super::recorded::matches_material(&material, subject, revision);
             Ok((matches || !production).then_some(sources.0))
         }
         // External MCP reports do not attest a role/skill context and do not expose a

@@ -68,6 +68,7 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
             max_tokens: 256,
             temperature: None,
             check_id: id("completion"),
+            measurement_binding: None,
         };
         service.begin(&owner, arm.clone(), &case, 2).await.unwrap();
         let mut changed = arm.clone();

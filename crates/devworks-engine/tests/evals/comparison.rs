@@ -1,4 +1,5 @@
 use super::*;
+use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
 use devworks_core::fingerprint::{canonical_digest, sha256_hex};
 use devworks_core::protocol::provider::Digest;
 use devworks_core::protocol::records::{EvalStepSource, EvalSubjectKind, EvalSubjectRef};
@@ -74,6 +75,7 @@ fn definition(suite: &EvalSuiteSnapshot, design: ComparisonDesign) -> Comparison
             minimum_sample: 2,
             minimum_coverage: Probability::new(0.85).unwrap(),
             provisional: false,
+            require_held_out_cases: false,
         }],
         design,
     }
@@ -86,11 +88,10 @@ fn host_grade(
 ) -> RecordedGrade {
     let grader = EvalService::new(harness.ids.clone(), harness.clock());
     let report = grader
-        .grade_automatically(store, &session.id, suite)
+        .grade_for_comparison(store, &session.id, suite, &measurement(suite))
         .unwrap();
     RecordedGrade {
         report_id: report.id,
-        measurement_binding: measurement(suite).binding().unwrap(),
     }
 }
 fn run(
@@ -109,6 +110,7 @@ fn run(
         subject_revision,
         snapshot,
         fixture,
+        case_identity: None,
         settings: settings(),
         isolation_verified: true,
     }
@@ -120,19 +122,30 @@ fn recorded_session(
     subject_revision: i64,
     route_revision: i64,
 ) -> StoredSession {
+    recorded_session_at_boundary(store, name, passed, subject_revision, route_revision, true)
+}
+
+fn recorded_session_at_boundary(
+    store: &dyn ApplicationStore,
+    name: &str,
+    passed: bool,
+    subject_revision: i64,
+    route_revision: i64,
+    terminal: bool,
+) -> StoredSession {
     let session = StoredSession {
         id: id(name),
         conversation_id: id(&format!("conversation-{name}")),
         agent_id: ActorId(id("host")),
-        project_id: None,
+        project_id: Some(ProjectId(id("project"))),
         root_id: None,
         title: name.into(),
         context_epoch: 0,
         revision: 1,
         created_by: ActorId(id("host")),
         created_at_ms: T0 + subject_revision,
-        closed_at_ms: Some(T0 + subject_revision),
-        closed_by: Some(ActorId(id("host"))),
+        closed_at_ms: terminal.then_some(T0 + subject_revision),
+        closed_by: terminal.then(|| ActorId(id("host"))),
         next_sequence: 2,
         checkpoint_sequence: 0,
     };
@@ -160,11 +173,23 @@ fn recorded_session(
                 source_id: source,
                 kind: (*kind).into(),
                 source_revision: revision,
-                artifact: None,
+                artifact: (*kind == "eval.skill").then(|| devworks_core::protocol::provider::ArtifactRef {
+                    artifact_id: id("subject-artifact"),
+                    version_id: id("subject-content"),
+                    sha256: digest(&format!("revision-{subject_revision}")),
+                    byte_length: bounded(1),
+                    media_type: "text/plain".into(),
+                }),
                 token_estimate: tokens,
                 disposition: SourceDisposition::Included,
             }
         }).collect();
+        if route_revision == 2 {
+            sources.push(ContextSourceInput {
+                source_id: id("new-route-tool"), kind: "eval.tool".into(), source_revision: 1,
+                artifact: None, token_estimate: 1, disposition: SourceDisposition::Included,
+            });
+        }
         sources.push(revision_manifest(&sources)?);
         for (index, source) in sources.into_iter().enumerate() {
             tx.sessions().insert_context_source(&StoredContextSource {
@@ -174,7 +199,7 @@ fn recorded_session(
                 source_id: source.source_id,
                 kind: source.kind,
                 source_revision: source.source_revision,
-                artifact: None,
+                artifact: source.artifact.map(|artifact| serde_json::to_value(artifact).unwrap()),
                 token_estimate: source.token_estimate,
                 disposition: "Included".into(),
                 sequence: 1,
@@ -186,12 +211,47 @@ fn recorded_session(
     out
 }
 
+fn comparison_context(store: &dyn ApplicationStore) -> InvocationContext {
+    principal(store, "comparison-owner", PrincipalKind::Human).with_lineage(
+        Some(ProjectId(id("project"))),
+        None,
+        None,
+    )
+}
+
+fn attest(store: &dyn ApplicationStore, runs: &[TrialRun]) {
+    let rows: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            (
+                run.transcript.session_id.clone(),
+                run.receipt_binding().unwrap(),
+            )
+        })
+        .collect();
+    write(store, move |tx| {
+        for (run_id, binding) in rows {
+            tx.evals().insert_eval_evidence(&EvalEvidence {
+                run_id,
+                project_id: ProjectId(id("project")),
+                key: "trial/session-attestation".into(),
+                body: json!(binding),
+                calibration: None,
+            })?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage() {
     let h = Harness::new();
     runtime().block_on(async {
         let store = h.open();
         let service = supervisor(&h, store.clone());
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
         let suite = suite();
         let cases: Vec<_> = (0..16)
             .map(|index| FrozenCase {
@@ -204,12 +264,12 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
                     CaseOrigin::Independent
                 },
                 trial_measurement: None,
+                case_identity: Some(digest(&format!("session-case-{index}"))),
             })
             .collect();
         let mut pairs = vec![];
         for (index, case) in cases.iter().enumerate() {
-            let baseline =
-                recorded_session(&*store, &format!("baseline-{index}"), index == 0, 1, 1);
+            let baseline = recorded_session(&*store, &format!("baseline-{index}"), index < 2, 1, 1);
             let candidate = recorded_session(&*store, &format!("candidate-{index}"), true, 2, 1);
             pairs.push(TrialPair {
                 case_id: case.id.clone(),
@@ -229,6 +289,11 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
                 candidate_report: Some(host_grade(&h, &*store, &candidate, &suite)),
             });
         }
+        for (pair, case) in pairs.iter_mut().zip(&cases) {
+            pair.baseline.case_identity = case.case_identity.clone();
+            pair.candidate.case_identity = case.case_identity.clone();
+            attest(&*store, &[pair.baseline.clone(), pair.candidate.clone()]);
+        }
         let mut definition = definition(
             &suite,
             ComparisonDesign::MatchedTrials {
@@ -238,6 +303,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         );
         let result = service
             .compare_recorded(
+                &ctx,
                 definition.clone(),
                 ComparisonCohorts::MatchedTrials {
                     pairs: pairs.clone(),
@@ -250,12 +316,16 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
             EvidenceLabel::Improved
         );
         let metric = &result.metrics()[0];
-        assert_eq!(metric.baseline.coverage.passed.get(), 1);
+        assert_eq!(metric.baseline.coverage.passed.get(), 2);
         assert_eq!(metric.candidate.coverage.graded.get(), 16);
-        assert_eq!(metric.measured_cases, Some(16));
-        assert_eq!(metric.planned_cases, Some(16));
-        assert_eq!(metric.complete_pairs, Some(16));
-        assert_eq!(metric.estimate.as_ref().unwrap().difference, 15.0 / 16.0);
+        assert_eq!(metric.measured_cases, Some(15));
+        assert_eq!(metric.planned_cases, Some(15));
+        assert_eq!(metric.complete_pairs, Some(15));
+        assert_eq!(metric.validation_origin, Some(CaseOrigin::Independent));
+        assert_eq!(metric.trial_cohorts[0].run_cases.len(), 15);
+        assert_eq!(metric.trial_cohorts[1].run_cases, vec![id("case-0")]);
+
+        assert_eq!(metric.estimate.as_ref().unwrap().difference, 14.0 / 15.0);
         assert!(!metric.baseline.revision_groups[0].mixed);
 
         let mut changed = definition.clone();
@@ -305,6 +375,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         changed.measurement.accepted_exceptions = digest("changed");
         let stale_reports = service
             .compare_recorded(
+                &ctx,
                 changed.clone(),
                 ComparisonCohorts::MatchedTrials {
                     pairs: pairs.clone(),
@@ -325,6 +396,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         definition.metrics[0].direction = MetricDirection::LowerIsBetter;
         let result = service
             .compare_recorded(
+                &ctx,
                 definition.clone(),
                 ComparisonCohorts::MatchedTrials {
                     pairs: pairs.clone(),
@@ -340,6 +412,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         definition.metrics[0].minimum_effect = Probability::new(0.99).unwrap();
         let result = service
             .compare_recorded(
+                &ctx,
                 definition.clone(),
                 ComparisonCohorts::MatchedTrials {
                     pairs: pairs.clone(),
@@ -356,6 +429,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         definition.metrics[0].minimum_effect = Probability::new(0.1).unwrap();
         let insufficient = service
             .compare_recorded(
+                &ctx,
                 definition.clone(),
                 ComparisonCohorts::MatchedTrials {
                     pairs: pairs[..4].to_vec(),
@@ -373,6 +447,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         };
         let uncertain = service
             .compare_recorded(
+                &ctx,
                 definition.clone(),
                 ComparisonCohorts::MatchedTrials {
                     pairs: pairs[..4].to_vec(),
@@ -387,6 +462,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         assert!(uncertain.metrics()[0].estimate.as_ref().unwrap().lower <= 0.0);
         let single = service
             .compare_recorded(
+                &ctx,
                 definition.clone(),
                 ComparisonCohorts::MatchedTrials {
                     pairs: pairs[..1].to_vec(),
@@ -400,9 +476,10 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         );
 
         let mut incomplete = pairs[..4].to_vec();
-        incomplete[0].candidate_report = None;
+        incomplete[1].candidate_report = None;
         let sparse = service
             .compare_recorded(
+                &ctx,
                 definition.clone(),
                 ComparisonCohorts::MatchedTrials { pairs: incomplete },
             )
@@ -418,6 +495,7 @@ fn comparison_trials_measure_both_arms_and_fail_closed_on_identity_and_coverage(
         mismatched[0].candidate.settings.models = digest("different other models");
         let mismatch = service
             .compare_recorded(
+                &ctx,
                 definition,
                 ComparisonCohorts::MatchedTrials { pairs: mismatched },
             )
@@ -438,6 +516,8 @@ fn comparison_production_keeps_regrade_provenance_and_discloses_confounding() {
     runtime().block_on(async {
         let store = h.open();
         let service = supervisor(&h, store.clone());
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
         let suite = suite();
         let definition = definition(&suite, ComparisonDesign::Production);
         let prior_suite = EvalSuiteSnapshot {
@@ -483,8 +563,7 @@ fn comparison_production_keeps_regrade_provenance_and_discloses_confounding() {
             )
         };
         let compare = |baseline, candidate, overlapping_changes| {
-            service.compare_recorded(
-                definition.clone(),
+            service.compare_recorded(&ctx, definition.clone(),
                 ComparisonCohorts::Production {
                     baseline,
                     candidate,
@@ -539,7 +618,26 @@ fn comparison_production_keeps_regrade_provenance_and_discloses_confounding() {
         assert_eq!(evidence.label_for(&definition).unwrap(), EvidenceLabel::Unvalidated);
         assert!(evidence.metrics()[0].limitations.contains(&ComparisonLimitation::NonComparableMeasurement));
 
-        let (changed, _) = cohort(true, 2);
+        let current_cohorts = ComparisonCohorts::Production {
+            baseline: baseline.clone(), candidate: candidate.clone(), overlapping_changes: vec![],
+        };
+        let mut substituted = definition.clone();
+        substituted.subject.candidate.content = digest("different content at the same revision");
+        let evidence = service.compare_recorded(&ctx, substituted.clone(), current_cohorts.clone()).await.unwrap();
+        assert_eq!(evidence.label_for(&substituted).unwrap(), EvidenceLabel::Unvalidated);
+        assert!(evidence.metrics()[0].limitations.contains(&ComparisonLimitation::NonComparableMeasurement));
+
+        let latest = EvalSuiteSnapshot { revision: revision(4), ..suite.clone() };
+        let mut regrade = definition.clone();
+        regrade.measurement = measurement(&latest);
+        let evidence = service.compare_recorded(&ctx, regrade.clone(), current_cohorts.clone()).await.unwrap();
+        assert!(evidence.metrics()[0].estimate.is_none());
+        let evidence = service.regrade_and_compare(&ctx, regrade.clone(), current_cohorts, latest).await.unwrap();
+        assert_eq!(evidence.label_for(&regrade).unwrap(), EvidenceLabel::Regressed);
+        assert!(evidence.baseline().reports.iter().all(|run| run.prior_report.is_some() && run.measurement_binding.is_some()));
+
+        let (mut changed, _) = cohort(true, 2);
+        changed.runs[..4].clone_from_slice(&candidate.runs[..4]);
         let evidence = compare(
             baseline,
             changed,
@@ -558,10 +656,13 @@ fn comparison_production_keeps_regrade_provenance_and_discloses_confounding() {
                 .contains(&ComparisonLimitation::Confounded)
         );
         assert_eq!(evidence.overlapping_changes().len(), 1);
-        assert_eq!(
-            evidence.recorded_revision_changes()[0].source_id,
-            id("router-setting")
-        );
+        let changes = evidence.recorded_revision_changes();
+        let router = changes.iter().find(|change| change.source_id == id("router-setting")).unwrap();
+        assert_eq!(router.baseline.iter().map(Revision::get).collect::<Vec<_>>(), [1]);
+        assert_eq!(router.candidate.iter().map(Revision::get).collect::<Vec<_>>(), [1, 2]);
+        let added = changes.iter().find(|change| change.source_id == id("new-route-tool")).unwrap();
+        assert!(added.baseline.is_empty());
+        assert_eq!(added.candidate.len(), 1);
     });
 }
 
@@ -571,8 +672,10 @@ fn comparison_paired_contrast_resolves_actual_arm_steps_and_stays_unvalidated() 
     runtime().block_on(async {
         let store = h.open();
         let service = supervisor(&h, store.clone());
-        let baseline = session(&*store, "contrast-baseline", true, None);
-        let candidate = session(&*store, "contrast-candidate", true, None);
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
+        let baseline = recorded_session(&*store, "contrast-baseline", true, 1, 1);
+        let candidate = recorded_session(&*store, "contrast-candidate", true, 2, 1);
         let definition = PairedContrastDefinition {
             subject: subject(),
             snapshot: digest("frozen task"),
@@ -597,6 +700,25 @@ fn comparison_paired_contrast_resolves_actual_arm_steps_and_stays_unvalidated() 
             entry_id: id(&format!("entry-{}", session.id.as_str())),
             kind: BoundedText("UserMessage".into()),
         };
+        assert!(
+            service
+                .paired_contrast(
+                    &ctx,
+                    definition.clone(),
+                    vec![a.clone()],
+                    vec![b.clone()],
+                    vec![]
+                )
+                .await
+                .is_err()
+        );
+        attest(&*store, &[a.clone(), b.clone()]);
+        assert!(
+            service
+                .paired_contrast(&ctx, definition.clone(), vec![a.clone()], vec![], vec![])
+                .await
+                .is_err()
+        );
         let claims = vec![
             ContrastClaim {
                 statement: BoundedText("The ordered steps exist".into()),
@@ -623,7 +745,13 @@ fn comparison_paired_contrast_resolves_actual_arm_steps_and_stays_unvalidated() 
             },
         ];
         let contrast = service
-            .paired_contrast(definition.clone(), vec![a.clone()], vec![b.clone()], claims)
+            .paired_contrast(
+                &ctx,
+                definition.clone(),
+                vec![a.clone()],
+                vec![b.clone()],
+                claims,
+            )
             .await
             .unwrap();
         assert_eq!(contrast.run_counts(), (1, 1));
@@ -652,10 +780,71 @@ fn comparison_paired_contrast_resolves_actual_arm_steps_and_stays_unvalidated() 
         changed.settings.budgets = digest("different budgets");
         assert!(
             service
-                .paired_contrast(definition, vec![a], vec![changed], vec![])
+                .paired_contrast(&ctx, definition, vec![a], vec![changed], vec![])
                 .await
                 .is_err()
         );
+    });
+}
+
+#[test]
+fn live_manual_grade_is_readable_and_lacks_a_terminal_grading_receipt() {
+    use devworks_core::protocol::CommandReply;
+    use devworks_core::protocol::results::{DomainDecision, DomainQueryReply};
+
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
+        let suite = suite();
+        let live = recorded_session_at_boundary(&*store, "live-manual", true, 1, 1, false);
+        let terminal = recorded_session(&*store, "terminal-bound", false, 2, 1);
+        let app = boot(composition(&h, store.clone(), vec![])).await.unwrap();
+        let request = serde_json::to_vec(&json!({
+            "mode":"Command", "protocol":"1.0-draft.1", "schemaRevision":35,
+            "requestKey":"live-partial-grade",
+            "body":{"kind":"evals.grade","sessionId":live.id,"suite":suite}
+        })).unwrap();
+        let reply = app.command(&ctx, "evals.grade", &request).unwrap();
+        let CommandReply::Recorded { receipt, .. } = reply else { panic!("{reply:?}") };
+        let DomainDecision::Applied { result } = receipt.decision else { panic!("{receipt:?}") };
+        let result = serde_json::to_value(result).unwrap();
+        let partial = serde_json::from_value(result["value"]["id"].clone()).unwrap();
+        let bound = host_grade(&h, &*store, &terminal, &suite);
+        let cohort = |session: StoredSession, report_id| ProductionCohort {
+            from_ms: bounded(session.created_at_ms),
+            until_ms: bounded(session.created_at_ms + 1),
+            runs: vec![ProductionRun {
+                source: WorkSource::Session { session_id: session.id },
+                stratum: CohortStratum {
+                    task_kind: BoundedText("recorded work".into()), task_size: BoundedText("small".into()),
+                    model: BoundedText("fixture".into()), routing: BoundedText("native".into()),
+                },
+                report: Some(RecordedGrade { report_id }), prior_report: None,
+            }],
+        };
+        let cohorts = ComparisonCohorts::Production {
+            baseline: cohort(live, partial),
+            candidate: cohort(terminal.clone(), bound.report_id),
+            overlapping_changes: vec![],
+        };
+        let definition = definition(&suite, ComparisonDesign::Production);
+        let evidence = app.evals().regrade_and_compare(&ctx, definition.clone(), cohorts, suite).await.unwrap();
+        assert_eq!(evidence.label_for(&definition).unwrap(), EvidenceLabel::Unvalidated);
+        assert!(evidence.baseline().reports[0].measurement_binding.is_none());
+        assert!(evidence.candidate().reports[0].measurement_binding.is_some());
+
+        let query = serde_json::to_vec(&json!({
+            "mode":"Query","protocol":"1.0-draft.1","schemaRevision":35,"queryId":"bound-report-read",
+            "body":{"kind":"evals.results","sessionId":terminal.id,"page":{"limit":4}}
+        })).unwrap();
+        let reply = app.query(&ctx, "evals.results", &query).unwrap();
+        let DomainQueryReply::Result { result, .. } = reply else { panic!("{reply:?}") };
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(result["value"]["items"].as_array().unwrap().len(), 1);
+        assert!(!result.to_string().contains("nativeGradingReceipt"));
+        app.shutdown().await;
     });
 }
 

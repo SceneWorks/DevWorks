@@ -328,6 +328,17 @@ fn report_for(
     m: &Manifest,
     index: usize,
 ) -> Result<InstanceReport, StorageError> {
+    report_with_agreement(read, m, index, |project, configuration| {
+        read.rubric_agreement(project, configuration)
+    })
+}
+
+pub(super) fn report_with_agreement(
+    read: &dyn EvalRead,
+    m: &Manifest,
+    index: usize,
+    mut agreement: impl FnMut(&ProjectId, &str) -> Result<(i64, i64, i64), StorageError>,
+) -> Result<InstanceReport, StorageError> {
     let instance = m.instance(index)?;
     let mut votes = Vec::<Vote>::new();
     let expected = m.run.rubric.judge.votes;
@@ -366,7 +377,7 @@ fn report_for(
             ]))
         });
     let (agreed, labeled, given_blind) = match &configuration {
-        Some(config) => read.rubric_agreement(&m.run.project, config)?,
+        Some(config) => agreement(&m.run.project, config)?,
         None => (0, 0, 0),
     };
     Ok(InstanceReport {

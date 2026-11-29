@@ -19,6 +19,7 @@ use crate::ports::storage::{ReadSnapshot, StorageError};
 use crate::protocol::provider::Digest;
 use crate::protocol::records::{
     EvalCoverage, EvalOutcome, EvalRevisionSource, EvalSubjectKind, EvalSubjectRef,
+    EvalSuiteSnapshot,
 };
 use crate::protocol::support::{Check, Label, Probability};
 use crate::protocol::{Id, ProjectId, Revision};
@@ -94,6 +95,28 @@ impl MeasurementRevision {
     pub fn binding(&self) -> Result<Digest, StorageError> {
         digest("eval-measurement-v1", self)
     }
+
+    pub(super) fn validate_recorded(
+        &self,
+        suite: &EvalSuiteSnapshot,
+        digest: &str,
+        mcp: bool,
+    ) -> Result<Digest, StorageError> {
+        let expected = if mcp {
+            self.mcp_evaluator.as_ref()
+        } else {
+            Some(&self.session_evaluator)
+        };
+        if self.suite_id != suite.id
+            || self.suite_revision != suite.revision
+            || expected.is_none_or(|expected| expected.as_str() != digest)
+        {
+            return Err(invalid(
+                "grade requires the selected immutable suite and evaluator",
+            ));
+        }
+        self.binding()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +136,8 @@ pub struct FrozenCase {
     /// Exact outcome grader digest recorded by the native trial runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_measurement: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_identity: Option<Digest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,6 +203,9 @@ pub struct MetricDefinition {
     pub minimum_sample: u32,
     pub minimum_coverage: Probability,
     pub provisional: bool,
+    /// The suite can require held-out evidence even when none is available.
+    #[serde(default)]
+    pub require_held_out_cases: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,10 +261,17 @@ impl ComparisonDefinition {
                 .iter()
                 .map(|case| (case.snapshot.as_str(), case.fixture.as_str()))
                 .collect();
+            let mut origins = std::collections::HashMap::new();
+            let conflicting_origins = cases.iter().any(|case| {
+                origins
+                    .insert(case_key(case), case.origin)
+                    .is_some_and(|previous| previous != case.origin)
+            });
             if cases.is_empty()
                 || cases.len() > MAX_RUNS_PER_ARM
                 || !distinct(cases.iter().map(|case| &case.id))
                 || snapshots.len() != cases.len()
+                || conflicting_origins
             {
                 return Err(invalid("comparison requires distinct frozen trial cases"));
             }
@@ -266,12 +301,11 @@ pub enum WorkSource {
     },
 }
 
-/// The grading owner records the measurement binding when producing this immutable report.
+/// Select an immutable report. Its grading receipt supplies the measurement identity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordedGrade {
     pub report_id: Id,
-    pub measurement_binding: Digest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -393,9 +427,48 @@ pub struct MetricComparison {
     pub complete_pairs: Option<usize>,
     pub measured_cases: Option<usize>,
     pub planned_cases: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_origin: Option<CaseOrigin>,
+    pub trial_cohorts: Vec<TrialCohortResult>,
     pub estimate: Option<Estimate>,
     pub label: EvidenceLabel,
     pub limitations: Vec<ComparisonLimitation>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialCohortResult {
+    pub origin: CaseOrigin,
+    pub planned_cases: Vec<Id>,
+    pub run_cases: Vec<Id>,
+    pub measured_cases: usize,
+    pub unique_planned_cases: usize,
+    pub complete_pairs: usize,
+    pub baseline: TrialArmCoverage,
+    pub candidate: TrialArmCoverage,
+    pub estimate: Option<Estimate>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialArmCoverage {
+    pub eligible: i64,
+    pub graded: i64,
+    pub usable_runs: usize,
+}
+
+impl TrialArmCoverage {
+    fn add(&mut self, counts: (i64, i64), score: Option<f64>) {
+        self.eligible += counts.0;
+        self.graded += counts.1;
+        self.usable_runs += usize::from(score.is_some());
+    }
+
+    fn satisfies(&self, minimum: usize, coverage: f64) -> bool {
+        self.usable_runs >= minimum
+            && self.eligible > 0
+            && self.graded as f64 / self.eligible as f64 >= coverage
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -556,6 +629,7 @@ pub fn compare_with_rubrics(
                 let trials = native::collect_trial(
                     snapshot,
                     &definition,
+                    &measurement,
                     settings,
                     cases,
                     project_id,
@@ -636,7 +710,7 @@ pub fn compare_with_rubrics(
 
     let trial_cases = match (&definition.design, case_ids.as_deref()) {
         (ComparisonDesign::MatchedTrials { cases, .. }, Some(run_cases)) => {
-            Some((run_cases, cases.len()))
+            Some((run_cases, cases.as_slice()))
         }
         _ => None,
     };
@@ -686,7 +760,7 @@ fn compare_metric(
     definition: &MetricDefinition,
     left: &recorded::MetricArm,
     right: &recorded::MetricArm,
-    cases: Option<(&[Id], usize)>,
+    cases: Option<(&[Id], &[FrozenCase])>,
     limitations: &[ComparisonLimitation],
 ) -> MetricComparison {
     let baseline = left.summary();
@@ -704,60 +778,45 @@ fn compare_metric(
                 >= definition.minimum_coverage.get()
     });
 
-    let (estimate, complete_pairs, measured_cases, enough_pairs) = match cases {
-        Some((cases, planned)) => {
-            let mut case_differences = BTreeMap::<&str, (f64, usize)>::new();
-            let mut complete = 0;
-            for (case, (baseline, candidate)) in
-                cases.iter().zip(left.scores.iter().zip(&right.scores))
-            {
-                if let (Some(baseline), Some(candidate)) = (baseline, candidate) {
-                    let (sum, runs) = case_differences.entry(case.as_str()).or_default();
-                    *sum += candidate - baseline;
-                    *runs += 1;
-                    complete += 1;
-                }
+    let mut trial_cohorts = cases.map_or_else(Vec::new, |(runs, cases)| {
+        trial_summaries(definition, left, right, runs, cases)
+    });
+    let selected = trial_cohorts.first().filter(|group| {
+        group.origin == CaseOrigin::Independent || !definition.require_held_out_cases
+    });
+    let (estimate, complete_pairs, measured_cases, planned_cases, enough_pairs) =
+        match (cases, selected) {
+            (Some(_), Some(group)) => {
+                let coverage = definition.minimum_coverage.get();
+                let sufficient = group.baseline.satisfies(minimum_sample, coverage)
+                    && group.candidate.satisfies(minimum_sample, coverage)
+                    && group.measured_cases >= minimum_sample
+                    && group.complete_pairs as f64 / group.run_cases.len() as f64 >= coverage
+                    && group.measured_cases as f64 / group.unique_planned_cases as f64 >= coverage;
+                (
+                    group.estimate.clone(),
+                    Some(group.complete_pairs),
+                    Some(group.measured_cases),
+                    Some(group.unique_planned_cases),
+                    sufficient,
+                )
             }
-            let n = case_differences.len();
-            let estimate = (n > 0).then(|| {
-                let difference = case_differences
-                    .values()
-                    .map(|(sum, runs)| sum / *runs as f64)
-                    .sum::<f64>()
-                    / n as f64;
-                // Runs on the same frozen case are repeated measures. Average them first;
-                // only a distinct case contributes an independent observation in [-1, 1].
-                interval(definition, difference, 4.0 / n as f64)
-            });
-            let coverage = if cases.is_empty() {
-                0.0
-            } else {
-                complete as f64 / cases.len() as f64
-            };
-            (
-                estimate,
-                Some(complete),
-                Some(n),
-                n >= minimum_sample
-                    && coverage >= definition.minimum_coverage.get()
-                    && n as f64 / planned as f64 >= definition.minimum_coverage.get(),
-            )
-        }
-        None => {
-            let estimate = baseline
-                .mean_run_pass_rate
-                .zip(candidate.mean_run_pass_rate)
-                .map(|(base, candidate_mean)| {
-                    interval(
-                        definition,
-                        candidate_mean - base,
-                        1.0 / baseline.usable_runs as f64 + 1.0 / candidate.usable_runs as f64,
-                    )
-                });
-            (estimate, None, None, true)
-        }
-    };
-    if !(enough_coverage && enough_pairs && estimate.is_some()) {
+            (Some(_), None) => (None, Some(0), Some(0), Some(0), false),
+            (None, _) => {
+                let estimate = baseline
+                    .mean_run_pass_rate
+                    .zip(candidate.mean_run_pass_rate)
+                    .map(|(base, candidate_mean)| {
+                        interval(
+                            definition,
+                            candidate_mean - base,
+                            1.0 / baseline.usable_runs as f64 + 1.0 / candidate.usable_runs as f64,
+                        )
+                    });
+                (estimate, None, None, None, enough_coverage)
+            }
+        };
+    if !(enough_pairs && estimate.is_some()) {
         limitations.push(ComparisonLimitation::InsufficientCoverageOrSample);
     }
     if definition.provisional {
@@ -771,6 +830,12 @@ fn compare_metric(
         )
     });
     let estimate = estimate.filter(|_| comparable);
+    let validation_origin = selected.map(|group| group.origin);
+    if !comparable {
+        for group in &mut trial_cohorts {
+            group.estimate = None;
+        }
+    }
     let label = match (&estimate, limitations.is_empty()) {
         (Some(estimate), true) => classify(definition, estimate),
         _ => EvidenceLabel::Unvalidated,
@@ -781,11 +846,85 @@ fn compare_metric(
         candidate,
         complete_pairs,
         measured_cases,
-        planned_cases: cases.map(|(_, planned)| planned),
+        planned_cases,
+        validation_origin,
+        trial_cohorts,
+
         estimate,
         label,
         limitations,
     }
+}
+
+fn case_key(case: &FrozenCase) -> (&str, Option<&str>) {
+    case.case_identity.as_ref().map_or_else(
+        || (case.snapshot.as_str(), Some(case.fixture.as_str())),
+        |identity| (identity.as_str(), None),
+    )
+}
+
+fn trial_summaries(
+    metric: &MetricDefinition,
+    left: &recorded::MetricArm,
+    right: &recorded::MetricArm,
+    runs: &[Id],
+    cases: &[FrozenCase],
+) -> Vec<TrialCohortResult> {
+    let index: std::collections::HashMap<_, _> =
+        cases.iter().map(|case| (&case.id, case)).collect();
+    [CaseOrigin::Independent, CaseOrigin::Motivating]
+        .into_iter()
+        .filter_map(|origin| {
+            let planned: Vec<_> = cases.iter().filter(|case| case.origin == origin).collect();
+            if planned.is_empty() {
+                return None;
+            }
+            let unique_planned_cases = planned
+                .iter()
+                .map(|case| case_key(case))
+                .collect::<HashSet<_>>()
+                .len();
+            let mut cohort = TrialCohortResult {
+                origin,
+                planned_cases: planned.iter().map(|case| case.id.clone()).collect(),
+                run_cases: vec![],
+                measured_cases: 0,
+                unique_planned_cases,
+                complete_pairs: 0,
+                baseline: TrialArmCoverage::default(),
+                candidate: TrialArmCoverage::default(),
+                estimate: None,
+            };
+            let mut differences = BTreeMap::<_, (f64, usize)>::new();
+            for (i, id) in runs.iter().enumerate() {
+                let case = index[id];
+                if case.origin != origin {
+                    continue;
+                }
+                cohort.run_cases.push(id.clone());
+                cohort.baseline.add(left.run_coverage[i], left.scores[i]);
+                cohort.candidate.add(right.run_coverage[i], right.scores[i]);
+                if let (Some(baseline), Some(candidate)) = (left.scores[i], right.scores[i]) {
+                    let (sum, count) = differences.entry(case_key(case)).or_default();
+                    *sum += candidate - baseline;
+                    *count += 1;
+                    cohort.complete_pairs += 1;
+                }
+            }
+            let n = differences.len();
+            cohort.measured_cases = n;
+            cohort.estimate = (n > 0).then(|| {
+                // Average repeated measures before treating distinct case lineages as independent.
+                let mean = differences
+                    .values()
+                    .map(|(sum, count)| sum / *count as f64)
+                    .sum::<f64>()
+                    / n as f64;
+                interval(metric, mean, 4.0 / n as f64)
+            });
+            Some(cohort)
+        })
+        .collect()
 }
 
 fn interval(definition: &MetricDefinition, difference: f64, squared_ranges: f64) -> Estimate {

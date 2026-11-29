@@ -23,6 +23,7 @@ fn native_receipts(
     store: &dyn ApplicationStore,
     project: &ProjectId,
     cases: &[FrozenCase],
+    binding: Digest,
 ) -> Vec<NativeTrialPair> {
     let project = project.clone();
     let cases = cases.to_vec();
@@ -71,6 +72,8 @@ fn native_receipts(
                     isolation_verified: true,
                     check_id: id("check"),
                     measurement: case.trial_measurement.clone().unwrap(),
+                    measurement_binding: Some(binding.clone()),
+                    case_identity: case.case_identity.clone(),
                     score: Some(if candidate { 1.0 } else { 0.0 }),
                     passed: Some(candidate),
                     unavailable: None,
@@ -114,6 +117,7 @@ fn cases(n: usize) -> Vec<FrozenCase> {
             fixture: digest("runner fixtures"),
             origin: CaseOrigin::Independent,
             trial_measurement: Some(digest(&format!("scorer for case {index}"))),
+            case_identity: Some(digest(&format!("case content {index}"))),
         })
         .collect()
 }
@@ -125,9 +129,15 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
         let store = h.open();
         let service = supervisor(&h, store.clone());
         seed_work(&*store);
+        let ctx = comparison_context(&*store);
         let project = ProjectId(id("project"));
         let cases = cases(8);
-        let pairs = native_receipts(&*store, &project, &cases);
+        let pairs = native_receipts(
+            &*store,
+            &project,
+            &cases,
+            measurement(&suite()).binding().unwrap(),
+        );
         let definition = definition(
             &suite(),
             ComparisonDesign::MatchedTrials {
@@ -140,7 +150,7 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
             pairs: pairs.clone(),
         };
         let evidence = service
-            .compare_recorded(definition.clone(), cohorts.clone())
+            .compare_recorded(&ctx, definition.clone(), cohorts.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -157,10 +167,76 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
             Some(false)
         );
 
+        seed_root(&*store, "foreign-trial-root");
+        let foreign = ctx
+            .clone()
+            .with_lineage(Some(ProjectId(id("project-a"))), None, None);
+        let agent = principal(&*store, "comparison-agent", PrincipalKind::Agent).with_lineage(
+            Some(project.clone()),
+            None,
+            None,
+        );
+        let stale = HostIngress::new(&*store)
+            .context(
+                ctx.principal().clone(),
+                PrincipalKind::Human,
+                id("stale-review"),
+                id("stale-ui"),
+                bounded(ctx.restore_epoch().get() + 1),
+                ctx.policy_revision().clone(),
+            )
+            .with_lineage(Some(project.clone()), None, None);
+        for denied in [&foreign, &agent, &stale] {
+            assert!(matches!(
+                service
+                    .compare_recorded(denied, definition.clone(), cohorts.clone())
+                    .await,
+                Err(StorageError::ScopeDenied)
+            ));
+        }
+        let mut forged = definition.clone();
+        forged.measurement.accepted_exceptions = digest("a later exception set");
+        let evidence = service
+            .compare_recorded(&ctx, forged.clone(), cohorts.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            evidence.label_for(&forged).unwrap(),
+            EvidenceLabel::Unvalidated
+        );
+        assert!(evidence.metrics()[0].estimate.is_none());
+
+        let mut motivating = definition.clone();
+        let ComparisonDesign::MatchedTrials { cases, .. } = &mut motivating.design else {
+            unreachable!()
+        };
+        for case in cases {
+            case.origin = CaseOrigin::Motivating;
+        }
+        let exploratory = service
+            .compare_recorded(&ctx, motivating.clone(), cohorts.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            exploratory.metrics()[0].validation_origin,
+            Some(CaseOrigin::Motivating)
+        );
+        motivating.metrics[0].require_held_out_cases = true;
+        let held_out = service
+            .compare_recorded(&ctx, motivating.clone(), cohorts.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            held_out.label_for(&motivating).unwrap(),
+            EvidenceLabel::Unvalidated
+        );
+        assert_eq!(held_out.metrics()[0].trial_cohorts[0].measured_cases, 8);
+        assert_eq!(held_out.metrics()[0].validation_origin, None);
+
         let mut wrong_subject = definition.clone();
         wrong_subject.subject.subject.kind = EvalSubjectKind::Routing;
         let subject_mismatch = service
-            .compare_recorded(wrong_subject, cohorts.clone())
+            .compare_recorded(&ctx, wrong_subject, cohorts.clone())
             .await
             .unwrap();
         assert!(subject_mismatch.metrics()[0].estimate.is_none());
@@ -178,7 +254,10 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
             unreachable!()
         };
         wrong_cases[0].trial_measurement = Some(digest("different scorer"));
-        let evidence = service.compare_recorded(wrong, cohorts).await.unwrap();
+        let evidence = service
+            .compare_recorded(&ctx, wrong, cohorts)
+            .await
+            .unwrap();
         assert!(
             evidence.metrics()[0]
                 .limitations
@@ -199,6 +278,7 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
         };
         let contrast = service
             .paired_trial_contrast(
+                &ctx,
                 project,
                 definition,
                 vec![baseline.clone()],
@@ -222,6 +302,52 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
         assert_eq!(contrast.run_counts(), (1, 1));
         assert!(contrast.claims()[0].supported);
         assert!(!contrast.claims()[1].supported);
+    });
+}
+
+#[test]
+fn refreezing_identical_native_case_retains_one_independent_lineage() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        let service = supervisor(&h, store.clone());
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
+        let project = ProjectId(id("project"));
+        let mut cases = cases(8);
+        for case in &mut cases {
+            case.case_identity = Some(digest("the same task and fixture"));
+        }
+        let definition = definition(
+            &suite(),
+            ComparisonDesign::MatchedTrials {
+                settings: settings(),
+                cases: cases.clone(),
+            },
+        );
+        let pairs = native_receipts(
+            &*store,
+            &project,
+            &cases,
+            definition.measurement.binding().unwrap(),
+        );
+        let result = service
+            .compare_recorded(
+                &ctx,
+                definition.clone(),
+                ComparisonCohorts::NativeTrials {
+                    project_id: project,
+                    pairs,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metrics()[0].measured_cases, Some(1));
+        assert_eq!(result.metrics()[0].complete_pairs, Some(8));
+        assert_eq!(
+            result.label_for(&definition).unwrap(),
+            EvidenceLabel::Unvalidated
+        );
     });
 }
 
@@ -346,10 +472,23 @@ fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
         let store = h.open();
         let service = supervisor(&h, store.clone());
         seed_work(&*store);
+        let ctx = comparison_context(&*store);
         let project = ProjectId(id("project"));
         let cases = cases(10);
-        let pairs = native_receipts(&*store, &project, &cases);
-        let (rubric_id, configuration, selections) = judge_evidence(&*store, &project, &pairs);
+        let rubric_pairs: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(index, case)| NativeTrialPair {
+                case_id: case.id.clone(),
+                baseline_run: id(&format!("runner-base-{index}")),
+                candidate_run: id(&format!("runner-cand-{index}")),
+            })
+            .collect();
+        let (rubric_id, configuration, selections) =
+            judge_evidence(&*store, &project, &rubric_pairs);
+        let mut measured = measurement(&suite());
+        measured.judge = Some(configuration.clone());
+        let pairs = native_receipts(&*store, &project, &cases, measured.binding().unwrap());
         let cohorts = ComparisonCohorts::NativeTrials {
             project_id: project.clone(),
             pairs,
@@ -370,7 +509,12 @@ fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
         definition.metrics.push(judged);
         definition.measurement.judge = Some(configuration.clone());
         let actual = service
-            .compare_with_rubrics(definition.clone(), cohorts.clone(), selections.clone())
+            .compare_with_rubrics(
+                &ctx,
+                definition.clone(),
+                cohorts.clone(),
+                selections.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(actual.metrics()[0].label, EvidenceLabel::Improved);
@@ -400,7 +544,12 @@ fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
         })
         .unwrap();
         let actual = service
-            .compare_with_rubrics(definition.clone(), cohorts.clone(), selections.clone())
+            .compare_with_rubrics(
+                &ctx,
+                definition.clone(),
+                cohorts.clone(),
+                selections.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(actual.metrics()[1].candidate.coverage.graded.get(), 9);
@@ -419,7 +568,7 @@ fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
             configuration: digest("different configured judge"),
         };
         let actual = service
-            .compare_with_rubrics(definition, cohorts, selections)
+            .compare_with_rubrics(&ctx, definition, cohorts, selections)
             .await
             .unwrap();
         assert_eq!(actual.metrics()[0].label, EvidenceLabel::Improved);
