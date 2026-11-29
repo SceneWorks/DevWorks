@@ -329,27 +329,11 @@ impl Runtime {
                         }
                     }
                 }
-                let (mut suites, mut unknown) = monitor::suites_and_unbound_cases(
+                let (suites, unknown) = monitor::suites_and_unbound_cases(
                     read,
                     &ConfigScope::Project(drafts.project.clone()),
                     &draft.subject,
                 )?;
-                if general
-                    && let Some(review) = reviews.first()
-                    && json!(review.subject) != json!(draft.subject)
-                {
-                    let (motivating_suites, unbound) = monitor::suites_and_unbound_cases(
-                        read,
-                        &ConfigScope::Project(drafts.project.clone()),
-                        &review.subject,
-                    )?;
-                    unknown += unbound;
-                    for suite in motivating_suites {
-                        if !suites.iter().any(|s| s.snapshot.id == suite.snapshot.id) {
-                            suites.push(suite);
-                        }
-                    }
-                }
                 let validation = failure_review::case_validation(
                     read.evals(),
                     &drafts.project,

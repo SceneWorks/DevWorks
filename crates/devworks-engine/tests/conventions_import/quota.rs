@@ -380,7 +380,9 @@ fn cross_project_move_reuses_destination_distinct_blobs_at_exact_quota() {
 #[test]
 fn eval_rollback_restores_convention_metadata_and_resources_through_the_native_owner() {
     use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
-    let f = Fx::new();
+    let mut f = Fx::new();
+    let project = project(&f, "convention-owner");
+    f.ctx = f.ctx.with_lineage(Some(project), None, None);
     let original = import(&f, "original", &[], "Retained convention content.", 1);
     let scope = ConfigScope::from(&original.scope);
     let id = original.id.clone();
