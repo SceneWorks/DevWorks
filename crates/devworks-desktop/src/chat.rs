@@ -1137,6 +1137,7 @@ fn composer(
     let mut scrolled = 0.0;
     let input_block = chat.input_block();
     let accepts_input = online.is_ok() && input_block.is_none();
+    let can_edit_draft = online.is_ok() && (input_block.is_none() || chat.selected.is_none());
     let route_ready = chat.managed_route_ready();
     let enabled = accepts_input && route_ready && chat.sending.is_none();
     let managed = chat.managed();
@@ -1212,10 +1213,10 @@ fn composer(
                         .desired_rows(if surface == Surface::Home { 2 } else { 3 })
                         .desired_width(f32::INFINITY)
                         .frame(egui::Frame::NONE);
-                    ui.add_enabled(accepts_input, input).widget_info(|| {
+                    ui.add_enabled(can_edit_draft, input).widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::Role::TextInput,
-                            accepts_input,
+                            can_edit_draft,
                             COMPOSER_LABEL,
                         )
                     });

@@ -794,11 +794,16 @@ fn a_waiting_first_route_of_a_conversation_beyond_the_listed_page_is_still_route
         .unwrap();
     }
     assert!(!listed_sessions(&*real).contains(&session));
+    let list = Gate::holding_replies("sessions.list");
+    list.close();
     let mut h = harness(
-        shell_with(Ok(real.clone()), &root, Script::default(), None),
+        shell_with(Ok(list.over(real.clone())), &root, Script::default(), None),
         1440.0,
         900.0,
     );
+    step_until(&mut h, "the first page is held", |_| list.has_waiter());
+    h.state_mut().chat.draft_mut().text = "Draft during workspace restoration".into();
+    list.open();
     settle(&mut h);
     assert_eq!(
         pin_of(&*real, &session).unwrap().0,
@@ -809,6 +814,10 @@ fn a_waiting_first_route_of_a_conversation_beyond_the_listed_page_is_still_route
         h.state().chat.selected.as_deref(),
         Some(session.as_str()),
         "a restored History selection outside the first page is still selected"
+    );
+    assert_eq!(
+        h.state().chat.draft().unwrap().text,
+        "Draft during workspace restoration"
     );
     assert!(h.state().chat.routing.first_route.is_empty());
 }
