@@ -82,10 +82,18 @@ fn namespace(change: &Change, suite: Option<&Id>) -> String {
 
 // Only public active measurement revisions can contribute to approval. A draft or a
 // project-confined grade must never become readable through a workspace proposal.
+pub fn applicable_suites(
+    read: &dyn ReadSnapshot,
+    scope: &ConfigScope,
+    subject: &EvalSubjectRef,
+) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
+    applicable(&mut Reader::Snapshot(read), scope, subject)
+}
+
 fn applicable(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
-    change: &Change,
+    subject: &EvalSubjectRef,
 ) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     if let Some(project) = scope.project_id() {
@@ -133,11 +141,7 @@ fn applicable(
                 continue;
             }
             let parsed = crate::services::instructions::suite::parsed_of(&rev)?;
-            if parsed
-                .measures
-                .iter()
-                .any(|s| json!(s) == json!(change.subject))
-            {
+            if parsed.measures.iter().any(|s| json!(s) == json!(subject)) {
                 found.push((item, rev));
             }
         }
@@ -210,7 +214,7 @@ pub(crate) fn preparation_in(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<String, StorageError> {
-    let suites = applicable(read, scope, change)?;
+    let suites = applicable(read, scope, &change.subject)?;
     fingerprint(read, scope, change, &suites)
 }
 
@@ -296,7 +300,7 @@ pub fn attach_comparison(
             "proposal comparison binding changed".into(),
         ));
     }
-    let suites = applicable(&mut Reader::Write(tx), scope, change)?;
+    let suites = applicable(&mut Reader::Write(tx), scope, &change.subject)?;
     let measured = suites.iter().find(|(i, r)| {
         i.id == definition.measurement.suite_id
             && r.revision == definition.measurement.suite_revision.get()
@@ -418,7 +422,7 @@ pub fn attach_contrast(
         return Err(StorageError::ScopeDenied);
     }
     if json!(contrast.definition().subject) != json!(change)
-        || !applicable(&mut Reader::Write(tx), scope, change)?.is_empty()
+        || !applicable(&mut Reader::Write(tx), scope, &change.subject)?.is_empty()
         || preparation_in(&mut Reader::Write(tx), scope, change)? != prepared
     {
         return Err(StorageError::InvalidRecord("paired contrast requires the same subject and frozen preparation without an applicable suite".into()));
@@ -461,7 +465,7 @@ pub(crate) fn evaluate(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<Value, StorageError> {
-    let suites = applicable(read, scope, change)?;
+    let suites = applicable(read, scope, &change.subject)?;
     let prepared = fingerprint(read, scope, change, &suites)?;
     let mut results = Vec::new();
     for (item, rev) in &suites {
