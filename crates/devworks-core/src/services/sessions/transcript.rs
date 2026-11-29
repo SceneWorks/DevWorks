@@ -421,6 +421,14 @@ fn structure(batch: &SessionBatch, path: AppendPath) -> Result<(), BatchRefusal>
     Ok(())
 }
 
+pub(super) fn isolated_plan_review(
+    authority: &dyn crate::ports::storage::AuthorityRead,
+    agent: &ActorId,
+) -> Result<bool, StorageError> {
+    Ok(authority.principal(agent)?.and_then(|binding| binding.role)
+        == Some(crate::settings::catalog::AgentRole::PlanReviewer))
+}
+
 /// Appends `batch`, attributed to `actor`, inside `tx` (see the module documentation). A
 /// refusal undoes everything the call wrote; a storage error is returned for the caller's unit
 /// of work to roll back.
@@ -448,11 +456,7 @@ pub fn append_session_batch(
             )
         })
         && let Some(session) = tx.sessions().session(&batch.batch.session_id)?
-        && tx
-            .authority()
-            .principal(&session.agent_id)?
-            .and_then(|binding| binding.role)
-            == Some(crate::settings::catalog::AgentRole::PlanReviewer)
+        && isolated_plan_review(tx.authority(), &session.agent_id)?
     {
         return Ok(BatchOutcome::Refused(BatchRefusal::Unauthorized(
             "IsolatedPlanReview",

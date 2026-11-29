@@ -19,6 +19,7 @@ use crate::widgets::{self, Header, Tone, chip};
 use devworks_core::ports::storage::ProjectPurgeClientScope;
 use devworks_core::protocol::DomainErrorCode;
 use devworks_core::protocol::provider::ArtifactRef;
+use devworks_core::protocol::records::SessionRecord;
 use eframe::egui::{self, Align, Event, Frame, Layout, Panel, RichText, Ui};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -177,10 +178,16 @@ impl Screen for Chat {
         self.routing.pin_in_flight.retain(|id| !session(id));
         self.routing.status_asked.retain(|id, _| !session(id));
         self.sessions.items.retain(|r| !session(r.id.as_str()));
+        self.linked_sessions.retain(|id, _| !session(id));
+        self.unavailable_sessions.retain(|id| !session(id));
+        if self.workspace_selection.as_deref().is_some_and(session) {
+            self.workspace_selection = None;
+        }
         self.drafts.retain(|id, _| !session(id));
         self.transcripts.retain(|id, _| !session(id));
         if self.selected.as_deref().is_some_and(session) {
-            self.selected = None;
+            let workspace = self.workspace_selection.take();
+            self.select_workspace(workspace);
             self.text_preview = None;
         }
         self.routing.selections.retain(|id, _| !session(id));
@@ -272,13 +279,29 @@ impl Chat {
         chat.routing.first_route = memory.routing_first.clone();
         // The sidebar never reopens on its own on the Home screen (UI-13).
         chat.coordinator_open = memory.coordinator_open && memory.route != Route::Chat;
-        chat.restored_selection = memory.selected_session.clone();
+        if let Some(session) = &memory.linked_session {
+            chat.selected = Some(session.clone());
+            chat.linked_selected = true;
+            chat.workspace_selection = memory.selected_session.clone();
+        } else {
+            chat.restored_selection = memory.selected_session.clone();
+        }
         chat
     }
     /// Puts the conversation's view state into `m` (scroll offsets are merged by the shell).
     pub(crate) fn save_memory(&self, m: &mut Memory) {
         m.coordinator_open = self.coordinator_open;
-        m.selected_session = self.selected.clone();
+        m.selected_session = if self.linked_selected {
+            self.workspace_selection.clone()
+        } else {
+            self.selected
+                .clone()
+                .or_else(|| self.restored_selection.clone())
+        };
+        m.linked_session = self
+            .linked_selected
+            .then(|| self.selected.clone())
+            .flatten();
         m.sidebar_tab = self.tab;
         m.history_query = self.history_query.clone();
         m.drafts = self
@@ -303,13 +326,15 @@ impl Chat {
     pub(crate) fn load_sessions(&mut self, cx: &mut Cx) {
         ChatCtl { chat: self, cx }.load_sessions();
     }
-    pub(crate) fn load_transcript(&mut self, cx: &mut Cx, id: &str) {
-        ChatCtl { chat: self, cx }.load_transcript(id);
-    }
     /// Shows conversation `id` (the shell then navigates Home).
     pub(crate) fn open_session(&mut self, cx: &mut Cx, id: String) {
-        self.selected = Some(id.clone());
-        self.load_transcript(cx, &id);
+        self.select_linked(id.clone());
+        self.notice = None;
+        let mut ctl = ChatCtl { chat: self, cx };
+        if ctl.chat.linked_selected {
+            ctl.load_session_record(&id);
+        }
+        ctl.load_transcript(&id);
     }
     pub(crate) fn load_router_catalog(&mut self, cx: &mut Cx) {
         ChatCtl { chat: self, cx }.load_router_catalog();
@@ -359,7 +384,12 @@ impl Chat {
             ctl.load_transcript(&id);
         }
         if visible && let Some(id) = ctl.chat.selected.clone() {
-            ctl.refresh_workspace_reply(&id);
+            if ctl.chat.linked_selected {
+                ctl.load_session_record(&id);
+            }
+            if !ctl.chat.linked_selected || ctl.chat.session(&id).is_some() && !ctl.chat.managed() {
+                ctl.refresh_workspace_reply(&id);
+            }
         }
         if visible || route == Route::Jobs {
             if visible {
@@ -382,7 +412,17 @@ impl Chat {
         self.coordinator_open = !self.coordinator_open;
         if self.coordinator_open {
             self.last_coordinator_notice = None;
-            ChatCtl { chat: self, cx }.ensure_conversation_loaded();
+            let linked = self.linked_selected;
+            if linked {
+                let workspace = self.workspace_selection.take();
+                self.select_workspace(workspace);
+                self.notice = None;
+            }
+            let mut ctl = ChatCtl { chat: self, cx };
+            if linked && ctl.chat.sessions.loaded {
+                ctl.reconcile_selection();
+            }
+            ctl.ensure_conversation_loaded();
         }
     }
     /// Tells the coordinator which screen the user is on (`key` identifies that context), once
@@ -527,10 +567,26 @@ impl ChatCtl<'_, '_> {
         if !self.chat.routing.catalog_loaded && !self.chat.routing.catalog.loading() {
             self.load_router_catalog();
         }
-        if let Some(id) = self.chat.selected.clone()
-            && !self.chat.transcripts.contains_key(&id)
-        {
-            self.load_transcript(&id);
+        if let Some(id) = self.chat.selected.clone() {
+            if self.chat.linked_selected
+                && self.chat.session(&id).is_none()
+                && !self.chat.unavailable_sessions.contains(&id)
+            {
+                self.load_session_record(&id);
+            }
+            if !self.chat.transcripts.contains_key(&id) {
+                self.load_transcript(&id);
+            }
+        }
+    }
+
+    fn load_session_record(&mut self, id: &str) {
+        let slot = ChatSlot::RouteSession(id.to_owned());
+        if !self.pending(&slot) {
+            let sid = id.to_owned();
+            self.query(slot, "Reading the conversation", "sessions.get", move |b| {
+                ops::session_get(b, &sid)
+            });
         }
     }
 
@@ -696,7 +752,13 @@ impl ChatCtl<'_, '_> {
     /// pinned conversation, otherwise the selection its first routed request uses.
     fn select_route(&mut self, sel: crate::routing::Selection) {
         let key = self.chat.draft_key();
-        if self.chat.selection() == sel {
+        let managed = self.chat.managed();
+        if self.chat.input_block().is_some()
+            || (self.chat.selection() == sel
+                && (!managed
+                    || self.chat.managed_route_ready()
+                        && self.chat.routing.selections.contains_key(&key)))
+        {
             return;
         }
         if self.chat.route_selection_locked(&key) {
@@ -750,8 +812,11 @@ impl ChatCtl<'_, '_> {
                 }
             }
             _ => {
-                self.chat.routing.selections.insert(key, sel);
-                self.refresh_route_status();
+                self.chat.routing.selections.insert(key.clone(), sel);
+                if managed {
+                    self.chat.routing.first_route.insert(key.clone());
+                }
+                self.refresh_route_status_of(key);
             }
         }
     }
@@ -767,20 +832,21 @@ impl ChatCtl<'_, '_> {
             .get(session)
             .and_then(|s| s.availability.as_ref())
             .map(|a| a.pin.is_some());
-        let Some(epoch) = self.chat.session(session).map(|r| r.context_epoch.get()) else {
-            // Its record may not be on the listed page: read it, then route.
-            if self.chat.routing.first_route.contains(session)
-                && !self.pending(&ChatSlot::RouteSession(session.to_owned()))
-            {
-                let sid = session.to_owned();
-                self.query(
-                    ChatSlot::RouteSession(session.to_owned()),
-                    "Reading the conversation",
-                    "sessions.get",
-                    move |b| ops::session_get(b, &sid),
-                );
+        let Some(record) = self.chat.session(session) else {
+            if self.chat.routing.first_route.contains(session) {
+                self.load_session_record(session);
             }
             return;
+        };
+        if record.closed || record.accepts_input == Some(false) {
+            self.chat.routing.first_route.remove(session);
+            return;
+        }
+        let epoch = record.context_epoch.get();
+        let required = if record.project_id.is_some() {
+            &["tools"][..]
+        } else {
+            &[]
         };
         // A route submitted for it is authoritative until its decided reply is applied. The
         // slot alone is not: a reply already collected in this frame's batch, but applied after
@@ -830,7 +896,7 @@ impl ChatCtl<'_, '_> {
             ChatSlot::RouteFirst(session.to_owned()),
             "Routing the conversation",
             "router.route",
-            move |b| ops::router_route(b, &sid, epoch, &sel.intent, &sel.effort),
+            move |b| ops::router_route_for(b, &sid, epoch, &sel.intent, &sel.effort, required),
         ) {
             self.chat.routing.first_in_flight.insert(session.to_owned());
         } else {
@@ -841,6 +907,12 @@ impl ChatCtl<'_, '_> {
     }
 
     fn send(&mut self) {
+        if self.chat.input_block().is_some()
+            || !self.chat.managed_route_ready()
+            || self.chat.sending.is_some()
+        {
+            return;
+        }
         let Some(session) = self.chat.selected_session().cloned() else {
             // The first message starts the conversation, then is sent (never before a pasted
             // image is written).
@@ -854,13 +926,19 @@ impl ChatCtl<'_, '_> {
             }
             return;
         };
-        let draft = self.chat.draft_mut();
-        if draft.is_empty() || draft.busy() {
+        self.send_existing(session);
+    }
+
+    fn send_existing(&mut self, session: SessionRecord) {
+        let id = session.id.as_str().to_owned();
+        let Some(draft) = self.chat.drafts.get(&id) else {
+            return;
+        };
+        if self.chat.sending.is_some() || draft.is_empty() || draft.busy() {
             return;
         }
         let (text, refs) = (draft.text.clone(), draft.stored());
         let submitted = draft.submission();
-        let id = session.id.as_str().to_owned();
         let selection = self
             .chat
             .routing
@@ -868,10 +946,12 @@ impl ChatCtl<'_, '_> {
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        let route = devworks_core::protocol::provider::ConversationRoutePreference {
-            intent: selection.intent,
-            effort: selection.effort,
-        };
+        let route = session.project_id.is_none().then_some(
+            devworks_core::protocol::provider::ConversationRoutePreference {
+                intent: selection.intent,
+                effort: selection.effort,
+            },
+        );
         let revision = session.revision.get();
         self.chat.sending = Some(id.clone());
         self.chat.submitted = Some(submitted);
@@ -880,7 +960,12 @@ impl ChatCtl<'_, '_> {
             ChatSlot::Append(id),
             "Saving your message",
             "sessions.append_message",
-            move |b| ops::append_message_with_route(b, &sid, revision, &text, &refs, Some(route)),
+            move |b| match route {
+                Some(route) => {
+                    ops::append_message_with_route(b, &sid, revision, &text, &refs, Some(route))
+                }
+                None => ops::append_managed_message(b, &sid, revision, &text, &refs),
+            },
         );
     }
 
@@ -892,7 +977,7 @@ impl ChatCtl<'_, '_> {
 
     /// Attaches files; `owned` marks one the shell created itself (a pasted image).
     fn attach_files(&mut self, files: Vec<(PathBuf, bool)>) {
-        if self.online().is_err() || files.is_empty() {
+        if self.online().is_err() || files.is_empty() || self.chat.input_block().is_some() {
             return;
         }
         let waiting = self.chat.selected.is_none();
@@ -943,7 +1028,7 @@ impl ChatCtl<'_, '_> {
     /// as a task. The image is in the draft it was pasted into from the start (`Pasting`, which
     /// holds that draft's Send), so it stays with that draft wherever the draft goes.
     fn attach_pasted_image(&mut self, image: &egui::ColorImage) {
-        if self.online().is_err() {
+        if self.online().is_err() || self.chat.input_block().is_some() {
             return;
         }
         let session = self.chat.selected.clone();
@@ -1199,13 +1284,25 @@ impl ChatCtl<'_, '_> {
                     .collect()
             })
             .unwrap_or_default();
+        if jobs.is_empty() {
+            return;
+        }
+        let Some(record) = self.chat.session(session) else {
+            self.load_session_record(session);
+            return;
+        };
+        if record.closed || record.accepts_input == Some(false) {
+            return;
+        }
+        let project = record.project_id.clone();
         for (local, path, name, media) in jobs {
             let sid = session.to_owned();
+            let project = project.clone();
             let submitted = self.client.as_mut().is_some_and(|c| {
                 c.task(
                     ChatSlot::Attach(session.to_owned(), local).into(),
                     &format!("Storing {name}"),
-                    move |b| attachments::prepare(b, &path, &name, &media, &sid),
+                    move |b| attachments::prepare(b, &path, &name, &media, &sid, project.as_ref()),
                 )
             });
             if submitted && let Some(a) = self.chat.attachment_mut(local) {
@@ -1217,7 +1314,8 @@ impl ChatCtl<'_, '_> {
     /// Restores the selected conversation once sessions are listed: the restored one when it
     /// still exists, otherwise the most recent open one. A missing selection is dropped.
     fn reconcile_selection(&mut self) {
-        if self.chat.starting.is_some() {
+        if self.chat.linked_selected || self.chat.starting.is_some() {
+            // Linked navigation and pending starts keep their own conversation identity.
             // A start is pending: the new draft (and anything waiting in it) belongs to that
             // conversation, which its reply selects. A list reply never re-homes it.
             return;
@@ -1227,9 +1325,24 @@ impl ChatCtl<'_, '_> {
             .selected
             .clone()
             .or_else(|| self.chat.restored_selection.take());
-        let exists = |id: &str| self.chat.sessions.items.iter().any(|s| s.id.as_str() == id);
+        if let Some(id) = &wanted
+            && self.chat.session(id).is_none()
+            && !self.chat.unavailable_sessions.contains(id)
+        {
+            // One page does not prove an older workspace conversation is gone.
+            self.chat.select_workspace(Some(id.clone()));
+            self.load_session_record(id);
+            return;
+        }
         let pick = match wanted {
-            Some(id) if exists(&id) => Some(id),
+            Some(id)
+                if self
+                    .chat
+                    .session(&id)
+                    .is_some_and(|s| s.project_id.is_none()) =>
+            {
+                Some(id)
+            }
             _ => self
                 .chat
                 .sessions
@@ -1239,14 +1352,12 @@ impl ChatCtl<'_, '_> {
                 .max_by_key(|s| chat::last_activity(s))
                 .map(|s| s.id.as_str().to_owned()),
         };
-        if pick != self.chat.selected
-            || pick
-                .as_ref()
-                .is_some_and(|p| !self.chat.transcripts.contains_key(p))
-        {
-            self.chat.selected = pick.clone();
-            if let Some(id) = pick {
-                self.chat.adopt_new_draft(&id);
+        let changed = pick != self.chat.selected;
+        self.chat.selected = pick.clone();
+        if let Some(id) = pick {
+            // A refresh can load an off-page transcript before the session read verifies it.
+            self.chat.adopt_new_draft(&id);
+            if changed || !self.chat.transcripts.contains_key(&id) {
                 self.load_transcript(&id);
             }
         }
@@ -1257,7 +1368,7 @@ impl ChatCtl<'_, '_> {
             match a {
                 ChatAction::NewChat => self.start_session(StartReason::NewChat),
                 ChatAction::Select(id) => {
-                    self.chat.selected = Some(id.clone());
+                    self.chat.select_workspace(Some(id.clone()));
                     self.chat.notice = None;
                     if self.chat.routing.status.contains_key(&id) {
                         // Shown as last known while its pin is read again.
@@ -1431,13 +1542,23 @@ impl ChatCtl<'_, '_> {
         let mut actions: Vec<ChatAction> = Vec::new();
         let narrow = ui.available_width() < theme::NARROW + theme::SIDEBAR;
         let screen = Route::Chat.screen();
+        let project = self.chat.managed();
+        let title = self
+            .chat
+            .selected_session()
+            .filter(|_| project)
+            .map(|session| session.title.0.clone());
         let notice = self.chat.notice.clone();
         let conversation = |ui: &mut Ui, st: &mut (&mut Chat, &mut Vec<ChatAction>)| {
             widgets::pane(
                 ui,
                 Header {
-                    title: screen.title,
-                    summary: "All projects",
+                    title: title.as_deref().unwrap_or(screen.title),
+                    summary: if project {
+                        "Project conversation"
+                    } else {
+                        "All projects"
+                    },
                     tabs: &[],
                     tab: 0,
                 },
@@ -1648,11 +1769,46 @@ impl ChatCtl<'_, '_> {
                 }
             }
             (ChatSlot::RouteSession(id), Reply::Query(q)) => {
-                if let Ok(record) = ops::session_record(q) {
-                    self.chat.upsert(record);
-                    if self.chat.routing.first_route.contains(&id) {
-                        self.route_first(&id);
+                match ops::session_record(q) {
+                    Ok(record)
+                        if record.id.as_str() == id
+                            && record.accepts_input.is_some()
+                            && (record.root_id.is_none() || record.project_id.is_some()) =>
+                    {
+                        if self.chat.unavailable_sessions.remove(&id)
+                            && self.chat.selected.as_deref() == Some(id.as_str())
+                        {
+                            self.chat.notice = None;
+                        }
+                        self.chat.update_linked(record);
+                        self.store_waiting(&id);
+                        if self.chat.routing.first_route.contains(&id) {
+                            self.route_first(&id);
+                        }
                     }
+                    outcome => {
+                        self.chat.linked_sessions.remove(&id);
+                        self.chat.unavailable_sessions.insert(id.clone());
+                        if self.chat.selected.as_deref() == Some(id.as_str()) {
+                            self.chat.notice = Some((
+                                Tone::Attention,
+                                match outcome {
+                                    Err(e) => format!(
+                                        "The conversation could not be opened: {}",
+                                        e.describe()
+                                    ),
+                                    Ok(_) => {
+                                        "The conversation's project scope could not be verified."
+                                            .into()
+                                    }
+                                },
+                            ));
+                        }
+                    }
+                }
+                if !self.chat.linked_selected && self.chat.selected.as_deref() == Some(id.as_str())
+                {
+                    self.reconcile_selection();
                 }
             }
             (ChatSlot::RouteStatus(key), Reply::Query(_))
@@ -1695,10 +1851,33 @@ impl ChatCtl<'_, '_> {
                 }
             }
             (ChatSlot::RouteFirst(key), Reply::Command(c)) => {
-                if matches!(ops::routed(c), Err(Failure::Unknown)) {
+                let result = ops::routed(c);
+                if matches!(result, Err(Failure::Unknown)) {
                     // Confirmed with its identical frame by Confirm outcomes or the next launch;
                     // the selection stays locked until then.
                     return None;
+                }
+                if self
+                    .chat
+                    .session(&key)
+                    .is_some_and(|s| s.project_id.is_some())
+                {
+                    // A decided first-route refusal leaves the configured native default
+                    // available. An unknown receipt above retains the exact tentative choice.
+                    if result.is_err() {
+                        self.chat.routing.selections.remove(&key);
+                    }
+                    if self.chat.selected.as_deref() == Some(key.as_str()) {
+                        match result {
+                            Ok(_) => self.announce("The conversation's model selection was saved."),
+                            Err(e) => {
+                                self.chat.notice = Some(chat::failure_notice(
+                                    "Selecting the conversation's model",
+                                    &e,
+                                ))
+                            }
+                        }
+                    }
                 }
                 self.chat.routing.first_in_flight.remove(&key);
                 // Decided: a wait recorded for it (it was also kept while the window closed) is
@@ -1763,24 +1942,31 @@ impl ChatCtl<'_, '_> {
                         self.chat.session_mutations += 1;
                         self.chat.notice = None;
                         let id = record.id.as_str().to_owned();
-                        self.chat.upsert(record);
-                        self.chat.selected = Some(id.clone());
+                        self.chat.upsert(record.clone());
+                        if self.chat.linked_selected && reason != Some(StartReason::NewChat) {
+                            self.chat.workspace_selection = Some(id.clone());
+                        } else {
+                            self.chat.select_workspace(Some(id.clone()));
+                        }
                         self.chat.adopt_new_draft(&id);
                         self.load_transcript(&id);
-                        self.store_pending();
+                        self.store_waiting(&id);
                         if reason == Some(StartReason::NewChat) {
                             self.announce("New conversation started.");
                         }
                         if std::mem::take(&mut self.chat.send_after_start) {
-                            self.send();
+                            self.send_existing(record);
                         }
                     }
                     Err(e) => {
                         self.chat.send_after_start = false;
-                        for a in &mut self.chat.draft_mut().attachments {
-                            if matches!(a.state, AttachState::WaitingForConversation) {
-                                a.state =
-                                    AttachState::Failed("no conversation could be started".into());
+                        if let Some(draft) = self.chat.drafts.get_mut(chat::NEW_DRAFT) {
+                            for a in &mut draft.attachments {
+                                if matches!(a.state, AttachState::WaitingForConversation) {
+                                    a.state = AttachState::Failed(
+                                        "no conversation could be started".into(),
+                                    );
+                                }
                             }
                         }
                         self.chat.notice =
@@ -1894,8 +2080,17 @@ impl ChatCtl<'_, '_> {
                 }
                 match outcome {
                     Ok(record) => {
+                        let scope = self.chat.session(&id);
+                        let known = scope.is_some();
+                        let workspace = scope.is_some_and(|s| s.project_id.is_none());
                         self.chat.session_mutations += 1;
-                        self.chat.upsert(record);
+                        if known {
+                            self.chat.upsert(record);
+                        } else {
+                            // A legacy append receipt does not establish scope. It may land
+                            // after that linked conversation's access has been refreshed.
+                            self.load_session_record(&id);
+                        }
                         if let (Some(d), Some(sent)) = (self.chat.drafts.get_mut(&id), &submitted) {
                             d.settle_sent(sent);
                         }
@@ -1904,6 +2099,8 @@ impl ChatCtl<'_, '_> {
                         if queued {
                             self.refresh_workspace_reply(&id);
                             self.announce("Message saved. Coordinator reply queued.");
+                        } else if !workspace {
+                            self.announce("Message saved to the agent conversation.");
                         } else {
                             self.announce(
                                 "Message saved. The workspace coordinator is unavailable.",
@@ -1911,7 +2108,14 @@ impl ChatCtl<'_, '_> {
                         }
                     }
                     Err(e) => {
-                        if let Failure::Refused(f) = &e
+                        if self.chat.linked_sessions.contains_key(&id)
+                            || self
+                                .chat
+                                .session(&id)
+                                .is_none_or(|s| s.project_id.is_some())
+                        {
+                            self.load_session_record(&id);
+                        } else if let Failure::Refused(f) = &e
                             && f.code == DomainErrorCode::RevisionConflict
                         {
                             self.load_sessions();
@@ -2114,6 +2318,23 @@ mod tests {
         provider::{TranscriptBody, TranscriptEntry},
     };
     use devworks_engine::providers::live::LiveTurn;
+    #[test]
+    fn a_newer_workspace_list_record_displaces_a_stale_linked_read() {
+        let record = |revision: &str, closed| {
+            serde_json::from_value::<SessionRecord>(serde_json::json!({
+                "id":"workspace-chat","revision":revision,"title":"Workspace",
+                "contextEpoch":"0","closed":closed
+            }))
+            .unwrap()
+        };
+        let mut chat = Chat::new();
+        chat.update_linked(record("1", false));
+        chat.sessions.items.push(record("2", true));
+        chat.select_workspace(Some("workspace-chat".into()));
+        assert_eq!(chat.selected_session().unwrap().revision.get(), 2);
+        assert!(chat.input_block().is_some());
+    }
+
     fn id(s: &str) -> Id {
         s.to_owned().try_into().unwrap()
     }

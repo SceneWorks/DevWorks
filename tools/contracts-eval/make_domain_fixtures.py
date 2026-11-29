@@ -1637,5 +1637,33 @@ case('reject-r1-input-github.poll_status-page','domain-request',poll_page_r1,Fal
 github_poll_view={**sample('GithubPollStatusView'),'endpoints':[sample('GithubPollEndpoint')],'intake':{'items':[{**sample('GithubIssueIntakeView'),'url':'https://github.com/Acme/kit/issues/42'}],'hasMore':False}}
 case('r3-result-github.poll_status','operation-result.r3',{'kind':'github.poll_status','value':github_poll_view})
 case('reject-r1-result-github.poll_status-view','operation-result',{'kind':'github.poll_status','value':github_poll_view},False,False)
+# DW-458: scoped conversation metadata, with all older session result shapes retained.
+def session_case(case_id):
+ return json.loads(next(c['raw'] for c in CASES if c['id']==case_id))
+
+session33=request('sessions.get','Query')
+case('r33-input-sessions.get','domain-request.r33',{**session33,'schemaRevision':33})
+session_value=session_case('r2-result-sessions.get')['value']
+project_session33={**session_value,'projectId':'project-a','acceptsInput':True}
+output={'kind':'sessions.get','value':project_session33}
+case('r33-result-sessions.get-project','operation-result.r33',output)
+case('r33-result-sessions.get-workspace','operation-result.r33',
+ {'kind':'sessions.get','value':{**session_value,'acceptsInput':True}})
+case('r33-result-sessions.get-retired','operation-result.r33',
+ {'kind':'sessions.get','value':{**project_session33,'rootId':'root-a','acceptsInput':False}})
+case('reject-r1-session-scope','operation-result',output,False,False)
+case('reject-r2-session-scope','operation-result.r2',output,False,False)
+for name, mode in [('sessions.list','Query'),('sessions.start','Command'),('sessions.end','Command')]:
+ case(f'r33-input-{name}','domain-request.r33',{**request(name,mode),'schemaRevision':33})
+ result33={'items':[project_session33],'hasMore':False} if name=='sessions.list' else project_session33
+ case(f'r33-result-{name}','operation-result.r33',{'kind':name,'value':result33})
+managed_append=session_case('r3-input-sessions.append_message')
+managed_append.pop('replyRoute')
+case('r33-input-sessions.append_message','session-command-request.r3',
+ {**managed_append,'schemaRevision':33})
+case('r33-input-sessions.append_screen_context','domain-request.r33',
+ {**session_case('input-sessions.append_screen_context-Command'),'schemaRevision':33})
+for name in ['sessions.append_message','sessions.append_screen_context']:
+ case(f'r33-result-{name}','operation-result.r33',{'kind':name,'value':project_session33})
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

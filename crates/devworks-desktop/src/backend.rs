@@ -231,9 +231,8 @@ pub trait Backend: Send + Sync {
     /// Mints a workspace upload ticket for a file the user picked, dropped or pasted (user
     /// ingress only; the artifact service resolves and verifies it at `artifacts.save`).
     fn mint_workspace_upload(&self, file: &Path) -> Result<Id, String>;
-    /// Mints an upload ticket bound to `project` for a file the app wrote for the user (a
-    /// feature's plan text): it resolves only for an `artifacts.save` into that project, so
-    /// the project's agents can read the artifact.
+    /// Mints a ticket for a user-selected or staged file. The save places the artifact in
+    /// the ticket's project so its authorized agents can read it.
     fn mint_project_upload(
         &self,
         project: &devworks_core::protocol::ProjectId,
