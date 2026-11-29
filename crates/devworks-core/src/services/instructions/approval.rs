@@ -312,10 +312,11 @@ pub(crate) fn shadowed_workspace_skill(
     {
         return Ok(None);
     }
+    let name = super::skill_name_key(&item.name);
     Ok(skill_items_in(read, None)?
         .into_iter()
         .find(|(i, standing)| {
-            *standing == Standing::Effective && i.name.eq_ignore_ascii_case(&item.name)
+            *standing == Standing::Effective && super::skill_name_key(&i.name) == name
         })
         .map(|(i, _)| i.name))
 }

@@ -21,7 +21,12 @@ pub struct NativeTrialSummary {
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_preparation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_evidence: Option<crate::services::evals::trial::TrialSkillEvidence>,
     pub check_id: Id,
+    pub case_identity: Option<Digest>,
+    pub snapshot: Digest,
+    pub fixture: Digest,
     pub score: Option<f64>,
     pub passed: Option<bool>,
     pub unavailable: Option<String>,
@@ -170,6 +175,7 @@ pub(super) fn collect_trial(
         let baseline = load(read, project, &pair.baseline_run)?;
         let candidate = load(read, project, &pair.candidate_run)?;
         let same_repetition = baseline.repetition == candidate.repetition;
+        let same_check = baseline.check_id == candidate.check_id;
         for (candidate, arm, receipt) in [
             (false, &mut trials.baseline, baseline),
             (true, &mut trials.candidate, candidate),
@@ -184,7 +190,8 @@ pub(super) fn collect_trial(
                     settings,
                 );
             trials.mismatch |= !matched;
-            let compatible = Some(&receipt.measurement) == case.trial_measurement.as_ref()
+            let compatible = same_check
+                && Some(&receipt.measurement) == case.trial_measurement.as_ref()
                 && receipt.measurement_binding.as_ref() == Some(measurement)
                 && receipt.case_identity.is_some()
                 && receipt.case_identity == case.case_identity;
@@ -293,6 +300,10 @@ fn observe_trial(
             verified_subject: receipt.verified_subject,
             proposal_preparation: receipt.proposal_preparation,
             check_id: receipt.check_id,
+            skill_evidence: receipt.skill_evidence,
+            case_identity: receipt.case_identity,
+            snapshot: receipt.snapshot,
+            fixture: receipt.fixture,
             score: receipt.score,
             passed: receipt.passed,
             unavailable: receipt.unavailable,

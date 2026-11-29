@@ -75,6 +75,7 @@ impl Entropy for EntropyFixture {
 struct Script {
     status: u16,
     statuses: VecDeque<u16>,
+    responses: VecDeque<Vec<u8>>,
     body: VecDeque<Vec<u8>>,
     repeat_body: Option<Vec<u8>>,
     content_type: &'static str,
@@ -93,6 +94,7 @@ impl Script {
         Self {
             status: 200,
             statuses: VecDeque::new(),
+            responses: VecDeque::new(),
             body: VecDeque::from([body.as_bytes().to_vec()]),
             repeat_body: None,
             content_type: "text/event-stream",
@@ -138,9 +140,13 @@ impl StreamingHttp for ScriptHttp {
         if let Some(f) = &script.after_open {
             f();
         }
-        let body = match &script.repeat_body {
-            Some(body) => VecDeque::from([body.clone()]),
-            None => std::mem::take(&mut script.body),
+        let body = if let Some(response) = script.responses.pop_front() {
+            VecDeque::from([response])
+        } else {
+            match &script.repeat_body {
+                Some(body) => VecDeque::from([body.clone()]),
+                None => std::mem::take(&mut script.body),
+            }
         };
         let status = script.statuses.pop_front().unwrap_or(script.status);
         Ok(Box::new(Stream {

@@ -76,6 +76,19 @@ struct InstructionBinding {
     item: Id,
     content: Digest,
     subject: devworks_core::protocol::records::EvalSubjectRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal: Option<InstructionProposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skill: Option<devworks_core::services::instructions::adoption::TrialSkillSubject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skill_controls: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct InstructionProposal {
+    scope: devworks_core::protocol::data::DataScope,
+    change: devworks_core::services::evals::adoption::Change,
+    candidate: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -131,6 +144,27 @@ fn invalid(s: &str) -> StorageError {
 fn opaque(prefix: &str, parts: &impl Serialize) -> Id {
     Id::new(format!("{prefix}-{}", digest(parts).as_str())).expect("bounded SHA-256 ID")
 }
+fn authorize_case(
+    read: &dyn devworks_core::ports::storage::ReadSnapshot,
+    scope: &devworks_core::ports::storage::ConfigScope,
+    subject: &devworks_core::protocol::records::EvalSubjectRef,
+    arm: &TrialArm,
+    case: &FrozenTrial,
+) -> Result<(), StorageError> {
+    let snapshot = Digest::try_from(case.identity().to_owned()).map_err(invalid)?;
+    devworks_core::services::evals::adoption::authorize_trial_case(
+        read,
+        scope,
+        subject,
+        arm.measurement_binding.as_ref(),
+        &case.case_identity(),
+        &snapshot,
+        &case.fixture_digest(),
+        &arm.check_id,
+        &case.measurement_digest(&arm.check_id),
+    )
+}
+
 fn campaign(ctx: &InvocationContext, arm: &Id) -> Id {
     opaque(
         "trial-arm",
@@ -209,6 +243,7 @@ impl NativeTrials {
             router,
             workspace: Workspace {
                 instruction_resources: Default::default(),
+                skills: None,
                 git,
                 storage,
                 processes,
@@ -249,38 +284,76 @@ impl NativeTrials {
                 "instruction trial requires the instruction subject field",
             ));
         }
-        let source = self.instruction(ctx, &arm, &item).await?;
-        let preparation = if let Some(proposal) = proposal {
+        let mut owner_input = None;
+        let mut preparation = None;
+        let mut source = if let Some(proposal) = proposal {
             let expected = if proposal.candidate {
                 Some(&proposal.change.candidate)
             } else {
                 proposal.change.baseline.as_ref()
-            };
-            if proposal
-                .scope
-                .project_id()
-                .is_some_and(|p| Some(p) != ctx.project_id())
-                || arm.subject != proposal.change.source_id
-                || json!(source.subject) != json!(proposal.change.subject)
-                || expected.is_none_or(|r| r.revision != arm.revision || r.content != source.digest)
-            {
-                return Err(invalid(
-                    "proposal arm does not match the selected owner revision",
-                ));
             }
-            Some(
+            .ok_or(StorageError::ViewUnavailable)?;
+            if arm.subject != proposal.change.source_id || arm.revision != expected.revision {
+                return Err(StorageError::ScopeDenied);
+            }
+            let bound = InstructionProposal {
+                scope: (&proposal.scope).into(),
+                change: proposal.change,
+                candidate: proposal.candidate,
+            };
+            let arm_for_plan = arm.clone();
+            let case_for_plan = case.clone();
+            let plan = bound.clone();
+            preparation = Some(
                 store::read(&self.store, move |read| {
+                    let scope = devworks_core::ports::storage::ConfigScope::from(&plan.scope);
+                    authorize_case(
+                        read,
+                        &scope,
+                        &plan.change.subject,
+                        &arm_for_plan,
+                        &case_for_plan,
+                    )?;
                     devworks_core::services::evals::adoption::preparation(
                         read,
-                        &proposal.scope,
-                        &proposal.change,
+                        &scope,
+                        &plan.change,
                     )
                 })
                 .await?,
-            )
+            );
+            let material = self.proposal_instruction(ctx, &bound).await?;
+            owner_input = Some(bound);
+            material
         } else {
-            None
+            self.instruction(ctx, &arm, &item).await?
         };
+        if owner_input.is_none()
+            && matches!(
+                source.subject.kind,
+                devworks_core::protocol::records::EvalSubjectKind::Skill
+            )
+        {
+            let service = self
+                .instructions
+                .clone()
+                .ok_or(StorageError::ViewUnavailable)?;
+            let (owner, logical, number) = (ctx.clone(), arm.subject.clone(), arm.revision.get());
+            let (scope, change) = tokio::task::spawn_blocking(move || {
+                service.instruction_trial_change(&owner, &logical, number)
+            })
+            .await
+            .map_err(|_| invalid("instruction trial material unavailable"))??;
+            let bound = InstructionProposal {
+                scope: (&scope).into(),
+                change,
+                candidate: true,
+            };
+            source = self.proposal_instruction(ctx, &bound).await?;
+            owner_input = Some(bound);
+        }
+        let skill = source.skill.as_ref().map(|skills| skills.subject.clone());
+        let skill_controls = source.skill.as_ref().map(|skills| skills.controls.clone());
         arm.instructions = source.text;
         self.begin_bound(
             ctx,
@@ -293,6 +366,9 @@ impl NativeTrials {
                 item,
                 content: source.digest,
                 subject: source.subject,
+                proposal: owner_input,
+                skill,
+                skill_controls,
             })),
         )
         .await
@@ -331,7 +407,10 @@ impl NativeTrials {
         arm.instructions = text;
         let content = expected.content.clone();
         let subject = change.subject.clone();
+        let arm_for_plan = arm.clone();
+        let case_for_plan = case.clone();
         let preparation = store::read(&self.store, move |read| {
+            authorize_case(read, &scope, &change.subject, &arm_for_plan, &case_for_plan)?;
             devworks_core::services::evals::adoption::preparation(read, &scope, &change)
         })
         .await?;
@@ -347,6 +426,9 @@ impl NativeTrials {
                 item,
                 content,
                 subject,
+                proposal: None,
+                skill: None,
+                skill_controls: None,
             })),
         )
         .await
@@ -401,6 +483,8 @@ impl NativeTrials {
         let owner = ctx.clone();
         let logical = arm.subject.clone();
         let revision = arm.revision.clone();
+        let arm_for_plan = arm.clone();
+        let case_for_plan = case.clone();
         let bound = store::read(&self.store, move |read| {
             let (scope, change, _) =
                 devworks_core::services::evals::adoption::settings::trial_value(
@@ -415,6 +499,7 @@ impl NativeTrials {
             if logical != change.source_id || expected.revision != revision {
                 return Err(StorageError::ScopeDenied);
             }
+            authorize_case(read, &scope, &change.subject, &arm_for_plan, &case_for_plan)?;
             let preparation =
                 devworks_core::services::evals::adoption::preparation(read, &scope, &change)?;
             Ok(TierBinding {
@@ -465,6 +550,30 @@ impl NativeTrials {
         })
         .await
     }
+    async fn proposal_instruction(
+        &self,
+        ctx: &InvocationContext,
+        proposal: &InstructionProposal,
+    ) -> Result<devworks_core::services::instructions::adoption::TrialInstruction, StorageError>
+    {
+        let service = self
+            .instructions
+            .clone()
+            .ok_or(StorageError::ViewUnavailable)?;
+        let ctx = ctx.clone();
+        let proposal = proposal.clone();
+        tokio::task::spawn_blocking(move || {
+            service.proposal_trial_instruction(
+                &ctx,
+                &(&proposal.scope).into(),
+                &proposal.change,
+                proposal.candidate,
+            )
+        })
+        .await
+        .map_err(|_| invalid("instruction trial material unavailable"))?
+    }
+
     async fn instruction(
         &self,
         ctx: &InvocationContext,
@@ -683,9 +792,41 @@ impl NativeTrials {
                 return Err(StorageError::ScopeDenied);
             }
         } else if let Some(bound) = &m.instruction {
-            let material = self.instruction(ctx, &m.arm, &bound.item).await?;
-            if material.digest != bound.content || material.text != m.arm.instructions {
-                return Err(invalid("instruction revision changed"));
+            let material = if let Some(proposal) = &bound.proposal {
+                if let Some(sealed) = &bound.preparation {
+                    let expected = sealed.clone();
+                    let proposal = proposal.clone();
+                    let arm = m.arm.clone();
+                    let case = case.clone();
+                    store::read(&self.store, move |read| {
+                        let scope = (&proposal.scope).into();
+                        authorize_case(read, &scope, &proposal.change.subject, &arm, &case)?;
+                        if devworks_core::services::evals::adoption::preparation(
+                            read,
+                            &scope,
+                            &proposal.change,
+                        )? != expected
+                        {
+                            return Err(StorageError::ViewUnavailable);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+                self.proposal_instruction(ctx, proposal).await?
+            } else {
+                self.instruction(ctx, &m.arm, &bound.item).await?
+            };
+            if material.digest != bound.content
+                || material.text != m.arm.instructions
+                || material.skill.as_ref().map(|set| &set.subject) != bound.skill.as_ref()
+                || material.skill.as_ref().map(|set| &set.controls) != bound.skill_controls.as_ref()
+                || (matches!(
+                    material.subject.kind,
+                    devworks_core::protocol::records::EvalSubjectKind::Skill
+                ) && material.skill.is_none())
+            {
+                return Err(invalid("instruction revision or catalog changed"));
             }
             workspace.instruction_resources = Arc::new(
                 material
@@ -694,6 +835,7 @@ impl NativeTrials {
                     .map(|r| (format!("instruction/{}", r.path), r.bytes))
                     .collect(),
             );
+            workspace.skills = material.skill.map(Arc::new);
         }
         // Grant creation is a human-scoped accounting operation. Trial tools receive no
         // store, project authority, provider connection, credential, or host filesystem.
@@ -719,6 +861,11 @@ impl NativeTrials {
             grant,
             arm: &execution.arm,
             route: selected.clone(),
+            skill_catalog: workspace
+                .skills
+                .as_ref()
+                .and_then(|set| set.stamp.as_ref())
+                .map(|stamp| stamp.text_block().text),
         };
         let run = run_one(&campaign, case, repetition, workspace, &agent, &cancel).await;
         if let Some(route) = selected
@@ -871,6 +1018,7 @@ struct Agent<'a> {
     owner: &'a NativeTrials,
     grant: SamplingGrant,
     arm: &'a TrialArm,
+    skill_catalog: Option<String>,
     route: Option<devworks_core::services::router::AuxiliaryRoute>,
 }
 impl TrialInference for Agent<'_> {
@@ -895,7 +1043,16 @@ impl TrialInference for Agent<'_> {
                 assistant: false,
                 text: turn.prompt,
             }],
-            system_prompt: Some(self.arm.instructions.clone()),
+            system_prompt: Some(match &self.skill_catalog {
+                Some(catalog) if self.arm.instructions.is_empty() => catalog.clone(),
+                Some(catalog) => format!(
+                    "{}
+
+{catalog}",
+                    self.arm.instructions
+                ),
+                None => self.arm.instructions.clone(),
+            }),
             max_tokens: self.arm.max_tokens,
             temperature: self.arm.temperature,
             stop_sequences: vec![],
@@ -1047,14 +1204,30 @@ fn receipt(
         )),
         other: digest(&(
             arm.temperature,
-            if field_model {
+            if field_model
+                || m.instruction
+                    .as_ref()
+                    .is_some_and(|binding| binding.skill.is_some())
+            {
                 Some(&arm.instructions)
             } else {
                 None
             },
+            m.instruction
+                .as_ref()
+                .and_then(|binding| binding.skill_controls.as_ref()),
             include_str!("mod.rs"),
         )),
     };
+    use devworks_core::services::instructions::adoption::TrialSkillSubject;
+    let skill_evidence = m.instruction.as_ref().and_then(|binding| binding.skill.as_ref()).map(|subject| match subject {
+        TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
+        TrialSkillSubject::Present(instruction_id) if run.steps.iter().any(|step| {
+            step.resolved.iter().any(|access| matches!(access, Resource::Skill(id) if id == instruction_id.as_str()))
+        }) => TrialSkillEvidence::Read { instruction_id: instruction_id.clone() },
+        TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread { instruction_id: instruction_id.clone() },
+    });
+    let unread = matches!(skill_evidence, Some(TrialSkillEvidence::Unread { .. }));
     let c = case.private_snapshot();
     Ok(TrialReceipt {
         id,
@@ -1080,6 +1253,7 @@ fn receipt(
             .as_ref()
             .and_then(|binding| binding.preparation.clone())
             .or_else(|| m.tier.as_ref().map(|b| b.preparation.clone())),
+        skill_evidence,
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),
             content: subject_content,
@@ -1107,9 +1281,12 @@ fn receipt(
         measurement: case.measurement_digest(&arm.check_id),
         measurement_binding: arm.measurement_binding.clone(),
         case_identity: Some(case.case_identity()),
-        score: run.score,
-        passed: run.passed,
-        unavailable: run.unavailable.clone(),
+        score: run.score.filter(|_| !unread),
+        passed: run.passed.filter(|_| !unread),
+        unavailable: run
+            .unavailable
+            .clone()
+            .or_else(|| unread.then(|| "the subject skill content was never read".into())),
         detection_limit: LIMITATION.into(),
         steps: run.steps.iter().map(|s| s.request_id.clone()).collect(),
     })
