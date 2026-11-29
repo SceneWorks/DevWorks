@@ -181,7 +181,8 @@ def prepare(args):
 
 
 def github(endpoint, accept="application/vnd.github+json"):
-    return ["gh", "api", "--hostname", "github.com", "-H", f"Accept: {accept}", f"repos/{REPO}/{endpoint}"]
+    return ["gh", "api", "--method", "GET", "--hostname", "github.com", "-H", f"Accept: {accept}",
+            f"repos/{REPO}/{endpoint}"]
 
 
 def draft_assets(release_id, tag, source, approved):
