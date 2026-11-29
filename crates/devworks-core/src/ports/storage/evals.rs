@@ -1,5 +1,6 @@
 //! Immutable eval reports, stored separately from the session and the work they measure.
 use super::{EventRecord, StorageError};
+use crate::protocol::records::IndexRunRecord;
 use crate::protocol::{Id, ProjectId};
 use serde_json::Value;
 
@@ -33,6 +34,8 @@ pub struct StoredMcpEvalRun {
     pub source_sequence: i64,
     pub measurement_digest: String,
     pub evidence_digest: String,
+    /// The source attestation is immutable or its recorded effect has settled.
+    pub source_final: bool,
     pub report: Value,
 }
 
@@ -43,13 +46,19 @@ pub trait EvalRead {
         project: &ProjectId,
         command: &Id,
     ) -> Result<Option<EventRecord>, StorageError>;
-    /// Keyset page of attributable external command events through a captured watermark.
+    /// Keyset page of external commands lacking final evidence for this measurement.
     fn mcp_command_events(
         &self,
         after: i64,
         through: i64,
+        measurement_digest: &str,
         limit: u16,
     ) -> Result<Vec<EventRecord>, StorageError>;
+    /// The typed indexing result in the exact receipt for this decided command.
+    fn mcp_index_receipt(
+        &self,
+        event: &EventRecord,
+    ) -> Result<Option<IndexRunRecord>, StorageError>;
     fn mcp_eval_run(&self, id: &Id) -> Result<Option<StoredMcpEvalRun>, StorageError>;
     fn mcp_eval_runs(
         &self,

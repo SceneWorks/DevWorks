@@ -14,7 +14,7 @@ use serde_json::Value;
 
 const PROJECT: &str = "project";
 const CLIENT: &str = "mcp-fixture";
-const OP: &str = "issues.update";
+const OP: &str = "issues.edit";
 const EXCLUDED: &str = "fixture-raw-command-text";
 const SCHEMA: u32 = 35;
 
@@ -48,6 +48,7 @@ fn proof(project: &str, actor: &str) -> Value {
 struct Command {
     name: String,
     decision: &'static str,
+    operation_name: &'static str,
     project: &'static str,
     actor: &'static str,
     proof: Value,
@@ -59,12 +60,18 @@ impl Command {
         Self {
             name: name.into(),
             decision,
+            operation_name: OP,
             project: PROJECT,
             actor: CLIENT,
             proof: proof(PROJECT, CLIENT),
             operation: None,
             witness: false,
         }
+    }
+    fn named(mut self, operation: &'static str) -> Self {
+        self.operation_name = operation;
+        self.proof["operation"] = json!(operation);
+        self
     }
     fn linked(mut self, operation: &OperationId, witness: bool) -> Self {
         self.operation = Some(operation.clone());
@@ -75,14 +82,28 @@ impl Command {
         let actor = ActorId(id(self.actor));
         let project = ProjectId(id(self.project));
         let event = EventId(tx.new_id(IdKind::Event));
+        let subject = match &self.operation {
+            Some(effect) => {
+                json!({"kind":"operation","dimension":"Operation","id":effect,"revision":1,"private":EXCLUDED})
+            }
+            None => {
+                json!({"kind":"root","id":"root","dimension":"Work","revision":5,"private":EXCLUDED})
+            }
+        };
         tx.history().append(NewEvent {
-            id:event,actor:actor.clone(),project_id:Some(project.clone()),root_id:None,
-            operation_id:self.operation.clone(), aggregate_kind:"command".into(),
-            aggregate_id:self.name,aggregate_revision:1,kind:"CommandDecided".into(),
-            payload:json!({
-                "operation":OP,"contract":"1.0-draft.1","schemaRevision":1,
+            id: event,
+            actor: actor.clone(),
+            project_id: Some(project.clone()),
+            root_id: None,
+            operation_id: self.operation.clone(),
+            aggregate_kind: "command".into(),
+            aggregate_id: self.name,
+            aggregate_revision: 1,
+            kind: "CommandDecided".into(),
+            payload: json!({
+                "operation":self.operation_name,"contract":"1.0-draft.1","schemaRevision":1,
                 "requestDigest":"a".repeat(64),"decision":self.decision,
-                "subject":{"kind":"root","id":"root","dimension":"Work","revision":5,"private":EXCLUDED},
+                "subject":subject,
                 "incomingMcpAccess": self.proof, "private":EXCLUDED,
             }),
         })?;
@@ -379,6 +400,11 @@ fn a_command_needs_its_own_current_journal_and_exact_admission_witness() {
                 .linked(&foreign, true)
                 .append(tx)?;
             Command::new("missing-effect", "Accepted").append(tx)?;
+            let subject = journal(tx, "root", OperationState::ObservedComplete)?;
+            Command::new("operation-subject", "Accepted")
+                .named("conventions.index")
+                .linked(&subject, true)
+                .append(tx)?;
             Ok(unknown.unwrap())
         })
         .unwrap();
@@ -393,6 +419,14 @@ fn a_command_needs_its_own_current_journal_and_exact_admission_witness() {
             assert!(got["coverage"]["passRate"].is_null());
             assert!(!got.to_string().contains(EXCLUDED));
         }
+        let operation_subject = measurement(vec![check(
+            "recorded-subject",
+            json!({"kind":"RecordFieldEquals","source":"HistoryEvent",
+                "pointer":"/payload/subject/dimension","expected":"Operation"}),
+        )]);
+        let fact = grade(&app, &person, "operation-subject", &operation_subject);
+        assert_eq!(fact["outcome"], "passed");
+        assert!(!fact.to_string().contains(EXCLUDED));
         let before = stored(&*store, "unknown")[0].clone();
         write(&*store, move |tx| {
             let current = tx.operations().operation(&unknown)?.unwrap();
@@ -445,10 +479,127 @@ fn a_command_needs_its_own_current_journal_and_exact_admission_witness() {
 }
 
 #[test]
-fn automatic_catch_up_crosses_pages_and_revisits_deferred_work_after_restart() {
+fn indexing_receipts_require_the_owned_run_and_wait_for_its_terminal_state() {
+    use devworks_core::protocol::results::OperationResult;
+    const INDEX: &str = "indexing.index";
     let h = Harness::new();
     runtime().block_on(async {
         let store = h.open();
+        seed(&*store);
+        let person = principal(&*store, "operator", PrincipalKind::Human);
+        let run = write(&*store, |tx| {
+            tx.projects().insert_repository(&StoredRepository {
+                id: id("index-source"),
+                location: "fixture-index-source".into(),
+                name: "Index source".into(),
+                remote_url: None,
+                primary: true,
+                lifecycle: ACTIVE.into(),
+                languages: Vec::new(),
+                revision: 1,
+                registered_at_ms: T0,
+            })?;
+            let run = StoredIndexRun {
+                id: id("index-run"),
+                batch_id: id("index-run"),
+                kind: RUN_INDEX.into(),
+                repository_id: id("index-source"),
+                project_id: Some(ProjectId(id(PROJECT))),
+                overlay_id: None,
+                state: RUN_QUEUED.into(),
+                stage: "queued".into(),
+                revision: 1,
+                attempt: 0,
+                max_attempts: 1,
+                owner: None,
+                lease_until_ms: None,
+                cancel_requested_at_ms: None,
+                config_revision: 1,
+                config_digest: "a".repeat(64),
+                source_oid: None,
+                generation_id: None,
+                completed_units: 0,
+                total_units: None,
+                output_view_id: None,
+                error_code: None,
+                error_message: None,
+                deterministic: false,
+                warnings: Vec::new(),
+                requested_by: ActorId(id(CLIENT)),
+                created_at_ms: T0,
+                started_at_ms: None,
+                finished_at_ms: None,
+                next_attempt_at_ms: T0,
+            };
+            tx.indexing().insert_run(&run)?;
+            Command::new("index-command", "Applied").named(INDEX).append(tx)?;
+            Command::new("wrong-receipt", "NoChange").named(INDEX).append(tx)?;
+            Ok(run)
+        }).unwrap();
+        let event = read(&*store, |s| s.evals().mcp_command_event(&ProjectId(id(PROJECT)), &id("index-command"))).unwrap();
+        // DW-F10's producer is on the inbound feature branch. Seed the native receipt
+        // in its durable gateway format, with an exact sequence and a mismatched replay.
+        {
+            let db = rusqlite::Connection::open(h.root.join(devworks_adapters::storage::sqlite::DATABASE_FILE)).unwrap();
+            for (command, decision) in [("index-command", "Applied"), ("wrong-receipt", "NoChange")] {
+                let result = OperationResult::IndexingIndex {
+                    value: devworks_core::services::indexing::status::run_record(&run),
+                };
+                let fingerprint = "a".repeat(64);
+                let receipt = json!({"contract":"1.0-draft.1","schemaRevision":1,"receipt":{
+                    "commandId":command,"committedSequence":event.sequence.to_string(),
+                    "acceptedAtMs":T0.to_string(),"requestDigest":fingerprint,
+                    "decision":{"kind":decision,"result":result},
+                }});
+                db.execute(
+                    "INSERT INTO command_receipts (actor_id,scope_key,idempotency_key,command_kind,payload_digest,result_json,created_at)
+                     VALUES (?1,'fixture',?2,?3,?4,?5,?6)",
+                    rusqlite::params![CLIENT, command, INDEX, fingerprint, receipt.to_string(), T0],
+                ).unwrap();
+            }
+        }
+        let suite = measurement(vec![check("index-result", json!({"kind":"ToolSucceeded","operation":INDEX}))]);
+        let app = boot(composition(&h, store.clone(), vec![])).await.unwrap();
+        let evaluator = EvalSupervisor::new(
+            store.clone(),
+            Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+            vec![suite.clone()],
+        );
+        assert_eq!(evaluator.tick().await.unwrap(), 1);
+        assert!(stored(&*store, "index-command").is_empty());
+        let queued = grade(&app, &person, "index-command", &suite);
+        assert_eq!(queued["outcome"], "evidence_unavailable");
+        assert!(!stored(&*store, "index-command")[0].source_final);
+        assert_eq!(stored(&*store, "wrong-receipt")[0].report["outcome"], "evidence_unavailable");
+
+        write(&*store, move |tx| {
+            let mut run = run;
+            run.state = RUN_FAILED.into();
+            run.stage = "failed".into();
+            run.revision += 1;
+            run.finished_at_ms = Some(T0);
+            run.error_message = Some(EXCLUDED.into());
+            tx.indexing().update_run(&run, 1)
+        }).unwrap();
+        assert_eq!(evaluator.tick().await.unwrap(), 1);
+        let reports = stored(&*store, "index-command");
+        assert_eq!(reports.len(), 2);
+        let failed = reports.iter().find(|report| report.source_final).unwrap();
+        assert_eq!(failed.report["outcome"], "failed");
+        assert_ne!(failed.report["evidenceDigest"], queued["evidenceDigest"]);
+        assert!(!failed.report.to_string().contains(EXCLUDED));
+        assert_eq!(evaluator.tick().await.unwrap(), 0);
+        evaluator.drain().await;
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn automatic_catch_up_crosses_pages_and_revisits_deferred_work_after_restart() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let counted = h.open_counted();
+        let store = counted.store.clone();
         seed(&*store);
         let deferred = write(&*store, |tx| {
             let effect = journal(tx, "root", OperationState::IntentRecorded)?;
@@ -470,9 +621,39 @@ fn automatic_catch_up_crosses_pages_and_revisits_deferred_work_after_restart() {
         assert!(stored(&*store, "first-live").is_empty());
         let tail = stored(&*store, "sweep-65");
         assert_eq!(tail.len(), 1);
+        assert!(tail[0].source_final);
+        let digest = tail[0].measurement_digest.clone();
+        let candidate_page = || {
+            read(&*store, |s| {
+                s.evals()
+                    .mcp_command_events(0, s.stamp().committed_sequence, &digest, 500)
+            })
+        };
+        let (pending, before) = counted.count(candidate_page);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].aggregate_id, "first-live");
+        write(&*store, |tx| {
+            for index in 0..1000 {
+                Command {
+                    actor: "operator",
+                    ..Command::new(format!("native-{index}"), "Applied")
+                }
+                .append(tx)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (pending, after) = counted.count(candidate_page);
+        assert_eq!(pending.len(), 1);
+        assert_no_growth(
+            "external MCP candidate query with 1,000 unrelated native commands",
+            before,
+            after,
+        );
         assert_eq!(run.tick().await.unwrap(), 0);
         run.drain().await;
         drop(run);
+        drop(counted);
         drop(store);
 
         let store = h.open();
@@ -498,6 +679,13 @@ fn automatic_catch_up_crosses_pages_and_revisits_deferred_work_after_restart() {
         assert_eq!(
             stored(&*store, "first-live")[0].report["outcome"],
             "cancelled"
+        );
+        assert!(
+            read(&*store, |s| {
+                s.evals()
+                    .mcp_command_events(0, s.stamp().committed_sequence, &digest, 500)
+            })
+            .is_empty()
         );
         let mut updated = exact();
         updated.revision = devworks_core::protocol::Revision::new(2).unwrap();

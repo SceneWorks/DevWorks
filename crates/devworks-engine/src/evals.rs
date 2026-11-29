@@ -194,7 +194,7 @@ impl EvalSupervisor {
     }
 
     async fn grade_mcp_commands(&self, graded: &mut usize, failure: &mut Option<StorageError>) {
-        if self.ticker.is_stopped() {
+        if self.ticker.is_stopped() || self.suites.is_empty() {
             return;
         }
         let through = match store::read(&self.store, |s| Ok(s.stamp().committed_sequence)).await {
@@ -204,37 +204,46 @@ impl EvalSupervisor {
                 return;
             }
         };
-        let mut after = 0;
-        while !self.ticker.is_stopped() {
-            let page = match store::read(&self.store, move |s| {
-                s.evals().mcp_command_events(after, through, PAGE)
-            })
-            .await
-            {
-                Ok(page) => page,
+        for suite in &self.suites {
+            let measurement = match EvalService::mcp_measurement_digest(suite) {
+                Ok(digest) => digest,
                 Err(error) => {
                     failure.get_or_insert(error);
-                    return;
+                    continue;
                 }
             };
-            let more = page.len() == usize::from(PAGE);
-            for event in page {
-                if self.ticker.is_stopped() {
-                    return;
-                }
-                after = event.sequence;
-                let (Some(project), Ok(command)) = (event.project_id, Id::new(event.aggregate_id))
-                else {
-                    failure.get_or_insert_with(|| {
-                        StorageError::InvalidRecord("invalid MCP grading candidate".into())
-                    });
-                    continue;
+            let mut after = 0;
+            while !self.ticker.is_stopped() {
+                let digest = measurement.clone();
+                let page = match store::read(&self.store, move |s| {
+                    s.evals().mcp_command_events(after, through, &digest, PAGE)
+                })
+                .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        return;
+                    }
                 };
-                for suite in &self.suites {
-                    let result = self
-                        .grade_one(Target::McpCommand(project.clone(), command.clone()), suite)
-                        .await;
-                    match result {
+                let more = page.len() == usize::from(PAGE);
+                for event in page {
+                    if self.ticker.is_stopped() {
+                        return;
+                    }
+                    after = event.sequence;
+                    let (Some(project), Ok(command)) =
+                        (event.project_id, Id::new(event.aggregate_id))
+                    else {
+                        failure.get_or_insert_with(|| {
+                            StorageError::InvalidRecord("invalid MCP grading candidate".into())
+                        });
+                        continue;
+                    };
+                    match self
+                        .grade_one(Target::McpCommand(project, command), suite)
+                        .await
+                    {
                         Ok(true) => *graded += 1,
                         Ok(false) | Err(StorageError::RevisionConflict(_)) => {}
                         Err(StorageError::Cancelled) if self.ticker.is_stopped() => return,
@@ -243,11 +252,11 @@ impl EvalSupervisor {
                         }
                     }
                 }
+                if !more {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            if !more {
-                break;
-            }
-            tokio::task::yield_now().await;
         }
     }
 }

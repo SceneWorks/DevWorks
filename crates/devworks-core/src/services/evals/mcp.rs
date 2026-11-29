@@ -6,9 +6,9 @@ use crate::context::InvocationContext;
 use crate::fingerprint::canonical_digest;
 use crate::operations::evals::{GradeMcpCommandInput, McpResultsInput};
 use crate::ports::storage::{
-    ApplicationStore, EventFilter, EventRecord, HistoryRead, OperationRead, ReadSnapshot,
-    RevisionConflict, SessionRead, StorageError, StoredMcpEvalRun, WriteOptions, WriteTransaction,
-    read_snapshot, run_write,
+    ApplicationStore, EvalRead, EventFilter, EventRecord, HistoryRead, IndexRead, OperationRead,
+    ReadSnapshot, RevisionConflict, SessionRead, StorageError, StoredMcpEvalRun, WriteOptions,
+    WriteTransaction, is_terminal, read_snapshot, run_write,
 };
 use crate::protocol::provider::Digest;
 use crate::protocol::records::*;
@@ -30,6 +30,7 @@ struct Evidence {
     outcome: EvalOutcome,
     detail: &'static str,
     live: bool,
+    source_final: bool,
 }
 
 fn revision(value: &Value) -> Option<Revision> {
@@ -60,6 +61,18 @@ impl EvidenceRead<'_> {
             Self::Transaction(write) => write.sessions(),
         }
     }
+    fn evals(&mut self) -> &dyn EvalRead {
+        match self {
+            Self::Snapshot(read) => read.evals(),
+            Self::Transaction(write) => write.evals(),
+        }
+    }
+    fn indexing(&mut self) -> &dyn IndexRead {
+        match self {
+            Self::Snapshot(read) => read.indexing(),
+            Self::Transaction(write) => write.indexing(),
+        }
+    }
 }
 
 fn source_binding<'a>(
@@ -85,14 +98,17 @@ fn operation_name(event: &EventRecord) -> Option<&str> {
     .then_some(name)
 }
 
-fn subject(value: &Value) -> Option<Value> {
+fn subject(event: &EventRecord) -> Option<Value> {
+    let value = &event.payload["subject"];
     let kind = value["kind"].as_str()?;
-    if !matches!(kind, "root" | "operation") {
-        return None;
-    }
     let id = Id::new(value["id"].as_str()?.to_owned()).ok()?;
     let dimension = value["dimension"].as_str()?;
-    if !matches!(dimension, "Work" | "OperationState") {
+    let bound = match (kind, dimension) {
+        ("root", "Work") => event.root_id.as_ref().is_some_and(|root| root.0 == id),
+        ("operation", "Operation") => event.operation_id.as_ref().is_some_and(|op| op.0 == id),
+        _ => false,
+    };
+    if !bound {
         return None;
     }
     let number = value["revision"]
@@ -169,6 +185,63 @@ fn bound_effect(
     Ok(Some((row.state, row.revision)))
 }
 
+fn bound_index_effect(
+    event: &EventRecord,
+    project: &ProjectId,
+    read: &mut EvidenceRead<'_>,
+) -> Result<Option<(OperationState, Value)>, StorageError> {
+    let Some(receipt) = read.evals().mcp_index_receipt(event)? else {
+        return Ok(None);
+    };
+    let mut expected = receipt.repository_ids.0;
+    let mut runs = if expected.len() == 1 {
+        read.indexing().run(&receipt.id)?.into_iter().collect()
+    } else {
+        read.indexing().batch_runs(&receipt.id)?
+    };
+    if runs.is_empty()
+        || runs
+            .iter()
+            .any(|run| run.project_id.as_ref() != Some(project) || run.requested_by != event.actor)
+    {
+        return Ok(None);
+    }
+    // A mixed batch may reuse runs whose IDs aren't in the typed receipt. Grade
+    // only when its repository set resolves completely to runs owned by this client.
+    let mut actual: Vec<_> = runs.iter().map(|run| run.repository_id.clone()).collect();
+    actual.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    expected.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    if actual != expected {
+        return Ok(None);
+    }
+    runs.sort_unstable_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    let states: Vec<_> = runs
+        .iter()
+        .map(crate::services::indexing::status::run_state)
+        .collect();
+    let state = states
+        .iter()
+        .copied()
+        .find(|state| !is_terminal(*state))
+        .or_else(|| {
+            states
+                .contains(&OperationState::Failed)
+                .then_some(OperationState::Failed)
+        })
+        .or_else(|| {
+            states
+                .contains(&OperationState::CancelledBeforeDispatch)
+                .then_some(OperationState::CancelledBeforeDispatch)
+        })
+        .unwrap_or(OperationState::ObservedComplete);
+    let proof: Vec<_> = runs
+        .iter()
+        .zip(states)
+        .map(|(run, state)| json!({"id":run.id,"revision":run.revision,"state":state}))
+        .collect();
+    Ok(Some((state, json!({"indexRuns":proof}))))
+}
+
 fn evidence(event: &EventRecord, mut read: EvidenceRead<'_>) -> Result<Evidence, StorageError> {
     let project = event
         .project_id
@@ -192,6 +265,7 @@ fn evidence(event: &EventRecord, mut read: EvidenceRead<'_>) -> Result<Evidence,
     let mut outcome = EvalOutcome::EvidenceUnavailable;
     let mut detail = "The attributed MCP command lacks a verified decision";
     let mut live = false;
+    let mut source_final = true;
     if let Some((operation, proof)) = binding {
         source.operation = Some(label(operation, "operation"));
         for (field, kind) in [
@@ -217,20 +291,27 @@ fn evidence(event: &EventRecord, mut read: EvidenceRead<'_>) -> Result<Evidence,
                 "id":event.id,"sequence":event.sequence,"actor":event.actor,
                 "projectId":project,"kind":"CommandDecided",
                 "payload":{"operation":operation,"decision":decision,"schemaRevision":schema,
-                    "subject":subject(&event.payload["subject"])},
+                    "subject":subject(event)},
             }));
             if decision == "Refused" {
                 (outcome, detail) = (EvalOutcome::Failed, "The recorded MCP command was refused");
             } else if event.operation_id.is_some() || decision == "Accepted" {
-                effect = bound_effect(event, proof, &project, &mut read)?;
-                (outcome, detail, live) = effect.map_or(
-                    (
-                        EvalOutcome::EvidenceUnavailable,
-                        "The MCP effect has no exact journal evidence",
-                        false,
-                    ),
-                    |(state, _)| from_effect(state),
-                );
+                detail = "The MCP effect has no exact journal evidence";
+                if let Some((state, revision)) = bound_effect(event, proof, &project, &mut read)? {
+                    (outcome, detail, live) = from_effect(state);
+                    source_final = is_terminal(state);
+                    effect = Some(json!({"state":state,"revision":revision}));
+                }
+            } else if matches!(
+                operation,
+                "indexing.index" | "indexing.reindex" | "indexing.refresh_overlay"
+            ) {
+                detail = "The MCP indexing effect has no exact receipt and run evidence";
+                if let Some((state, proof)) = bound_index_effect(event, &project, &mut read)? {
+                    (outcome, detail, live) = from_effect(state);
+                    source_final = is_terminal(state);
+                    effect = Some(proof);
+                }
             } else {
                 (outcome, detail) = (EvalOutcome::Passed, "The recorded MCP command completed");
             }
@@ -254,6 +335,7 @@ fn evidence(event: &EventRecord, mut read: EvidenceRead<'_>) -> Result<Evidence,
         outcome,
         detail,
         live,
+        source_final,
     })
 }
 
@@ -307,11 +389,7 @@ fn check_instance(evidence: &Evidence, check: &EvalDeterministicCheck) -> EvalIn
     }
 }
 
-fn report(
-    evidence: Evidence,
-    suite: &EvalSuiteSnapshot,
-    now: i64,
-) -> Result<EvalMcpCommandReport, StorageError> {
+fn measurement_digest(suite: &EvalSuiteSnapshot) -> Result<String, StorageError> {
     if serde_json::to_vec(suite)
         .map_err(|_| invalid("MCP measurement"))?
         .len()
@@ -319,8 +397,16 @@ fn report(
     {
         return Err(invalid("MCP measurement exceeds the recorded eval bound"));
     }
-    let measurement = canonical_digest(&json!({"evaluator":EVALUATOR,"suite":suite}))
-        .map_err(|_| invalid("MCP measurement digest"))?;
+    canonical_digest(&json!({"evaluator":EVALUATOR,"suite":suite}))
+        .map_err(|_| invalid("MCP measurement digest"))
+}
+
+fn report(
+    evidence: Evidence,
+    suite: &EvalSuiteSnapshot,
+    now: i64,
+) -> Result<EvalMcpCommandReport, StorageError> {
+    let measurement = measurement_digest(suite)?;
     let id = canonical_digest(&json!({
         "evaluator":EVALUATOR,"measurement":measurement,"evidence":evidence.digest,
     }))
@@ -447,6 +533,7 @@ pub(super) fn persist(
         source_sequence: report.source.sequence.get(),
         measurement_digest: report.measurement_digest.as_str().to_owned(),
         evidence_digest: report.evidence_digest.as_str().to_owned(),
+        source_final: current.source_final,
         report: serde_json::to_value(report).map_err(|_| invalid("MCP eval report"))?,
     })?;
     Ok(report.clone())
@@ -505,6 +592,10 @@ pub(super) fn results(
 }
 
 impl EvalService {
+    pub fn mcp_measurement_digest(suite: &EvalSuiteSnapshot) -> Result<String, StorageError> {
+        measurement_digest(suite)
+    }
+
     /// Grade one durable candidate found by the supervisor. A live effect is revisited on
     /// a later sweep. Stop and evidence fences match those for native recorded sessions.
     pub fn grade_mcp_automatically(

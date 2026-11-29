@@ -72,8 +72,13 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// Migration 71 rebuilds instructions to admit the eval suite kind, with the same columns and
 /// indexes. A suite is always a workspace item; a project-confined suite draft is owned through
 /// the existing confined_project_id like a confined skill draft, so the same purge rule applies.
+/// Migration 72 admits workspace package suites and keeps the same instruction item,
+/// revision and artifact ownership. A package suite row cannot carry project confinement.
+/// Migration 73 adds immutable MCP command reports, which follow their recorded project
+/// (schema73 extension). The partial source and completion indexes change no ownership. Report deletion
+/// uses the same reviewed project-purge permit as native session reports.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "0959565e291f1eb320fd9ac7d36ea6d72199f91413ff462254bb82f9a760539b";
+    "a6f59790475e4ca5fd073c3f9aa5a1a07522417c8b43fc9f00c8fbb8b541d8cc";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

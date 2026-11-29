@@ -29,6 +29,7 @@ use devworks_core::protocol::OperationId;
 use devworks_core::protocol::OperationState;
 use devworks_core::protocol::ProjectId;
 use devworks_core::protocol::RootId;
+use devworks_core::protocol::records::IndexRunRecord;
 use devworks_core::protocol::records::SchemaObject;
 use devworks_core::protocol::records::SchemaRelation;
 use serde_json::Value;
@@ -1071,7 +1072,16 @@ impl EvalRead for Unmodelled {
     ) -> Result<Option<EventRecord>, StorageError> {
         unmodelled()
     }
-    fn mcp_command_events(&self, _: i64, _: i64, _: u16) -> Result<Vec<EventRecord>, StorageError> {
+    fn mcp_command_events(
+        &self,
+        _: i64,
+        _: i64,
+        _: &str,
+        _: u16,
+    ) -> Result<Vec<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_index_receipt(&self, _: &EventRecord) -> Result<Option<IndexRunRecord>, StorageError> {
         unmodelled()
     }
     fn mcp_eval_run(&self, _: &Id) -> Result<Option<StoredMcpEvalRun>, StorageError> {

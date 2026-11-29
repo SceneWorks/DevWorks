@@ -10,7 +10,7 @@ Activate a suite to record the approved measurement. To grade a specific recorde
 
 Use `evals.grade_mcp_command` with the project, the command ID from History, and a suite snapshot. Use `evals.mcp_results` to read the saved reports for that command. Each report identifies the client, project, command and recorded decision. It keeps available historical client and server settings revisions and marks the overall revision context Mixed.
 
-A tool-success check names the exact recorded DevWorks operation, such as `issues.update`. Use `*` to check any recorded operation. The evaluator checks the command's linked journal for asynchronous effects. Unresolved effects have explicit ungraded outcomes, and only passes and failures enter the rate. Historical-field checks can read the recorded operation, decision, schema revision and subject identity. Transcript-dependent checks report `evidence_unavailable`.
+A tool-success check names the exact recorded DevWorks operation, such as `issues.edit`. Use `*` to check any recorded operation. The evaluator checks the command's linked journal for asynchronous effects and follows an indexing receipt to its client-owned runs when it can verify every repository in the receipt. Unresolved effects have explicit ungraded outcomes, and only passes and failures enter the rate. Historical-field checks can read the recorded operation, decision, schema revision and subject identity. Transcript-dependent checks report `evidence_unavailable`.
 
 When the host configures an automatic suite, DevWorks grades completed and stopped command evidence across restart. An effect that is still running is revisited on a later pass. Repeated observation of the same command, suite and evidence reuses its report.
 

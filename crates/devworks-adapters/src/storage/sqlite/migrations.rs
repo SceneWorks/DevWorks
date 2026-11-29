@@ -814,7 +814,7 @@ pub const MIGRATIONS: &[Migration] = &[
         minimum_reader: 72,
         minimum_writer: 73,
         sql: include_str!("migrations/0073_mcp_eval_runs.sql"),
-        expected_sha256: "d316650d02eee400a1a64a315bf218ea930e46bc862ada42999919df485d16e2",
+        expected_sha256: "bcfc46e0c54be259302c0e186e0a4e6a1f3f813bef447bceb05b623ef3ecf3ff",
         rebuilds_tables: false,
     },
 ];
