@@ -98,12 +98,41 @@ fn build_pair_requires_authorized_visible_images_and_seals_parent_observations_o
 }
 
 #[test]
+fn native_runtime_drives_qualification_process_pipes() {
+    // Only Rust's fixed test-harness listing is launched. Candidate binaries require the boundary.
+    devworks_engine::runtime::desktop_runtime()
+        .unwrap()
+        .block_on(async {
+            let name = "build_trials::native_runtime_drives_qualification_process_pipes";
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--list", "--exact", name])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == format!("{name}: test"))
+            );
+        });
+}
+
+#[test]
 #[ignore = "requires the two immutable native Ubuntu qualification artifacts"]
 fn native_build_pair_runs_through_trial_and_comparison_owners() {
     let dir = std::path::PathBuf::from(
         std::env::var_os("DEVWORKS_TRIAL_QUALIFICATION").expect("qualification artifact directory"),
     );
-    runtime().block_on(exercise_pair(Some(&dir)));
+    devworks_engine::runtime::desktop_runtime()
+        .unwrap()
+        .block_on(exercise_pair(Some(&dir)));
 }
 
 async fn exercise_pair(native: Option<&std::path::Path>) {
@@ -182,6 +211,60 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     let auth = verify(&sum(&signed), &signed, &sig).unwrap();
     assert!(verify(&sum(b"another authorization"), &signed, &sig).is_err());
     assert!(verify(&sum(&signed), &signed, &[0; 64]).is_err());
+    let set_file_limit = |limit: i64| {
+        use devworks_core::settings::{
+            catalog::{ARTIFACT_MAX_FILE_KEY, descriptor},
+            model,
+        };
+        let author = owner.principal().clone();
+        write(&*f.store, move |tx| {
+            let scope = ConfigScope::Workspace;
+            let current = model::current_layer(tx.configuration(), &scope)?;
+            let key = ARTIFACT_MAX_FILE_KEY;
+            let schema = descriptor(key).unwrap().schema_ref();
+            let value = serde_json::from_value(
+                json!({"key":key, "value":{"schema":schema, "value":limit}}),
+            )
+            .unwrap();
+            let plan = model::plan(&current, &[value]);
+            let body = model::body(&plan, &author, tx.now_ms(), json!({"kind":"test"}));
+            tx.configuration().append_revision(
+                &scope,
+                model::NAMESPACE,
+                current.revision,
+                model::BODY_SCHEMA_VERSION,
+                body,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    let original_limit = read(f.store.as_ref(), |s| {
+        Ok(f.artifacts
+            .storage_status(s, &ArtifactScope::Project(project.clone()))
+            .unwrap()
+            .max_file_bytes)
+    });
+    if native.is_none() {
+        set_file_limit(4);
+        use devworks_core::services::artifacts::evidence::{Evidence, EvidenceFailure};
+        let ordinary = Evidence {
+            scope: ArtifactScope::Project(project.clone()),
+            producer: owner.principal().clone(),
+            principal_kind: "Human".into(),
+            agent_session: None,
+            root: None,
+            assignment: None,
+            title: "Ordinary evidence".into(),
+            media_type: "application/octet-stream".into(),
+            tags: vec![],
+            source: json!({"kind":"Test"}),
+        };
+        assert!(
+            matches!(f.artifacts.publish_evidence(&*f.store,ordinary,&baseline,|_,_|Ok(())),
+            Err(EvidenceFailure::Refused(fault)) if fault.target_kind == "artifact_file_limit")
+        );
+    }
     let policy = read(f.store.as_ref(), |s| {
         Ok(f.artifacts
             .storage_status(s, &ArtifactScope::Project(project.clone()))
@@ -207,6 +290,13 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         publish(BuildArm::Baseline, &baseline).unwrap(),
         publish(BuildArm::Candidate, &candidate).unwrap(),
     ];
+    if native.is_none() {
+        set_file_limit(original_limit);
+    }
+    if native.is_none() {
+        assert_eq!(publish(BuildArm::Baseline, &baseline).unwrap(), images[0]);
+        assert!(publish(BuildArm::Baseline, b"wrong bytes").is_err());
+    }
     assert_ne!(images[0].sha256, images[1].sha256);
     drop((baseline, candidate));
     let launches = Arc::new(AtomicUsize::new(0));

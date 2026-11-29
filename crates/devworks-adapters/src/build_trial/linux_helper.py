@@ -127,7 +127,8 @@ def execute(image, public, input_bytes, max_output, *, timeout=25, cancel_on=Non
         command = sandbox_command(image, public, policy, libraries if libraries is not None else runtime_files(image))
         # Use a pipe for stdout; never give the child a writable host file or a socket.
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, env={}, close_fds=True,
+                                 stderr=None if sys.argv[1:] == ["--host-preflight"] else subprocess.DEVNULL,
+                                 env={}, close_fds=True,
                                  pass_fds=(image.fileno(), public.fileno(), policy.fileno()),
                                  start_new_session=True, preexec_fn=limits)
         output = bytearray()
@@ -157,8 +158,9 @@ def execute(image, public, input_bytes, max_output, *, timeout=25, cancel_on=Non
                         if not selector.select(3) or os.read(child.stdout.fileno(), 1):
                             raise RuntimeError("cancelled worker failed teardown")
                         return bytes(output)
-            if child.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
-                raise RuntimeError("native confinement or worker unavailable")
+            status = child.wait(timeout=max(0.01, deadline - time.monotonic()))
+            if status != 0:
+                raise RuntimeError(f"trusted native isolation probe exited {status}")
         finally:
             if child.poll() is None:
                 child.kill()
@@ -227,13 +229,26 @@ def start_worker():
     image, image_digest = read_sealed("authorized-build", MAX_IMAGE)
     libraries = runtime_files(image)
     # The canary gets exactly the same dependency mounts and policy as the actual worker.
-    with control(b"test") as public:
-        if execute(canary, public, b"", 8, libraries=libraries) != b"isolated":
-            raise RuntimeError("kernel isolation canary failed")
-    canary.seek(0)
-    with control(b"wait") as public:
-        if execute(canary, public, b"", 7, cancel_on=b"waiting", libraries=libraries) != b"waiting":
-            raise RuntimeError("process termination canary failed")
+    # Give the actual launcher an inheritable harmless descriptor and environment
+    # marker. Probing absent values without first defining them tests nothing.
+    if not os.access("/etc/passwd", os.R_OK):  # dev-host: allow-path public host system file for the absence probe
+        raise RuntimeError("host filesystem control unavailable")
+    with control(b"private fixture") as private:
+        if private.fileno() == 80:
+            raise RuntimeError("private descriptor control unavailable")
+        os.dup2(private.fileno(), 80, inheritable=True)
+        os.environ["DW_TRIAL_PRIVATE_CANARY"] = "host-only-test"
+        try:
+            with control(b"test") as public:
+                if execute(canary, public, b"", 8, libraries=libraries) != b"isolated":
+                    raise RuntimeError("kernel isolation canary failed")
+            canary.seek(0)
+            with control(b"wait") as public:
+                if execute(canary, public, b"", 7, cancel_on=b"waiting", libraries=libraries) != b"waiting":
+                    raise RuntimeError("process termination canary failed")
+        finally:
+            os.close(80)
+            del os.environ["DW_TRIAL_PRIVATE_CANARY"]
     enforced = hashlib.sha256(json.dumps([canary_digest, platform.release(),
         file_digest(BWRAP), file_digest(sys.executable),
         sorted((name, file_digest(path)) for name, path in libraries.items())],

@@ -322,6 +322,15 @@ pub trait ArtifactRead {
     fn version(&self, id: &Id) -> Result<Option<StoredVersion>, StorageError>;
     /// Every version of `artifact`, tombstoned ones included, in publication order.
     fn versions(&self, artifact: &Id) -> Result<Vec<StoredVersion>, StorageError>;
+    /// The live project version retained for an exact signed release selection and image.
+    fn build_trial_version(
+        &self,
+        _project: &ProjectId,
+        _digest: &str,
+        _selection: &str,
+    ) -> Result<Option<StoredVersion>, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
     /// The version a staging operation published, if its metadata committed.
     fn version_by_operation(
         &self,

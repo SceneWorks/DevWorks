@@ -495,6 +495,18 @@ macro_rules! artifact_reads {
             fn versions(&self, artifact: &Id) -> Result<Vec<StoredVersion>, StorageError> {
                 versions(self.conn, artifact)
             }
+            fn build_trial_version(&self, project: &ProjectId, digest: &str, selection: &str) -> Result<Option<StoredVersion>, StorageError> {
+                db(db(self.conn.prepare_cached(&format!(
+                    "SELECT {VERSION_COLUMNS} FROM artifact_versions v JOIN blobs b ON b.digest=v.blob_digest
+                     JOIN artifacts a ON a.id=v.artifact_id
+                     WHERE v.blob_digest=?1 AND v.deleted_at IS NULL AND a.state='Live'
+                       AND a.scope_kind='Project' AND a.current_project_id=?2
+                       AND json_extract(v.source_json,'$.source.kind')='VerifiedBuildTrialImage'
+                       AND json_extract(v.source_json,'$.source.selection')=?3
+                     ORDER BY v.id LIMIT 1"
+                )))?.query_row(params![digest,project.0.as_str(),selection],version_row).optional())?
+                    .map(version_of).transpose()
+            }
             fn version_by_operation(
                 &self,
                 op: &OperationId,
