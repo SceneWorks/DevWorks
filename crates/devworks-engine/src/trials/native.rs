@@ -55,6 +55,10 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction: Option<InstructionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<BuildEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_preparation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tier: Option<TierBinding>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -136,6 +140,7 @@ impl Repetitions {
 
 pub struct NativeTrials {
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
+    builds: Option<build::BuildTrials>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     providers: Arc<NativeProviders>,
@@ -241,6 +246,7 @@ impl NativeTrials {
     ) -> Self {
         Self {
             instructions: None,
+            builds: None,
             store,
             artifacts,
             providers,
@@ -269,6 +275,9 @@ impl NativeTrials {
         case: &FrozenTrial,
         repetitions: u16,
     ) -> Result<(), StorageError> {
+        if arm.subject_field == SubjectField::Build {
+            return Err(invalid("build arms require an authorized release pair"));
+        }
         self.begin_bound(ctx, arm, case, repetitions, None).await
     }
 
@@ -611,6 +620,94 @@ impl NativeTrials {
         repetitions: u16,
         input: Option<OwnerInput>,
     ) -> Result<(), StorageError> {
+        self.begin_arms(ctx, vec![(arm, None)], case, repetitions, input)
+            .await
+    }
+    /// Bind both arms atomically to one release authorization, frozen case and common
+    /// controls. No public tool accepts a path, public key, executable or backend.
+    pub async fn begin_build_pair(
+        &self,
+        ctx: &InvocationContext,
+        controls: TrialArm,
+        images: [devworks_core::protocol::provider::ArtifactRef; 2],
+        case: &FrozenTrial,
+        repetitions: u16,
+    ) -> Result<[Id; 2], StorageError> {
+        if controls.subject_field != SubjectField::Build {
+            return Err(invalid("build trials require build controls"));
+        }
+        let host = self
+            .builds
+            .as_ref()
+            .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
+        let project = project(ctx, self.store.as_ref())?;
+        self.authorize_build_case(host, &controls, case).await?;
+        let roles = [BuildArm::Baseline, BuildArm::Candidate];
+        let ids = roles.map(|role| opaque("build-arm", &(&controls.id, role)));
+        let mut arms = Vec::new();
+        for ((role, id), image) in roles.into_iter().zip(&ids).zip(images) {
+            let bound = host
+                .authority
+                .bind(&project, &controls.subject, role, image)?;
+            let (artifacts, store, owner, reference) = (
+                self.artifacts.clone(),
+                self.store.clone(),
+                ctx.clone(),
+                bound.artifact.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                artifacts
+                    .open_exact_version(store.as_ref(), &owner, &reference)
+                    .map(|_| ())
+                    .map_err(|_| StorageError::ScopeDenied)
+            })
+            .await
+            .map_err(|_| invalid("build artifact lookup unavailable"))??;
+            let mut arm = controls.clone();
+            arm.id = id.clone();
+            arm.subject_field = SubjectField::Build;
+            arm.revision = host.authority.revision(role).revision;
+            arms.push((arm, Some(bound)));
+        }
+        self.begin_arms(ctx, arms, case, repetitions, None).await?;
+        Ok(ids)
+    }
+    async fn authorize_build_case(
+        &self,
+        host: &build::BuildTrials,
+        arm: &TrialArm,
+        case: &FrozenTrial,
+    ) -> Result<(), StorageError> {
+        let Some((change, prepared)) = host.authority.proposal().cloned() else {
+            return Ok(());
+        };
+        let arm = arm.clone();
+        let case = case.clone();
+        store::read(&self.store, move |read| {
+            let scope = devworks_core::ports::storage::ConfigScope::Workspace;
+            if devworks_core::services::evals::adoption::preparation(read, &scope, &change)?
+                != prepared
+            {
+                return Err(StorageError::ViewUnavailable);
+            }
+            authorize_case(read, &scope, &change.subject, &arm, &case)
+        })
+        .await
+    }
+    pub fn with_builds(mut self, builds: build::BuildTrials) -> Self {
+        self.builds = Some(builds);
+        self
+    }
+
+    async fn begin_arms(
+        &self,
+        ctx: &InvocationContext,
+        arms: Vec<(TrialArm, Option<BuildEvidence>)>,
+        case: &FrozenTrial,
+        repetitions: u16,
+        input: Option<OwnerInput>,
+    ) -> Result<(), StorageError> {
+        let arm = &arms[0].0;
         if !(1..=1000).contains(&repetitions)
             || !(1..=4096).contains(&arm.max_tokens)
             || arm.instructions.len() > 32768
@@ -621,7 +718,6 @@ impl NativeTrials {
             return Err(invalid("invalid live trial configuration"));
         }
         let project = project(ctx, self.store.as_ref())?;
-        let id = campaign(ctx, &arm.id);
         let source = serde_json::to_string(case.private_snapshot())
             .map_err(|_| invalid("snapshot unavailable"))?;
         // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
@@ -640,37 +736,55 @@ impl NativeTrials {
             Some(OwnerInput::Tier(bound)) => (None, Some(bound)),
             None => (None, None),
         };
-        let manifest = Manifest {
-            owner: ctx.principal().clone(),
-            project: project.clone(),
-            arm,
-            snapshot: case.identity.clone().try_into().expect("snapshot digest"),
-            repetitions,
-            chunks: chunks.len(),
-            instruction,
-            tier,
-        };
+        let manifests: Vec<_> = arms
+            .into_iter()
+            .map(|(arm, build)| {
+                (
+                    campaign(ctx, &arm.id),
+                    Manifest {
+                        owner: ctx.principal().clone(),
+                        project: project.clone(),
+                        arm,
+                        build_preparation: build.as_ref().and_then(|_| {
+                            self.builds
+                                .as_ref()?
+                                .authority
+                                .proposal()
+                                .map(|(_, prepared)| prepared.clone())
+                        }),
+                        build,
+                        instruction: instruction.clone(),
+                        tier: tier.clone(),
+                        snapshot: case.identity.clone().try_into().expect("snapshot digest"),
+                        repetitions,
+                        chunks: chunks.len(),
+                    },
+                )
+            })
+            .collect();
         let ctx = ctx.clone();
         store::write(&self.store, WriteOptions::host_state(), move |tx| {
             authorize(tx, &ctx, &project)?;
-            let body = json!(manifest);
-            if let Some(old) = tx.evals().eval_evidence(&project, &id, "trial/manifest")? {
-                return if body == old {
-                    Ok(())
-                } else {
-                    Err(invalid("trial arm already bound to different inputs"))
-                };
+            for (id, manifest) in manifests {
+                let body = json!(manifest);
+                if let Some(old) = tx.evals().eval_evidence(&project, &id, "trial/manifest")? {
+                    if body != old {
+                        return Err(invalid("trial arm already bound to different inputs"));
+                    }
+                    continue;
+                }
+                for (i, chunk) in chunks.iter().enumerate() {
+                    put(
+                        tx,
+                        &project,
+                        &id,
+                        format!("trial/snapshot/{i}"),
+                        Value::String(chunk.clone()),
+                    )?;
+                }
+                put(tx, &project, &id, "trial/manifest".into(), body)?;
             }
-            for (i, chunk) in chunks.into_iter().enumerate() {
-                put(
-                    tx,
-                    &project,
-                    &id,
-                    format!("trial/snapshot/{i}"),
-                    Value::String(chunk),
-                )?;
-            }
-            put(tx, &project, &id, "trial/manifest".into(), body)
+            Ok(())
         })
         .await
     }
@@ -765,6 +879,14 @@ impl NativeTrials {
             _=wake.changed_after(generation)=>return Err(StorageError::Cancelled),
             guard=slot.lock()=>guard,
         };
+        if let Some(evidence) = &m.build {
+            let host = self
+                .builds
+                .as_ref()
+                .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
+            host.current(&m.project, &m.arm.subject, evidence)
+                .map_err(invalid)?;
+        }
         let (project, run_id) = (m.project.clone(), id.clone());
         if let Some(old) = store::read(&self.store, move |read| {
             load_receipt(read.evals(), &project, &run_id)
@@ -772,6 +894,11 @@ impl NativeTrials {
         .await?
         {
             return Ok(old);
+        }
+        if m.build.is_some()
+            && let Some(host) = &self.builds
+        {
+            self.authorize_build_case(host, &m.arm, case).await?;
         }
         let mut workspace = self.workspace.clone();
         let mut reviewed_material = None;
@@ -860,17 +987,6 @@ impl NativeTrials {
             );
             workspace.skills = material.skill.map(Arc::new);
         }
-        // Grant creation is a human-scoped accounting operation. Trial tools receive no
-        // store, project authority, provider connection, credential, or host filesystem.
-        let (store, owner, op) = (
-            self.store.clone(),
-            ctx.clone(),
-            OperationId(ctx.invocation_id().clone()),
-        );
-        let grant = tokio::task::spawn_blocking(move || person_grant(store.as_ref(), &owner, &op))
-            .await
-            .map_err(|_| invalid("trial inference session unavailable"))?
-            .map_err(|_| StorageError::ScopeDenied)?;
         let mut execution = m.clone();
         let selected = match &m.tier {
             Some(bound) => Some(self.tier_route(ctx, bound, repetition).await?),
@@ -879,19 +995,86 @@ impl NativeTrials {
         if let Some(route) = &selected {
             execution.arm.model = route.model_id.clone();
         }
-        let agent = Agent {
-            owner: self,
-            grant,
-            arm: &execution.arm,
-            route: selected.clone(),
-            reviewed_material,
-            skill_catalog: workspace
-                .skills
-                .as_ref()
-                .and_then(|set| set.stamp.as_ref())
-                .map(|stamp| stamp.text_block().text),
+        let opening = match (&m.build, m.arm.subject_field) {
+            (Some(bound), SubjectField::Build) => {
+                let host = self
+                    .builds
+                    .as_ref()
+                    .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
+                if host.authority.revision(bound.role).revision != m.arm.revision {
+                    return Err(StorageError::ScopeDenied);
+                }
+                host.open(
+                    self.store.clone(),
+                    self.artifacts.clone(),
+                    ctx.clone(),
+                    bound,
+                    &cancel,
+                )
+                .await
+                .map(Some)
+            }
+            (None, SubjectField::Instructions | SubjectField::Model) => Ok(None),
+            (None, SubjectField::ProposalMaterial)
+                if m.instruction
+                    .as_ref()
+                    .is_some_and(|binding| binding.dreaming.is_some()) =>
+            {
+                Ok(None)
+            }
+            _ => return Err(invalid("missing or incompatible build arm authorization")),
         };
-        let run = run_one(&campaign, case, repetition, workspace, &agent, &cancel).await;
+        let enforced = opening
+            .as_ref()
+            .ok()
+            .and_then(|w| w.as_ref())
+            .map(|w| w.environment.clone());
+        let run = match opening {
+            Err(reason) => TrialRun {
+                repetition,
+                steps: vec![],
+                score: None,
+                passed: None,
+                unavailable: Some(reason.into()),
+                git_version: None,
+            },
+            Ok(worker) => {
+                // Grant creation is a human-scoped accounting operation. Trial tools receive no
+                // store, project authority, provider connection, credential, or host filesystem.
+                let (store, owner, op) = (
+                    self.store.clone(),
+                    ctx.clone(),
+                    OperationId(ctx.invocation_id().clone()),
+                );
+                let grant =
+                    tokio::task::spawn_blocking(move || person_grant(store.as_ref(), &owner, &op))
+                        .await
+                        .map_err(|_| invalid("trial inference session unavailable"))?
+                        .map_err(|_| StorageError::ScopeDenied)?;
+                let agent = Agent {
+                    owner: self,
+                    grant,
+                    arm: &execution.arm,
+                    route: selected.clone(),
+                    reviewed_material,
+                    skill_catalog: workspace
+                        .skills
+                        .as_ref()
+                        .and_then(|set| set.stamp.as_ref())
+                        .map(|stamp| stamp.text_block().text),
+                };
+                run_one_with_worker(
+                    &campaign,
+                    case,
+                    repetition,
+                    workspace,
+                    &agent,
+                    &cancel,
+                    worker.map(|w| w.worker),
+                )
+                .await
+            }
+        };
         if let Some(route) = selected
             && run
                 .steps
@@ -908,7 +1091,37 @@ impl NativeTrials {
                 "the executing provider differed from the trial's selected tier route",
             ));
         }
-        let receipt = receipt(&execution, case, &run, id)?;
+        let mut receipt = receipt(&execution, case, &run, id)?;
+        if let Some(build) = &m.build {
+            let host = self
+                .builds
+                .as_ref()
+                .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
+            receipt.settings.environment = digest(&(
+                &receipt.settings.environment,
+                &host.profile,
+                &build.authorization,
+                worker::ARG,
+            ));
+            receipt.settings.environment = digest(&(&receipt.settings.environment, &enforced));
+            receipt.isolation_verified = host.native
+                && enforced.is_some()
+                && run.git_version.is_some()
+                && run.unavailable.is_none();
+            if receipt.isolation_verified {
+                receipt.verified_subject = Some(devworks_core::protocol::records::EvalSubjectRef {
+                    kind: devworks_core::protocol::records::EvalSubjectKind::Build,
+                    name: devworks_core::protocol::support::BoundedText("DevWorks".into()),
+                });
+                receipt.proposal_preparation = m.build_preparation.clone();
+            } else {
+                receipt.passed = None;
+                receipt.score = None;
+                if receipt.unavailable.is_none() {
+                    receipt.unavailable = Some("scripted build boundary".into());
+                }
+            }
+        }
         let project = m.project.clone();
         let ctx = ctx.clone();
         let dreaming_witness = execution
@@ -1224,6 +1437,8 @@ fn receipt(
         bound.content.clone()
     } else if let Some(bound) = &m.instruction {
         bound.content.clone()
+    } else if let Some(build) = &m.build {
+        build.artifact.sha256.clone()
     } else if field_model {
         digest(&(&arm.model, &bindings))
     } else {
@@ -1247,7 +1462,9 @@ fn receipt(
         )),
         other: digest(&(
             arm.temperature,
-            if field_model || arm.subject_field == SubjectField::ProposalMaterial
+            if field_model
+                || arm.subject_field == SubjectField::ProposalMaterial
+                || m.build.is_some()
                 || m.instruction
                     .as_ref()
                     .is_some_and(|binding| binding.skill.is_some())
@@ -1296,6 +1513,7 @@ fn receipt(
             .as_ref()
             .and_then(|binding| binding.preparation.clone())
             .or_else(|| m.tier.as_ref().map(|b| b.preparation.clone())),
+        build: m.build.clone(),
         skill_evidence,
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),

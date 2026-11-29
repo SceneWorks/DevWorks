@@ -21,6 +21,8 @@ pub struct NativeTrialSummary {
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_preparation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<crate::services::evals::trial::BuildEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_evidence: Option<crate::services::evals::trial::TrialSkillEvidence>,
     pub check_id: Id,
@@ -43,6 +45,8 @@ pub struct NativeTrialStepRef {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialRunRef {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_release: Option<crate::services::evals::trial::StagedBuild>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +130,10 @@ pub fn paired_trial_contrast(
             .map(|receipt| {
                 let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
                 Ok(NativeTrialRunRef {
+                    staged_release: receipt
+                        .build
+                        .as_ref()
+                        .and_then(|b| b.staged_release.clone()),
                     verified_subject: receipt.verified_subject,
                     proposal_preparation: receipt.proposal_preparation,
                     run_id: receipt.id,
@@ -240,7 +248,24 @@ fn setup_matches(
         | EvalSubjectKind::Role
         | EvalSubjectKind::Convention
         | EvalSubjectKind::LessonRule => Some(TrialSubjectField::Instructions),
-        EvalSubjectKind::Build | EvalSubjectKind::PackageContribution => None,
+        EvalSubjectKind::Build => {
+            use crate::services::evals::trial::BuildArm;
+            let role = if candidate {
+                BuildArm::Candidate
+            } else {
+                BuildArm::Baseline
+            };
+            if !receipt.build.as_ref().is_some_and(|b| {
+                b.role == role
+                    && b.worker_protocol == 1
+                    && b.artifact.sha256 == expected.content
+                    && crate::fingerprint::is_lower_hex(&b.source_commit, 40)
+            }) {
+                return false;
+            }
+            Some(TrialSubjectField::Build)
+        }
+        EvalSubjectKind::PackageContribution => None,
     };
     Some(receipt.subject_field) == field
         && receipt.subject == subject.source_id
@@ -301,9 +326,11 @@ fn observe_trial(
         prior_measurement: None,
         prior_measurement_binding: None,
         transcript: None,
+        running_images: BTreeMap::new(),
         native_trial: Some(NativeTrialSummary {
             verified_subject: receipt.verified_subject,
             proposal_preparation: receipt.proposal_preparation,
+            build: receipt.build,
             check_id: receipt.check_id,
             skill_evidence: receipt.skill_evidence,
             case_identity: receipt.case_identity,

@@ -126,6 +126,8 @@ pub struct SqliteConfig {
     pub workspace_archives: Option<Arc<crate::fs::workspace_archive::NativeWorkspaceArchives>>,
     /// Signed update startup must verify the exact stopped-store witness before any writes.
     pub app_update: Option<devworks_core::ports::update::InstallApproval>,
+    /// Executable digest supplied by the trusted desktop composition.
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Size of the query-only read connection pool.
     pub read_connections: usize,
     /// Bound of each writer mailbox (per priority class).
@@ -222,6 +224,7 @@ impl SqliteConfig {
             clock,
             ids,
             host_actor,
+            running_image: None,
             app_build: concat!("devworks-adapters/", env!("CARGO_PKG_VERSION")).to_owned(),
             read_connections: 4,
             mailbox_capacity: 64,
@@ -423,6 +426,7 @@ impl SqliteStore {
                     writer_conn,
                     lock,
                     WriterConfig {
+                        running_image: config.running_image,
                         capacity: config.mailbox_capacity,
                         bulk_share: config.bulk_share,
                         clock: config.clock.clone(),

@@ -308,6 +308,16 @@ pub trait ReleaseSource: Send + Sync {
         progress: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<StagedRelease, ReleaseError>;
 
+    /// Open only the signed entrypoint for host-side build evaluation.
+    fn trial_entrypoint(
+        &self,
+        _stage: &StagedRelease,
+    ) -> Result<Box<dyn std::io::Read + Send>, ReleaseError> {
+        Err(ReleaseError::rejected(
+            "The staged executable is unavailable for evaluation.",
+        ))
+    }
+
     /// Retire private archived stages not referenced by the durable update state.
     fn retain(&self, _stages: &[&str]) {}
 

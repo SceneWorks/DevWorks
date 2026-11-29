@@ -53,7 +53,7 @@ use devworks_core::services::router::connections::{ConnectionService, IntakeErro
 use devworks_core::services::web::{WebService, read_policy};
 use devworks_core::settings::view::Health;
 use devworks_engine::package_host::{HostConfig, IndexPorts, LaunchPorts, RuntimePorts};
-use devworks_engine::runtime::IndexPortsFactory;
+use devworks_engine::runtime::{IndexPortsFactory, desktop_runtime};
 use devworks_engine::{
     ApplicationComposition, ArtifactComposition, BootError, BootReport, Composition,
     ConnectionPorts, DiagnosticComposition, IndexComposition, IndexingConfig, KnowledgeComposition,
@@ -118,6 +118,8 @@ pub struct DesktopConfig {
     /// Use relaxed SQLite writer durability for a disposable test store.
     #[cfg(feature = "test-support")]
     pub relax_sqlite_durability_for_tests: bool,
+    /// Exact executable measured by the native desktop entry point.
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Shared bound of the owned-process stop at shutdown (AD20 default 30 s).
     pub shutdown_bound: Duration,
     /// An explicitly configured Chromium-family browser executable (`DEVWORKS_BROWSER`), offered
@@ -181,6 +183,7 @@ impl DesktopConfig {
         Self {
             data_root: data_root.into(),
             user_name: user_display_name(),
+            running_image: None,
             app_build: concat!("devworks-desktop/", env!("CARGO_PKG_VERSION")).to_owned(),
             app_update: None,
             startup_admission: None,
@@ -284,6 +287,7 @@ impl std::fmt::Display for StartError {
 
 /// The booted host: the runtime handle and the host-bound user identity.
 pub struct Host {
+    running_image: Option<devworks_core::protocol::provider::Digest>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
     async_runtime: tokio::runtime::Handle,
@@ -853,6 +857,7 @@ async fn compose(
     }
     runtime.notification_wakeup();
     Ok(Host {
+        running_image: config.running_image.clone(),
         runtime,
         navigation,
         async_runtime: tokio::runtime::Handle::current(),
@@ -997,6 +1002,7 @@ impl Engine {
                         Arc::new(NativePackageFiles::new(config.data_root.join("packages"))),
                     ));
                     sqlite.workspace_archives = Some(archive_files.clone());
+                    sqlite.running_image = config.running_image.clone();
                     let opened = tokio::task::spawn_blocking(move || SqliteStore::open(sqlite))
                         .await
                         .map_err(|e| StartError::Thread(e.to_string()))
@@ -1287,6 +1293,44 @@ impl Backend for DesktopBackend {
             .updates
             .status(&self.host.ctx)
             .map_err(|error| error.to_string())
+    }
+
+    fn evaluate_app_update(
+        &self,
+        proposal: &Id,
+        input: crate::backend::BuildEvaluationInput,
+        received: ControlEpoch,
+    ) -> Result<UpdateStatus, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Starting an evaluation requires direct desktop input.".into());
+        }
+        let selected = self
+            .host
+            .updates
+            .evaluation_candidate(&self.host.ctx, proposal)
+            .map_err(|e| e.to_string())?;
+        let image = self
+            .host
+            .running_image
+            .as_ref()
+            .ok_or("The running executable could not be measured.")?;
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(input.project.clone()), None, None);
+        crate::build_evaluation::run(
+            &self.host.runtime,
+            &self.host.async_runtime,
+            &self.host.ctx,
+            &ctx,
+            proposal,
+            input,
+            &self.host.updates,
+            selected,
+            image,
+        )?;
+        self.review_app_update(proposal)
     }
 
     fn review_app_update(&self, proposal: &Id) -> Result<UpdateStatus, String> {
@@ -2081,12 +2125,6 @@ mod usage_shutdown_tests;
 #[path = "host/provider_refresh_lock_tests.rs"]
 mod provider_refresh_lock_tests;
 
-// This is the runtime used by production desktop consumers, including native metadata sockets.
-fn desktop_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-}
 #[cfg(test)]
 mod metadata_runtime_tests {
     #[test]

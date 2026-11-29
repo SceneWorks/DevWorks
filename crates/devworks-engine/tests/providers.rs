@@ -1,5 +1,9 @@
 //! The actual owned producer, SQLite accounting, current connection owner, artifacts and
 //! SessionWriter. Controlled transport bytes exercise native protocols without model execution.
+#[path = "providers/build_trials.rs"]
+mod build_trials;
+#[path = "providers/build_update_stage.rs"]
+mod build_update_stage;
 mod common;
 #[path = "providers/repository_analysis.rs"]
 mod repository_analysis;

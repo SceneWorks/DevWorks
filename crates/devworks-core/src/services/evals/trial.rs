@@ -16,6 +16,7 @@ pub enum TrialSubjectField {
     Instructions,
     Model,
     ProposalMaterial,
+    Build,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +24,49 @@ pub enum TrialSubjectField {
 pub struct SubjectRevision {
     pub revision: Revision,
     pub content: Digest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuildArm {
+    Baseline,
+    Candidate,
+}
+
+/// The update owner's signed package, including its complete file inventory and
+/// migration/launch metadata, and the entrypoint the separate process owner measures.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StagedBuild {
+    pub manifest: Digest,
+    pub archive: Digest,
+    pub executable: Digest,
+}
+impl StagedBuild {
+    pub fn from_stage(stage: &crate::ports::update::StagedRelease) -> Option<Self> {
+        let file = stage
+            .manifest
+            .files
+            .iter()
+            .find(|f| f.executable && f.path == stage.manifest.owner.entrypoint())?;
+        Some(Self {
+            manifest: stage.manifest_digest.clone().try_into().ok()?,
+            archive: stage.manifest.archive.sha256.clone().try_into().ok()?,
+            executable: file.content.sha256.clone().try_into().ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_release: Option<StagedBuild>,
+    pub role: BuildArm,
+    pub authorization: Digest,
+    pub source_commit: String,
+    pub artifact: crate::protocol::provider::ArtifactRef,
+    pub worker_protocol: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +130,8 @@ pub struct TrialReceipt {
     pub settings: TrialSettings,
     pub configuration: TrialConfiguration,
     pub isolation_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildEvidence>,
     pub check_id: Id,
     pub measurement: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,11 +1,13 @@
 //! Host-only, repeatable software delivery trials. Only public snapshot data, admitted
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
+pub mod build;
 pub mod measurement;
 pub mod native;
 mod replies;
 mod repository;
 mod tools;
+pub mod worker;
 
 use devworks_core::{
     fingerprint::sha256_hex,
@@ -280,6 +282,7 @@ struct Workspace {
     storage: Arc<dyn GitTransportFiles>,
     processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
 }
+#[cfg(test)]
 async fn run_one(
     campaign: &Id,
     snapshot: &FrozenTrial,
@@ -287,6 +290,20 @@ async fn run_one(
     workspace: Workspace,
     inference: &impl TrialInference,
     cancel: &Cancellation,
+) -> TrialRun {
+    run_one_with_worker(
+        campaign, snapshot, repetition, workspace, inference, cancel, None,
+    )
+    .await
+}
+async fn run_one_with_worker(
+    campaign: &Id,
+    snapshot: &FrozenTrial,
+    repetition: u16,
+    workspace: Workspace,
+    inference: &impl TrialInference,
+    cancel: &Cancellation,
+    channel: Option<Box<dyn build::BuildWorker>>,
 ) -> TrialRun {
     let mut run = TrialRun {
         repetition,
@@ -299,7 +316,10 @@ async fn run_one(
     let result = if cancel.is_cancelled() {
         Err("cancelled")
     } else {
-        execute(campaign, snapshot, workspace, inference, cancel, &mut run).await
+        execute(
+            campaign, snapshot, workspace, inference, cancel, &mut run, channel,
+        )
+        .await
     };
     match result {
         Ok((passed, total)) => {
@@ -341,11 +361,18 @@ fn summarize(snapshot: &FrozenTrial, runs: Vec<TrialRun>) -> TrialReport {
 async fn execute(
     campaign: &Id,
     snapshot: &FrozenTrial,
-    workspace: Workspace,
+    mut workspace: Workspace,
     inference: &impl TrialInference,
     cancel: &Cancellation,
     run: &mut TrialRun,
+    channel: Option<Box<dyn build::BuildWorker>>,
 ) -> Result<(usize, usize), &'static str> {
+    if channel.is_some() {
+        // Executable trials receive only the public case fixture; the instruction trial
+        // material belongs to the in-process instruction executor.
+        workspace.instruction_resources = Default::default();
+        workspace.skills = None;
+    }
     let case = snapshot.case.clone();
     let opening = case.clone();
     let stopping = cancel.clone();
@@ -354,8 +381,11 @@ async fn execute(
             .await
             .map_err(|_| "trial setup unavailable")??;
     run.git_version = Some(sandbox.git_version().to_string());
-    let scenario = sandbox.scenario(&case);
-    let mut history = vec![];
+    let mut public = worker::PublicScenario::from_case(&case);
+    public
+        .files
+        .extend(sandbox.instruction_resource_names().cloned());
+    let mut conversation = build::Conversation::new(public, channel);
     for turn in 1..=MAX_TURNS {
         if cancel.is_cancelled() {
             return Err("cancelled");
@@ -366,10 +396,7 @@ async fn execute(
         );
         let request_id =
             Id::new(format!("trial-{digest}")).map_err(|_| "invalid request identity")?;
-        let prompt = json!({"scenario":scenario,"transcript":history}).to_string();
-        if prompt.len() > 512 * 1024 {
-            return Err("trial context limit");
-        }
+        let prompt = conversation.prompt(turn, cancel).await?;
         let response = inference
             .generate(
                 TrialTurn {
@@ -415,7 +442,20 @@ async fn execute(
             });
             return Err(reason);
         }
-        let action = devworks_core::framing::parse(raw.as_bytes()).unwrap_or(Value::String(raw));
+        let action = match conversation.action(turn, raw, cancel).await {
+            Ok(action) => action,
+            Err(reason) => {
+                run.steps.push(TrialStep {
+                    turn,
+                    request_id,
+                    action: Value::Null,
+                    observation: json!({"unavailable":reason}),
+                    resolved: vec![],
+                    inference: binding,
+                });
+                return Err(reason);
+            }
+        };
         let selected = action.clone();
         let protected = case.clone();
         let (next, step) = tokio::task::spawn_blocking(move || {
@@ -449,11 +489,13 @@ async fn execute(
             return Err(reason);
         }
         if let Some(answer) = answer {
+            conversation.finish(cancel).await?;
             return Ok(score(&case.grade, &sandbox, Some(&answer)));
         }
-        history.push(json!({"action":action,"observation":observation}));
+        conversation.observe(action, observation);
     }
     // A completed budget of turns without an answer is a behavior failure.
+    conversation.finish(cancel).await?;
     Ok(score(&case.grade, &sandbox, None))
 }
 

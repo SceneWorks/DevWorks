@@ -4539,3 +4539,45 @@ fn newest_history_pages_preserve_legacy_order_and_bind_direction_scope_and_actor
         "{plan}"
     );
 }
+
+#[test]
+fn transcript_keeps_the_running_image_of_each_batch_across_upgrades_and_replay() {
+    let mut fx = Fx::new();
+    fx.seed_session("session-a", "agent-a", Some("root-a"));
+    let batch = |seq: i64| {
+        let name = format!("step-{seq}");
+        SessionBatch::entries(tbatch(
+            &name,
+            "session-a",
+            0,
+            seq,
+            vec![entry(&name, seq, text("same message"))],
+        ))
+    };
+    let write = |fx: &Fx, seq| fx.append(&fx.worker("agent-a", "session-a"), batch(seq));
+    accepted(write(&fx, 1));
+    // The migration/display version is identical. Only the measured executable changes.
+    fx.h.tune = |c| c.running_image = Some("a".repeat(64).try_into().unwrap());
+    fx = fx.restart();
+    let receipt = accepted(write(&fx, 2));
+    fx.h.tune = |c| c.running_image = Some("b".repeat(64).try_into().unwrap());
+    fx = fx.restart();
+    assert_eq!(write(&fx, 2), BatchOutcome::Replayed(receipt));
+    accepted(write(&fx, 3));
+    fx.read(|read| {
+        let entries = read.sessions().entries(&id("session-a"), 0, 10)?;
+        let images: Vec<_> = entries
+            .iter()
+            .map(|entry| devworks_core::services::evals::attribution::running_image(read, entry))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            images,
+            vec![
+                None,
+                Some("a".repeat(64).try_into().unwrap()),
+                Some("b".repeat(64).try_into().unwrap())
+            ]
+        );
+        Ok(())
+    });
+}

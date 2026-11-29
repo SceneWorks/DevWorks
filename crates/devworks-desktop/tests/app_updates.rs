@@ -381,14 +381,23 @@ fn changed_eval_dependencies_retire_the_install_grant_before_dispatch() {
         .updates()
         .evaluation_candidate(engine.host().user(), &id)
         .unwrap();
-    assert_eq!(candidate.change.source_id.as_str(), "devworks-app");
-    assert_eq!(candidate.change.candidate.content.as_str(), "b".repeat(64));
+    assert_eq!(candidate.change().source_id.as_str(), "devworks-app");
     assert_eq!(
-        candidate.change.baseline.unwrap().content.as_str(),
+        candidate.change().candidate.content.as_str(),
+        "b".repeat(64)
+    );
+    assert_eq!(
+        candidate
+            .change()
+            .baseline
+            .as_ref()
+            .unwrap()
+            .content
+            .as_str(),
         "a".repeat(64)
     );
     assert_eq!(
-        candidate.preparation,
+        candidate.preparation(),
         backend.review_app_update(&id).unwrap().evaluation.unwrap()["subjects"][0]["preparation"]
     );
     backend
@@ -494,4 +503,160 @@ fn signer_attributed_own_build_keeps_ordinary_approval_and_records_adoption_afte
     );
     drop(backend);
     engine.shutdown();
+}
+
+/// The normal desktop evaluation control opens a real signed stage and the actual
+/// running image. An unsupported host persists two ungraded attempts without spending.
+#[cfg(target_os = "macos")]
+#[test]
+fn desktop_build_evaluation_refuses_unsupported_host_and_keeps_both_receipts() {
+    use devworks_core::{
+        fingerprint::sha256_hex,
+        ports::{
+            storage::{ReadOptions, WriteOptions, read_snapshot, run_write},
+            update::DownloadedUpdate,
+        },
+        protocol::{
+            Id, OperationState, Revision,
+            records::{UpdateChannel, UpdateRecord},
+            support::BoundedText,
+        },
+        services::evals::trial::load_receipt,
+    };
+    use devworks_desktop::{backend::BuildEvaluationInput, ops, running_image};
+    use ed25519_dalek::{Signer, SigningKey};
+    let _case = native_runtime_case();
+    let root = Root::new("build-evaluation-unavailable");
+    let (feed, mut running) = Feed::new();
+    let image = running_image::digest().unwrap();
+    running.build = "a".repeat(40);
+    running.installed_binary_digest = Some(image.as_str().to_owned());
+    // These inert bytes never execute on this explicitly unsupported host.
+    let candidate = b"development trial entrypoint";
+    let mut manifest = feed.manifest.clone();
+    let entry = FileDigest {
+        bytes: candidate.len() as u64,
+        sha256: sha256_hex(candidate),
+    };
+    manifest.files[0].content = entry.clone();
+    manifest.archive = entry.clone();
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let mut settings = config(&root.0);
+    settings.running_image = Some(image);
+    settings.update_fixture = Some((
+        Arc::new(devworks_adapters::app_updates::NativeReleaseSource::new(
+            root.0.clone(),
+            vec![key.verifying_key()],
+        )),
+        running,
+    ));
+    let engine = Engine::start(settings.clone()).unwrap();
+    let backend = engine.backend();
+    let project = ops::project_changed(backend.command(
+        "projects.create",
+        &ops::project_create(&*backend, "Trial project", "", &[]),
+    ))
+    .unwrap()
+    .id;
+    let signed = serde_json::to_vec(&manifest).unwrap();
+    let stage = StagedRelease {
+        manifest,
+        manifest_digest: sha256_hex(&signed),
+    };
+    let directory = root
+        .0
+        .join("app-update-stages")
+        .join(&stage.manifest_digest);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("manifest.json"), &signed).unwrap();
+    std::fs::write(directory.join("manifest.sig"), key.sign(&signed).to_bytes()).unwrap();
+    std::fs::write(directory.join("app.bundle"), candidate).unwrap();
+    let id = |s: &str| Id::new(s).unwrap();
+    let proposal = id("trial-proposal");
+    let downloaded = DownloadedUpdate {
+        proposal_id: proposal.clone(),
+        stage,
+        record: UpdateRecord {
+            id: id("trial-update"),
+            revision: Revision::new(1).unwrap(),
+            version: BoundedText("1.2.0".into()),
+            channel: UpdateChannel::Stable,
+            digest: entry.sha256.try_into().unwrap(),
+            signature_verified: true,
+            state: OperationState::ObservedComplete,
+            migration_required: false,
+        },
+    };
+    run_write(
+        engine.host().runtime().store().as_ref(),
+        WriteOptions::observed(),
+        move |tx| {
+            let now = tx.now_ms();
+            let owner = tx.updates()?;
+            let mut state = owner.update_state()?;
+            state.generation += 1;
+            state.update = Some(downloaded);
+            state.checked_at_ms = Some(now);
+            owner.save_update_state(&state)
+        },
+    )
+    .unwrap();
+    let input = BuildEvaluationInput {
+        project: project.clone(),
+        model: id("development-model"),
+        suite: None,
+        repetitions: 1,
+        max_output_tokens: 256,
+    };
+    let unavailable = backend
+        .evaluate_app_update(&proposal, input, backend.control_epoch())
+        .unwrap_err();
+    assert!(
+        unavailable.contains("native Linux build confinement unavailable"),
+        "{unavailable}"
+    );
+    let ids: Vec<_> = unavailable
+        .split_whitespace()
+        .map(|s| s.trim_end_matches('.'))
+        .filter(|s| s.starts_with("trial-run-"))
+        .map(id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        engine
+            .host()
+            .updates()
+            .pending_approval()
+            .unwrap()
+            .is_none()
+    );
+    drop(backend);
+    assert!(engine.shutdown().is_some());
+    let engine = Engine::start(settings).unwrap();
+    read_snapshot(
+        engine.host().runtime().store().as_ref(),
+        &ReadOptions::default(),
+        |read| {
+            for id in ids {
+                let receipt = load_receipt(read.evals(), &project, &id)?.unwrap();
+                assert!(receipt.unavailable.is_some() && receipt.steps.is_empty());
+                assert!(
+                    receipt.score.is_none()
+                        && receipt.passed.is_none()
+                        && receipt.verified_subject.is_none()
+                );
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        engine
+            .host()
+            .updates()
+            .pending_approval()
+            .unwrap()
+            .is_none()
+    );
+    assert!(engine.shutdown().is_some());
 }

@@ -117,7 +117,26 @@ impl Arm {
             .as_ref()
             .is_none_or(|report| report.measured_under(definition, measurement));
         self.non_comparable |= !comparable;
+        let mut running_images = BTreeMap::new();
+        let exact = if !production {
+            true
+        } else if let Some(report) = &report {
+            let (exact, missing_identity) = production_attribution(
+                read,
+                &source,
+                report,
+                &definition.subject,
+                subject_revision,
+                &mut self.revisions,
+                &mut running_images,
+            )?;
+            self.non_comparable |= missing_identity;
+            exact
+        } else {
+            false
+        };
         self.evidence.reports.push(ReportProvenance {
+            running_images,
             source: source.clone(),
             report: report.as_ref().map(|report| report.id.clone()),
             evidence: report.as_ref().map(|report| report.evidence.clone()),
@@ -154,23 +173,6 @@ impl Arm {
                     .push(instance);
             }
         }
-        let exact = if !production {
-            true
-        } else if let Some(report) = &report {
-            let (exact, missing_identity) = production_attribution(
-                read,
-                &source,
-                report,
-                &definition.subject,
-                subject_revision,
-                &mut self.revisions,
-            )?;
-            self.non_comparable |= missing_identity;
-            exact
-        } else {
-            false
-        };
-
         for (check, arm) in &mut self.metrics {
             let mut run = Counts::default();
             let mut seen = HashSet::new();
@@ -264,6 +266,7 @@ fn production_attribution(
     subject: &SubjectComparison,
     revision: &SubjectRevision,
     observed: &mut Revisions,
+    running_images: &mut BTreeMap<i64, Option<Digest>>,
 ) -> Result<(bool, bool), StorageError> {
     let WorkSource::Session { session_id } = source else {
         return Ok((false, true));
@@ -279,25 +282,40 @@ fn production_attribution(
         let Some(step) = &instance.source else {
             continue;
         };
-        let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
-            matched = false;
-            continue;
+        let build = matches!(subject.subject.kind, EvalSubjectKind::Build);
+        let sources = match &instance.revision {
+            EvalRevisionContext::Exact { sources, .. } => &sources.0,
+            EvalRevisionContext::Mixed { sources, .. } if build => &sources.0,
+            _ => {
+                matched = false;
+                continue;
+            }
         };
         found = true;
-        record_revisions(observed, &sources.0);
+        record_revisions(observed, sources);
         let key = (step.sequence.get(), step.entry_id.clone());
         let verified_step = if let Some(verified_step) = verified.get(&key) {
             *verified_step
         } else {
-            let valid = if let Some(entry) = super::paired::transcript_step(read.sessions(), step)?
-            {
-                let (_, material) = super::super::attribution::revision_evidence(
-                    read.sessions(),
-                    &session,
-                    &entry,
-                )?;
-                matches_material(&material, subject, revision)
+            let entry = super::paired::transcript_step(read.sessions(), step)?;
+            let valid = if let Some(entry) = entry.filter(|e| e.session_id == session.id) {
+                if build {
+                    let image = super::super::attribution::running_image(read, &entry)?;
+                    let matched = matches_running_build(subject, revision, image.as_ref());
+                    running_images.insert(step.sequence.get(), image);
+                    matched
+                } else {
+                    let (_, material) = super::super::attribution::revision_evidence(
+                        read.sessions(),
+                        &session,
+                        &entry,
+                    )?;
+                    matches_material(&material, subject, revision)
+                }
             } else {
+                if build {
+                    running_images.insert(step.sequence.get(), None);
+                }
                 false
             };
             verified.insert(key, valid);
@@ -307,6 +325,20 @@ fn production_attribution(
         missing_identity |= !verified_step;
     }
     Ok((found && matched, missing_identity || !found))
+}
+
+/// The installed application's revision namespace is stable. The binary bytes distinguish
+/// builds, even within one display version. Other context sources describe cohort differences.
+pub(super) fn matches_running_build(
+    subject: &SubjectComparison,
+    revision: &SubjectRevision,
+    image: Option<&Digest>,
+) -> bool {
+    matches!(subject.subject.kind, EvalSubjectKind::Build)
+        && subject.subject.name.0 == "DevWorks"
+        && subject.source_id.as_str() == "devworks-app"
+        && revision.revision.get() == 1
+        && image == Some(&revision.content)
 }
 
 pub(super) fn matches_material(

@@ -58,7 +58,7 @@ webpki-roots = "=1.0.11"
 # The provider endpoint and query string are built with the same WHATWG URL type core decides on.
 url = "=2.5.9"
 percent-encoding = "=2.3.2"
-tokio = { version = "=1.54.1", default-features = false, features = ["sync", "rt-multi-thread", "net", "time", "macros", "io-util"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["sync", "rt-multi-thread", "net", "time", "macros", "io-util", "process"] }
 # Outgoing MCP protocol, pagination and Streamable HTTP framing. The SDK's child-process
 # transport is deliberately disabled: stdio servers are launched by ProcessSupervisor.
 rmcp = { version = "=3.9.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
@@ -194,3 +194,6 @@ windows-sys = { version = "=0.61.2", features = [
 name = "mcp_stdio"
 path = "tests/mcp_stdio.rs"
 harness = false
+
+[build-dependencies]
+cc = "=1.2.67"
