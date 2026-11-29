@@ -37,6 +37,28 @@ sched_getaffinity set_robust_list set_tid_address sigaltstack statx write writev
 """.split()
 
 
+class ArgumentComparison(ctypes.Structure):
+    _fields_ = [("argument", ctypes.c_uint), ("comparison", ctypes.c_int),
+                ("value", ctypes.c_uint64), ("masked_value", ctypes.c_uint64)]
+
+
+def allow_init_wait(lib, ctx):
+    # Bubblewrap's isolated PID 1 installs the filter, then calls wait(&status).
+    # On x86-64 glibc this is wait4((pid_t)-1, status, 0, NULL). The worker cannot
+    # create children and this syscall can never select a task outside its PID namespace.
+    equal, masked_equal = 4, 7  # libseccomp enum scmp_compare
+    conditions = (ArgumentComparison * 3)(
+        ArgumentComparison(0, masked_equal, 0xffffffff, 0xffffffff),
+        ArgumentComparison(2, equal, 0, 0),
+        ArgumentComparison(3, equal, 0, 0))
+    lib.seccomp_rule_add_array.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint,
+        ctypes.POINTER(ArgumentComparison)]
+    nr = lib.seccomp_syscall_resolve_name(b"wait4")
+    if nr < 0 or lib.seccomp_rule_add_array(ctx, 0x7fff0000, nr, len(conditions), conditions):
+        raise RuntimeError("cannot authorize the namespace init wait")
+
+
 def syscall_filter():
     lib = ctypes.CDLL("libseccomp.so.2")
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
@@ -54,6 +76,7 @@ def syscall_filter():
             nr = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
             if nr >= 0 and lib.seccomp_rule_add(ctx, 0x7fff0000, nr, 0):
                 raise RuntimeError("cannot add seccomp rule")
+        allow_init_wait(lib, ctx)
         if lib.seccomp_export_bpf(ctx, file.fileno()):
             raise RuntimeError("cannot export seccomp filter")
         file.seek(0)
