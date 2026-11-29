@@ -66,15 +66,15 @@ impl EvalSupervisor {
         scope: ConfigScope,
         change: Change,
         prepared: String,
+        project: ProjectId,
         definition: PairedContrastDefinition,
         baseline: Vec<Id>,
         candidate: Vec<Id>,
         claims: Vec<ContrastClaim<NativeTrialStepRef>>,
     ) -> Result<(), StorageError> {
-        let project = scope
-            .project_id()
-            .cloned()
-            .ok_or(StorageError::ScopeDenied)?;
+        if scope.project_id().is_some_and(|bound| bound != &project) {
+            return Err(StorageError::ScopeDenied);
+        }
         let contrast = self
             .paired_trial_contrast(ctx, project, definition, baseline, candidate, claims)
             .await?;
