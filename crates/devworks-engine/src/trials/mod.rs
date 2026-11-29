@@ -2,6 +2,7 @@
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
 pub mod build;
+pub mod measurement;
 pub mod native;
 mod replies;
 mod repository;
