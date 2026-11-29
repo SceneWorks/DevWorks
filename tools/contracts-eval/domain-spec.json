@@ -849,11 +849,15 @@
         "context_epoch": "Counter",
         "closed": "bool",
         "created_at_ms": "?Counter",
-        "last_activity_ms": "?Counter"
+        "last_activity_ms": "?Counter",
+        "project_id": "?ProjectId",
+        "accepts_input": "?bool"
       },
       "since": {
         "created_at_ms": 2,
-        "last_activity_ms": 2
+        "last_activity_ms": 2,
+        "project_id": 33,
+        "accepts_input": 33
       }
     },
     "ContextSource": {
@@ -8541,7 +8545,7 @@
       "result": "SessionRecord",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": ""
+      "rules": "Revision 33 reports projectId for project sessions and acceptsInput for open sessions that can accept new conversation input. A retired assignment can retain an open transcript."
     },
     "sessions.briefing": {
       "operation": "sessions.briefing",
@@ -12993,27 +12997,33 @@
     ],
     "sessions.list": [
       1,
-      2
+      2,
+      33
     ],
     "sessions.get": [
       1,
-      2
+      2,
+      33
     ],
     "sessions.append_message": [
       1,
       2,
-      3
+      3,
+      33
     ],
     "sessions.start": [
       1,
-      2
+      2,
+      33
     ],
     "sessions.end": [
       1,
-      2
+      2,
+      33
     ],
     "sessions.append_screen_context": [
-      23
+      23,
+      33
     ],
     "workspace.diagnostics": [
       1,

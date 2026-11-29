@@ -47,7 +47,7 @@ pub enum ChatSlot {
     DeleteAttachment(String),
     /// A page of the router catalog for the composer's selectors (its load generation).
     RouterCatalog(u64),
-    /// A conversation whose first route needs its session record (session ID).
+    /// The authorized record for a linked conversation or a restored draft (session ID).
     RouteSession(String),
     /// The availability (and pin) of a conversation's selection (conversation key).
     RouteStatus(String),
@@ -288,7 +288,15 @@ pub struct Chat {
     /// Verified visible text of host notices, keyed by exact artifact version.
     pub notice_texts: HashMap<String, String>,
     pub sessions: crate::paged::Paged<SessionRecord>,
+    /// Authorized records opened by ID, separate from the workspace conversation list.
+    pub(crate) linked_sessions: HashMap<String, SessionRecord>,
+    /// Refused session lookups retry on a refresh or explicit navigation.
+    pub(crate) unavailable_sessions: std::collections::HashSet<String>,
     pub selected: Option<String>,
+    /// Linked navigation cannot be replaced by a late workspace list result.
+    pub(crate) linked_selected: bool,
+    /// The workspace chat to restore when switching from a linked conversation to the sidebar.
+    pub(crate) workspace_selection: Option<String>,
     pub tab: SidebarTab,
     pub history_query: String,
     pub drafts: BTreeMap<String, Draft>,
@@ -345,7 +353,11 @@ impl Chat {
     pub fn new() -> Self {
         Self {
             sessions: crate::paged::Paged::default(),
+            linked_sessions: HashMap::new(),
+            unavailable_sessions: Default::default(),
             selected: None,
+            linked_selected: false,
+            workspace_selection: None,
             tab: SidebarTab::Current,
             history_query: String::new(),
             drafts: BTreeMap::new(),
@@ -464,7 +476,90 @@ impl Chat {
             .find(|a| a.local == local)
     }
     pub fn session(&self, id: &str) -> Option<&SessionRecord> {
-        self.sessions.items.iter().find(|s| s.id.as_str() == id)
+        let listed = self.sessions.items.iter().find(|s| s.id.as_str() == id);
+        self.linked_sessions
+            .get(id)
+            .filter(|linked| listed.is_none_or(|row| linked.revision.get() >= row.revision.get()))
+            .or(listed)
+    }
+
+    pub(crate) fn select_workspace(&mut self, id: Option<String>) {
+        if id.is_some() {
+            self.restored_selection = None;
+        }
+        self.selected = id;
+        self.linked_selected = false;
+        self.workspace_selection = None;
+    }
+
+    pub(crate) fn select_linked(&mut self, id: String) {
+        if self.sessions.items.iter().any(|s| s.id.as_str() == id) {
+            self.select_workspace(Some(id));
+            return;
+        }
+        if !self.linked_selected {
+            self.workspace_selection = self
+                .selected
+                .take()
+                .or_else(|| self.restored_selection.take());
+        }
+        self.selected = Some(id);
+        self.linked_selected = true;
+    }
+
+    pub(crate) fn managed(&self) -> bool {
+        self.selected_session()
+            .is_some_and(|s| s.project_id.is_some())
+    }
+
+    pub(crate) fn input_block(&self) -> Option<&'static str> {
+        if self.selected.is_none() {
+            return self
+                .restored_selection
+                .as_ref()
+                .map(|_| "Restoring the selected conversation.");
+        }
+        match self.selected_session() {
+            None if self
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.unavailable_sessions.contains(id)) =>
+            {
+                Some("The conversation is unavailable.")
+            }
+            None => Some("Waiting for access to this conversation."),
+            Some(s) if s.closed || s.accepts_input == Some(false) => {
+                Some("This conversation is available as history.")
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// An explicit managed selection must agree with the latest observed router pin.
+    pub(crate) fn managed_route_ready(&self) -> bool {
+        if !self.managed() {
+            return true;
+        }
+        let key = self.draft_key();
+        if self.route_selection_locked(&key) {
+            return false;
+        }
+        let Some(choice) = self.routing.selections.get(&key) else {
+            // Without a user selection, native execution resolves its configured default.
+            return true;
+        };
+        self.routing
+            .status
+            .get(&key)
+            .and_then(|status| status.availability.as_ref())
+            .and_then(|availability| availability.pin.as_ref())
+            .is_some_and(|pin| {
+                choice
+                    == &Selection {
+                        intent: pin.intent.clone(),
+                        effort: pin.requested_effort.clone(),
+                    }
+            })
     }
     pub fn coordinator_reply_notice(&self) -> Option<(Tone, &'static str)> {
         use devworks_engine::WorkspaceReplyStatus::*;
@@ -562,10 +657,31 @@ impl Chat {
             Some(d.attachments.remove(i))
         })
     }
-    pub fn upsert(&mut self, record: SessionRecord) {
+    pub fn upsert(&mut self, mut record: SessionRecord) {
+        if let Some(saved) = self.linked_sessions.get_mut(record.id.as_str()) {
+            if record.revision.get() >= saved.revision.get() {
+                // Message receipts use the older wire revision; the exact session read owns
+                // the scope and whether its assignment can still take input.
+                record.project_id = saved.project_id.clone();
+                record.accepts_input = saved.accepts_input;
+                *saved = record;
+            }
+            return;
+        }
         match self.sessions.items.iter_mut().find(|s| s.id == record.id) {
             Some(s) => *s = record,
             None => self.sessions.items.push(record),
+        }
+    }
+
+    pub(crate) fn update_linked(&mut self, record: SessionRecord) {
+        let id = record.id.as_str().to_owned();
+        if self
+            .linked_sessions
+            .get(&id)
+            .is_none_or(|old| record.revision.get() >= old.revision.get())
+        {
+            self.linked_sessions.insert(id, record);
         }
     }
 }
@@ -1019,7 +1135,11 @@ fn composer(
     let start = ui.cursor().min.y;
     let overhead = chat.composer_overheads[surface.index()];
     let mut scrolled = 0.0;
-    let enabled = online.is_ok() && chat.sending.is_none();
+    let input_block = chat.input_block();
+    let accepts_input = online.is_ok() && input_block.is_none();
+    let route_ready = chat.managed_route_ready();
+    let enabled = accepts_input && route_ready && chat.sending.is_none();
+    let managed = chat.managed();
     let input_id = egui::Id::unique(("composer", surface.salt()));
     // The send shortcut is taken before the multiline input can turn it into a newline.
     let focused = ui.ctx().memory(|m| m.has_focus(input_id));
@@ -1084,15 +1204,18 @@ fn composer(
                     ui.set_max_width(ui.available_width());
                     let input = egui::TextEdit::multiline(&mut draft.text)
                         .id(input_id)
-                        .hint_text("Ask about any project, feature, PR, or agent…")
+                        .hint_text(if managed {
+                            "Message this agent…"
+                        } else {
+                            "Ask about any project, feature, PR, or agent…"
+                        })
                         .desired_rows(if surface == Surface::Home { 2 } else { 3 })
                         .desired_width(f32::INFINITY)
                         .frame(egui::Frame::NONE);
-                    let response = ui.add_enabled(online.is_ok(), input);
-                    response.widget_info(|| {
+                    ui.add_enabled(accepts_input, input).widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::Role::TextInput,
-                            online.is_ok(),
+                            accepts_input,
                             COMPOSER_LABEL,
                         )
                     });
@@ -1105,7 +1228,7 @@ fn composer(
                     widgets::Icon::Plus,
                     ATTACH_LABEL,
                     ATTACH_LABEL,
-                    online.is_ok(),
+                    accepts_input,
                     None,
                 )
                 .clicked()
@@ -1125,10 +1248,10 @@ fn composer(
                     && !chat.route_selection_locked(&key);
                 selectors(
                     ui,
-                    &chat.routing,
+                    chat,
                     &selection,
                     surface,
-                    online.is_ok() && known,
+                    accepts_input && known,
                     actions,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1136,8 +1259,12 @@ fn composer(
                     let ready = draft.is_some_and(|d| !d.is_empty() && !d.busy());
                     let why = if online.is_err() {
                         "The runtime is offline."
+                    } else if let Some(reason) = input_block {
+                        reason
                     } else if chat.sending.is_some() {
                         "Saving the previous message…"
+                    } else if !route_ready {
+                        "Choose a confirmed route before sending."
                     } else if draft.is_some_and(Draft::busy) {
                         "Waiting for attachments to be stored."
                     } else {
@@ -1154,16 +1281,22 @@ fn composer(
             });
         });
     ui.horizontal_wrapped(|ui| {
-        widgets::caption(ui, "All projects");
+        if !managed {
+            widgets::caption(ui, "All projects");
+        }
         let key = chat.draft_key();
-        widgets::caption(
-            ui,
-            routing::status_line(
-                &chat.routing.catalog.items,
-                &chat.selection(),
-                chat.routing.status.get(&key),
-            ),
-        );
+        if managed && !chat.routing.selections.contains_key(&key) {
+            widgets::caption(ui, "Managed default");
+        } else {
+            widgets::caption(
+                ui,
+                routing::status_line(
+                    &chat.routing.catalog.items,
+                    &chat.selection(),
+                    chat.routing.status.get(&key),
+                ),
+            );
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             widgets::caption(ui, "Cmd / Ctrl + Enter to send");
         });
@@ -1183,13 +1316,21 @@ fn composer(
 /// The route selector (tiers first, then named models) and the separate effort selector.
 fn selectors(
     ui: &mut Ui,
-    r: &Routing,
+    chat: &Chat,
     selection: &Selection,
     surface: Surface,
     enabled: bool,
     actions: &mut Vec<ChatAction>,
 ) {
-    let current = routing::intent_label(&r.catalog.items, &selection.intent);
+    let r = &chat.routing;
+    let managed = chat.managed();
+    let managed_default = managed && !r.selections.contains_key(&chat.draft_key());
+    let route_ready = chat.managed_route_ready();
+    let current = if managed_default {
+        "Managed default".to_owned()
+    } else {
+        routing::intent_label(&r.catalog.items, &selection.intent)
+    };
     let effort_text = format!("Effort: {}", routing::effort_label(&selection.effort));
     let mut picked = None;
     let route_hover = r
@@ -1201,8 +1342,12 @@ fn selectors(
             .selected_text(current.clone())
             .show_ui(ui, |ui| {
                 for (label, intent) in routing::options(&r.catalog.items) {
-                    let on = routing::same_intent(&intent, &selection.intent);
-                    if ui.selectable_label(on, label).clicked() && !on {
+                    let on = !managed_default && routing::same_intent(&intent, &selection.intent);
+                    if managed && !on && matches!(intent, devworks_core::protocol::records::RouteIntent::DevWorksAuto {}) {
+                        // Managed automatic routing resolves from its configured input policy.
+                        continue;
+                    }
+                    if ui.selectable_label(on, label).clicked() && (!on || !route_ready) {
                         picked = Some(intent);
                     }
                 }
@@ -1211,19 +1356,23 @@ fn selectors(
             .on_hover_text(route_hover)
             .widget_info(|| combo_info(routing::ROUTE_LABEL, enabled, &current));
         let mut effort = None;
-        egui::ComboBox::from_id_salt(("effort", surface.salt()))
-            .selected_text(effort_text.clone())
-            .show_ui(ui, |ui| {
-                for e in routing::efforts(&r.catalog.items, &selection.intent) {
-                    let on = routing::effort_label(&e) == routing::effort_label(&selection.effort);
-                    if ui.selectable_label(on, routing::effort_label(&e)).clicked() && !on {
-                        effort = Some(e);
+        let can_pick_effort = enabled && !managed_default;
+        ui.add_enabled_ui(can_pick_effort, |ui| {
+            egui::ComboBox::from_id_salt(("effort", surface.salt()))
+                .selected_text(effort_text.clone())
+                .show_ui(ui, |ui| {
+                    for e in routing::efforts(&r.catalog.items, &selection.intent) {
+                        let on = routing::effort_label(&e) == routing::effort_label(&selection.effort);
+                        if ui.selectable_label(on, routing::effort_label(&e)).clicked() && !on {
+                            effort = Some(e);
+                        }
                     }
-                }
-            })
-            .response
-            .on_hover_text("Effort is separate from the route; an explicit effort is only sent to a model that declares it.")
-            .widget_info(|| combo_info(routing::EFFORT_LABEL, enabled, &effort_text));
+                })
+                .response
+                .on_hover_text("Effort is separate from the route; an explicit effort is only sent to a model that declares it.")
+                .on_disabled_hover_text("Choose a model or tier first.")
+                .widget_info(|| combo_info(routing::EFFORT_LABEL, can_pick_effort, &effort_text));
+        });
         if let Some(effort) = effort {
             actions.push(ChatAction::SetSelection(Selection {
                 intent: selection.intent.clone(),

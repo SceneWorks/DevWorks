@@ -1568,6 +1568,25 @@ impl OwnedInferenceSource for LazySource {
                     // The request's exact external aliases were requalified above. Check
                     // current connection and source fences in the final writer transaction.
                     let bound = devworks_core::services::usage::accounting::snapshot(&captured)?;
+                    if captured.assignment_id.is_some()
+                        && let Some(expected) = bound.selection.session_pin()
+                    {
+                        let session = captured
+                            .session_id
+                            .as_ref()
+                            .ok_or(StorageError::ScopeDenied)?;
+                        let pin = tx
+                            .router()
+                            .session_pin(session)?
+                            .ok_or(StorageError::ScopeDenied)?;
+                        if pin.pin_id != expected.id || pin.revision != expected.revision {
+                            return Err(crate::turn_error::session_route_changed(
+                                session,
+                                expected.revision,
+                                pin.revision,
+                            ));
+                        }
+                    }
                     if let Some((model_revision, account_revision)) =
                         bound.selection.classifier_binding()
                         && (connection.account_revision != account_revision

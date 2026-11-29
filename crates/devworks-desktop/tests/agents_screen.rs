@@ -135,6 +135,7 @@ fn the_agents_screen_lists_a_coordinator_and_workers_and_opens_their_transcripts
         session(&*b, &pid, &issue, "Review"),
     ];
     let lead_session = sessions[0].clone();
+    let worker_session = sessions[1].clone();
     let agents = assign(&engine, &project, &issue, sessions);
     // A person's instruction to the first worker, through the assignment message command.
     let sent = command(
@@ -197,6 +198,95 @@ fn the_agents_screen_lists_a_coordinator_and_workers_and_opens_their_transcripts
         h.state().chat.selected.as_deref(),
         Some(lead_session.as_str()),
         "the coordinator's own session is opened"
+    );
+    use devworks_desktop::chat::{ATTACH_LABEL, COMPOSER_LABEL, SEND_LABEL};
+    use devworks_desktop::routing::{EFFORT_LABEL, ROUTE_LABEL};
+    let selected = h
+        .state()
+        .chat
+        .selected_session()
+        .expect("the exact managed record");
+    assert_eq!(selected.project_id.as_ref(), Some(&project));
+    assert_eq!(selected.accepts_input, Some(true));
+    assert!(
+        !h.get_by_role_and_label(Role::Button, ATTACH_LABEL)
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.get_by_role_and_label(Role::ComboBox, ROUTE_LABEL);
+    h.get_by_role_and_label(Role::ComboBox, EFFORT_LABEL);
+    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
+        .focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
+        .type_text("The issue input stays here.");
+    settle(&mut h);
+    click(&mut h, Role::Button, SEND_LABEL);
+    let page = ops::transcript_page(b.query(
+        "sessions.transcript",
+        &ops::transcript(&*b, lead_session.as_str(), None),
+    ))
+    .unwrap();
+    assert!(page.entries.iter().any(|entry| {
+        serde_json::to_value(&entry.body).unwrap()["content"][0]["text"]
+            == "The issue input stays here."
+    }));
+
+    // A completed worker's linked history remains readable after its assignment is retired.
+    let retired = agents[1].id.clone();
+    devworks_core::ports::storage::run_write(
+        engine.host().runtime().store().as_ref(),
+        WriteOptions::fixture(),
+        move |tx| {
+            let mut assignment = tx.runs().assignment(&retired)?.unwrap();
+            let expected = assignment.revision;
+            assignment.state = devworks_core::ports::storage::AssignmentState::Completed;
+            assignment.slot_held = false;
+            assignment.revision += 1;
+            tx.runs().update_assignment(&assignment, expected)
+        },
+    )
+    .unwrap();
+    h.state_mut().on_exit();
+    drop(h);
+    let mut saved = devworks_desktop::memory::Memory::load(&root.memory());
+    saved.linked_session = Some(worker_session.as_str().into());
+    saved.save(&root.memory()).unwrap();
+    let mut h = harness(shell(&engine, &root, Script::default()), 1500.0, 1000.0);
+    settle(&mut h);
+    let record = h
+        .state()
+        .chat
+        .selected_session()
+        .expect("the worker's history");
+    assert_eq!(record.id, worker_session);
+    assert!(
+        !record.closed,
+        "the retained transcript remains open in storage"
+    );
+    assert_eq!(record.accepts_input, Some(false));
+    let mut stale: serde_json::Value = serde_json::from_slice(&ops::append_message(
+        &*b,
+        worker_session.as_str(),
+        record.revision.get(),
+        "Late send",
+        &[],
+    ))
+    .unwrap();
+    stale["schemaRevision"] = json!(33);
+    let result = ops::appended(b.command("sessions.append_message", stale.to_string().as_bytes()));
+    assert!(matches!(result, Err(ops::Failure::Refused(fault))
+        if fault.target_kind.is_some_and(|target| target.0 == "assignment_retired")));
+
+    assert!(
+        h.get_by_role_and_label(Role::Button, ATTACH_LABEL)
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        h.get_by_role_and_label(Role::Button, SEND_LABEL)
+            .accesskit_node()
+            .is_disabled()
     );
 }
 

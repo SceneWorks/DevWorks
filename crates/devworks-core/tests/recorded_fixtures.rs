@@ -479,7 +479,8 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-249 negotiates knowledge.search at revision 30 (retrieval mode and work limit).
     // DW-250 negotiates knowledge.search at revision 31 (token budget).
     // DW-456 negotiates reviews.list at revision 32 (repository review history).
-    assert_eq!(admitted.len(), 765);
+    // DW-458 negotiates six operations returning SessionRecord at revision 33.
+    assert_eq!(admitted.len(), 771);
 }
 
 #[test]

@@ -1823,6 +1823,20 @@ pub struct SessionRecord {
     )]
     #[schemars(with = "Counter", extend("x-since" = 2))]
     pub last_activity_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ProjectId", extend("x-since" = 33))]
+    pub project_id: Option<ProjectId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 33))]
+    pub accepts_input: Option<bool>,
 }
 impl Check for SessionRecord {
     fn check(&self) -> Result<(), String> {
@@ -1834,6 +1848,8 @@ impl Check for SessionRecord {
         self.closed.check()?;
         self.created_at_ms.check()?;
         self.last_activity_ms.check()?;
+        self.project_id.check()?;
+        self.accepts_input.check()?;
         super::domain_rules::record(
             "SessionRecord",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
@@ -1849,6 +1865,12 @@ impl Revisioned for SessionRecord {
         }
         if revision < 2 {
             self.last_activity_ms = None;
+        }
+        if revision < 33 {
+            self.project_id = None;
+        }
+        if revision < 33 {
+            self.accepts_input = None;
         }
     }
 }
