@@ -4150,9 +4150,12 @@ fn eval_rollback_reopens_the_router_owner_and_preserves_independent_tier_members
     let captured = first_tier.payload["evidence"]["derivedRoutes"]["candidate"]
         .as_array()
         .unwrap();
-    assert!(captured.iter().any(|r| r["model"] == "monitored-model"
-        && r["connection"] == "retained-route"
-        && r["digest"] == json!(expected)));
+    assert!(
+        captured.iter().any(|r| r["model"] == "monitored-model"
+            && r["connection"] == "retained-route"
+            && r["digest"] == json!(expected)),
+        "captured {captured:?}, expected {expected:?}"
+    );
     let change = Adoption::from_event(prior_change).unwrap().unwrap();
     let original_change = change.clone();
     let proposal = cx.write(move |tx| rollback_proposal(tx, &change));

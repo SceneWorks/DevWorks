@@ -166,9 +166,15 @@ pub(crate) fn tier_change(
     {
         return Ok(None);
     }
-    let default = descriptor(key)
-        .ok_or_else(|| super::invalid("tier setting"))?
-        .default_value();
+    let setting = descriptor(key).ok_or_else(|| super::invalid("tier setting"))?;
+    let resolved = |layer: &Layer| {
+        crate::settings::model::chain(setting, std::slice::from_ref(layer))
+            .map_err(|_| super::invalid("invalid stored tier setting"))?
+            .into_iter()
+            .next()
+            .map(|entry| entry.value.value.0)
+            .ok_or_else(|| super::invalid("missing effective tier setting"))
+    };
     let arm = |value: &Value, expected: &SubjectRevision| -> Result<Vec<Route>, StorageError> {
         if canonical_digest(value).ok().as_deref() != Some(expected.content.as_str()) {
             return Ok(vec![]);
@@ -190,9 +196,12 @@ pub(crate) fn tier_change(
     let Some(prior) = &change.baseline else {
         return Ok(None);
     };
+    let mut next = current.clone();
+    next.values = plan.values.clone();
+    next.revision += 1;
     Ok(Some(json!(Routes {
-        baseline: arm(current.values.get(key).unwrap_or(&default), prior)?,
-        candidate: arm(plan.values.get(key).unwrap_or(&default), &change.candidate)?,
+        baseline: arm(&resolved(current)?, prior)?,
+        candidate: arm(&resolved(&next)?, &change.candidate)?,
     })))
 }
 
