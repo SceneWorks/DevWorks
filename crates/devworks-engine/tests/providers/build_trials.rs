@@ -196,6 +196,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         captured_at_ms: 100,
         task: "Inspect the public fixture.".into(),
         files: Default::default(),
+        source_files: Default::default(),
         new_paths: Default::default(),
         read_only: true,
         checks_pass: true,
