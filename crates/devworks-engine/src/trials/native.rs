@@ -882,11 +882,6 @@ impl NativeTrials {
         self
     }
 
-    pub fn with_runtime(mut self, runtime: &Arc<crate::Runtime>) -> Self {
-        self.parent_runtime = Some(Arc::downgrade(runtime));
-        self
-    }
-
     async fn begin_arms(
         &self,
         ctx: &InvocationContext,
@@ -1718,6 +1713,18 @@ fn receipt(
 }
 
 impl crate::Runtime {
+    /// Open the same trial executor with the owning native Runtime available to managed roles.
+    pub fn managed_trial_executor(
+        self: &Arc<Self>,
+        git: PathBuf,
+        storage: Arc<dyn GitTransportFiles>,
+    ) -> Option<NativeTrials> {
+        self.managed_assignments()?;
+        let mut trials = self.trial_executor(git, storage)?;
+        trials.parent_runtime = Some(Arc::downgrade(self));
+        Some(trials)
+    }
+
     pub fn trial_executor(
         &self,
         git: PathBuf,

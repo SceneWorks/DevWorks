@@ -628,6 +628,7 @@ pub(crate) fn evaluate_for(
 ) -> Result<Value, StorageError> {
     let suites = applicable(read, scope, &change.subject)?;
     let prepared = fingerprint(read, scope, change, &suites)?;
+    let managed_subject = super::managed_profile::measures_managed_auto(&change.subject);
     let mut results = Vec::new();
     for (item, rev) in &suites {
         let stored = read
@@ -636,7 +637,7 @@ pub(crate) fn evaluate_for(
         let mut result = stored
             .filter(|r| r.body["preparation"] == prepared)
             .map(|r| r.body);
-        if super::managed_profile::measures_managed_auto(&change.subject) {
+        if managed_subject {
             let proof = result
                 .as_mut()
                 .and_then(|body| body.as_object_mut()?.remove("managedProof"));
@@ -663,7 +664,7 @@ pub(crate) fn evaluate_for(
             .find(|s| results.iter().any(|r| r["label"] == *s))
             .unwrap_or("improved")
     };
-    let contrast = if results.is_empty() {
+    let contrast = if results.is_empty() && !managed_subject {
         read.config()
             .current(scope, &namespace(change, None))?
             .filter(|r| r.body["preparation"] == prepared)

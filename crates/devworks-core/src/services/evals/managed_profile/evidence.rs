@@ -114,6 +114,7 @@ fn paid_trial(
             || result["producer"] != json!(managed.assignment_producer)
             || result["child"] != json!(managed.child_store)
             || result["monetaryComplete"] != true
+            || !result["pricedMicroUsd"].as_i64().is_some_and(|amount| amount >= 0)
         {
             return Ok(false);
         }
