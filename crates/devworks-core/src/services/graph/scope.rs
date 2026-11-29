@@ -10,12 +10,7 @@ use crate::services::kernel::{Failure, Refusal};
 use crate::services::projects::{visible_project, visible_repository};
 use std::collections::BTreeSet;
 
-pub(super) fn overlay(view: &StoredView) -> bool {
-    view.coverage.get("head").is_some()
-        || view.coverage.get("overlayId").is_some()
-        || view.branch_id.is_some()
-        || view.worktree_id.is_some()
-}
+pub(super) use crate::kernel::graph_view::overlay;
 
 /// Numeric publication revision is separate from the snapshot's Git object identity.
 pub(super) fn witness(

@@ -2179,6 +2179,7 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::AnalysisEvidence(_)
                         | TaskOutput::RepositoryDocumentation(_)
                         | TaskOutput::SystemOneCompletion(_)
+                        | TaskOutput::IncomingMcp { .. }
                         | TaskOutput::RepositoryDeletionPreview(_)
                         | TaskOutput::RepositoryDeleted(_)
                         | TaskOutput::WorkspaceArchive(_)
@@ -2271,6 +2272,7 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::AnalysisEvidence(_)
                             | TaskOutput::RepositoryDocumentation(_)
                             | TaskOutput::SystemOneCompletion(_)
+                            | TaskOutput::IncomingMcp { .. }
                             | TaskOutput::RepositoryDeletionPreview(_)
                             | TaskOutput::RepositoryDeleted(_)
                             | TaskOutput::WorkspaceArchive(_)
