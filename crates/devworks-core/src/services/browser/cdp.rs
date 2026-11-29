@@ -327,9 +327,12 @@ impl Cdp {
             self.closed = true;
             return Err(CdpError::Transport(e));
         }
-        let deadline = self.clock.monotonic_now() + timeout;
+        let deadline = crate::ports::MonotonicDeadline::new(
+            self.clock.as_ref(),
+            self.clock.monotonic_now() + timeout,
+        );
         loop {
-            let left = self.clock.remaining_until(deadline);
+            let left = deadline.remaining(self.clock.as_ref());
             if left.is_zero() {
                 return Err(CdpError::Timeout(method.to_owned()));
             }
@@ -358,9 +361,12 @@ impl Cdp {
     /// Reads whatever arrives within `budget` (events only), returning early once nothing more
     /// arrives within `quiet`.
     pub fn pump(&mut self, budget: Duration, quiet: Duration) -> Result<(), CdpError> {
-        let deadline = self.clock.monotonic_now() + budget;
+        let deadline = crate::ports::MonotonicDeadline::new(
+            self.clock.as_ref(),
+            self.clock.monotonic_now() + budget,
+        );
         loop {
-            let left = self.clock.remaining_until(deadline);
+            let left = deadline.remaining(self.clock.as_ref());
             if left.is_zero() {
                 return Ok(());
             }

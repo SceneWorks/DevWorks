@@ -280,25 +280,10 @@ fn receipt_replay_and_explicit_retry_preserve_one_exact_checkpoint() {
 #[test]
 fn the_composed_document_indexer_uses_the_injected_clock_at_its_cutoff() {
     use devworks_adapters::{power::NativePower, process::NativeProcessHost};
-    use devworks_core::ports::{Clock, ManualMonotonicClock, MonotonicClock};
+    use devworks_core::ports::MonotonicClock;
     use devworks_core::services::documents::extraction::ExtractionError;
     use devworks_engine::documents::indexing::DocumentComposition;
     use devworks_engine::{ArtifactComposition, Composition, RuntimeConfig, boot};
-
-    struct SimulatedClock {
-        wall: devworks_test_support::clock::TestClock,
-        monotonic: ManualMonotonicClock,
-    }
-    impl Clock for SimulatedClock {
-        fn now_ms(&self) -> devworks_core::protocol::Counter {
-            self.wall.now_ms()
-        }
-    }
-    impl MonotonicClock for SimulatedClock {
-        fn monotonic_now(&self) -> std::time::Instant {
-            self.monotonic.monotonic_now()
-        }
-    }
 
     struct DeadlineProbe(Arc<SimulatedClock>);
     impl DocumentProcessor for DeadlineProbe {
@@ -327,10 +312,7 @@ fn the_composed_document_indexer_uses_the_injected_clock_at_its_cutoff() {
     let h = Harness::new();
     let f = Fixture::open(&h);
     let note = imported(&f, b"# Evidence\nText.");
-    let clock = Arc::new(SimulatedClock {
-        wall: devworks_test_support::clock::TestClock::at_start(),
-        monotonic: ManualMonotonicClock::default(),
-    });
+    let clock = Arc::new(SimulatedClock::over(Arc::new(TestClock::at_start())));
     let mut config = RuntimeConfig::new(id("document-clock-test"));
     config.documents = Some(DocumentComposition {
         processor: Arc::new(DeadlineProbe(clock.clone())),

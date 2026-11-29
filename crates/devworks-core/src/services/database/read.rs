@@ -95,7 +95,9 @@ impl QueryHandler for DataExecutor {
             return Err(fault(query, DomainErrorCode::Cancelled));
         }
         let limits = DataLimits {
-            deadline: self.clock.monotonic_now() + Duration::from_millis(milliseconds as u64),
+            deadline: self.clock.native_deadline(
+                self.clock.monotonic_now() + Duration::from_millis(milliseconds as u64),
+            ),
             rows: (input.row_limit.get() as usize).min(MAX_ROWS),
             bytes: MAX_BYTES,
             columns: MAX_COLUMNS,

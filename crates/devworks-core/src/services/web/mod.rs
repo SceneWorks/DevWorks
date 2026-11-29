@@ -85,7 +85,7 @@ use crate::settings::catalog::{
 use crate::settings::model::{chain, current_layer};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The operations [`WebService`] is registered for.
 pub const OPERATIONS: [&str; 2] = ["web.search", "web.fetch"];
@@ -118,7 +118,7 @@ pub struct DecisionMedia<'a> {
     pub url: &'a str,
     pub video: bool,
     pub declared: Option<&'a str>,
-    pub deadline: Instant,
+    pub deadline: crate::ports::MonotonicDeadline,
     pub cancellation: &'a Cancellation,
     pub remaining_bytes: usize,
 }
@@ -155,14 +155,15 @@ impl WebService {
             |read| read_policy(read.configuration()),
         )
         .map_err(|_| unavailable())?;
+        let clock = self.clock.as_ref();
         let deadline = input
             .deadline
-            .min(self.clock.monotonic_now() + Duration::from_millis(policy.timeout_ms));
+            .capped(clock, Duration::from_millis(policy.timeout_ms));
         let cancels = vec![self.shutdown.clone(), input.cancellation.clone()];
-        let request = egress::Outgoing {
+        let mut request = egress::Outgoing {
             method: "GET",
             body: &[],
-            deadline,
+            deadline: deadline.native(clock),
             cancel: cancels.clone(),
             user_agent: USER_AGENT,
             accept: if input.video { "video/*" } else { "image/*" },
@@ -177,11 +178,12 @@ impl WebService {
                 &url,
                 port,
                 policy.allow_private,
-                deadline,
+                deadline.native(clock),
                 &cancels,
             ) else {
                 return Err(unavailable());
             };
+            request.deadline = deadline.native(clock);
             let response = egress::send(
                 &*self.ports.transport,
                 &url,
@@ -320,14 +322,14 @@ impl WebService {
     }
 
     /// The end of the request: `limit` from now, earlier when the caller's deadline is.
-    fn deadline(&self, env: &Preparation<'_>, limit: Duration) -> Instant {
+    fn deadline(&self, env: &Preparation<'_>, limit: Duration) -> crate::ports::MonotonicDeadline {
         let now = self.clock.monotonic_now();
         let mut end = now + limit;
         if let Some(d) = env.deadline_ms {
             let left = d.saturating_sub(self.clock.now_ms().get()).max(0) as u64;
             end = end.min(now + Duration::from_millis(left));
         }
-        end
+        crate::ports::MonotonicDeadline::new(self.clock.as_ref(), end)
     }
 }
 

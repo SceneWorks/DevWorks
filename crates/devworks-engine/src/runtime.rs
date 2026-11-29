@@ -3624,7 +3624,10 @@ impl Runtime {
             let stopped: std::collections::HashSet<_> =
                 stopped.stopped.iter().map(|(id, _)| id.clone()).collect();
             let budget = left();
-            let deadline = self.clock.monotonic_now() + budget;
+            let deadline = devworks_core::ports::MonotonicDeadline::new(
+                self.clock.as_ref(),
+                self.clock.monotonic_now() + budget,
+            );
             let pass =
                 tokio::task::spawn_blocking(move || watchers.close_at_shutdown(&stopped, deadline));
             let _ = tokio::time::timeout(budget, pass).await;

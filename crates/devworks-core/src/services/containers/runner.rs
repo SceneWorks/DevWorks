@@ -88,7 +88,13 @@ impl ContainerRunner {
         if timeout.is_zero() || timeout > Duration::from_secs(3600) || max_output > 1_048_576 {
             return Err(CliError::Refused("container CLI bounds are invalid".into()));
         }
-        let deadline = self.processes.monotonic_clock().monotonic_now() + timeout;
+        let clock = self.monotonic_clock();
+        let end = clock.monotonic_now() + timeout;
+        let deadline = crate::ports::MonotonicDeadline::new(clock, end);
+        let stop_at = crate::ports::MonotonicDeadline::new(
+            clock,
+            end - (timeout / 5).min(Duration::from_secs(1)),
+        );
         let policy = LaunchPolicy {
             fs: &*self.filesystem,
             roots: &self.protected_roots,
@@ -113,11 +119,9 @@ impl ContainerRunner {
                 other => CliError::Refused(format!("container CLI launch refused: {other:?}")),
             })?;
         let Some((stdout, stderr)) = self.processes.take_output(&process) else {
-            let _ = self.processes.cancel(
-                &process,
-                Duration::ZERO,
-                self.processes.monotonic_clock().remaining_until(deadline),
-            );
+            let _ = self
+                .processes
+                .cancel(&process, Duration::ZERO, deadline.remaining(clock));
             return Err(CliError::Unknown("container CLI output unavailable".into()));
         };
         // Keep the streams separate: successful engine JSON on stdout must remain parseable
@@ -146,7 +150,7 @@ impl ContainerRunner {
                 (stdout, stderr),
                 [sink(&stdout_bytes), sink(&stderr_bytes)],
                 CapturePolicy {
-                    stop_at: deadline - (timeout / 5).min(Duration::from_secs(1)),
+                    stop_at,
                     term_grace: Duration::ZERO,
                     stop_wait: CaptureWait::Until(deadline),
                     drain_wait: CaptureWait::Until(deadline),

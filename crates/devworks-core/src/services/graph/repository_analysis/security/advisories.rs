@@ -87,7 +87,7 @@ pub(in crate::services::graph::repository_analysis) struct Feed {
 }
 pub(in crate::services::graph::repository_analysis) struct RequestBudget {
     remaining: usize,
-    deadline: Instant,
+    deadline: crate::ports::MonotonicDeadline,
     cancel: Cancellation,
     clock: Arc<dyn crate::ports::MonotonicClock>,
 }
@@ -99,7 +99,7 @@ impl RequestBudget {
     ) -> Self {
         Self {
             remaining: MAX_FEED_RESPONSES,
-            deadline,
+            deadline: crate::ports::MonotonicDeadline::new(clock.as_ref(), deadline),
             cancel,
             clock,
         }
@@ -231,19 +231,23 @@ impl Feed {
         if budget.remaining == 0 {
             return Err("AdvisoryResponseLimit");
         }
-        if budget.cancel.is_cancelled() || budget.clock.monotonic_now() >= budget.deadline {
+        let clock = budget.clock.as_ref();
+        if budget.cancel.is_cancelled() || budget.deadline.expired(clock) {
             return Err("AdvisoryDeadline");
         }
         let url = fixed_page(url, prefix)?;
         budget.remaining -= 1;
-        let deadline = budget
-            .deadline
-            .min(budget.clock.monotonic_now() + Duration::from_secs(5));
+        let deadline = budget.deadline.capped(clock, Duration::from_secs(5));
         let cancel = vec![budget.cancel.clone()];
         let port = egress::port(&url);
-        let egress::Admission::Allowed { addrs, .. } =
-            egress::admit_destination(self.resolver.as_ref(), &url, port, false, deadline, &cancel)
-        else {
+        let egress::Admission::Allowed { addrs, .. } = egress::admit_destination(
+            self.resolver.as_ref(),
+            &url,
+            port,
+            false,
+            deadline.native(clock),
+            &cancel,
+        ) else {
             return Err("AdvisoryDestinationUnavailable");
         };
         if !allowed() {
@@ -257,7 +261,7 @@ impl Feed {
             &egress::Outgoing {
                 method: "GET",
                 body: &[],
-                deadline,
+                deadline: deadline.native(clock),
                 cancel,
                 user_agent: crate::services::web::USER_AGENT,
                 accept: "application/json",

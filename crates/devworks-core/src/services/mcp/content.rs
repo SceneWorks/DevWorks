@@ -2,7 +2,7 @@ use super::*;
 use crate::ports::{Preparation, Prepared};
 use crate::protocol::records::{McpPrompt, McpResource};
 use crate::services::artifacts::observed::{Observed, ObservedFailure};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 enum ContentAnswer {
     Resources {
@@ -92,9 +92,16 @@ impl McpClientService {
             .deadline_ms
             .map(|until| {
                 let now = env.write(|tx| Ok(tx.now_ms()))?;
-                Ok::<_, StorageError>(self.clock.monotonic_now().checked_add(
-                    Duration::from_millis(until.saturating_sub(now).max(0) as u64),
-                ))
+                Ok::<_, StorageError>(
+                    self.clock
+                        .monotonic_now()
+                        .checked_add(Duration::from_millis(
+                            until.saturating_sub(now).max(0) as u64
+                        ))
+                        .map(|deadline| {
+                            crate::ports::MonotonicDeadline::new(self.clock.as_ref(), deadline)
+                        }),
+                )
             })
             .transpose()
             .map_err(|error| self.fault(error))?
@@ -333,11 +340,11 @@ impl McpClientService {
     fn content_budget(
         &self,
         env: &Preparation<'_>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::ports::MonotonicDeadline>,
     ) -> Result<Duration, DomainFault> {
         env.read(|_| Ok(())).map_err(|error| self.fault(error))?;
         let remaining = deadline.map_or(Duration::from_secs(15), |until| {
-            self.clock.remaining_until(until)
+            until.remaining(self.clock.as_ref())
         });
         if remaining.is_zero() {
             return Err(self.fault(StorageError::Cancelled));
@@ -351,7 +358,7 @@ impl McpClientService {
         ctx: &InvocationContext,
         query: &AdmittedQuery,
         env: &Preparation<'_>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::ports::MonotonicDeadline>,
         native: &Native,
         scope: &ConfigScope,
         server: &StoredServer,
@@ -437,7 +444,7 @@ impl McpClientService {
         ctx: &InvocationContext,
         query: &AdmittedQuery,
         env: &Preparation<'_>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::ports::MonotonicDeadline>,
         native: &Native,
         scope: &ConfigScope,
         server: &StoredServer,
@@ -481,7 +488,7 @@ impl McpClientService {
                     if cancellation
                         .as_ref()
                         .is_some_and(crate::ports::storage::Cancellation::is_cancelled)
-                        || deadline.is_some_and(|until| clock.monotonic_now() >= until)
+                        || deadline.is_some_and(|until| until.expired(clock.as_ref()))
                         || deadline_ms.is_some_and(|until| tx.now_ms() >= until)
                     {
                         return Err(StorageError::Cancelled);

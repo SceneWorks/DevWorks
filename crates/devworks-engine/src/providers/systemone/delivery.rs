@@ -99,15 +99,19 @@ impl SystemOne {
                 "SystemOne decision cancelled before dispatch".into(),
             ));
         }
-        let deadline = self.clock.monotonic_now()
-            + Duration::from_millis(
-                intent
-                    .input
-                    .timeout_ms
-                    .0
-                    .parse()
-                    .map_err(|_| StorageError::ScopeDenied)?,
-            );
+        let clock = self.clock.as_ref();
+        let deadline = devworks_core::ports::MonotonicDeadline::new(
+            clock,
+            clock.monotonic_now()
+                + Duration::from_millis(
+                    intent
+                        .input
+                        .timeout_ms
+                        .0
+                        .parse()
+                        .map_err(|_| StorageError::ScopeDenied)?,
+                ),
+        );
         let material = OwnedMaterials {
             store: &*self.store,
             artifacts: &*self.artifacts,
@@ -286,7 +290,7 @@ impl SystemOne {
                 AccessCredential::ApiKey(key) => Some(key),
                 AccessCredential::Bearer { .. } => return Err(StorageError::ScopeDenied),
             };
-            let timeout = self.clock.remaining_until(deadline).as_millis() as u64;
+            let timeout = deadline.remaining(clock).as_millis() as u64;
             if timeout == 0 {
                 return Ok(EffectOutcome::Failed(
                     "SystemOne decision deadline expired before dispatch".into(),

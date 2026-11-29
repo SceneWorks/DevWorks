@@ -22,6 +22,9 @@ impl MonotonicClock for SystemClock {
     fn monotonic_now(&self) -> Instant {
         SystemMonotonicClock.monotonic_now()
     }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        SystemMonotonicClock.native_deadline(deadline)
+    }
 }
 impl Clock for SystemClock {
     fn now_ms(&self) -> Counter {

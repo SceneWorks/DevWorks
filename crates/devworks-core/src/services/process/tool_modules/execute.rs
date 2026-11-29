@@ -556,8 +556,11 @@ impl ProcessToolService {
             (stdout, stderr),
             streams,
             CapturePolicy {
-                stop_at: self.processes.monotonic_clock().monotonic_now()
-                    + Duration::from_millis(timeout_ms as u64),
+                stop_at: crate::ports::MonotonicDeadline::new(
+                    self.processes.monotonic_clock(),
+                    self.processes.monotonic_clock().monotonic_now()
+                        + Duration::from_millis(timeout_ms as u64),
+                ),
                 term_grace: Duration::from_secs(1),
                 stop_wait: CaptureWait::For(Duration::from_secs(5)),
                 drain_wait: CaptureWait::For(Duration::from_secs(5)),

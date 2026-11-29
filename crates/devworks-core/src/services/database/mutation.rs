@@ -479,8 +479,10 @@ impl DataExecutor {
             .parameters(&context, &order, &input.params)
             .map_err(native_storage)?;
         let limits = DataLimits {
-            deadline: self.clock.monotonic_now()
-                + Duration::from_millis(input.timeout_ms.clamp(1, 30_000) as u64),
+            deadline: self.clock.native_deadline(
+                self.clock.monotonic_now()
+                    + Duration::from_millis(input.timeout_ms.clamp(1, 30_000) as u64),
+            ),
             rows: 0,
             bytes: 0,
             columns: 0,

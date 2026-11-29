@@ -3602,6 +3602,65 @@ fn a_stop_held_before_the_launch_records_its_tree_is_applied_at_launch() {
 /// that exited on its own before the stop keeps its own outcome.
 #[cfg(unix)]
 #[test]
+fn a_frozen_clock_cannot_prevent_escalating_a_native_process_stop() {
+    use devworks_core::ports::{ManualMonotonicClock, MonotonicClock};
+    use std::io::{BufRead, BufReader};
+    let _serial = serial();
+    let fx = Fx::new();
+    let clock = Arc::new(ManualMonotonicClock::default());
+    let started = clock.monotonic_now();
+    let sup = fx.supervisor().with_monotonic_clock(clock.clone());
+    let (fs, roots) = policy_parts();
+    let policy = LaunchPolicy {
+        fs: &fs,
+        roots: &roots,
+        protected_branches: &[],
+    };
+    let mut spec = shell("trap '' TERM; printf 'ready\\n'; sleep 6");
+    spec.capture_output = true;
+    let process = sup
+        .launch(
+            &fx.agent("agent-a", "project-a", "s-a"),
+            LaunchRequest {
+                spec,
+                operation_id: None,
+                lease: None,
+                approved_hold: false,
+            },
+            &policy,
+        )
+        .unwrap();
+    let (out, _err) = sup.take_output(&process).unwrap();
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(out).read_line(&mut line).unwrap();
+        let _ = send.send(line);
+    });
+    assert_eq!(
+        recv.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "ready\n"
+    );
+    let wall = Instant::now();
+    let outcome = sup
+        .cancel(&process, Duration::from_millis(25), Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            StopOutcome::Reaped {
+                graceful: false,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(wall.elapsed() < Duration::from_secs(5));
+    assert_eq!(clock.monotonic_now(), started);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_stop_that_ends_a_running_tree_is_recorded_on_the_process() {
     let _serial = serial();
     let fx = Fx::new();

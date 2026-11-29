@@ -227,7 +227,12 @@ impl BrowserEgress {
             return Err("no resolver is configured".into());
         };
         let addrs = resolver
-            .resolve(host, port, now + RESOLVE_BOUND, &[])
+            .resolve(
+                host,
+                port,
+                self.clock.native_deadline(now + RESOLVE_BOUND),
+                &[],
+            )
             .map_err(|f| f.reason().to_owned())?;
         let mut answers = self.answers.locked();
         if answers.len() >= KEPT_ANSWERS {

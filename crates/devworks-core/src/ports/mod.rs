@@ -45,7 +45,7 @@ use storage::{ApplicationStore, Cancellation, ReadSnapshot, StorageError, WriteT
 mod clock;
 #[cfg(any(test, feature = "test-support"))]
 pub use clock::ManualMonotonicClock;
-pub use clock::{MonotonicClock, SystemMonotonicClock};
+pub use clock::{MonotonicClock, MonotonicDeadline, SystemMonotonicClock};
 
 /// The host clock supplies UTC milliseconds for records and independent monotonic time
 /// for deadlines and elapsed measurements.

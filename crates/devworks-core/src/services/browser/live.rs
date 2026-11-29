@@ -1560,12 +1560,15 @@ impl Live {
             // A same-document navigation: no new document to wait for.
             return Ok(());
         };
-        let deadline = self.cdp.monotonic_clock().monotonic_now() + bounds.navigation;
+        let deadline = crate::ports::MonotonicDeadline::new(
+            self.cdp.monotonic_clock(),
+            self.cdp.monotonic_clock().monotonic_now() + bounds.navigation,
+        );
         while !self.targets[i].loaded.contains(&loader) {
             if closing() {
                 return Err(ActionError::Closing);
             }
-            if self.cdp.monotonic_clock().monotonic_now() >= deadline || self.targets[i].crashed {
+            if deadline.expired(self.cdp.monotonic_clock()) || self.targets[i].crashed {
                 // The navigation was dispatched; the snapshot shows what is there now.
                 break;
             }
@@ -2223,8 +2226,11 @@ impl Live {
         action: Value,
         bounds: &Bounds,
     ) -> Result<Vec<u8>, CdpError> {
-        let deadline = self.cdp.monotonic_clock().monotonic_now() + bounds.settle;
-        while self.cdp.monotonic_clock().monotonic_now() < deadline {
+        let deadline = crate::ports::MonotonicDeadline::new(
+            self.cdp.monotonic_clock(),
+            self.cdp.monotonic_clock().monotonic_now() + bounds.settle,
+        );
+        while !deadline.expired(self.cdp.monotonic_clock()) {
             self.pump(Duration::from_millis(25), bounds)?;
         }
         let t = &self.targets[i];

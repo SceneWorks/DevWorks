@@ -14,7 +14,7 @@ use crate::ports::storage::{
 use crate::protocol::{EventId, Id, OperationState, RootId};
 use crate::services::kernel::{counter, rev};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownReport {
@@ -117,12 +117,16 @@ impl ContainerService {
         })
     }
 
-    fn stop_agent_row(&self, row: &StoredContainer, deadline: Instant) -> Result<(), String> {
+    fn stop_agent_row(
+        &self,
+        row: &StoredContainer,
+        deadline: crate::ports::MonotonicDeadline,
+    ) -> Result<(), String> {
         let context = self
             .shutdown_context(row)
             .map_err(|error| format!("shutdown identity unavailable: {error}"))?;
         let backend = Backend::parse(&row.engine).ok_or("stored container backend invalid")?;
-        let remaining = self.runner.monotonic_clock().remaining_until(deadline);
+        let remaining = deadline.remaining(self.runner.monotonic_clock());
         if remaining.is_zero() {
             return Err("container shutdown deadline elapsed".into());
         }
@@ -143,7 +147,7 @@ impl ContainerService {
                 .map_err(|_| "container shutdown target invalid")?;
             let spec = bound_spec(&self.bindings, backend, args, None)
                 .map_err(|_| "container executable changed before shutdown")?;
-            let remaining = self.runner.monotonic_clock().remaining_until(deadline);
+            let remaining = deadline.remaining(self.runner.monotonic_clock());
             if remaining.is_zero() {
                 return Err("container shutdown deadline elapsed".into());
             }
@@ -162,7 +166,7 @@ impl ContainerService {
                 return Err("container shutdown CLI outcome needs inspection".into());
             }
         }
-        let remaining = self.runner.monotonic_clock().remaining_until(deadline);
+        let remaining = deadline.remaining(self.runner.monotonic_clock());
         if remaining.is_zero() {
             return Err("container shutdown deadline elapsed".into());
         }
@@ -203,7 +207,8 @@ impl ContainerService {
         revoked_only: bool,
         root: Option<&RootId>,
     ) -> ShutdownReport {
-        let deadline = self.runner.monotonic_clock().monotonic_now() + bound;
+        let clock = self.runner.monotonic_clock();
+        let deadline = crate::ports::MonotonicDeadline::new(clock, clock.monotonic_now() + bound);
         let mut report = ShutdownReport::default();
         let mut after: Option<Id> = None;
         loop {
@@ -360,11 +365,11 @@ impl ContainerService {
                     }
                 }
             }
-            if self.runner.monotonic_clock().monotonic_now() >= deadline && full {
+            if deadline.expired(clock) && full {
                 report.read_error =
                     Some("container shutdown deadline elapsed before inventory completed".into());
             }
-            if !full || self.runner.monotonic_clock().monotonic_now() >= deadline {
+            if !full || deadline.expired(clock) {
                 break;
             }
         }

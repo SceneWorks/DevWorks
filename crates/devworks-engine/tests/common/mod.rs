@@ -9,6 +9,7 @@ use devworks_core::context::{InvocationContext, PrincipalKind};
 use devworks_core::ports::storage::*;
 use devworks_core::ports::{
     AuthorityDenial, AuthorityPort, AuthorityRequest, Authorization, Clock, IdKind, IdSource,
+    ManualMonotonicClock, MonotonicClock,
 };
 use devworks_core::protocol::{ActorId, Counter, EventId, Id, OperationId, Revision};
 use devworks_core::registry::AuthorityClass;
@@ -63,6 +64,29 @@ pub fn help_startup_diagnostics<'a>(
 }
 
 pub use devworks_test_support::{T0, TestClock, TestIds};
+
+pub struct SimulatedClock {
+    pub wall: Arc<TestClock>,
+    pub monotonic: ManualMonotonicClock,
+}
+impl SimulatedClock {
+    pub fn over(wall: Arc<TestClock>) -> Self {
+        Self {
+            wall,
+            monotonic: ManualMonotonicClock::default(),
+        }
+    }
+}
+impl Clock for SimulatedClock {
+    fn now_ms(&self) -> Counter {
+        self.wall.now_ms()
+    }
+}
+impl MonotonicClock for SimulatedClock {
+    fn monotonic_now(&self) -> std::time::Instant {
+        self.monotonic.monotonic_now()
+    }
+}
 
 /// A temporary data root reopened across simulated process restarts.
 pub struct Harness {

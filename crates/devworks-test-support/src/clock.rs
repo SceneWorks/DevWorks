@@ -31,6 +31,9 @@ impl MonotonicClock for TestClock {
     fn monotonic_now(&self) -> Instant {
         SystemMonotonicClock.monotonic_now()
     }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        SystemMonotonicClock.native_deadline(deadline)
+    }
 }
 impl Clock for TestClock {
     fn now_ms(&self) -> Counter {
@@ -43,6 +46,9 @@ pub struct FixedClock;
 impl MonotonicClock for FixedClock {
     fn monotonic_now(&self) -> Instant {
         SystemMonotonicClock.monotonic_now()
+    }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        SystemMonotonicClock.native_deadline(deadline)
     }
 }
 impl Clock for FixedClock {
@@ -105,6 +111,9 @@ impl HookedClock {
 impl MonotonicClock for HookedClock {
     fn monotonic_now(&self) -> Instant {
         self.inner.monotonic_now()
+    }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        self.inner.native_deadline(deadline)
     }
 }
 impl Clock for HookedClock {

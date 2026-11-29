@@ -363,7 +363,7 @@ impl WebService {
         mut url: url::Url,
         policy: &WebPolicy,
         max_bytes: usize,
-        deadline: Instant,
+        deadline: crate::ports::MonotonicDeadline,
         redactor: &Redactor,
         trail: &mut Trail,
     ) -> Result<Fetched, Stop> {
@@ -372,7 +372,7 @@ impl WebService {
             if self.stopped(env) {
                 return Err(Stop::net(&NetFault::Cancelled { sent: false }, &shown));
             }
-            if self.clock.monotonic_now() >= deadline {
+            if deadline.expired(self.clock.as_ref()) {
                 return Err(Stop::net(
                     &NetFault::NotSent {
                         reason: "the time limit passed".into(),
@@ -382,8 +382,24 @@ impl WebService {
                 ));
             }
             let port = egress::port(&url);
-            let addrs = self.admit(env, &url, port, policy, deadline, &shown, trail)?;
-            let response = self.send(env, &url, port, &addrs, deadline, &shown, trail)?;
+            let addrs = self.admit(
+                env,
+                &url,
+                port,
+                policy,
+                deadline.native(self.clock.as_ref()),
+                &shown,
+                trail,
+            )?;
+            let response = self.send(
+                env,
+                &url,
+                port,
+                &addrs,
+                deadline.native(self.clock.as_ref()),
+                &shown,
+                trail,
+            )?;
             let status = response.status;
             if REDIRECTS.contains(&status)
                 && let Some(location) = response.header("location").map(str::to_owned)
@@ -567,7 +583,7 @@ impl WebService {
         url: url::Url,
         mut response: HopResponse,
         max_bytes: usize,
-        deadline: Instant,
+        deadline: crate::ports::MonotonicDeadline,
         shown: &str,
         trail: &mut Trail,
     ) -> Result<Fetched, Stop> {
@@ -617,7 +633,7 @@ impl WebService {
             if self.stopped(env) {
                 return Err(Stop::net(&NetFault::Cancelled { sent: true }, shown));
             }
-            if self.clock.monotonic_now() >= deadline {
+            if deadline.expired(self.clock.as_ref()) {
                 return Err(Stop::net(
                     &NetFault::AfterSend {
                         reason: "the time limit passed while reading the body".into(),

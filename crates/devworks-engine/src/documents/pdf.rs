@@ -1,4 +1,5 @@
 use devworks_core::{
+    ports::MonotonicDeadline,
     ports::process::{ControlChannel, ControlPipe, ProcessHost, ProcessSpec, ProcessTree},
     services::documents::{
         extraction::{ExtractionControl, ExtractionError, ExtractionInput},
@@ -63,7 +64,8 @@ impl PdfWorker {
             deadline: control.deadline.min(cap),
             clock: control.clock,
         };
-        check(&control)?;
+        let deadline = MonotonicDeadline::new(control.clock, control.deadline);
+        check(&control, deadline)?;
         if self.worker_unconfirmed.load(Ordering::Acquire) {
             return Err(PdfFailure::CleanupUnconfirmed);
         }
@@ -82,7 +84,7 @@ impl PdfWorker {
             return Err(PdfFailure::Unavailable);
         }
         let slot = Arc::new(Slot::take(self.active.clone())?);
-        check(&control)?;
+        check(&control, deadline)?;
         let program = self
             .program
             .to_str()
@@ -112,6 +114,7 @@ impl PdfWorker {
             source.bytes.to_vec(),
             operation,
             &control,
+            deadline,
             slot,
         )
         .inspect_err(|error| {
@@ -119,7 +122,7 @@ impl PdfWorker {
                 self.worker_unconfirmed.store(true, Ordering::Release);
             }
         })?;
-        check(&control)?;
+        check(&control, deadline)?;
         reply.validate(source.version.sha256.as_str(), operation)?;
         match reply.result {
             PdfResult::Failed { error } => Err(error),
@@ -147,11 +150,15 @@ impl Drop for Slot {
     }
 }
 
-fn check(control: &ExtractionControl<'_>) -> Result<(), PdfFailure> {
+fn check(control: &ExtractionControl<'_>, deadline: MonotonicDeadline) -> Result<(), PdfFailure> {
     control.check().map_err(|error| match error {
         ExtractionError::Cancelled => PdfFailure::Cancelled,
         _ => PdfFailure::Deadline,
-    })
+    })?;
+    if deadline.expired(control.clock) {
+        return Err(PdfFailure::Deadline);
+    }
+    Ok(())
 }
 
 fn supervise(
@@ -160,6 +167,7 @@ fn supervise(
     bytes: Vec<u8>,
     operation: PdfOperation,
     control: &ExtractionControl<'_>,
+    deadline: MonotonicDeadline,
     slot: Arc<Slot>,
 ) -> Result<PdfReply, PdfFailure> {
     let (send, recv) = mpsc::sync_channel(1);
@@ -173,7 +181,7 @@ fn supervise(
             let _ = send.send(exchange(channel, &bytes, operation));
         });
     let result = match started {
-        Ok(_) => wait_for_reply(&mut *child, &recv, control),
+        Ok(_) => wait_for_reply(&mut *child, &recv, control, deadline),
         Err(_) => Err(PdfFailure::Unavailable),
     };
     if result.is_err() && !stop_and_reap(&mut *child) {
@@ -198,6 +206,7 @@ fn wait_for_reply(
     child: &mut dyn ProcessTree,
     recv: &mpsc::Receiver<Result<PdfReply, PdfFailure>>,
     control: &ExtractionControl<'_>,
+    deadline: MonotonicDeadline,
 ) -> Result<PdfReply, PdfFailure> {
     let mut reply = None;
     // A worker that dies mid-reply closes its pipe before its exit is observed, so the
@@ -205,7 +214,7 @@ fn wait_for_reply(
     // worker crashed, for at most EXIT_GRACE.
     let mut failed: Option<(PdfFailure, Instant)> = None;
     loop {
-        check(control)?;
+        check(control, deadline)?;
         let tree = child.poll().map_err(|_| PdfFailure::Crashed)?;
         if tree.empty && tree.exit_code != Some(0) {
             return Err(PdfFailure::Crashed);
@@ -237,7 +246,7 @@ fn wait_for_reply(
         {
             return Ok(reply);
         }
-        thread::sleep(POLL.min(control.clock.remaining_until(control.deadline)));
+        thread::sleep(POLL.min(deadline.remaining(control.clock)));
     }
 }
 
@@ -327,7 +336,36 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(10),
             cancelled: &|| false,
         };
-        wait_for_reply(&mut tree, &recv, &control).unwrap_err()
+        let deadline = MonotonicDeadline::new(control.clock, control.deadline);
+        wait_for_reply(&mut tree, &recv, &control, deadline).unwrap_err()
+    }
+
+    #[test]
+    fn a_stalled_worker_hits_the_native_deadline_while_the_injected_clock_is_frozen() {
+        use devworks_core::ports::{ManualMonotonicClock, MonotonicClock};
+        let clock = ManualMonotonicClock::default();
+        let start = clock.monotonic_now();
+        let mut tree = Exiting {
+            identity: NativeIdentity {
+                pid: 1,
+                birth: "test".into(),
+                group: None,
+            },
+            running: 10,
+            exit_code: Some(101),
+        };
+        let (_send, recv) = mpsc::sync_channel(1);
+        let control = ExtractionControl {
+            clock: &clock,
+            deadline: start + Duration::from_millis(20),
+            cancelled: &|| false,
+        };
+        let deadline = MonotonicDeadline::new(control.clock, control.deadline);
+        assert!(matches!(
+            wait_for_reply(&mut tree, &recv, &control, deadline),
+            Err(PdfFailure::Deadline)
+        ));
+        assert_eq!(clock.monotonic_now(), start);
     }
 
     #[test]
