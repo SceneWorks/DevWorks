@@ -14,9 +14,10 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 mod delivery;
-pub(crate) use delivery::{SystemOne, completion};
+pub(crate) use delivery::{ManagedDelivery, SystemOne, completion};
 
 pub(crate) struct DecisionProduction {
+    pub custody: Option<std::sync::Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     pub context: InvocationContext,
     pub logical: RequestAdmission,
     pub request: AttemptRequest,

@@ -695,3 +695,36 @@ async fn provision(
     }
     result
 }
+
+impl ManagedProfile {
+    pub(super) fn parent_store(&self) -> &Arc<dyn ApplicationStore> {
+        &self.owner.parent
+    }
+    pub(super) fn parent_person(&self) -> &InvocationContext {
+        &self.request.person
+    }
+}
+
+impl ManagedProfile {
+    pub async fn classifier_context(
+        &self,
+    ) -> Result<devworks_core::providers::context::ProviderContext, StorageError> {
+        let material = crate::agent_turns::classifier_assignment_context(
+            self.store().as_ref(),
+            self.actor(),
+            self.agent(),
+        )?;
+        (digest(&material) == *self.classifier_input())
+            .then_some(material)
+            .ok_or(StorageError::ScopeDenied)
+    }
+    pub async fn agent_context(
+        &self,
+    ) -> Result<devworks_core::providers::context::ProviderContext, StorageError> {
+        let material =
+            crate::agent_turns::initial_context(self.store().as_ref(), self.actor(), self.agent())?;
+        (digest(&material) == *self.agent_input())
+            .then_some(material)
+            .ok_or(StorageError::ScopeDenied)
+    }
+}

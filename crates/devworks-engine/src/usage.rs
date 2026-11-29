@@ -42,6 +42,7 @@ pub struct UsageDrain {
 }
 
 struct Production {
+    custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     context: devworks_core::context::InvocationContext,
     logical: devworks_core::services::router::RequestAdmission,
     category: devworks_core::services::router::accounting::ReportCategory,
@@ -205,6 +206,7 @@ impl UsageRuntime {
         sink: Option<Box<dyn OwnedInferenceSink>>,
     ) -> Result<DriveOutcome, StorageError> {
         self.produce_prepared(Production {
+            custody: None,
             context,
             logical,
             category,
@@ -222,6 +224,7 @@ impl UsageRuntime {
         production: crate::providers::driver::NativeProduction,
     ) -> Result<DriveOutcome, StorageError> {
         let crate::providers::driver::NativeProduction {
+            custody,
             source_fences,
             context,
             logical,
@@ -233,6 +236,7 @@ impl UsageRuntime {
             cancellation,
         } = production;
         self.produce_prepared(Production {
+            custody,
             context,
             logical,
             category,
@@ -251,6 +255,7 @@ impl UsageRuntime {
         production: crate::providers::systemone::DecisionProduction,
     ) -> Result<DriveOutcome, StorageError> {
         self.produce_prepared(Production {
+            custody: production.custody,
             source_fences: production.source_fences,
             context: production.context,
             logical: production.logical,
@@ -268,6 +273,7 @@ impl UsageRuntime {
         production: Production,
     ) -> Result<DriveOutcome, StorageError> {
         let Production {
+            custody,
             source_fences,
             context,
             logical,
@@ -353,8 +359,14 @@ impl UsageRuntime {
             {
                 return Err(StorageError::Cancelled);
             }
-            let admission =
-                host.admit_fenced(context, logical, category, request, source_fences)?;
+            let admission = host.admit_with_custody(
+                context,
+                logical,
+                category,
+                request,
+                source_fences,
+                custody.clone(),
+            )?;
             let attempt = match admission {
                 devworks_core::services::usage::accounting::Admission::Admitted {
                     attempt, ..
@@ -389,7 +401,7 @@ impl UsageRuntime {
                 runtime: runtime.clone(),
                 id: attempt.attempt_id.clone(),
             };
-            host.drive_with_sink(attempt.attempt_id, source, sink, cancellation)
+            host.drive_with_custody(attempt.attempt_id, source, sink, cancellation, custody)
         })
         .await
         .unwrap_or_else(|e| Err(e.storage()))

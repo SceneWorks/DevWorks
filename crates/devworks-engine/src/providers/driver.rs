@@ -120,6 +120,7 @@ impl EmbeddingRegistration {
     }
 }
 pub struct NativeProviders {
+    pub(crate) managed_decisions: std::sync::OnceLock<std::sync::Weak<super::systemone::SystemOne>>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     connections: Arc<ConnectionService>,
@@ -159,6 +160,7 @@ pub struct ProviderInvocation {
     pub result: ProviderResult,
 }
 pub(crate) struct NativeProduction {
+    pub custody: Option<std::sync::Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     pub source_fences: Vec<devworks_core::ports::AuthorityFence>,
     pub context: InvocationContext,
     pub logical: RequestAdmission,
@@ -360,6 +362,7 @@ impl NativeProviders {
             composition,
             live: Arc::new(super::live::LiveTurns::default()),
             package_codecs: Default::default(),
+            managed_decisions: Default::default(),
         })
     }
     pub(crate) fn verify_instruction_material(
@@ -479,6 +482,16 @@ impl NativeProviders {
         invocation: NativeInvocation,
         cancellation: Option<Cancellation>,
     ) -> Result<ProviderInvocation, StorageError> {
+        self.produce_with_custody(invocation, cancellation, None)
+            .await
+    }
+
+    pub(crate) async fn produce_with_custody(
+        self: &Arc<Self>,
+        invocation: NativeInvocation,
+        cancellation: Option<Cancellation>,
+        custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+    ) -> Result<ProviderInvocation, StorageError> {
         let NativeInvocation {
             source_fences,
             instruction_targets,
@@ -572,7 +585,7 @@ impl NativeProviders {
             || (compaction && nested.is_some())
             || (classification
                 && (!matches!(request.purpose, InferencePurpose::Semantic)
-                    || nested.is_some()
+                    || (nested.is_some() && custody.is_none())
                     || logical.pin_id.is_some()))
         {
             return Err(StorageError::ScopeDenied);
@@ -783,6 +796,7 @@ impl NativeProviders {
         let shared = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(ProviderResult::default()));
         let source = LazySource {
+            custody: custody.clone(),
             owner: self.clone(),
             context: context.clone(),
             request: request.clone(),
@@ -808,6 +822,7 @@ impl NativeProviders {
         let accounting = self
             .usage
             .produce_native(NativeProduction {
+                custody,
                 source_fences,
                 cancellation,
                 context,
@@ -1376,6 +1391,7 @@ impl NativeProviders {
 }
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
+    custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     owner: Arc<NativeProviders>,
     context: InvocationContext,
     request: InferenceRequest,
@@ -1435,6 +1451,7 @@ impl OwnedInferenceSource for LazySource {
         let publication = prepared.clone();
         let expected_revision = connection.revision;
         let source_fences = self.source_fences.clone();
+        let custody = self.custody.clone();
         let context_head_fence = self.context_head_fence.clone();
         let instruction_request = self.request.clone();
         let instruction_targets = self.instruction_targets.clone();
@@ -1462,12 +1479,16 @@ impl OwnedInferenceSource for LazySource {
             let captured = captured.clone();
             let publication = publication.clone();
             let source_fences = source_fences.clone();
+            let custody = custody.clone();
             let context_head_fence = context_head_fence.clone();
             owner
                 .usage
                 .accounting_fence()
                 .write(owner.store.as_ref(), move |tx| {
                     super::sink::validate(tx, &context, &captured)?;
+                    if let Some(custody) = &custody {
+                        custody.before_send(tx, &captured)?;
+                    }
                     if let Some(fence) = &context_head_fence {
                         fence.check(tx)?;
                     }

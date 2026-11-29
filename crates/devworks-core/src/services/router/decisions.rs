@@ -382,6 +382,13 @@ fn prior_allocation(operation: &OperationRecord) -> Result<Option<Allocation>, S
         .transpose()
 }
 
+/// The ordered native allocation actually recorded for this operation, after pool rotation.
+pub fn allocated_candidates(operation: &OperationRecord) -> Result<Vec<Candidate>, StorageError> {
+    prior_allocation(operation)?
+        .map(|allocation| allocation.candidates)
+        .ok_or(StorageError::ViewUnavailable)
+}
+
 /// The exact logical request identity for one candidate in one SystemOne pass.
 pub fn candidate_request_id(operation: &OperationId, model: &Id) -> Result<Id, StorageError> {
     Id::new(format!(

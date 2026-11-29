@@ -74,6 +74,26 @@ pub enum DriveOutcome {
     CancelledBeforeDispatch,
 }
 
+/// Additional custody of a native attempt borrowed by a managed evaluation. Both calls
+/// run inside the owner's write transaction, before a reservation or dispatch can commit.
+pub trait AttemptCustody: Send + Sync {
+    fn before_send(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError>;
+    fn claim(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError>;
+    fn dispatch(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError>;
+}
+
 pub struct AttemptHost {
     store: Arc<dyn ApplicationStore>,
     control: Arc<ControlService>,
@@ -136,6 +156,18 @@ impl AttemptHost {
         request: accounting::AttemptRequest,
         source_fences: Vec<crate::ports::AuthorityFence>,
     ) -> Result<Admission, StorageError> {
+        self.admit_with_custody(context, logical, category, request, source_fences, None)
+    }
+
+    pub fn admit_with_custody(
+        &self,
+        context: crate::context::InvocationContext,
+        logical: crate::services::router::RequestAdmission,
+        category: crate::services::router::accounting::ReportCategory,
+        request: accounting::AttemptRequest,
+        source_fences: Vec<crate::ports::AuthorityFence>,
+        custody: Option<Arc<dyn AttemptCustody>>,
+    ) -> Result<Admission, StorageError> {
         if logical.request_id != request.request_id {
             return Err(StorageError::ScopeDenied);
         }
@@ -165,7 +197,17 @@ impl AttemptHost {
             } else {
                 router.admit_owned_request(tx, &context, &logical, category)?;
             }
-            router.admit_attempt_with_process(tx, &control, &context, &request, process.as_ref())
+            let admission = router.admit_attempt_with_process(
+                tx,
+                &control,
+                &context,
+                &request,
+                process.as_ref(),
+            )?;
+            if let (Some(custody), Admission::Admitted { attempt, .. }) = (&custody, &admission) {
+                custody.claim(tx, attempt)?;
+            }
+            Ok(admission)
         };
         self.fence
             .admit(self.store.as_ref(), work, |admission| match admission {
@@ -187,9 +229,20 @@ impl AttemptHost {
     pub fn drive_with_sink(
         &self,
         id: Id,
+        source: Box<dyn OwnedInferenceSource>,
+        sink: Option<Box<dyn OwnedInferenceSink>>,
+        cancellation: Cancellation,
+    ) -> Result<DriveOutcome, StorageError> {
+        self.drive_with_custody(id, source, sink, cancellation, None)
+    }
+
+    pub fn drive_with_custody(
+        &self,
+        id: Id,
         mut source: Box<dyn OwnedInferenceSource>,
         mut sink: Option<Box<dyn OwnedInferenceSink>>,
         cancellation: Cancellation,
+        custody: Option<Arc<dyn AttemptCustody>>,
     ) -> Result<DriveOutcome, StorageError> {
         if cancellation.is_cancelled() {
             self.write(move |tx| {
@@ -202,7 +255,22 @@ impl AttemptHost {
         let dispatch_id = id.clone();
         let admission = self.write(move |tx| {
             let dispatch = tx.savepoint()?;
-            let admission = match router.mark_attempt_dispatched(tx, &control, &dispatch_id) {
+            let checked = router
+                .mark_attempt_dispatched(tx, &control, &dispatch_id)
+                .and_then(|result| {
+                    if let (
+                        Some(custody),
+                        Admission::Admitted {
+                            attempt,
+                            reused: false,
+                        },
+                    ) = (&custody, &result)
+                    {
+                        custody.dispatch(tx, attempt)?;
+                    }
+                    Ok(result)
+                });
+            let admission = match checked {
                 Ok(admission) => {
                     tx.release(dispatch)?;
                     admission

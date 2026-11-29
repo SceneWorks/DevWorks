@@ -113,71 +113,22 @@ pub(crate) async fn assign(
     engine: &TurnEngine,
     ctx: &InvocationContext,
     origin: String,
-    mut material: ProviderContext,
+    material: ProviderContext,
     cancel: &Cancellation,
     capacity: Option<&mut EffectCapacity<'_>>,
 ) -> Result<(), TurnError> {
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     check_cancel(cancel)?;
 
-    let owner_context = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-        let owner = auxiliary::ownership(read, &engine.store().info(), ctx)
-            .map_err(|_| StorageError::ScopeDenied)?;
-        let mut context = format!("Assigned role: {}", owner.role);
-        if let (Some(project_id), Some(root_id)) = (ctx.project_id(), ctx.root_id()) {
-            let project = read
-                .projects()
-                .project(project_id)?
-                .ok_or(StorageError::ScopeDenied)?;
-            let root = read
-                .work()
-                .work(&root_id.0)?
-                .ok_or(StorageError::ScopeDenied)?;
-            if root.project_id != *project_id || project.lifecycle != "Active" {
-                return Err(StorageError::ScopeDenied);
-            }
-            context.push_str(&format!(
-                "\nProject: {}\nWork: {}",
-                project.name, root.title
-            ));
-        }
-        Ok(context)
-    })?;
-    let saved_role = std::mem::take(&mut material.instructions)
-        .into_iter()
-        .map(|block| block.text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let owner_context = if saved_role.is_empty() {
-        owner_context
-    } else {
-        format!("{owner_context}\nAssigned role instructions:\n{saved_role}")
-    };
-    let rubric = RUBRIC
-        .iter()
-        .map(|(tier, description)| format!("{tier}: {description}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    material.instructions = vec![TextBlock {
-        text: format!(
-            "{CLASSIFIER_INSTRUCTIONS}\nReturn exactly one of Low, Mid, High, Max.\nRubric version {RUBRIC_VERSION}\n{rubric}"
-        ),
-        cache: None,
-    }];
-    material.messages.insert(
-        0,
-        Message {
-            role: MessageRole::User,
-            content: vec![ContentBlock::Text {
-                text: owner_context,
-                cache: None,
-            }],
-        },
-    );
-    // The common encoder applies the request's response headroom as the output limit on
-    // endpoints that support it. A Codex subscription must omit that wire parameter.
-    material.parameters = GenerationParameters::default();
-    let source = capture_source(engine, ctx, origin, material, cancel)?;
+    let material = classifier_material(engine.store().as_ref(), ctx, material)?;
+    let source = capture_source(
+        engine.store().as_ref(),
+        engine.artifacts(),
+        ctx,
+        origin,
+        material,
+        cancel,
+    )?;
     let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
         read.router()
             .auto_route(session)?
@@ -348,19 +299,18 @@ fn failure(detail: String, retry: RetryAdvice) -> TurnError {
     TurnError::Command { detail, retry }
 }
 
-fn capture_source(
-    engine: &TurnEngine,
+pub(crate) fn capture_source(
+    store: &dyn ApplicationStore,
+    service: &std::sync::Arc<devworks_core::services::artifacts::ArtifactService>,
     ctx: &InvocationContext,
     origin: String,
     material: ProviderContext,
     cancel: &Cancellation,
 ) -> Result<Source, StorageError> {
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
-    if let Some(current) =
-        read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-            read.router().auto_route(session)
-        })?
-    {
+    if let Some(current) = read_snapshot(store, &ReadOptions::default(), |read| {
+        read.router().auto_route(session)
+    })? {
         return serde_json::from_value(current.source).map_err(invalid);
     }
     material
@@ -369,81 +319,138 @@ fn capture_source(
     let bytes = serde_json::to_vec(&material).map_err(invalid)?;
     let provenance =
         json!({"kind":"AutoTierInput","sessionId":session,"rubricVersion":RUBRIC_VERSION});
-    let staged = engine
-        .artifacts()
-        .stage_host_bytes(engine.store().as_ref(), &bytes, provenance.clone())
+    let staged = service
+        .stage_host_bytes(store, &bytes, provenance.clone())
         .map_err(|_| StorageError::ScopeDenied)?
         .map_err(|_| StorageError::ScopeDenied)?;
     let (artifacts, pending, ctx, session, cancel) = (
-        engine.artifacts().clone(),
+        service.clone(),
         staged.clone(),
         ctx.clone(),
         session.clone(),
         cancel.clone(),
     );
-    let committed = run_write(
-        engine.store().as_ref(),
-        WriteOptions::observed(),
-        move |tx| {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled);
-            }
-            if let Some(current) = tx.router().auto_route(&session)? {
-                return Ok((
-                    serde_json::from_value(current.source).map_err(invalid)?,
-                    false,
-                ));
-            }
-            let fences = auto_routing::current_authority(tx, &ctx)?;
-            if tx.router().session_pin(&session)?.is_some() {
-                return Err(StorageError::ScopeDenied);
-            }
-            let policy_digest = fences
-                .into_iter()
-                .find_map(|fence| match fence {
-                    devworks_core::ports::AuthorityFence::Policy { digest, .. } => Some(digest),
-                    _ => None,
-                })
-                .ok_or(StorageError::ScopeDenied)?;
-            let version = artifacts.commit_host_bytes_in_scope(
-                tx,
-                &pending,
-                HostArtifactPublication {
-                    title: "DevWorks Auto initial assignment",
-                    media_type: "application/vnd.devworks.provider-context+json",
-                    provenance,
-                    scope: ctx
-                        .project_id()
-                        .cloned()
-                        .map_or(ArtifactScope::Workspace, ArtifactScope::Project),
-                    owner: ctx.principal().clone(),
-                },
-            )?;
-            let source = Source {
-                material: version_ref(&version),
-                origin,
-                rubric_version: RUBRIC_VERSION,
-                authority_digest: policy_digest,
-                criteria: RUBRIC
-                    .iter()
-                    .map(|(name, description)| (name.to_string(), description.to_string()))
-                    .collect(),
-                classifier_instructions: CLASSIFIER_INSTRUCTIONS.into(),
-            };
-            tx.router()
-                .begin_auto_route(&session, &serde_json::to_value(&source).map_err(invalid)?)?;
-            Ok((source, true))
-        },
-    );
-    engine.artifacts().settle_host_bytes(
-        engine.store().as_ref(),
-        &staged,
-        matches!(committed, Ok((_, true))),
-    );
+    let committed = run_write(store, WriteOptions::observed(), move |tx| {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        if let Some(current) = tx.router().auto_route(&session)? {
+            return Ok((
+                serde_json::from_value(current.source).map_err(invalid)?,
+                false,
+            ));
+        }
+        let fences = auto_routing::current_authority(tx, &ctx)?;
+        if tx.router().session_pin(&session)?.is_some() {
+            return Err(StorageError::ScopeDenied);
+        }
+        let policy_digest = fences
+            .into_iter()
+            .find_map(|fence| match fence {
+                devworks_core::ports::AuthorityFence::Policy { digest, .. } => Some(digest),
+                _ => None,
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        let version = artifacts.commit_host_bytes_in_scope(
+            tx,
+            &pending,
+            HostArtifactPublication {
+                title: "DevWorks Auto initial assignment",
+                media_type: "application/vnd.devworks.provider-context+json",
+                provenance,
+                scope: ctx
+                    .project_id()
+                    .cloned()
+                    .map_or(ArtifactScope::Workspace, ArtifactScope::Project),
+                owner: ctx.principal().clone(),
+            },
+        )?;
+        let source = Source {
+            material: version_ref(&version),
+            origin,
+            rubric_version: RUBRIC_VERSION,
+            authority_digest: policy_digest,
+            criteria: RUBRIC
+                .iter()
+                .map(|(name, description)| (name.to_string(), description.to_string()))
+                .collect(),
+            classifier_instructions: CLASSIFIER_INSTRUCTIONS.into(),
+        };
+        tx.router()
+            .begin_auto_route(&session, &serde_json::to_value(&source).map_err(invalid)?)?;
+        Ok((source, true))
+    });
+    service.settle_host_bytes(store, &staged, matches!(committed, Ok((_, true))));
     committed.map(|(source, _)| source)
 }
 
-fn material_for_decision(
+/// The exact initial assignment that the native typed and Low classifiers consume.
+pub(crate) fn classifier_material(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+    mut material: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
+    let owner_context = read_snapshot(store, &ReadOptions::default(), |read| {
+        let owner = auxiliary::ownership(read, &store.info(), ctx)
+            .map_err(|_| StorageError::ScopeDenied)?;
+        let mut context = format!("Assigned role: {}", owner.role);
+        if let (Some(project_id), Some(root_id)) = (ctx.project_id(), ctx.root_id()) {
+            let project = read
+                .projects()
+                .project(project_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let root = read
+                .work()
+                .work(&root_id.0)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if root.project_id != *project_id || project.lifecycle != "Active" {
+                return Err(StorageError::ScopeDenied);
+            }
+            context.push_str(&format!(
+                "\nProject: {}\nWork: {}",
+                project.name, root.title
+            ));
+        }
+        Ok(context)
+    })?;
+    let saved_role = std::mem::take(&mut material.instructions)
+        .into_iter()
+        .map(|block| block.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let owner_context = if saved_role.is_empty() {
+        owner_context
+    } else {
+        format!("{owner_context}\nAssigned role instructions:\n{saved_role}")
+    };
+    let rubric = RUBRIC
+        .iter()
+        .map(|(tier, description)| format!("{tier}: {description}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    material.instructions = vec![TextBlock {
+        text: format!(
+            "{CLASSIFIER_INSTRUCTIONS}\nReturn exactly one of Low, Mid, High, Max.\nRubric version {RUBRIC_VERSION}\n{rubric}"
+        ),
+        cache: None,
+    }];
+    material.messages.insert(
+        0,
+        Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: owner_context,
+                cache: None,
+            }],
+        },
+    );
+    // The common encoder applies the request's response headroom as the output limit on
+    // endpoints that support it. A Codex subscription must omit that wire parameter.
+    material.parameters = GenerationParameters::default();
+    Ok(material)
+}
+
+pub(crate) fn material_for_decision(
     material: &ProviderContext,
 ) -> Result<(Vec<String>, Vec<MediaRef>), StorageError> {
     let mut text = Vec::new();
@@ -464,19 +471,12 @@ fn material_for_decision(
     Ok((text, media))
 }
 
-async fn classify_systemone(
-    engine: &TurnEngine,
-    ctx: &InvocationContext,
+pub(crate) fn auto_decision_input(
     source: &Source,
     text: &[String],
     media: &[MediaRef],
-    cancel: &Cancellation,
-    capacity: Option<&mut EffectCapacity<'_>>,
-) -> Result<Option<Assignment>, TurnError> {
-    let Some(service) = &engine.auto_decisions else {
-        return Ok(None);
-    };
-    let request = DecideInput {
+) -> DecideInput {
+    DecideInput {
         model_id: None,
         expected_model_revision: None,
         state: DynamicJson(
@@ -503,7 +503,22 @@ async fn classify_systemone(
         videos: BoundedList(Vec::new()),
         timeout_ms: PositiveCounter("30000".into()),
         use_pool: Some(true),
+    }
+}
+
+async fn classify_systemone(
+    engine: &TurnEngine,
+    ctx: &InvocationContext,
+    source: &Source,
+    text: &[String],
+    media: &[MediaRef],
+    cancel: &Cancellation,
+    capacity: Option<&mut EffectCapacity<'_>>,
+) -> Result<Option<Assignment>, TurnError> {
+    let Some(service) = &engine.auto_decisions else {
+        return Ok(None);
     };
+    let request = auto_decision_input(source, text, media);
     let operation = {
         let (service, ctx, cancel) = (service.clone(), ctx.clone(), cancel.clone());
         crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
@@ -587,7 +602,7 @@ async fn wait_for_systemone(
     }
 }
 
-fn tier_at(value: &Value) -> Option<TierName> {
+pub(crate) fn tier_at(value: &Value) -> Option<TierName> {
     value
         .pointer("/answers/tier/choice")
         .and_then(Value::as_str)

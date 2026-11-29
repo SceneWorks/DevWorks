@@ -441,10 +441,6 @@ impl McpSampling {
         grant: &SamplingGrant,
         call: &SamplingCall,
     ) -> Result<NativeInvocation, SamplingRefusal> {
-        let ctx = &grant.context;
-        let session_id = ctx.session_id().ok_or(SamplingRefusal::Unauthorized(
-            "sampling needs an agent session",
-        ))?;
         let route = self.route(grant, call)?;
         // Temperature and stop sequences are hints the client may omit. They are sent only to a
         // model whose host registration qualifies them; otherwise encoding would refuse them.
@@ -475,6 +471,37 @@ impl McpSampling {
             qualified.is_some_and(|caps| caps.stop.supported()),
         );
         let context = self.publish_context(grant, &material)?;
+        self.invocation(grant, call, route, context)
+    }
+
+    pub(crate) fn managed_invocation(
+        &self,
+        grant: &SamplingGrant,
+        capacity: u32,
+        context: ArtifactRef,
+    ) -> Result<NativeInvocation, SamplingRefusal> {
+        let call = SamplingCall {
+            ordinal: 1,
+            messages: vec![],
+            system_prompt: None,
+            max_tokens: capacity,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        self.invocation(grant, &call, self.route(grant, &call)?, context)
+    }
+
+    fn invocation(
+        &self,
+        grant: &SamplingGrant,
+        call: &SamplingCall,
+        route: Route,
+        context: ArtifactRef,
+    ) -> Result<NativeInvocation, SamplingRefusal> {
+        let ctx = &grant.context;
+        let session_id = ctx.session_id().ok_or(SamplingRefusal::Unauthorized(
+            "sampling needs an agent session",
+        ))?;
         let request_id = self.identity(grant, call.ordinal);
         let revision = |value: i64| {
             Revision::new(value).map_err(|_| SamplingRefusal::Failed("invalid sampling revision"))
