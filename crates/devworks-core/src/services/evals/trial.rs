@@ -61,6 +61,8 @@ pub struct ManagedTrialEvidence {
     pub child_session: Id,
     pub pin: Id,
     pub tier: crate::protocol::records::TierName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<crate::services::router::auto_routing::Assignment>,
     pub policy_enabled: bool,
     pub effects: Vec<ManagedTrialEffect>,
 }

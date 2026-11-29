@@ -3,6 +3,7 @@ use crate::fingerprint::canonical_digest;
 use crate::ports::storage::{ArtifactRead, ArtifactState, ReadSnapshot, StorageError};
 use crate::protocol::{ProjectId, provider::Digest, records::TierName};
 use crate::services::evals::trial::{BuildEvidence, ManagedTrialEvidence, TrialReceipt};
+use crate::services::router::auto_routing::{ClassifierKind, RUBRIC_VERSION};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -94,6 +95,11 @@ fn paid_trial(
         || managed.effects.is_empty()
         || managed.effects.len() > 512
         || (!managed.policy_enabled && !matches!(managed.tier, TierName::High))
+        || managed.policy_enabled != managed.classifier.is_some()
+        || managed.classifier.as_ref().is_some_and(|decision| {
+            decision.rubric_version != RUBRIC_VERSION
+                || !crate::fingerprint::is_lower_hex(&decision.input_digest, 64)
+        })
         || read.evals().eval_evidence(
             &key.project,
             &key.campaign,
@@ -147,7 +153,20 @@ fn paid_trial(
                 conversation = true;
             }
             (ManagedEffectRef::SystemOne { .. } | ManagedEffectRef::Low { .. }, Some("tier"))
-                if managed.policy_enabled && response["tier"] == json!(managed.tier) =>
+                if !classified
+                    && response["tier"] == json!(managed.tier)
+                    && managed.classifier.as_ref().is_some_and(|decision| {
+                        decision.request_id == stage.request
+                            && response["tier"] == json!(decision.tier)
+                            && result["model"] == json!(decision.model_id)
+                            && matches!(
+                                (&decision.classifier, &stage.effect),
+                                (
+                                    ClassifierKind::SystemOne,
+                                    ManagedEffectRef::SystemOne { .. }
+                                ) | (ClassifierKind::Low, ManagedEffectRef::Low { .. })
+                            )
+                    }) =>
             {
                 classified = true;
             }

@@ -143,11 +143,7 @@ async fn attach(
             }],
         },
     };
-    let prepared = app
-        .evals()
-        .proposal_preparation(owner, scope.clone(), change.clone())
-        .await
-        .unwrap();
+    let prepared = baseline.proposal_preparation.clone().unwrap();
     app.evals()
         .record_proposal_comparison(
             owner,
@@ -382,7 +378,7 @@ async fn qualify(directory: &Path, worker: bool) {
     .unwrap();
     let measurement = approved_suite(&f, &case);
     let proposal = stage(&f, &app, &agent);
-    let untested = preview(&f, &app, &owner, &proposal);
+    let untested = preview(&f, &app, &f.user, &proposal);
     assert_eq!(
         untested["reviewedContent"]["evaluation"]["overrideRequired"],
         true
@@ -452,6 +448,11 @@ async fn qualify(directory: &Path, worker: bool) {
         candidate.managed.as_ref().unwrap().routing
     );
     let candidate_evidence = candidate.managed.as_ref().unwrap();
+    assert!(baseline.managed.as_ref().unwrap().classifier.is_none());
+    assert_eq!(
+        json!(candidate_evidence.classifier)["classifier"],
+        if worker { "Low" } else { "SystemOne" },
+    );
     assert_eq!(
         json!(candidate_evidence.tier),
         if worker { "Low" } else { "High" }
@@ -499,10 +500,10 @@ async fn qualify(directory: &Path, worker: bool) {
     assert_eq!(json!(replay), json!(candidate));
     assert_eq!(wire.requests.lock().unwrap().len(), requests.len());
     attach(
-        &app, &owner, &proposal, &project, &case, &baseline, &candidate,
+        &app, &f.user, &proposal, &project, &case, &baseline, &candidate,
     )
     .await;
-    let reviewed = preview(&f, &app, &owner, &proposal);
+    let reviewed = preview(&f, &app, &f.user, &proposal);
     let review = &reviewed["reviewedContent"]["evaluation"];
     assert_eq!(review["subjects"][0]["label"], "inconclusive", "{reviewed}");
     assert_eq!(review["overrideRequired"], false);
@@ -523,20 +524,20 @@ async fn qualify(directory: &Path, worker: bool) {
             tx.instructions().update_instruction_item(&suite)
         });
         assert!(matches!(
-            decide(&f, &app, &owner, &reviewed, &rationale),
+            decide(&f, &app, &f.user, &reviewed, &rationale),
             DomainCommandReply::Rejected { .. }
         ));
-        let refreshed = preview(&f, &app, &owner, &proposal);
+        let refreshed = preview(&f, &app, &f.user, &proposal);
         let review = &refreshed["reviewedContent"]["evaluation"];
         assert_eq!(review["overrideRequired"], true);
         let override_reason =
             adoption::decision_reason(review, "Explicitly override the stale trial.", true)
                 .unwrap();
-        applied(&decide(&f, &app, &owner, &refreshed, &override_reason));
+        applied(&decide(&f, &app, &f.user, &refreshed, &override_reason));
     } else {
-        applied(&decide(&f, &app, &owner, &reviewed, &rationale));
+        applied(&decide(&f, &app, &f.user, &reviewed, &rationale));
     }
-    assert_eq!(preview(&f, &app, &owner, &proposal)["state"], "Approved");
+    assert_eq!(preview(&f, &app, &f.user, &proposal)["state"], "Approved");
     app.shutdown().await;
     drop(trials);
     drop(app);

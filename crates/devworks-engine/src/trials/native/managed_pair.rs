@@ -64,6 +64,7 @@ impl NativeTrials {
         result.isolation_verified = false;
         if let (Some(launched), Some(pin), Some(tier)) =
             (&observed.launch, &observed.pin, &observed.tier)
+            && launched.native
             && launched.executable == binding.task.artifact.sha256
             && launched.authorization == binding.task.authorization
             && launched.protocol == binding.task.worker_protocol
@@ -115,6 +116,7 @@ impl NativeTrials {
                 child_session: observed.session,
                 pin: pin.pin_id.clone(),
                 tier: tier.clone(),
+                classifier: observed.decision,
                 policy_enabled: binding.enabled,
                 effects,
             });
