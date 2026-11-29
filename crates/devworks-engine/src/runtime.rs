@@ -302,6 +302,8 @@ impl std::fmt::Debug for McpComposition {
 
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    pub managed_profiles:
+        Option<Arc<dyn devworks_core::services::evals::managed_profile::ProfileStores>>,
     /// The native desktop adapter. It remains registered when an OS permission is missing so
     /// inspect can report the actual capability state.
     pub desktop: Option<DesktopComposition>,
@@ -390,6 +392,7 @@ impl RuntimeConfig {
     pub fn new(owner: Id) -> Self {
         Self {
             desktop: None,
+            managed_profiles: None,
             dispatcher: DispatcherConfig::new(owner),
             purge: None,
             process_tools: None,
@@ -487,6 +490,7 @@ impl Collector {
 /// the gateway does; delivery and collection run on the Tokio runtime [`boot`] was awaited on.
 /// Dropping it stops delivery and collection (as [`Runtime::shutdown`] does, without waiting).
 pub struct Runtime {
+    managed_assignments: Option<crate::trials::native::managed_assignment::ManagedAssignments>,
     store: Arc<dyn ApplicationStore>,
     keep_working: Arc<crate::keep_working::KeepWorking>,
     artifacts: Arc<ArtifactService>,
@@ -2498,7 +2502,20 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
             ),
         );
     }
+    let managed_assignments = config
+        .managed_profiles
+        .zip(use_cases.inference_router())
+        .map(|(profiles, router)| {
+            crate::trials::native::managed_assignment::ManagedAssignments::new(
+                store.clone(),
+                artifacts.clone(),
+                router,
+                profiles,
+                admitter.ids.clone(),
+            )
+        });
     Ok(Runtime {
+        managed_assignments,
         store,
         keep_working,
         artifacts,
@@ -2635,6 +2652,13 @@ struct PollingStates {
 }
 
 impl Runtime {
+    /// Managed routing trials use the host's private profile stores and ordinary admission services.
+    pub fn managed_assignments(
+        &self,
+    ) -> Option<&crate::trials::native::managed_assignment::ManagedAssignments> {
+        self.managed_assignments.as_ref()
+    }
+
     /// The handles agent turns run on.
     pub fn turn_engine(&self) -> &crate::turn_engine::TurnEngine {
         &self.turn

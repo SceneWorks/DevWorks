@@ -104,6 +104,8 @@ pub struct DesktopConfig {
     pub user_name: String,
     /// The application build recorded with applied migrations.
     pub app_build: String,
+    /// Exact executable measured by the native desktop entry point.
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Shared bound of the owned-process stop at shutdown (AD20 default 30 s).
     pub shutdown_bound: Duration,
     /// An explicitly configured Chromium-family browser executable (`DEVWORKS_BROWSER`), offered
@@ -163,10 +165,17 @@ impl std::fmt::Debug for DesktopConfig {
     }
 }
 impl DesktopConfig {
+    pub fn production(data_root: impl Into<PathBuf>) -> Self {
+        let mut config = Self::new(data_root);
+        config.running_image = crate::running_image::digest();
+        config
+    }
+
     pub fn new(data_root: impl Into<PathBuf>) -> Self {
         Self {
             data_root: data_root.into(),
             user_name: user_display_name(),
+            running_image: None,
             app_build: concat!("devworks-desktop/", env!("CARGO_PKG_VERSION")).to_owned(),
             shutdown_bound: Duration::from_secs(30),
             browser_path: std::env::var_os("DEVWORKS_BROWSER")
@@ -450,6 +459,13 @@ async fn compose(
         .with_store(&*store),
     );
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
+    runtime_config.managed_profiles = Some(Arc::new(
+        devworks_adapters::storage::sqlite::managed_profiles::SqliteManagedProfiles::new(
+            config.data_root.clone(),
+            clock.clone(),
+            id_source.clone(),
+        ),
+    ));
     runtime_config.purge = Some(devworks_engine::runtime::PurgeComposition {
         files: {
             let (data_root, paste_root) = (
@@ -844,6 +860,7 @@ impl Engine {
                         ActorId(Id::new(HOST_ACTOR).expect("valid actor")),
                     );
                     sqlite.app_build = config.app_build.clone();
+                    sqlite.running_image = config.running_image.clone();
                     let opened = tokio::task::spawn_blocking(move || SqliteStore::open(sqlite))
                         .await
                         .map_err(|e| StartError::Thread(e.to_string()))
@@ -1605,6 +1622,30 @@ mod container_credential_boundary_tests {
             Ok("private-token".into())
         );
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn production_host_composes_managed_assignments_with_the_running_image() {
+    let scratch = std::env::temp_dir().join(format!(
+        "devworks-managed-host-{}",
+        HostIds::new().next_id(IdKind::Boot).as_str()
+    ));
+    let config = DesktopConfig::production(&scratch);
+    let image = config
+        .running_image
+        .clone()
+        .expect("kernel-selected executable");
+    let engine = Engine::start(config).expect("native desktop boot");
+    let runtime = engine.host().runtime();
+    assert!(runtime.managed_assignments().is_some());
+    let recorded = run_write(&**runtime.store(), WriteOptions::recovery(), |tx| {
+        Ok(tx.running_image())
+    })
+    .unwrap();
+    assert_eq!(recorded.as_ref(), Some(&image));
+    assert!(engine.shutdown().is_some());
+    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 #[cfg(test)]

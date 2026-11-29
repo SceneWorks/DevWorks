@@ -120,6 +120,11 @@ pub(crate) async fn assign(
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     check_cancel(cancel)?;
 
+    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+        auxiliary::ownership(read, &engine.store().info(), ctx)
+            .map_err(|_| StorageError::ScopeDenied)
+            .map(|_| ())
+    })?;
     let material = classifier_material(engine.store().as_ref(), ctx, material)?;
     let source = capture_source(
         engine.store().as_ref(),
@@ -388,12 +393,38 @@ pub(crate) fn capture_source(
 pub(crate) fn classifier_material(
     store: &dyn ApplicationStore,
     ctx: &InvocationContext,
-    mut material: ProviderContext,
+    material: ProviderContext,
 ) -> Result<ProviderContext, StorageError> {
     let owner_context = read_snapshot(store, &ReadOptions::default(), |read| {
-        let owner = auxiliary::ownership(read, &store.info(), ctx)
-            .map_err(|_| StorageError::ScopeDenied)?;
-        let mut context = format!("Assigned role: {}", owner.role);
+        use devworks_core::context::PrincipalKind;
+        if read.stamp().store_id != *ctx.store_id()
+            || read.stamp().restore_epoch != ctx.restore_epoch().get()
+            || ctx.principal_kind() != PrincipalKind::Agent
+            || read.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Agent)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let session = read
+            .sessions()
+            .session(ctx.session_id().ok_or(StorageError::ScopeDenied)?)?
+            .filter(|session| {
+                !session.closed()
+                    && session.agent_id == *ctx.principal()
+                    && session.project_id.as_ref() == ctx.project_id()
+                    && session.root_id.as_ref() == ctx.root_id()
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        let role = read
+            .authority()
+            .principal(ctx.principal())?
+            .filter(|principal| {
+                principal.active
+                    && principal.kind == PrincipalKind::Agent
+                    && principal.project_id == session.project_id
+            })
+            .and_then(|principal| principal.role)
+            .ok_or(StorageError::ScopeDenied)?;
+        let mut context = format!("Assigned role: {role:?}");
         if let (Some(project_id), Some(root_id)) = (ctx.project_id(), ctx.root_id()) {
             let project = read
                 .projects()
@@ -413,6 +444,13 @@ pub(crate) fn classifier_material(
         }
         Ok(context)
     })?;
+    render_classifier_prompt(owner_context, material)
+}
+
+pub(crate) fn render_classifier_prompt(
+    owner_context: String,
+    mut material: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
     let saved_role = std::mem::take(&mut material.instructions)
         .into_iter()
         .map(|block| block.text)
@@ -447,6 +485,7 @@ pub(crate) fn classifier_material(
     // The common encoder applies the request's response headroom as the output limit on
     // endpoints that support it. A Codex subscription must omit that wire parameter.
     material.parameters = GenerationParameters::default();
+    material.validate().map_err(|_| invalid("classifier context"))?;
     Ok(material)
 }
 

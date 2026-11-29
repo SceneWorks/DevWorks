@@ -933,6 +933,15 @@ impl AgentService {
         ctx: &InvocationContext,
         target: &crate::services::work::plan_review::ReviewTarget,
     ) -> Result<AgentRecord, Failure> {
+        self.delegate_plan_review_with_views(tx, ctx, target, None)
+    }
+    pub(crate) fn delegate_plan_review_with_views(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        ctx: &InvocationContext,
+        target: &crate::services::work::plan_review::ReviewTarget,
+        frozen_views: Option<&[Id]>,
+    ) -> Result<AgentRecord, Failure> {
         let root_id = ctx.root_id().ok_or(StorageError::ScopeDenied)?.clone();
         let control = runs::control_of(tx.runs(), &root_id)?;
         let input = ops::DelegateInput {
@@ -951,12 +960,13 @@ impl AgentService {
             .assignment(&reviewer.assignment_id)?
             .ok_or(StorageError::ScopeDenied)?
             .session_id;
-        crate::services::work::plan_review::attach(
+        crate::services::work::plan_review::attach_with_views(
             tx,
             ctx,
             target,
             reviewer.assignment_id.clone(),
             session,
+            frozen_views,
         )?;
         Ok(reviewer)
     }
