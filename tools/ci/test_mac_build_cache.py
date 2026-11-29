@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import plistlib
 import re
 import runpy
 import shutil
@@ -145,6 +146,59 @@ class MacBuildCacheTests(unittest.TestCase):
                 self.assert_neighbor_retained()
 
 
+class DevHostCacheTargetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.mount = Path(temporary.name).resolve()
+        self.root = self.mount / "dev-host"
+        (self.root / "hosts" / "test-mac").mkdir(parents=True)
+        (self.root / ".dev-host-root").touch()
+        self.helper = runpy.run_path(str(SCRIPT))
+        self.info = {
+            "Internal": True,
+            "FilesystemType": "apfs",
+            "APFSContainerReference": "disk3",
+            "DeviceIdentifier": "disk3s7",
+        }
+        self.volumes = {"Containers": [{"Volumes": [
+            {"DeviceIdentifier": "disk3s7", "CapacityQuota": 400_000_000_000},
+        ]}]}
+
+    def resolve(self, host="test-mac", runner="runner-a"):
+        with mock.patch("os.path.ismount", side_effect=lambda path: path == self.mount):
+            with mock.patch("subprocess.check_output", side_effect=[
+                plistlib.dumps(self.info), plistlib.dumps(self.volumes),
+            ]):
+                return self.helper["cache_target"](self.root, host, runner)
+
+    def test_resolves_separate_runner_targets_under_the_initialized_host(self):
+        prefix = self.root / "hosts" / "test-mac" / "cache" / "devworks-ci"
+        self.assertEqual(self.resolve(), prefix / "runner-a" / "target-macos")
+        self.assertEqual(self.resolve(runner="runner-b"), prefix / "runner-b" / "target-macos")
+
+    def test_rejects_unprovisioned_or_redirected_storage(self):
+        with self.assertRaisesRegex(self.helper["CacheError"], "no initialized folder"):
+            self.resolve(host="other-mac")
+        self.info.update(Internal=False, FilesystemType="smbfs")
+        with self.assertRaisesRegex(self.helper["CacheError"], "local internal APFS"):
+            self.resolve()
+        self.info.update(Internal=True, FilesystemType="apfs")
+        self.volumes["Containers"][0]["Volumes"][0]["CapacityQuota"] = 0
+        with self.assertRaisesRegex(self.helper["CacheError"], "no capacity quota"):
+            self.resolve()
+
+    def test_rejects_traversal_and_symlinked_cache_paths(self):
+        for host, runner in (("..", "runner-a"), ("test-mac", "../runner-a")):
+            with self.subTest(host=host, runner=runner):
+                with self.assertRaisesRegex(self.helper["CacheError"], "safe .* name"):
+                    self.resolve(host, runner)
+        cache = self.root / "hosts" / "test-mac" / "cache"
+        cache.symlink_to(self.mount, target_is_directory=True)
+        with self.assertRaisesRegex(self.helper["CacheError"], "includes a symbolic link"):
+            self.resolve()
+
+
 class MacCacheWorkflowTests(unittest.TestCase):
     def test_self_hosted_cargo_steps_require_successful_preparation(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -155,6 +209,10 @@ class MacCacheWorkflowTests(unittest.TestCase):
         }
         prepare = steps["Prepare the persistent build cache on a self-hosted Mac"]
         self.assertIn("id: prepare_mac_cache", prepare)
+        self.assertIn("MAC_RUNNER_LABEL: devworks-mac-devhost", workflow)
+        self.assertLess(
+            prepare.index("mac-build-cache.py target"), prepare.index("mac-build-cache.py prepare")
+        )
         self.assertLess(prepare.index("mac-build-cache.py prepare"), prepare.index("CARGO_TARGET_DIR"))
         cargo_steps = {
             name: step for name, step in steps.items()

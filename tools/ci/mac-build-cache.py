@@ -4,6 +4,8 @@
 import argparse
 import os
 from pathlib import Path
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +33,55 @@ def check_target(target):
 def check_volume(directory, device):
     if directory.stat().st_dev != device or os.path.ismount(directory):
         raise CacheError(f"cache path includes a mounted directory: {directory}")
+
+
+def plist_output(*command):
+    return plistlib.loads(subprocess.check_output(command))
+
+
+def require_local_dev_host(root):
+    marker = root / ".dev-host-root"
+    if marker.is_symlink() or not marker.is_file():
+        raise CacheError(f"missing dev-host root marker: {marker}")
+    mount = next(path for path in (root, *root.parents) if os.path.ismount(path))
+    try:
+        info = plist_output("diskutil", "info", "-plist", str(mount))
+    except subprocess.CalledProcessError as error:
+        raise CacheError(f"could not verify dev-host's local APFS volume: {mount}") from error
+    if not info.get("Internal") or info.get("FilesystemType") != "apfs":
+        raise CacheError(f"dev-host must be on a local internal APFS volume: {mount}")
+    volumes = plist_output("diskutil", "apfs", "list", "-plist", info["APFSContainerReference"])
+    quota = next(
+        (
+            volume.get("CapacityQuota", 0)
+            for container in volumes["Containers"]
+            for volume in container["Volumes"]
+            if volume["DeviceIdentifier"] == info["DeviceIdentifier"]
+        ),
+        0,
+    )
+    if quota <= 0:
+        raise CacheError(f"dev-host APFS volume has no capacity quota: {mount}")
+
+
+def cache_target(root, host, runner):
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", host) or host in (".", ".."):
+        raise CacheError("macOS build cache requires a safe local host name")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", runner):
+        raise CacheError("macOS build cache requires a safe runner name")
+    host_directory = root / "hosts" / host
+    target = host_directory / "cache" / "devworks-ci" / runner / "target-macos"
+    check_target(target)
+    require_local_dev_host(root)
+    if not host_directory.is_dir():
+        raise CacheError(f"dev-host has no initialized folder for this Mac: {host_directory}")
+    device = root.stat().st_dev
+    for path in (target, *target.parents):
+        if path == root:
+            break
+        if path.exists():
+            check_volume(path, device)
+    return target
 
 
 def has_symbolic_output(directory, device):
@@ -123,14 +174,21 @@ def positive_kib(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "finish"))
-    parser.add_argument("target", type=Path)
-    parser.add_argument("max_retained_kib", type=positive_kib)
-    parser.add_argument("min_free_kib", type=positive_kib)
+    commands = parser.add_subparsers(dest="phase", required=True)
+    commands.add_parser("target", help="print the local dev-host target for this runner")
+    for phase in ("prepare", "finish"):
+        command = commands.add_parser(phase)
+        command.add_argument("target", type=Path)
+        command.add_argument("max_retained_kib", type=positive_kib)
+        command.add_argument("min_free_kib", type=positive_kib)
     args = parser.parse_args()
     try:
-        enforce(args.phase, args.target, args.max_retained_kib, args.min_free_kib)
-    except (CacheError, OSError, subprocess.CalledProcessError, ValueError) as error:
+        if args.phase == "target":
+            host = subprocess.check_output(["scutil", "--get", "LocalHostName"], text=True).strip()
+            print(cache_target(Path(os.environ["DEV_HOST_ROOT"]), host, os.environ["RUNNER_NAME"]))
+        else:
+            enforce(args.phase, args.target, args.max_retained_kib, args.min_free_kib)
+    except (CacheError, OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:
         print(f"::error::macOS build cache: {error}", file=sys.stderr)
         return 1
     return 0
