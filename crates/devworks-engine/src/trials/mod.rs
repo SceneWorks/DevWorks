@@ -1,6 +1,7 @@
 //! Host-only, repeatable software delivery trials. Only public snapshot data, admitted
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
+pub mod measurement;
 pub mod native;
 mod replies;
 mod repository;
