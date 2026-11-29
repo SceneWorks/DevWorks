@@ -69,9 +69,20 @@ def approved_libraries():
     return base.resolve(strict=True)
 
 
+ELF_LOADER = "/lib64/ld-linux-x86-64.so.2"  # dev-host: allow-path Ubuntu x86-64 ELF interpreter
+
+
+def library_destination(name, interpreter):
+    # Ubuntu libc.so.6 declares the already-authorized interpreter as DT_NEEDED.
+    # Its exact soname is the only non-lib* name allowed from the system library directory.
+    loader = interpreter == ELF_LOADER and name == Path(ELF_LOADER).name
+    if not loader and not re.fullmatch(r"lib[A-Za-z0-9_+.\-]+\.so(?:\.[0-9]+)*", name):
+        raise ValueError("unsupported runtime library")
+    return f"/lib/x86_64-linux-gnu/{name}"  # dev-host: allow-path sandbox loader search directory
+
+
 def runtime_files(image):
     base = approved_libraries()
-    loader = "/lib64/ld-linux-x86-64.so.2"  # dev-host: allow-path Ubuntu x86-64 ELF interpreter
     def readelf(flag, path):
         return subprocess.check_output(["/usr/bin/readelf", flag, str(path)], text=True,
                                        pass_fds=(image.fileno(),), timeout=15,
@@ -79,23 +90,26 @@ def runtime_files(image):
     sealed_path = f"/proc/self/fd/{image.fileno()}"  # dev-host: allow-path kernel reference to sealed image
     headers = readelf("-lW", sealed_path)
     names = re.findall(r"Requesting program interpreter: ([^\]]+)", headers)
-    if names and names != [loader]:
+    if names and names != [ELF_LOADER]:
         raise ValueError("unsupported ELF interpreter")
+    def trusted_library(name):
+        path = (base / name).resolve(strict=True)
+        if path.parent != base or not path.is_file() or path.stat().st_uid != 0 or path.stat().st_mode & 0o022:
+            raise ValueError("untrusted system runtime library")
+        return path
+
+    interpreter = names[0] if names else None
     libraries = {}
     todo = [sealed_path]
-    if names:
-        libraries[loader] = (base / Path(loader).name).resolve(strict=True)
+    if interpreter:
+        libraries[interpreter] = trusted_library(Path(interpreter).name)
     while todo:
         current = todo.pop()
         for name in re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", readelf("-dW", current)):
-            if not re.fullmatch(r"lib[A-Za-z0-9_+.\-]+\.so(?:\.[0-9]+)*", name):
-                raise ValueError("unsupported runtime library")
-            dest = f"/lib/x86_64-linux-gnu/{name}"  # dev-host: allow-path sandbox loader search directory
+            dest = library_destination(name, interpreter)
             if dest in libraries:
                 continue
-            lib = (base / name).resolve(strict=True)
-            if lib.parent != base or not lib.is_file() or lib.stat().st_uid != 0 or lib.stat().st_mode & 0o022:
-                raise ValueError("untrusted system runtime library")
+            lib = trusted_library(name)
             libraries[dest] = lib
             todo.append(lib)
             if len(libraries) > 128:
