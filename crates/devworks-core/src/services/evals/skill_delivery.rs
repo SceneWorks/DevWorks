@@ -102,9 +102,12 @@ impl RecordedProviderContext {
             .instructions
             .len()
             .saturating_sub(guide_count + usize::from(context.skill_stamp.is_some()));
-        let digest = |blocks: &[crate::providers::context::TextBlock]| {
+        let digest = |blocks: &[crate::providers::context::TextBlock], role_only| {
             let mut hash = Sha256::new();
             for block in blocks {
+                if role_only && block.text == crate::providers::instructions::TOOL_WINDOW_NOTICE {
+                    continue;
+                }
                 hash.update((block.text.len() as u64).to_be_bytes());
                 hash.update(block.text.as_bytes());
             }
@@ -133,8 +136,8 @@ impl RecordedProviderContext {
                 .iter()
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
-            role_revision: digest(&context.instructions[..prefix_count]),
-            context_revision: digest(&context.instructions),
+            role_revision: digest(&context.instructions[..prefix_count], true),
+            context_revision: digest(&context.instructions, false),
         }
     }
 }
