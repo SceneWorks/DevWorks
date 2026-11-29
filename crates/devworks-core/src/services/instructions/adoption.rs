@@ -195,6 +195,8 @@ pub struct TrialSkillSet {
     pub subject: TrialSkillSubject,
     pub controls: String,
     pub skills: Vec<TrialSkill>,
+    store: std::sync::Arc<dyn crate::ports::storage::ApplicationStore>,
+    artifacts: std::sync::Arc<crate::services::artifacts::ArtifactService>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -205,11 +207,35 @@ pub enum TrialSkillSubject {
 
 pub struct TrialSkill {
     pub record: crate::protocol::records::InstructionRecord,
-    pub artifacts: Vec<(
-        Option<crate::protocol::records::SkillResource>,
-        crate::protocol::provider::ArtifactRef,
-        Vec<u8>,
-    )>,
+    pub resources: Vec<crate::protocol::records::SkillResource>,
+}
+
+impl TrialSkillSet {
+    /// Read a single bounded window from the owning immutable artifact. The sandbox checks
+    /// that a preceding skills query advertised the reference within this frozen catalog.
+    pub fn read_text(
+        &self,
+        reference: &crate::protocol::provider::ArtifactRef,
+        offset: u64,
+    ) -> Result<String, StorageError> {
+        use crate::services::artifacts::{READ_WINDOW, preview, version_ref};
+        if !preview::textual(&reference.media_type) || offset > reference.byte_length.get() as u64 {
+            return Err(StorageError::ViewUnavailable);
+        }
+        let version =
+            crate::ports::storage::read_snapshot(&*self.store, &Default::default(), |read| {
+                read.artifacts().version(&reference.version_id)
+            })?
+            .filter(|version| version.live() && version_ref(version) == *reference)
+            .ok_or(StorageError::ViewUnavailable)?;
+        let bytes = self
+            .artifacts
+            .blob_range(&version, offset, READ_WINDOW)
+            .map_err(trial_error)?;
+        preview::utf8_prefix(&bytes)
+            .map(str::to_owned)
+            .ok_or(StorageError::ViewUnavailable)
+    }
 }
 
 fn trial_error(failure: super::Failure) -> StorageError {
@@ -465,6 +491,9 @@ impl super::InstructionService {
                                     .ok_or(StorageError::ViewUnavailable)?;
                                 if candidate && item.id == target.instruction_id {
                                     item.active_revision = Some(target.revision);
+                                    if item.origin == InstructionOrigin::Harness {
+                                        item.present = true;
+                                    }
                                     revision.state =
                                         crate::ports::storage::InstructionRevisionState::Approved;
                                 }
@@ -494,33 +523,25 @@ impl super::InstructionService {
         }
         if let Some((text, stamp, subject, controls, records, digest)) = skill {
             let mut skills = Vec::with_capacity(records.len());
-            let mut bytes = 0usize;
             for (item, revision) in records {
                 let record = super::record(&item, &revision, Some(Standing::Effective))
                     .map_err(trial_error)?;
-                let body = self.artifact_bytes(&revision.content)?;
-                bytes = bytes.saturating_add(body.len());
-                let mut artifacts = vec![(None, record.content.clone(), body)];
-                for resource in revision.resources.as_array().into_iter().flatten() {
-                    let artifact = serde_json::from_value(resource["artifact"].clone())
-                        .map_err(|_| StorageError::ViewUnavailable)?;
-                    let reference = crate::protocol::records::SkillResource {
-                        path: serde_json::from_value(resource["path"].clone())
-                            .map_err(|_| StorageError::ViewUnavailable)?,
-                        artifact,
-                        executable: resource["executable"].as_bool().unwrap_or(false),
-                    };
-                    let body = self.artifact_bytes(&resource["artifact"])?;
-                    bytes = bytes.saturating_add(body.len());
-                    if bytes > 8 * 1024 * 1024 {
-                        return Err(StorageError::ViewUnavailable);
-                    }
-                    artifacts.push((Some(reference.clone()), reference.artifact, body));
-                }
-                if bytes > 8 * 1024 * 1024 {
-                    return Err(StorageError::ViewUnavailable);
-                }
-                skills.push(TrialSkill { record, artifacts });
+                let resources = revision
+                    .resources
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|resource| {
+                        Ok(crate::protocol::records::SkillResource {
+                            path: serde_json::from_value(resource["path"].clone())
+                                .map_err(|_| StorageError::ViewUnavailable)?,
+                            artifact: serde_json::from_value(resource["artifact"].clone())
+                                .map_err(|_| StorageError::ViewUnavailable)?,
+                            executable: resource["executable"].as_bool().unwrap_or(false),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, StorageError>>()?;
+                skills.push(TrialSkill { record, resources });
             }
             return Ok(TrialInstruction {
                 subject: proposal.subject.clone(),
@@ -532,6 +553,8 @@ impl super::InstructionService {
                     subject,
                     controls,
                     skills,
+                    store: self.store.clone(),
+                    artifacts: self.artifacts.clone(),
                 }),
             });
         }
