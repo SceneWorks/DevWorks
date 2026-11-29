@@ -610,6 +610,7 @@ impl EvalService {
         suite: &EvalSuiteSnapshot,
         measurement: &super::comparison::MeasurementRevision,
         prior: &Id,
+        owner: &InvocationContext,
     ) -> Result<Option<EvalMcpCommandReport>, StorageError> {
         suite.check().map_err(StorageError::InvalidRecord)?;
         let binding = measurement.validate_recorded(suite, &measurement_digest(suite)?, true)?;
@@ -639,7 +640,9 @@ impl EvalService {
         let Some((event, report)) = prepared else {
             return Ok(None);
         };
+        let owner = owner.clone();
         match run_write(store, WriteOptions::observed(), move |tx| {
+            super::authorize_regrade(tx, &owner, Some(&report.source.project_id))?;
             persist(tx, &report, &event, true, Some(&binding)).map(Some)
         }) {
             Err(StorageError::RevisionConflict(_)) => Ok(None),

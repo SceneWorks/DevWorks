@@ -87,7 +87,7 @@ impl EvalService {
         suite: &EvalSuiteSnapshot,
         stopped: &dyn Fn() -> bool,
     ) -> Result<EvalReport, StorageError> {
-        self.grade_terminal(store, session_id, suite, None, None, stopped)?
+        self.grade_terminal(store, session_id, suite, None, None, None, stopped)?
             .ok_or_else(|| invalid("eval session is no longer terminal"))
     }
 
@@ -100,8 +100,16 @@ impl EvalService {
         measurement: &comparison::MeasurementRevision,
     ) -> Result<EvalReport, StorageError> {
         let binding = measurement.validate_recorded(suite, &session_measurement(suite)?, false)?;
-        self.grade_terminal(store, session_id, suite, Some(&binding), None, &|| false)?
-            .ok_or_else(|| invalid("eval session is no longer terminal"))
+        self.grade_terminal(
+            store,
+            session_id,
+            suite,
+            Some(&binding),
+            None,
+            None,
+            &|| false,
+        )?
+        .ok_or_else(|| invalid("eval session is no longer terminal"))
     }
 
     /// Regrade only when the original report's exact terminal source remains available.
@@ -112,6 +120,7 @@ impl EvalService {
         suite: &EvalSuiteSnapshot,
         measurement: &comparison::MeasurementRevision,
         prior: &Id,
+        owner: &InvocationContext,
     ) -> Result<Option<EvalReport>, StorageError> {
         let binding = measurement.validate_recorded(suite, &session_measurement(suite)?, false)?;
         match self.grade_terminal(
@@ -120,6 +129,7 @@ impl EvalService {
             suite,
             Some(&binding),
             Some(prior),
+            Some(owner),
             &|| false,
         ) {
             Err(StorageError::RevisionConflict(_)) => Ok(None),
@@ -134,6 +144,7 @@ impl EvalService {
         suite: &EvalSuiteSnapshot,
         binding: Option<&Digest>,
         prior: Option<&Id>,
+        owner: Option<&InvocationContext>,
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<EvalReport>, StorageError> {
         suite.check().map_err(StorageError::InvalidRecord)?;
@@ -186,10 +197,50 @@ impl EvalService {
             return Err(invalid("automatic grading stopped"));
         }
         let binding = binding.cloned();
+        let owner = owner.cloned();
         run_write(store, WriteOptions::observed(), move |tx| {
+            if let Some(owner) = &owner {
+                authorize_regrade(tx, owner, report.project_id.as_ref())?;
+            }
             persist(tx, &report, true, binding.as_ref()).map(Some)
         })
     }
+}
+
+fn authorize_regrade(
+    tx: &mut dyn WriteTransaction,
+    owner: &InvocationContext,
+    project: Option<&crate::protocol::ProjectId>,
+) -> Result<(), StorageError> {
+    use crate::context::PrincipalKind;
+    if owner.principal_kind() != PrincipalKind::Human
+        || owner.store_id() != &tx.store().store_id
+        || owner.restore_epoch().get() != tx.store().restore_epoch
+        || tx.actors().actor_kind(owner.principal())? != Some(PrincipalKind::Human)
+        || owner
+            .project_id()
+            .is_some_and(|scope| Some(scope) != project)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    if let Some(project) = project {
+        if !tx
+            .projects()
+            .project(project)?
+            .is_some_and(|project| project.lifecycle == crate::ports::storage::ACTIVE)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+    }
+    let policy = crate::authority::policy::resolve_policy(tx.configuration(), project)?;
+    if policy.profile.is_none()
+        || policy
+            .profile_source
+            .is_some_and(|source| source.revision > owner.policy_revision().get())
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
 }
 
 const GRADING_RECEIPT: &str = "nativeGradingReceipt";

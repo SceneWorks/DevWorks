@@ -127,18 +127,13 @@ impl EvalSupervisor {
         mut cohorts: ComparisonCohorts,
         suite: EvalSuiteSnapshot,
     ) -> Result<ComparisonEvidence, StorageError> {
-        let owner = ctx.clone();
-        let copy = cohorts.clone();
-        store::read(&self.store, move |snapshot| {
-            scope::cohorts(snapshot, &owner, &copy, &[])
-        })
-        .await?;
         if !matches!(definition.design, comparison::ComparisonDesign::Production) {
             return Err(StorageError::InvalidRecord(
                 "common regrading requires a production design".into(),
             ));
         }
-        definition.binding()?;
+        self.compare_recorded(ctx, definition.clone(), cohorts.clone())
+            .await?;
         let ComparisonCohorts::Production {
             baseline,
             candidate,
@@ -174,6 +169,7 @@ impl EvalSupervisor {
                                 &suite,
                                 &measurement,
                                 &prior.report_id,
+                                &owner,
                             )?
                             .map(|report| report.id),
                         WorkSource::McpCommand {
@@ -187,6 +183,7 @@ impl EvalSupervisor {
                                 &suite,
                                 &measurement,
                                 &prior.report_id,
+                                &owner,
                             )?
                             .map(|report| report.id),
                         WorkSource::NativeTrial { .. } => return Err(StorageError::ScopeDenied),

@@ -207,10 +207,14 @@ fn comparison_uses_native_trial_receipts_and_real_step_rows() {
         assert!(evidence.metrics()[0].estimate.is_none());
 
         let mut motivating = definition.clone();
-        let ComparisonDesign::MatchedTrials { cases, .. } = &mut motivating.design else {
+        let ComparisonDesign::MatchedTrials {
+            cases: motivating_cases,
+            ..
+        } = &mut motivating.design
+        else {
             unreachable!()
         };
-        for case in cases {
+        for case in motivating_cases {
             case.origin = CaseOrigin::Motivating;
         }
         let exploratory = service
@@ -355,6 +359,7 @@ fn judge_evidence(
     store: &dyn ApplicationStore,
     project: &ProjectId,
     pairs: &[NativeTrialPair],
+    session_inputs: bool,
 ) -> (Id, Digest, Vec<RubricSelection>) {
     let project = project.clone();
     let run_id = id("comparison-rubric-run");
@@ -376,22 +381,41 @@ fn judge_evidence(
                 arm: Some(arm.into()),
                 revision: Some(revision.revision.get().to_string()),
                 // The last candidate verdict cites an existing step but misquotes it.
-                text: if candidate && index == pairs.len() - 1 {
+                text: if session_inputs {
+                    if candidate { "goodbye" } else { "hello" }
+                } else if candidate && index == pairs.len() - 1 {
                     "Invented answer."
                 } else {
                     text(candidate)
                 }
                 .into(),
                 subject_digest: Some(revision.content),
-                source: Some(rubric::OutputSource::Trial {
-                    run: run.clone(),
-                    step: id("recorded-step"),
+                source: Some(if session_inputs {
+                    rubric::OutputSource::Session {
+                        step: EvalStepSource {
+                            session_id: run.clone(),
+                            sequence: bounded(1),
+                            entry_id: id(&format!("entry-{}", run.as_str())),
+                            kind: BoundedText("UserMessage".into()),
+                        },
+                    }
+                } else {
+                    rubric::OutputSource::Trial {
+                        run: run.clone(),
+                        step: id("recorded-step"),
+                    }
                 }),
             });
             selections.push(RubricSelection {
-                source: WorkSource::NativeTrial {
-                    project_id: project.clone(),
-                    run_id: run.clone(),
+                source: if session_inputs {
+                    WorkSource::Session {
+                        session_id: run.clone(),
+                    }
+                } else {
+                    WorkSource::NativeTrial {
+                        project_id: project.clone(),
+                        run_id: run.clone(),
+                    }
                 },
                 metric_id: metric_id.clone(),
                 project_id: project.clone(),
@@ -485,7 +509,7 @@ fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
             })
             .collect();
         let (rubric_id, configuration, selections) =
-            judge_evidence(&*store, &project, &rubric_pairs);
+            judge_evidence(&*store, &project, &rubric_pairs, false);
         let mut measured = measurement(&suite());
         measured.judge = Some(configuration.clone());
         let pairs = native_receipts(&*store, &project, &cases, measured.binding().unwrap());
@@ -578,5 +602,93 @@ fn comparison_uses_calibrated_judgments_only_for_exact_producer_outputs() {
                 .contains(&ComparisonLimitation::NonComparableMeasurement)
         );
         assert!(actual.metrics()[1].estimate.is_none());
+    });
+}
+
+#[test]
+fn rubric_cannot_qualify_user_input_even_when_the_text_and_revision_match() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        let service = supervisor(&h, store.clone());
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
+        let project = ProjectId(id("project"));
+        let baseline = recorded_session(&*store, "judge-input-base", true, 1, 1);
+        let candidate = recorded_session(&*store, "judge-input-cand", false, 2, 1);
+        let sources = [NativeTrialPair {
+            case_id: id("judge-input-case"),
+            baseline_run: baseline.id.clone(),
+            candidate_run: candidate.id.clone(),
+        }];
+        let (rubric_id, configuration, selections) =
+            judge_evidence(&*store, &project, &sources, true);
+        let suite = suite();
+        let mut definition = definition(&suite, ComparisonDesign::Production);
+        let mut metric = definition.metrics[0].clone();
+        metric.check_id = rubric_id;
+        metric.source = MetricSource::CalibratedRubric {
+            configuration: configuration.clone(),
+        };
+        definition.metrics.push(metric);
+        definition.measurement.judge = Some(configuration.clone());
+        let config = configuration.as_str().to_owned();
+        let run = selections[0].rubric_run.clone();
+        write(&*store, move |tx| {
+            insert(
+                tx,
+                &project,
+                &run,
+                "human/0/0".into(),
+                json!({"label":"fail"}),
+                Some((config, true, true)),
+            )
+        })
+        .unwrap();
+        let grader = EvalService::new(h.ids.clone(), h.clock());
+        let cohort = |session: StoredSession| {
+            let report = grader
+                .grade_for_comparison(&*store, &session.id, &suite, &definition.measurement)
+                .unwrap();
+            ProductionCohort {
+                from_ms: bounded(session.created_at_ms),
+                until_ms: bounded(session.created_at_ms + 1),
+                runs: vec![ProductionRun {
+                    source: WorkSource::Session {
+                        session_id: session.id,
+                    },
+                    stratum: CohortStratum {
+                        task_kind: BoundedText("comparison".into()),
+                        task_size: BoundedText("small".into()),
+                        model: BoundedText("fixture".into()),
+                        routing: BoundedText("native".into()),
+                    },
+                    report: Some(RecordedGrade {
+                        report_id: report.id,
+                    }),
+                    prior_report: None,
+                }],
+            }
+        };
+        let cohorts = ComparisonCohorts::Production {
+            baseline: cohort(baseline),
+            candidate: cohort(candidate),
+            overlapping_changes: vec![],
+        };
+        let evidence = service
+            .compare_with_rubrics(&ctx, definition, cohorts, selections)
+            .await
+            .unwrap();
+        assert_eq!(evidence.judges().len(), 2);
+        assert!(
+            evidence
+                .judges()
+                .iter()
+                .all(|judge| judge.calibration.labeled == 1
+                    && !judge.source_verified
+                    && !judge.eligible)
+        );
+        assert_eq!(evidence.metrics()[1].baseline.coverage.graded.get(), 0);
+        assert_eq!(evidence.metrics()[1].candidate.coverage.graded.get(), 0);
     });
 }

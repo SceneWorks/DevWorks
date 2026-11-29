@@ -190,8 +190,7 @@ pub(super) fn load(
     project: &ProjectId,
     run: &Id,
 ) -> Result<TrialReceipt, StorageError> {
-    let receipt = load_receipt(read.evals(), project, run)?
-        .ok_or_else(|| invalid("unknown native trial receipt"))?;
+    let receipt = load_receipt(read.evals(), project, run)?.ok_or(StorageError::ScopeDenied)?;
     if receipt.id != *run || receipt.project != *project {
         return Err(invalid(
             "native trial receipt scope or identity does not match",

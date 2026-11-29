@@ -266,7 +266,7 @@ fn production_attribution(
     observed: &mut Revisions,
 ) -> Result<(bool, bool), StorageError> {
     let WorkSource::Session { session_id } = source else {
-        return Ok((false, false));
+        return Ok((false, true));
     };
     let Some(session) = read.sessions().session(session_id)? else {
         return Ok((false, true));
