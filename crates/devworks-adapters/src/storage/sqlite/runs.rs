@@ -924,6 +924,17 @@ macro_rules! run_reads {
                     .into_iter()
                     .next())
             }
+            fn session_assignment_live(
+                &self,
+                root: &RootId,
+                session: &Id,
+            ) -> Result<Option<bool>, StorageError> {
+                db(self.conn.query_row(
+                    &format!("SELECT MAX({LIVE_ASSIGNMENT}) FROM assignments WHERE root_id=?1 AND session_id=?2"),
+                    params![root.0.as_str(), session.as_str()],
+                    |row| row.get(0),
+                ))
+            }
             fn assignments(
                 &self,
                 root: &RootId,

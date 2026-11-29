@@ -106,14 +106,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if ENVELOPES.contains(&name) {
                         revision::envelope_member(&mut value, r);
                     }
-                    value["$id"] = json!(format!("urn:devworks:architecture:1.0-draft.1:{file}"));
-                    value["$comment"] = json!(
-                        "Architecture candidate only. Schema validation is followed by typed range, cross-field and authority validation. Not a public v1 SDK."
-                    );
-                    fs::write(
-                        dir.join(format!("{file}.schema.json")),
-                        serde_json::to_string_pretty(&value)? + "\n",
-                    )?;
+                    write_schema(dir, &file, value)?;
+                }
+                for ((wire, shape), operations) in compatibility_groups() {
+                    if let Some(value) =
+                        revision::compatibility(&canonical, name, wire, shape, &operations)
+                    {
+                        write_schema(dir, &format!("{name}.compat{wire}to{shape}"), value)?;
+                    }
                 }
             }
         }
@@ -282,7 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map_err(|e| e.to_string())
                             .and_then(|v| {
                                 v.validate_revision(revision).map_err(str::to_owned)?;
-                                    validate_domain_reply(&v).map_err(str::to_owned)?;
+                                validate_domain_reply(&v).map_err(str::to_owned)?;
                                 serde_json::to_value(v).map_err(|e| e.to_string())
                             }),
                         "session-command-reply" => {
@@ -349,7 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .and_then(|v| {
                                     at_revision(&v, revision)?;
                                     v.validate_revision(revision).map_err(str::to_owned)?;
-                                v.validate().map_err(str::to_owned)?;
+                                    v.validate().map_err(str::to_owned)?;
                                     serde_json::to_value(v).map_err(|e| e.to_string())
                                 })
                         }
@@ -606,8 +606,33 @@ where
     Ok(())
 }
 
+fn write_schema(
+    dir: &Path,
+    file: &str,
+    mut value: serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    value["$id"] = json!(format!("urn:devworks:architecture:1.0-draft.1:{file}"));
+    value["$comment"] = json!(
+        "Architecture candidate only. Schema validation is followed by typed range, cross-field and authority validation. Not a public v1 SDK."
+    );
+    fs::write(
+        dir.join(format!("{file}.schema.json")),
+        serde_json::to_string_pretty(&value)? + "\n",
+    )?;
+    Ok(())
+}
+
+fn compatibility_groups() -> std::collections::BTreeMap<(u32, u32), Vec<&'static str>> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for &(operation, wire, shape) in SCHEMA_ALIASES {
+        groups.entry((wire, shape)).or_default().push(operation);
+    }
+    groups
+}
+
 /// JSON Schema documents per operation schema revision.
 mod revision {
+    use super::SCHEMA_ALIASES;
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
@@ -618,6 +643,12 @@ mod revision {
             && r >= 2
         {
             return (base, r);
+        }
+        if let Some((base, alias)) = entry.rsplit_once(".compat")
+            && let Some((wire, _)) = alias.split_once("to")
+            && let Ok(wire) = wire.parse::<u32>()
+        {
+            return (base, wire);
         }
         (entry, 1)
     }
@@ -707,10 +738,10 @@ mod revision {
                     *v = alt;
                     return collapse(v);
                 }
-                if alt
-                    .as_object()
-                    .is_some_and(|a| a.contains_key("required") && a.keys().all(|key| key == "required" || key == "x-until"))
-                {
+                if alt.as_object().is_some_and(|a| {
+                    a.contains_key("required")
+                        && a.keys().all(|key| key == "required" || key == "x-until")
+                }) {
                     m.remove(key);
                     m.insert("required".into(), alt["required"].clone());
                 }
@@ -760,13 +791,16 @@ mod revision {
         collapse(&mut v);
         if let Some(Value::Object(defs)) = v.get_mut("$defs") {
             for (from, to) in &renames {
-                let referenced = defs.get(from)
+                let referenced = defs
+                    .get(from)
                     .and_then(|d| d.get("$ref"))
                     .and_then(Value::as_str)
                     .and_then(|r| r.strip_prefix("#/$defs/"));
                 if let Some(referenced) = referenced
-                    && (referenced == to || referenced.strip_prefix(to.as_str())
-                        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())))
+                    && (referenced == to
+                        || referenced.strip_prefix(to.as_str()).is_some_and(|suffix| {
+                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                        }))
                     && let Some(original) = defs.get(referenced).cloned()
                 {
                     defs.insert(from.clone(), original);
@@ -871,6 +905,104 @@ mod revision {
     /// The document at `revision` (see `revision_document`).
     pub fn at(canonical: &Value, revision: u32) -> Value {
         revision_document(canonical, revision)
+    }
+    /// A historical operation's document carries only the operations registered for that alias.
+    /// Keep the canonical aggregate document and its revision markers intact.
+    pub fn compatibility(
+        canonical: &Value,
+        name: &str,
+        wire: u32,
+        shape: u32,
+        operations: &[&str],
+    ) -> Option<Value> {
+        fn restrict(schema: &mut Value, operations: &[&str]) -> Option<bool> {
+            let variants = schema.get_mut("oneOf")?.as_array_mut()?;
+            variants.retain_mut(|variant| {
+                let selected = variant
+                    .pointer("/properties/kind/const")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| operations.contains(&kind));
+                if selected {
+                    variant
+                        .as_object_mut()
+                        .expect("object variant")
+                        .remove("x-since");
+                }
+                selected
+            });
+            Some(!variants.is_empty())
+        }
+
+        let mut schema = canonical.clone();
+        match name {
+            "domain-request" => {
+                let mut body_types = Vec::new();
+                for name in ["DomainQuery", "DomainCommand"] {
+                    if restrict(&mut schema["$defs"][name], operations)? {
+                        body_types.push(format!("#/$defs/{name}"));
+                    }
+                }
+                if body_types.is_empty() {
+                    return None;
+                }
+                schema["oneOf"].as_array_mut()?.retain(|variant| {
+                    variant
+                        .pointer("/properties/body/$ref")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| body_types.iter().any(|body| body == name))
+                });
+            }
+            "operation-result" => {
+                if !restrict(&mut schema, operations)? {
+                    return None;
+                }
+            }
+            "domain-query-reply" | "domain-command-reply" | "operation-completion" => {
+                if !restrict(&mut schema["$defs"]["OperationResult"], operations)? {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let mut projected = at(&schema, shape);
+        fn restore_markers(schema: &mut Value, operations: &[&str], wire: u32) {
+            match schema {
+                Value::Object(fields) => {
+                    if let Some(since) = fields.get_mut("x-since")
+                        && let Some(canonical) = since.as_u64()
+                        && let Some(original) = SCHEMA_ALIASES
+                            .iter()
+                            .filter_map(|&(operation, alias, shape)| {
+                                (operations.contains(&operation)
+                                    && alias <= wire
+                                    && canonical == u64::from(shape))
+                                .then_some(alias)
+                            })
+                            .max()
+                    {
+                        *since = Value::from(original);
+                    }
+                    fields
+                        .values_mut()
+                        .for_each(|value| restore_markers(value, operations, wire));
+                }
+                Value::Array(items) => items
+                    .iter_mut()
+                    .for_each(|value| restore_markers(value, operations, wire)),
+                _ => {}
+            }
+        }
+        restore_markers(&mut projected, operations, wire);
+        if name == "domain-request" {
+            envelope_member(&mut projected, wire);
+            projected["oneOf"]
+                .as_array_mut()?
+                .iter_mut()
+                .for_each(|envelope| {
+                    envelope["properties"]["schemaRevision"]["maximum"] = json!(wire);
+                });
+        }
+        Some(projected)
     }
     /// Adds the negotiated `schemaRevision` member to each envelope object of a request
     /// document. Absent means 1; a revision-N document requires N or later.

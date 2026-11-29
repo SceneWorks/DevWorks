@@ -306,11 +306,16 @@ fn an_artifact_list_read_before_an_attachment_was_stored_is_requeried() {
     nav(&h, "Artifacts").click();
     h.step();
     h.step();
-    // While that listing's reply is held, attach a file from the coordinator sidebar.
+    step_until(&mut h, "the stale listing reply is held", |_| {
+        gate.has_waiter()
+    });
+    // While the listing reply is held, activate the sidebar control without depending on
+    // the intermediate position of the sidebar as it lays out.
     h.get_by_role_and_label(Role::Button, "Workspace coordinator")
-        .click();
+        .click_accesskit();
     h.step();
-    h.get_by_role_and_label(Role::Button, ATTACH_LABEL).click();
+    h.get_by_role_and_label(Role::Button, ATTACH_LABEL)
+        .click_accesskit();
     step_until(&mut h, "the attachment was stored", |s| {
         s.chat.draft().is_some_and(|d| {
             d.attachments
@@ -318,10 +323,17 @@ fn an_artifact_list_read_before_an_attachment_was_stored_is_requeried() {
                 .any(|a| matches!(a.state, AttachState::Stored(_)))
         })
     });
+    // Opening the sidebar appended a screen-context notice, whose text is also a workspace
+    // artifact: let it commit before the held listing is released and re-read.
+    step_until(&mut h, "the screen-context notice was stored", |s| {
+        !in_flight(s, "Telling the coordinator about this screen")
+    });
     gate.open();
     settle(&mut h);
+    // The listing holds the attachment and the notice text (both stored after the held listing
+    // read its snapshot).
     assert!(
-        has_text(&h, "1 of 1 shown"),
+        has_text(&h, "2 of 2 shown"),
         "the stale empty listing was re-queried"
     );
 }
@@ -598,6 +610,34 @@ fn a_new_draft_joining_a_conversation_keeps_both_texts() {
         text.contains("earlier words") && text.contains("new words"),
         "{text:?}"
     );
+}
+
+#[test]
+fn native_shutdown_records_a_clean_boot_after_composing_documentation() {
+    let root = Root::new("documentation-clean-shutdown");
+    for _ in 0..2 {
+        let engine = start(&root);
+        let runtime = engine.host().runtime();
+        assert!(runtime.git().is_some(), "native Git must be composed");
+        let boot = runtime.store().info().boot_id.unwrap();
+        assert!(engine.shutdown().unwrap().processes.reconciliation.is_ok());
+
+        let database = rusqlite::Connection::open_with_flags(
+            root.0
+                .join(devworks_adapters::storage::sqlite::DATABASE_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (state, stopped_at): (String, Option<i64>) = database
+            .query_row(
+                "SELECT shutdown_state, stopped_at FROM app_boots WHERE id = ?1",
+                [boot.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "Clean");
+        assert!(stopped_at.is_some());
+    }
 }
 
 #[test]
@@ -1573,14 +1613,12 @@ fn every_route_keeps_its_essential_controls_on_the_minimum_window_at_the_largest
         }
         // The navigation footer sits below the last item; both overlays fit the window.
         let settings = nav(&h, "Settings").rect();
-        let updates = h
-            .get_by_role_and_label(Role::Button, "Updates: not checked")
-            .rect();
+        let updates = h.get_by_role_and_label(Role::Button, "Updates").rect();
         assert!(
             in_content(updates) && updates.top() >= settings.bottom() - 0.5,
             "@{scale}: the updates footer at {updates:?} (Settings nav at {settings:?})"
         );
-        click(&mut h, Role::Button, "Updates: not checked");
+        click(&mut h, Role::Button, "Updates");
         click(&mut h, Role::Button, "Notifications");
         let window = egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -1588,7 +1626,7 @@ fn every_route_keeps_its_essential_controls_on_the_minimum_window_at_the_largest
         )
         .expand(0.5);
         for text in [
-            "Update discovery, approval and installation",
+            "Installed DevWorks 0.1.0-test",
             "Reading, acknowledging, and opening links never approve or resume work.",
             "No notifications in this view.",
         ] {

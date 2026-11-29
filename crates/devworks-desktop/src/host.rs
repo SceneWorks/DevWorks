@@ -15,6 +15,7 @@ use devworks_adapters::diagnostics::DiagnosticExports;
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_adapters::fs::artifacts::NativeArtifactFiles;
 use devworks_adapters::fs::sources::{HostArtifactSources, IssueRefusal};
+use devworks_adapters::fs::workspace_archive::NativeWorkspaceArchives;
 use devworks_adapters::index::NativeSourceTree;
 use devworks_adapters::index::treesitter::TreeSitterParser;
 use devworks_adapters::mcp::NativeMcpClients;
@@ -41,6 +42,7 @@ use devworks_core::ports::storage::{
     ApplicationStore, ReadOptions, StorageError, WriteOptions, read_snapshot, run_write,
 };
 use devworks_core::ports::{Clock, IdKind, IdSource};
+use devworks_core::protocol::ProjectId;
 use devworks_core::protocol::{ActorId, Counter, Id, Revision};
 use devworks_core::services::UseCases;
 use devworks_core::services::desktop::ControlEpoch;
@@ -74,6 +76,10 @@ const WORKSPACE_COORDINATOR: &str = "devworks-workspace-coordinator";
 /// Retry-key namespace of the desktop UI surface.
 pub const UI_INGRESS: &str = "desktop-ui";
 /// Lifetime of an upload ticket minted for an attachment (it is spent at once).
+use devworks_core::ports::update::{InstallApproval, ReleaseSource, RunningApplication};
+use devworks_core::protocol::records::UpdateChannel;
+use devworks_core::services::update::{APPROVE, InstallOutcome, UpdateService, UpdateStatus};
+
 pub const UPLOAD_TICKET_MS: i64 = 10 * 60 * 1000;
 
 #[cfg(target_os = "macos")]
@@ -104,6 +110,14 @@ pub struct DesktopConfig {
     pub user_name: String,
     /// The application build recorded with applied migrations.
     pub app_build: String,
+    /// A candidate opened by the one-shot, verified installed-app update handshake.
+    pub app_update: Option<InstallApproval>,
+    pub startup_admission: Option<devworks_engine::runtime::StartupAdmission>,
+    #[cfg(feature = "test-support")]
+    pub update_fixture: Option<(Arc<dyn ReleaseSource>, RunningApplication)>,
+    /// Use relaxed SQLite writer durability for a disposable test store.
+    #[cfg(feature = "test-support")]
+    pub relax_sqlite_durability_for_tests: bool,
     /// Exact executable measured by the native desktop entry point.
     pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Shared bound of the owned-process stop at shutdown (AD20 default 30 s).
@@ -177,6 +191,12 @@ impl DesktopConfig {
             user_name: user_display_name(),
             running_image: None,
             app_build: concat!("devworks-desktop/", env!("CARGO_PKG_VERSION")).to_owned(),
+            app_update: None,
+            startup_admission: None,
+            #[cfg(feature = "test-support")]
+            update_fixture: None,
+            #[cfg(feature = "test-support")]
+            relax_sqlite_durability_for_tests: false,
             shutdown_bound: Duration::from_secs(30),
             browser_path: std::env::var_os("DEVWORKS_BROWSER")
                 .filter(|p| !p.is_empty())
@@ -273,6 +293,7 @@ impl std::fmt::Display for StartError {
 
 /// The booted host: the runtime handle and the host-bound user identity.
 pub struct Host {
+    running_image: Option<devworks_core::protocol::provider::Digest>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
     async_runtime: tokio::runtime::Handle,
@@ -295,14 +316,31 @@ pub struct Host {
     web: Arc<WebService>,
     /// The native outgoing MCP client the runtime installed at boot.
     mcp_clients: Arc<std::sync::OnceLock<Arc<NativeMcpClients>>>,
+    restart: Mutex<Option<Restart>>,
+    updates: Arc<UpdateService>,
+    pdf_worker: Option<Arc<devworks_engine::documents::pdf::PdfWorker>>,
 }
+enum Restart {
+    Restore(Id),
+    Update(Box<InstallApproval>),
+    CancelledUpdate(Box<InstallApproval>),
+}
+
 impl Host {
+    pub fn updates(&self) -> &Arc<UpdateService> {
+        &self.updates
+    }
+
     pub fn runtime(&self) -> &Arc<Runtime> {
         &self.runtime
     }
     /// The native outgoing MCP client, once the runtime installed it.
     pub fn mcp_clients(&self) -> Option<Arc<NativeMcpClients>> {
         self.mcp_clients.get().cloned()
+    }
+    /// The document worker belongs to the installed desktop app and shares its launch budget.
+    pub fn pdf_worker(&self) -> Option<&Arc<devworks_engine::documents::pdf::PdfWorker>> {
+        self.pdf_worker.as_ref()
     }
     pub fn report(&self) -> &BootReport {
         self.runtime.report()
@@ -318,6 +356,7 @@ impl Host {
 async fn compose(
     config: &DesktopConfig,
     sqlite: Arc<SqliteStore>,
+    archive_files: Arc<NativeWorkspaceArchives>,
     clock: Arc<dyn Clock>,
     ids: Arc<HostIds>,
 ) -> Result<Host, StartError> {
@@ -385,7 +424,27 @@ async fn compose(
     };
     let navigation =
         Arc::new(devworks_core::services::navigation::NavigationContextService::default());
-    let mut use_cases = UseCases::new().with_queue();
+    let release = || -> (Arc<dyn ReleaseSource>, RunningApplication) {
+        let mut source = crate::app_updates::source(&config.data_root);
+        if config.http.is_some() {
+            source = source.with_feed(Arc::new(devworks_core::ports::http::NoNetwork));
+        }
+        (Arc::new(source), crate::app_updates::running())
+    };
+    #[cfg(feature = "test-support")]
+    let (release_source, running_app) = config.update_fixture.clone().unwrap_or_else(release);
+    #[cfg(not(feature = "test-support"))]
+    let (release_source, running_app) = release();
+    let updates = Arc::new(UpdateService::new(
+        store.clone(),
+        release_source,
+        running_app,
+        clock.clone(),
+    ));
+    if store.info().boot_id.is_some() {
+        updates.bind_profile().map_err(StartError::Store)?;
+    }
+    let mut use_cases = UseCases::new().with_queue().with_updates(updates.clone());
     use_cases.register("ui.current_screen", Some(navigation.clone()), None);
     let authority = Arc::new(StoreAuthority {
         store: store.clone(),
@@ -393,7 +452,7 @@ async fn compose(
     });
     // Diagnostics read the store's own health probes; exports are staged as the user's uploads.
     let diagnostic_ports = DiagnosticComposition {
-        storage: Some(sqlite as Arc<dyn StorageHealthProbe>),
+        storage: Some(sqlite.clone() as Arc<dyn StorageHealthProbe>),
         export_staging: Some(Arc::new(
             DiagnosticExports::new(
                 config.data_root.join("diagnostics").join("exports"),
@@ -466,6 +525,34 @@ async fn compose(
             id_source.clone(),
         ),
     ));
+    runtime_config.startup_admission = config.startup_admission.clone();
+    runtime_config.workspace_archives =
+        Some(devworks_engine::runtime::WorkspaceArchiveComposition {
+            storage: sqlite.clone(),
+            files: archive_files,
+            app_build: config.app_build.clone(),
+        });
+    let import_root = config.data_root.join("work-imports");
+    std::fs::create_dir_all(&import_root)
+        .map_err(|e| StartError::Thread(format!("could not prepare work import folder: {e}")))?;
+    let bindings = devworks_core::services::process::tools::ToolBindings::new(
+        std::iter::empty(),
+        std::iter::once(
+            devworks_core::services::process::tools::RegisteredWorkingRoot {
+                id: Id::new("work-import-inbox").expect("static working root ID"),
+                project: None,
+                path: import_root,
+            },
+        ),
+    )
+    .map_err(|reason| StartError::Thread(reason.into()))?;
+    let filesystem = Arc::new(NativeFilesystem::new());
+    runtime_config.work_import_sources =
+        Some(devworks_core::services::imports::ImportSources::new(
+            bindings,
+            filesystem.clone(),
+            filesystem,
+        ));
     runtime_config.purge = Some(devworks_engine::runtime::PurgeComposition {
         files: {
             let (data_root, paste_root) = (
@@ -643,6 +730,19 @@ async fn compose(
                 github_http: Some(http),
             })
         });
+    let pdf_worker = std::env::current_exe().ok().and_then(|application| {
+        devworks_engine::documents::pdf::PdfWorker::beside_desktop(
+            &application,
+            Arc::new(NativeProcessHost),
+        )
+        .ok()
+        .map(Arc::new)
+    });
+    runtime_config.documents = Some(devworks_engine::documents::indexing::DocumentComposition {
+        processor: Arc::new(crate::document_extraction::NativeDocumentProcessor::new(
+            pdf_worker.clone(),
+        )),
+    });
     let composition = Composition {
         store: store.clone(),
         clock: clock.clone(),
@@ -759,8 +859,18 @@ async fn compose(
             ),
         ))
         .map_err(StartError::Principal)?;
+    if config.app_update.is_none()
+        && let Ok(Some(approval)) = updates.pending_approval()
+    {
+        let (outcome, detail) = crate::app_updates::previous_outcome(&config.data_root, &approval)
+            .unwrap_or_else(|error| (InstallOutcome::Uncertain, error));
+        if let Err(error) = updates.finish(&approval, outcome, &detail) {
+            eprintln!("App update outcome remains held: {error}");
+        }
+    }
     runtime.notification_wakeup();
     Ok(Host {
+        running_image: config.running_image.clone(),
         runtime,
         navigation,
         async_runtime: tokio::runtime::Handle::current(),
@@ -782,6 +892,9 @@ async fn compose(
         switchable,
         web,
         mcp_clients,
+        restart: Mutex::new(None),
+        updates,
+        pdf_worker,
     })
 }
 
@@ -831,6 +944,34 @@ fn start_connection_ticker(host: Arc<Host>, every: Duration) -> mpsc::Sender<()>
     stop_tx
 }
 
+fn arm_workspace_restore(host: &Host, id: &Id) -> Result<(), StorageError> {
+    let service = host
+        .runtime
+        .workspace_archives()
+        .ok_or(StorageError::ViewUnavailable)?;
+    let record = service
+        .inspect_workspace_archive(&host.ctx, id)?
+        .filter(|value| value.phase == devworks_core::ports::storage::ArchivePhase::AwaitingRestart)
+        .ok_or(StorageError::ScopeDenied)?;
+    if !host.runtime.archive_shutdown_verified() {
+        return Err(StorageError::InvalidRecord(
+            "DevWorks could not verify shutdown of all local work. Restore was not armed.".into(),
+        ));
+    }
+    let boot = host
+        .runtime
+        .store()
+        .info()
+        .boot_id
+        .ok_or(StorageError::ViewUnavailable)?;
+    devworks_adapters::storage::sqlite::workspace_archive::arm_restore(
+        &host.data_root,
+        &record,
+        &boot,
+        &host.ids.next_id(IdKind::Operation),
+    )
+}
+
 impl Engine {
     /// Opens the store and boots on a dedicated engine thread; returns once recovery finished
     /// and the runtime admits requests (or why it could not).
@@ -859,7 +1000,21 @@ impl Engine {
                         ids.clone(),
                         ActorId(Id::new(HOST_ACTOR).expect("valid actor")),
                     );
+                    #[cfg(feature = "test-support")]
+                    if config.relax_sqlite_durability_for_tests {
+                        sqlite.relax_durability_for_tests();
+                    }
                     sqlite.app_build = config.app_build.clone();
+                    sqlite.app_update = config.app_update.clone();
+                    let archive_files = Arc::new(NativeWorkspaceArchives::new(
+                        config.data_root.clone(),
+                        Arc::new(NativeArtifactFiles::new(
+                            &config.data_root,
+                            config.data_root.join("cache"),
+                        )),
+                        Arc::new(NativePackageFiles::new(config.data_root.join("packages"))),
+                    ));
+                    sqlite.workspace_archives = Some(archive_files.clone());
                     sqlite.running_image = config.running_image.clone();
                     let opened = tokio::task::spawn_blocking(move || SqliteStore::open(sqlite))
                         .await
@@ -872,7 +1027,7 @@ impl Engine {
                             return;
                         }
                     };
-                    let host = match compose(&config, store, clock, ids).await {
+                    let host = match compose(&config, store, archive_files, clock, ids).await {
                         Ok(h) => Arc::new(h),
                         Err(e) => {
                             let _ = booted_tx.send(Err(e));
@@ -894,6 +1049,52 @@ impl Engine {
                     let _ = stop_rx.await;
                     let processes = host.runtime.shutdown().await;
                     forward.abort();
+                    let restart = host.restart.locked().take();
+                    if let Some(Restart::Restore(proposal)) = restart.as_ref()
+                        && let Err(error) = arm_workspace_restore(&host, proposal)
+                    {
+                        if let Some(service) = host.runtime.workspace_archives() {
+                            let _ = service.note_shutdown_failure(
+                                &host.ctx,
+                                proposal,
+                                &error.to_string(),
+                            );
+                        }
+                        let mut entry = devworks_core::services::diagnostics::LogEntry::new(
+                            "workspace-archive",
+                            "restore-shutdown",
+                            devworks_core::protocol::records::Severity::Error,
+                            error.to_string(),
+                        );
+                        entry.operation = Some("workspace.restore".into());
+                        entry.target_id = Some(proposal.clone());
+                        let _ = host.runtime.diagnostics().log(entry);
+                    }
+                    if let Some(Restart::CancelledUpdate(approval)) = restart.as_ref() {
+                        let _ = host.updates.finish(
+                            approval,
+                            InstallOutcome::Cancelled,
+                            "DevWorks closed without installing the cancelled update.",
+                        );
+                    }
+                    if let Some(Restart::Update(approval)) = restart {
+                        let prepared = if host.runtime.archive_shutdown_verified() {
+                            host.updates
+                                .begin_install(&approval)
+                                .map_err(|error| error.to_string())
+                        } else {
+                            Err("DevWorks could not verify that all its local work stopped.".into())
+                        };
+                        let result = prepared.and_then(|()| {
+                            crate::app_updates::launch_helper(&host.data_root, (*approval).clone())
+                        });
+                        if let Err(error) = result {
+                            let _ =
+                                host.updates
+                                    .finish(&approval, InstallOutcome::NotStarted, &error);
+                            eprintln!("DevWorks update was held: {error}");
+                        }
+                    }
                     let _ = done_tx.send(ShutdownSummary { processes });
                 });
             })
@@ -933,6 +1134,7 @@ impl Engine {
         }
         // Web requests in flight stop at their next bounded wait; new ones are refused.
         self.host.web.shutdown();
+        self.host.updates.stop_polls();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -973,6 +1175,21 @@ impl Drop for Engine {
 /// shutdown path); the shell persists once that quiesce stage has passed, then waits for the
 /// rest of the same shutdown (delivery, collection, owned trees), whose stages it shows.
 impl crate::shell::HostControl for Engine {
+    fn can_cancel_update(&self) -> bool {
+        matches!(&*self.host.restart.locked(), Some(Restart::Update(_)))
+    }
+
+    fn cancel_update(&mut self) -> bool {
+        let mut restart = self.host.restart.locked();
+        if matches!(&*restart, Some(Restart::Update(_)))
+            && let Some(Restart::Update(approval)) = restart.take()
+        {
+            *restart = Some(Restart::CancelledUpdate(approval));
+            return true;
+        }
+        false
+    }
+
     fn begin_quiesce(&mut self) {
         Engine::begin_shutdown(self);
     }
@@ -1014,6 +1231,45 @@ impl crate::shell::HostControl for Engine {
 pub struct DesktopBackend {
     host: Arc<Host>,
 }
+impl DesktopBackend {
+    fn archive_service(
+        &self,
+        received: ControlEpoch,
+    ) -> Result<&devworks_core::services::workspace_archive::WorkspaceArchiveService, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Workspace archive actions require direct desktop input.".into());
+        }
+        self.host
+            .runtime
+            .workspace_archives()
+            .map(AsRef::as_ref)
+            .ok_or_else(|| "Workspace archive service is unavailable.".into())
+    }
+
+    fn read_bound_stream(
+        &self,
+        ctx: &InvocationContext,
+        stream: &Id,
+        max: u64,
+    ) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let runtime = &self.host.runtime;
+        let opened = runtime
+            .artifacts()
+            .open_stream(&*self.host.authority, &**runtime.store(), ctx, stream)
+            .map_err(|e| format!("the stored file could not be opened: {e:?}"))?;
+        let mut bytes = Vec::new();
+        opened
+            .take(max.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > max {
+            return Err("too large to preview".into());
+        }
+        Ok(bytes)
+    }
+}
+
 impl Backend for DesktopBackend {
     fn assess_eval_failure(
         &self,
@@ -1117,6 +1373,289 @@ impl Backend for DesktopBackend {
         }
     }
 
+    fn evaluate_dreaming(
+        &self,
+        request: devworks_engine::trials::native::DreamingComparison,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        let runtime = &self.host.runtime;
+        if !runtime.control_quiet_since(received) {
+            return Err("Running a proposal trial requires direct desktop input.".into());
+        }
+        let git = devworks_core::services::process::executables::PathExecutables::from_settings(
+            runtime.store().clone(),
+        )
+        .lookup("git")
+        .ok_or("Git is unavailable for isolated trials.")?;
+        let executor = runtime
+            .trial_executor(
+                git.canonical,
+                Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
+            )
+            .ok_or("Native trial execution is unavailable.")?;
+        self.host
+            .async_runtime
+            .block_on(executor.compare_dreaming(
+                runtime.clone(),
+                &self.host.ctx,
+                request,
+                Default::default(),
+            ))
+            .map_err(|e| e.to_string())
+    }
+    fn update_status(&self) -> Result<UpdateStatus, String> {
+        self.host
+            .updates
+            .status(&self.host.ctx)
+            .map_err(|error| error.to_string())
+    }
+
+    fn evaluate_app_update(
+        &self,
+        proposal: &Id,
+        input: crate::backend::BuildEvaluationInput,
+        received: ControlEpoch,
+    ) -> Result<UpdateStatus, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Starting an evaluation requires direct desktop input.".into());
+        }
+        let selected = self
+            .host
+            .updates
+            .evaluation_candidate(&self.host.ctx, proposal)
+            .map_err(|e| e.to_string())?;
+        let image = self
+            .host
+            .running_image
+            .as_ref()
+            .ok_or("The running executable could not be measured.")?;
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(input.project.clone()), None, None);
+        crate::build_evaluation::run(
+            &self.host.runtime,
+            &self.host.async_runtime,
+            &self.host.ctx,
+            &ctx,
+            proposal,
+            input,
+            &self.host.updates,
+            selected,
+            image,
+        )?;
+        self.review_app_update(proposal)
+    }
+
+    fn review_app_update(&self, proposal: &Id) -> Result<UpdateStatus, String> {
+        self.host
+            .updates
+            .review(&self.host.ctx, proposal)
+            .map_err(|error| error.to_string())
+    }
+
+    fn poll_updates(&self, manual: bool) -> Result<(), String> {
+        self.host
+            .updates
+            .poll(manual)
+            .map_err(|error| error.to_string())
+    }
+
+    fn cancel_update_download(&self) {
+        self.host.updates.cancel_poll();
+    }
+
+    fn set_update_channel(
+        &self,
+        channel: UpdateChannel,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release settings require direct desktop input.".into());
+        }
+        self.host
+            .updates
+            .set_channel(&self.host.ctx, channel)
+            .map_err(|error| error.to_string())
+    }
+
+    fn approve_app_update(
+        &self,
+        frame: &[u8],
+        proposal: &Id,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        use devworks_core::protocol::CommandReply;
+        use devworks_core::protocol::results::DomainDecision;
+        let mut restart = self.host.restart.locked();
+        if restart.is_some() || !self.host.runtime.control_quiet_since(received) {
+            return Err(
+                "This restart requires direct desktop input and an available restart action."
+                    .into(),
+            );
+        }
+        let outcome = self
+            .host
+            .runtime
+            .workspace_maintenance_received(&self.host.ctx, APPROVE, frame, received)
+            .map_err(|error| format!("The install approval could not be recorded. {error:?}"))?;
+        let receipt = match outcome {
+            CommandReply::Recorded { receipt, replayed: false, .. } => receipt,
+            CommandReply::Rejected { code, .. } => {
+                return Err(format!("DevWorks rejected the install approval. {code:?}"));
+            }
+            CommandReply::CommandStatusUnknown { .. } => {
+                return Err("The install approval outcome is unknown. DevWorks will keep the current build.".into());
+            }
+            _ => return Err("This approval was previously recorded. Review the current update before trying again.".into()),
+        };
+        let DomainDecision::Accepted { operation_id } = receipt.decision else {
+            return Err("The staged release or migration plan changed. Review the current update before approving it.".into());
+        };
+        let approval = self
+            .host
+            .updates
+            .approval(proposal)
+            .map_err(|error| error.to_string())?;
+        if approval.operation != operation_id || !self.host.runtime.control_quiet_since(received) {
+            let _ = self.host.updates.finish(
+                &approval,
+                InstallOutcome::NotStarted,
+                "The app restart confirmation changed before it was armed.",
+            );
+            return Err("The app restart confirmation is no longer current.".into());
+        }
+        *restart = Some(Restart::Update(Box::new(approval)));
+        Ok(())
+    }
+
+    fn workspace_archive_command(
+        &self,
+        operation: &str,
+        frame: &[u8],
+        received: ControlEpoch,
+    ) -> CommandOutcome {
+        if devworks_core::services::workspace_archive::OPERATIONS.contains(&operation) {
+            self.host.runtime.workspace_maintenance_received(
+                &self.host.ctx,
+                operation,
+                frame,
+                received,
+            )
+        } else {
+            self.command(operation, frame)
+        }
+    }
+
+    fn workspace_backup_folder(
+        &self,
+        path: &Path,
+        received: ControlEpoch,
+    ) -> Result<(Id, i64), String> {
+        self.archive_service(received)?
+            .register_folder(&self.host.ctx, path)
+            .map_err(|error| error.to_string())
+    }
+
+    fn workspace_restore_plan(
+        &self,
+        path: &Path,
+        received: ControlEpoch,
+        cancel: &devworks_core::ports::storage::Cancellation,
+    ) -> Result<devworks_core::ports::storage::StoredWorkspaceArchive, String> {
+        self.archive_service(received)?
+            .prepare_restore(&self.host.ctx, path, cancel)
+            .map_err(|error| error.to_string())
+    }
+
+    fn workspace_migration_plan(
+        &self,
+        received: ControlEpoch,
+    ) -> Result<devworks_core::ports::storage::StoredWorkspaceArchive, String> {
+        self.archive_service(received)?
+            .prepare_active_migration_check(&self.host.ctx)
+            .map_err(|error| error.to_string())
+    }
+
+    fn cancel_workspace_archive(
+        &self,
+        id: &Id,
+        revision: i64,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        self.archive_service(received)?
+            .cancel_archive(&self.host.ctx, id, revision)
+            .map_err(|error| error.to_string())
+    }
+
+    fn observe_archived_workspace_git(
+        &self,
+        id: i64,
+        received: ControlEpoch,
+    ) -> Result<bool, String> {
+        let git = self
+            .host
+            .runtime
+            .git()
+            .ok_or("Git observation is unavailable.")?;
+        self.archive_service(received)?
+            .observe_restored_git(&self.host.ctx, id, git)
+            .map_err(|error| error.to_string())
+    }
+
+    fn observe_archived_workspace_export(
+        &self,
+        id: i64,
+        path: &Path,
+        received: ControlEpoch,
+    ) -> Result<bool, String> {
+        self.archive_service(received)?
+            .observe_restored_export(&self.host.ctx, id, path)
+            .map_err(|error| error.to_string())
+    }
+
+    fn workspace_archive_status(&self) -> Result<crate::settings_screen::archives::Status, String> {
+        let service = self
+            .host
+            .runtime
+            .workspace_archives()
+            .ok_or("Workspace archive service is unavailable.")?;
+        let (current, restored) = service
+            .status(&self.host.ctx)
+            .map_err(|error| error.to_string())?;
+        Ok(crate::settings_screen::archives::Status {
+            current,
+            restored,
+            shipped_schema: service.shipped_schema().map_err(|e| e.to_string())?,
+            unresolved: service
+                .unresolved_effects(&self.host.ctx, 0)
+                .map_err(|error| error.to_string())?,
+        })
+    }
+
+    fn request_workspace_restore_shutdown(
+        &self,
+        proposal: &Id,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        let record = self
+            .archive_service(received)?
+            .inspect_workspace_archive(&self.host.ctx, proposal)
+            .map_err(|error| error.to_string())?;
+        if !record.is_some_and(|value| {
+            value.phase == devworks_core::ports::storage::ArchivePhase::AwaitingRestart
+        }) {
+            return Err("The selected restore no longer waits for restart.".into());
+        }
+        let mut restart = self.host.restart.locked();
+        if restart.is_some() {
+            return Err("Another workspace action already owns this restart.".into());
+        }
+        *restart = Some(Restart::Restore(proposal.clone()));
+        Ok(())
+    }
+
     fn publish_current_screen(
         &self,
         screen: Option<(Id, devworks_core::protocol::records::ScreenContext)>,
@@ -1154,52 +1693,28 @@ impl Backend for DesktopBackend {
                 &**self.host.runtime.store(),
                 &self.host.ctx,
                 reference,
-                // A watcher notice carries an output tail of up to 64 KiB.
-                96_000,
+                devworks_core::services::sessions::MAX_HOST_NOTICE_BYTES,
             )
             .map_err(|error| format!("host notice read: {error:?}"))?;
         String::from_utf8(bytes).map_err(|_| "coordinator context is not UTF-8".into())
     }
-    fn append_coordinator_notice(
-        &self,
-        session: &Id,
-        screen: &str,
-        context: &str,
-    ) -> Result<(), String> {
+    fn append_screen_context(&self, frame: &[u8]) -> CommandOutcome {
         let store = self.host.runtime.store();
         let info = store.info();
+        let restore_epoch = Counter::new(info.restore_epoch).map_err(|_| {
+            devworks_core::gateway::GatewayFailure::NoUseCase("host restore epoch".into())
+        })?;
         let host = HostIngress::new(&**store).context(
             info.host_actor,
             PrincipalKind::Host,
-            self.host.ids.next_id(IdKind::Correlation),
             self.host.ids.next_id(IdKind::Invocation),
-            Counter::new(info.restore_epoch).map_err(|e| e.to_string())?,
-            Revision::new(1).map_err(|e| e.to_string())?,
+            Id::new("desktop-screen-context").expect("fixed ingress"),
+            restore_epoch,
+            Revision::new(1).expect("positive revision"),
         );
-        let topic = crate::help_ops::topics(self.query(
-            "help.topic_for_screen",
-            &crate::help_ops::context(self, screen, None),
-        ))
-        .ok()
-        .and_then(|page| {
-            page.items
-                .0
-                .into_iter()
-                .find(|topic| topic.id.as_str() == screen)
-        });
-        let context = topic.map_or_else(
-            || context.to_owned(),
-            |topic| format!("{context} ({})", topic.version.0),
-        );
-        devworks_core::services::sessions::notice::append_screen_context(
-            &**store,
-            self.host.runtime.artifacts(),
-            &host,
-            session,
-            screen,
-            &context,
-        )
-        .map_err(|e| format!("coordinator context notice: {e:?}"))
+        self.host
+            .runtime
+            .command(&host, "sessions.append_screen_context", frame)
     }
     fn purge_client_acknowledge(
         &self,
@@ -1223,6 +1738,40 @@ impl Backend for DesktopBackend {
     fn query(&self, operation: &str, frame: &[u8]) -> QueryOutcome {
         self.host.runtime.query(&self.host.ctx, operation, frame)
     }
+    fn query_in_project(&self, project: &ProjectId, operation: &str, frame: &[u8]) -> QueryOutcome {
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(project.clone()), None, None);
+        self.host.runtime.query(&ctx, operation, frame)
+    }
+    fn command_in_project(
+        &self,
+        project: &ProjectId,
+        operation: &str,
+        frame: &[u8],
+    ) -> CommandOutcome {
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(project.clone()), None, None);
+        self.host.runtime.command(&ctx, operation, frame)
+    }
+    fn read_stream_in_project(
+        &self,
+        project: &ProjectId,
+        stream: &Id,
+        max: u64,
+    ) -> Result<Vec<u8>, String> {
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(project.clone()), None, None);
+        self.read_bound_stream(&ctx, stream, max)
+    }
     fn supports_query_cancellation(&self) -> bool {
         true
     }
@@ -1238,6 +1787,61 @@ impl Backend for DesktopBackend {
     }
     fn command(&self, operation: &str, frame: &[u8]) -> CommandOutcome {
         self.host.runtime.command(&self.host.ctx, operation, frame)
+    }
+    fn generate_repository_documentation(
+        &self,
+        run: &devworks_core::protocol::Id,
+        project: &devworks_core::protocol::ProjectId,
+        binding: &devworks_core::protocol::records::AnalysisViewBinding,
+        revision: &devworks_core::protocol::Revision,
+        delivery: devworks_core::protocol::records::RepositoryDocsDelivery,
+    ) -> Result<String, String> {
+        use devworks_core::protocol::{CommandReply, results::DomainDecision};
+
+        let runtime = &self.host.runtime;
+        let (context, root) = devworks_core::services::git::context::documentation_destination(
+            &**runtime.store(),
+            &self.host.ctx,
+            project,
+            &binding.repository_id,
+            &binding.snapshot.head,
+        )
+        .map_err(|error| error.to_string())?;
+        let operation = "repository_docs.generate";
+        let frame = crate::frame::with(self, crate::frame::Negotiate::Latest, || {
+            use devworks_core::operations::{OperationInput, repository_docs};
+            Some(OperationInput::RepositoryDocs(
+                repository_docs::Input::Generate(repository_docs::GenerateInput {
+                    repository_id: binding.repository_id.clone(),
+                    views: devworks_core::protocol::data::ViewSelection::Exact {
+                        view_ids: vec![binding.view_id.clone()],
+                    },
+                    expected_revision: revision.clone(),
+                    output_root_id: root.clone(),
+                    topics: crate::frame::bounded(vec![crate::frame::text("all")?])?,
+                    analysis_run_id: Some(run.clone()),
+                    delivery: Some(delivery),
+                }),
+            ))
+        });
+        let mut reply = runtime.command(&context, operation, &frame);
+        for _ in 0..crate::backend::UNKNOWN_RESUBMISSIONS {
+            if !crate::backend::is_unknown(&reply) {
+                break;
+            }
+            reply = runtime.command(&context, operation, &frame);
+        }
+        if let Ok(CommandReply::Recorded { receipt, .. }) = &reply
+            && let DomainDecision::Accepted { operation_id } = &receipt.decision
+        {
+            return Ok(format!(
+                "Repository documentation queued as {}.",
+                operation_id.0.as_str()
+            ));
+        }
+        crate::ops::command_result(reply)
+            .map(|_| "Repository documentation request recorded.".to_owned())
+            .map_err(|error| error.describe())
     }
     fn process_completion(
         &self,
@@ -1546,26 +2150,7 @@ impl Backend for DesktopBackend {
             })
     }
     fn read_stream(&self, stream: &Id, max: u64) -> Result<Vec<u8>, String> {
-        use std::io::Read;
-        let runtime = &self.host.runtime;
-        let opened = runtime
-            .artifacts()
-            .open_stream(
-                &*self.host.authority,
-                &**runtime.store(),
-                &self.host.ctx,
-                stream,
-            )
-            .map_err(|e| format!("the stored file could not be opened: {e:?}"))?;
-        let mut bytes = Vec::new();
-        opened
-            .take(max.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > max {
-            return Err("too large to preview".into());
-        }
-        Ok(bytes)
+        self.read_bound_stream(&self.host.ctx, stream, max)
     }
     fn stage_api_key(&self, key: Secret) -> Result<Id, String> {
         self.host

@@ -6,30 +6,40 @@ use crate::{providers::schemas::RegisteredSchemas, turn_engine::TurnEngine};
 use devworks_core::services::approvals::ApprovalService;
 use devworks_core::{
     admission::{self, Selection},
+    authority::policy::{self, Verdict},
     context::{InvocationContext, PrincipalKind},
     fingerprint::sha256_hex,
     gateway::CommandOutcome,
-    ports::{IdKind, storage::*},
+    operations::{OperationInput, documents},
+    ports::{Clock, IdKind, storage::*},
     protocol::{
-        ActorId, AttemptId, CONTRACT, CommandReply, Id, OperationId, OperationState, RetryAdvice,
-        Revision, StoreId,
+        ActorId, AttemptId, CONTRACT, CommandReply, Counter, Id, OperationId, OperationState,
+        RetryAdvice, Revision, StoreId,
+        data::Citation,
         provider::{
             ArtifactRef, CompleteToolCall, NativeBinding, ToolCallKey, ToolOutcome, TranscriptBody,
         },
-        results::{DomainCommandReply, DomainDecision, DomainQueryReply},
+        records::ArtifactReadContent,
+        results::{DomainCommandReply, DomainDecision, DomainQueryReply, OperationResult},
         support::{DomainErrorCode, DomainFault},
     },
     providers::context::{ContentBlock, Message, MessageRole, ProviderContext, ResultBlock},
     registry::{Envelope, Mode, OperationDescriptor, SchemaRevision},
     services::{
         artifacts::{ArtifactService, host::HostArtifactPublication, version_ref},
+        documents::evidence::{
+            CONTEXT_SOURCE_KIND, DocumentEvidence, DocumentSearchWitness, MEDIA_TYPE,
+        },
         evals::skill_delivery::{RecordedSkillRead, SKILL_READ_FIELD, opened_skill},
         sessions::{
-            transcript::{BatchOutcome, SessionBatch, SessionWriter},
+            transcript::{
+                BatchOutcome, ContextSourceInput, SessionBatch, SessionWriter, SourceDisposition,
+            },
             turn,
         },
     },
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -322,6 +332,7 @@ pub(crate) fn publish_initial_context(
     let ctx = ctx.clone();
     let session_id = session_id.clone();
     let binding = binding.clone();
+    let lessons = context.lesson_stamp.clone();
     let committed = run_write(store, WriteOptions::observed(), move |tx| {
         let session = tx
             .sessions()
@@ -395,6 +406,7 @@ pub(crate) fn publish_initial_context(
             },
         )?;
         let artifact = version_ref(&version);
+        crate::context_epoch::record_lesson_delivery(tx, &session_id, lessons.as_ref())?;
         tx.sessions().put_provider_context_head(
             &StoredProviderContextHead {
                 session_id,
@@ -1092,9 +1104,20 @@ fn continuation_context_at_epoch(
             | ToolOutcome::OperationAccepted {
                 artifacts: refs, ..
             } => {
+                let document =
+                    crate::providers::schemas::builtin_operation(item.call.capability_id.as_str())
+                        .is_some_and(|(operation, _)| {
+                            matches!(operation, "documents.search" | "documents.resolve_citation")
+                        });
                 let mut blocks = Vec::with_capacity(refs.len());
                 for reference in refs {
-                    if reference.media_type.starts_with("image/") {
+                    if reference.media_type == MEDIA_TYPE
+                        || (document && reference.media_type == "application/json")
+                    {
+                        blocks.push(ResultBlock::DocumentEvidence {
+                            artifact: reference,
+                        });
+                    } else if reference.media_type.starts_with("image/") {
                         blocks.push(ResultBlock::Image {
                             artifact: reference,
                             detail: None,
@@ -1102,13 +1125,24 @@ fn continuation_context_at_epoch(
                     } else if reference.media_type.starts_with("text/")
                         || reference.media_type == "application/json"
                     {
-                        let bytes = artifacts
+                        let (bytes, provenance) = artifacts
                             .read_exact(store, ctx, &reference, 8 * 1024 * 1024)
-                            .map_err(artifact_read_fault)?
-                            .0;
-                        blocks.push(ResultBlock::Text {
-                            text: String::from_utf8(bytes).map_err(invalid)?,
-                        });
+                            .map_err(artifact_read_fault)?;
+                        let text = String::from_utf8(bytes).map_err(invalid)?;
+                        let text = if ctx.workspace_reply().is_some() {
+                            coordinator_tool_result(
+                                text,
+                                &provenance,
+                                session_id,
+                                item.call.capability_id.as_str(),
+                                &item.call.call,
+                                item.response_sequence,
+                                &reference,
+                            )?
+                        } else {
+                            text
+                        };
+                        blocks.push(ResultBlock::Text { text });
                     } else {
                         return Err(invalid("unsupported tool result artifact media type"));
                     }
@@ -1502,7 +1536,12 @@ pub(crate) fn append_context_fact(
         TranscriptBody::HostNotice { artifact, .. } => vec![ContentBlock::Text {
             text: String::from_utf8(
                 artifacts
-                    .read_exact(store, ctx, &artifact, 8_000)
+                    .read_exact(
+                        store,
+                        ctx,
+                        &artifact,
+                        devworks_core::services::sessions::MAX_HOST_NOTICE_BYTES,
+                    )
                     .map_err(artifact_read_fault)?
                     .0,
             )
@@ -1618,6 +1657,16 @@ pub(crate) fn append_operation_updates(
                 }
                 position = entry.sequence;
                 let body: TranscriptBody = serde_json::from_value(entry.body).map_err(invalid)?;
+                // A scheduled run's initial context already holds its prompt notice, the
+                // session's first entry.
+                if derived["kind"] == "ProviderInitialContext"
+                    && position == 1
+                    && ctx.job_run_id().is_some_and(|run| {
+                        matches!(&body, TranscriptBody::HostNotice { source, .. } if source == run)
+                    })
+                {
+                    continue;
+                }
                 if let Some(reply) = ctx.workspace_reply() {
                     let watcher_notice = crate::watch::is_notice(&body);
                     let user_input = !watcher_notice
@@ -1659,7 +1708,9 @@ pub(crate) fn append_operation_updates(
         }
         Ok((updates, position))
     })?;
-    if updates.is_empty() && (ctx.workspace_reply().is_none() || observed == after) {
+    // Skipped inputs (a workspace reply's, a scheduled run's preloaded prompt) still move the
+    // cursor; an ordinary scan with nothing to add has not moved it.
+    if updates.is_empty() && observed == after {
         return Ok(source.clone());
     }
     let linked = linked_operations(store, ctx, session_id)?;
@@ -1940,6 +1991,8 @@ impl ParkedReceive {
             key,
         } = self;
         let reply = engine.finish_receive(wait).await;
+        let coordinator =
+            CoordinatorObservation::new(&ctx, descriptor, Mode::Command, engine.clock.as_ref());
         let (store, artifacts, approvals) = (
             engine.store().clone(),
             engine.artifacts().clone(),
@@ -1955,8 +2008,12 @@ impl ParkedReceive {
                 &session_id,
                 &key,
                 outcome,
-                bytes,
-                None,
+                ResponsePayload {
+                    bytes,
+                    document: None,
+                    skill_read: None,
+                    coordinator,
+                },
             )
         })
         .await
@@ -2090,6 +2147,8 @@ pub(crate) fn dispatch_step(
     if cancellation.is_some_and(Cancellation::is_cancelled) {
         return Err(StorageError::Cancelled);
     }
+    let mut document = None;
+    let mut coordinator = None;
     let mut skill_read = None;
     let (outcome, bytes) = if call.capability_id.as_str().starts_with("mcp/") {
         let alias = schemas
@@ -2212,50 +2271,62 @@ pub(crate) fn dispatch_step(
             }
         }
         match result {
-            Ok((descriptor, Mode::Query, raw)) => match engine.query_with(
-                ctx,
-                descriptor.name,
-                &raw,
-                &ReadOptions {
-                    cancellation: cancellation.cloned(),
-                    deadline_ms: None,
-                },
-            ) {
-                Ok(reply @ DomainQueryReply::Result { .. }) => {
-                    skill_read = opened_skill(&reply);
-                    completed(serde_json::to_vec(&reply).map_err(invalid)?)
-                }
-                Ok(DomainQueryReply::Rejected { fault, .. }) => {
-                    if fault.code == DomainErrorCode::Cancelled
-                        && cancellation.is_some_and(Cancellation::is_cancelled)
-                    {
-                        // The marker was already durable. Keep this call available for recovery;
-                        // a cancellation cannot retroactively prove no query effect occurred.
-                        return Err(StorageError::Cancelled);
+            Ok((descriptor, Mode::Query, raw)) => {
+                let search = capture_document_search(store, ctx, descriptor, &raw)?;
+                match engine.query_with(
+                    ctx,
+                    descriptor.name,
+                    &raw,
+                    &ReadOptions {
+                        cancellation: cancellation.cloned(),
+                        deadline_ms: None,
+                    },
+                ) {
+                    Ok(reply @ DomainQueryReply::Result { .. }) => {
+                        skill_read = opened_skill(&reply);
+                        document = DocumentToolOutput::from_query(descriptor, search, &reply)?;
+                        if document.is_none() {
+                            coordinator = CoordinatorObservation::new(
+                                ctx,
+                                descriptor,
+                                Mode::Query,
+                                engine.clock.as_ref(),
+                            );
+                        }
+                        completed(serde_json::to_vec(&reply).map_err(invalid)?)
                     }
-                    if fault.code == DomainErrorCode::ApprovalRequired {
-                        // A saved-operation approval carries and replays commands only, so no
-                        // approval can be staged for a query. Answer the call at once: the query
-                        // did not run and only a person can run it.
-                        failed(QUERY_APPROVAL_REQUIRED)
-                    } else if let Some(blocked) = blocked_outcome(&fault)? {
-                        (blocked, None)
-                    } else if needs_recovery(fault.retry) {
+                    Ok(DomainQueryReply::Rejected { fault, .. }) => {
+                        if fault.code == DomainErrorCode::Cancelled
+                            && cancellation.is_some_and(Cancellation::is_cancelled)
+                        {
+                            // The marker was already durable. Keep this call available for recovery;
+                            // a cancellation cannot retroactively prove no query effect occurred.
+                            return Err(StorageError::Cancelled);
+                        }
+                        if fault.code == DomainErrorCode::ApprovalRequired {
+                            // A saved-operation approval carries and replays commands only, so no
+                            // approval can be staged for a query. Answer the call at once: the query
+                            // did not run and only a person can run it.
+                            failed(QUERY_APPROVAL_REQUIRED)
+                        } else if let Some(blocked) = blocked_outcome(&fault)? {
+                            (blocked, None)
+                        } else if needs_recovery(fault.retry) {
+                            return Err(StorageError::unavailable(
+                                Unavailable::UnsupportedRuntime,
+                                "tool query requires retry or reconciliation",
+                            ));
+                        } else {
+                            failed(&format!("domain_{:?}", fault.code))
+                        }
+                    }
+                    Err(_) => {
                         return Err(StorageError::unavailable(
                             Unavailable::UnsupportedRuntime,
-                            "tool query requires retry or reconciliation",
+                            "tool query gateway failed before a durable response",
                         ));
-                    } else {
-                        failed(&format!("domain_{:?}", fault.code))
                     }
                 }
-                Err(_) => {
-                    return Err(StorageError::unavailable(
-                        Unavailable::UnsupportedRuntime,
-                        "tool query gateway failed before a durable response",
-                    ));
-                }
-            },
+            }
             Ok((descriptor, Mode::Command, raw)) => {
                 let reply = if defer_receive && descriptor.name == "agents.receive" {
                     match engine.begin_receive(
@@ -2281,15 +2352,258 @@ pub(crate) fn dispatch_step(
                 } else {
                     engine.command(ctx, descriptor.name, &raw)
                 };
+                coordinator = CoordinatorObservation::new(
+                    ctx,
+                    descriptor,
+                    Mode::Command,
+                    engine.clock.as_ref(),
+                );
                 command_response(engine.approvals(), store, ctx, descriptor, &raw, reply)?
             }
             Err(_) => failed("tool_invalid_arguments"),
         }
     };
     record_response(
-        store, artifacts, ctx, session_id, key, outcome, bytes, skill_read,
+        store,
+        artifacts,
+        ctx,
+        session_id,
+        key,
+        outcome,
+        ResponsePayload {
+            bytes,
+            document,
+            skill_read,
+            coordinator,
+        },
     )
     .map(DispatchStep::Answered)
+}
+
+struct ResponsePayload {
+    bytes: Option<Vec<u8>>,
+    document: Option<DocumentToolOutput>,
+    skill_read: Option<RecordedSkillRead>,
+    coordinator: Option<CoordinatorObservation>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum CoordinatorOutcomeKind {
+    ObservedResult,
+    ToolAttempt,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CoordinatorObservation {
+    operation: String,
+    outcome_kind: CoordinatorOutcomeKind,
+    observed_at_ms: Counter,
+}
+
+impl CoordinatorObservation {
+    fn new(
+        ctx: &InvocationContext,
+        descriptor: &OperationDescriptor,
+        mode: Mode,
+        clock: &dyn Clock,
+    ) -> Option<Self> {
+        ctx.workspace_reply().map(|_| Self {
+            operation: descriptor.name.into(),
+            outcome_kind: match mode {
+                Mode::Query => CoordinatorOutcomeKind::ObservedResult,
+                Mode::Command => CoordinatorOutcomeKind::ToolAttempt,
+            },
+            observed_at_ms: clock.now_ms(),
+        })
+    }
+}
+
+/// Supply host evidence alongside the provider-facing result. The result artifact remains the
+/// canonical gateway reply, and replay never invents a new observation time for saved bytes.
+fn coordinator_tool_result(
+    text: String,
+    provenance: &Value,
+    session: &Id,
+    capability: &str,
+    call: &ToolCallKey,
+    response_sequence: i64,
+    artifact: &ArtifactRef,
+) -> Result<String, StorageError> {
+    let derived = &provenance["derived"];
+    if provenance["principalKind"] != "Host"
+        || derived["kind"] != "ToolResult"
+        || derived["sessionId"] != session.as_str()
+        || artifact.media_type != "application/json"
+    {
+        return Ok(text);
+    }
+    let Ok(observation) =
+        serde_json::from_value::<CoordinatorObservation>(derived["coordinatorObservation"].clone())
+    else {
+        return Ok(text);
+    };
+    let Some((operation, selected_mode)) = crate::providers::schemas::builtin_operation(capability)
+    else {
+        return Ok(text);
+    };
+    if observation.operation != operation
+        || derived["call"] != serde_json::to_value(call).map_err(invalid)?
+    {
+        return Ok(text);
+    }
+    let Ok(mut reply) = serde_json::from_str::<Value>(&text) else {
+        return Ok(text);
+    };
+    let confirmed = match observation.outcome_kind {
+        CoordinatorOutcomeKind::ObservedResult => {
+            selected_mode != Some(Mode::Command)
+                && reply["kind"] == "Result"
+                && reply["result"]["kind"] == operation
+        }
+        CoordinatorOutcomeKind::ToolAttempt => {
+            selected_mode != Some(Mode::Query)
+                && reply["kind"] == "Recorded"
+                && matches!(
+                    reply["receipt"]["decision"]["kind"].as_str(),
+                    Some("Applied" | "NoChange" | "Accepted")
+                )
+        }
+    };
+    if !confirmed {
+        return Ok(text);
+    }
+    reply["coordinatorEvidence"] = json!({
+        "observation": observation,
+        "sessionId": session,
+        "transcriptSequence": response_sequence.to_string(),
+        "resultArtifact": artifact,
+    });
+    serde_json::to_string(&reply).map_err(invalid)
+}
+
+fn capture_document_search(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+    descriptor: &'static OperationDescriptor,
+    raw: &[u8],
+) -> Result<Option<DocumentSearchWitness>, StorageError> {
+    if descriptor.name != "documents.search" {
+        return Ok(None);
+    }
+    let decoded = admission::decode(
+        Selection {
+            operation: descriptor.name,
+            mode: Mode::Query,
+        },
+        raw,
+    )
+    .map_err(|_| invalid("selected document query lost its scope"))?;
+    let OperationInput::Documents(documents::Input::Search(request)) = decoded.input else {
+        return Err(invalid("document result does not match the selected query"));
+    };
+    read_snapshot(store, &ReadOptions::default(), |read| {
+        DocumentSearchWitness::capture(read, ctx, &request.scope, &request.versions)
+    })
+}
+
+/// Only typed responses from the selected document gateway can become document evidence.
+enum DocumentToolOutput {
+    Retrieval {
+        descriptor: &'static OperationDescriptor,
+        search: Option<DocumentSearchWitness>,
+        citations: Vec<Citation>,
+    },
+    ArtifactText {
+        descriptor: &'static OperationDescriptor,
+        reference: ArtifactRef,
+    },
+}
+
+impl DocumentToolOutput {
+    fn from_query(
+        descriptor: &'static OperationDescriptor,
+        search: Option<DocumentSearchWitness>,
+        reply: &DomainQueryReply,
+    ) -> Result<Option<Self>, StorageError> {
+        let DomainQueryReply::Result { result, .. } = reply else {
+            return Ok(None);
+        };
+        let citations = match result {
+            OperationResult::DocumentsSearch { value } => value
+                .passages
+                .iter()
+                .map(|passage| passage.citation.clone())
+                .collect(),
+            OperationResult::DocumentsResolveCitation { value } => vec![value.citation.clone()],
+            OperationResult::ArtifactsRead {
+                value: ArtifactReadContent::Text { artifact, .. },
+            } => {
+                return Ok(Some(Self::ArtifactText {
+                    descriptor,
+                    reference: artifact.clone(),
+                }));
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self::Retrieval {
+            descriptor,
+            search,
+            citations,
+        }))
+    }
+
+    fn record(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        ctx: &InvocationContext,
+        session: &StoredSession,
+    ) -> Result<Option<DocumentEvidence>, StorageError> {
+        let descriptor = match self {
+            Self::Retrieval { descriptor, .. } | Self::ArtifactText { descriptor, .. } => {
+                descriptor
+            }
+        };
+        let policy = policy::resolve_policy(tx.configuration(), ctx.project_id())?;
+        let principal = tx.authority().principal(ctx.principal())?;
+        let binding = descriptor
+            .binding(Mode::Query)
+            .ok_or_else(|| invalid("missing evidence query binding"))?;
+        if !matches!(
+            policy::registered_tool_visibility(
+                ctx,
+                principal.as_ref(),
+                &policy,
+                descriptor,
+                binding,
+                binding.effect,
+            ),
+            Verdict::Allow
+        ) {
+            return Err(StorageError::ScopeDenied);
+        }
+        match self {
+            Self::Retrieval {
+                search, citations, ..
+            } => {
+                if descriptor.name == "documents.search" {
+                    let Some(search) = search else {
+                        return Err(StorageError::ScopeDenied);
+                    };
+                    if !search.holds(tx, ctx)? {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                }
+                let scope = search.as_ref().map(|search| search.scope().clone());
+                DocumentEvidence::record(tx, ctx, session, scope, citations)?
+                    .map(Some)
+                    .ok_or(StorageError::ScopeDenied)
+            }
+            Self::ArtifactText { reference, .. } => {
+                DocumentEvidence::inherit_from(tx, ctx, session, reference)
+            }
+        }
+    }
 }
 
 /// Records the one response of a dispatched call (staging its result bytes as an artifact).
@@ -2304,11 +2618,10 @@ fn record_response(
     session_id: &Id,
     key: &ToolCallKey,
     outcome: ToolOutcome,
-    bytes: Option<Vec<u8>>,
-    opened_skill: Option<RecordedSkillRead>,
+    payload: ResponsePayload,
 ) -> Result<BatchOutcome, StorageError> {
     let staged =
-        if let Some(bytes) = &bytes {
+        if let Some(bytes) = &payload.bytes {
             Some(artifacts.stage_host_bytes(store, bytes,
             json!({"kind":"ToolResult","sessionId":session_id,"attemptId":key.attempt_id,
                 "nativeCallId":key.native_call_id}))?
@@ -2318,72 +2631,112 @@ fn record_response(
         };
     let staged_for_write = staged.clone();
     let artifacts_for_write = artifacts.clone();
-    let ctx_for_write = ctx.clone();
-    let session_for_write = session_id.clone();
-    let key_for_write = key.clone();
+    let ctx = ctx.clone();
+    let session_id = session_id.clone();
+    let key = key.clone();
     let committed = run_write(store, WriteOptions::settlement(), move |tx| {
         let mut outcome = outcome.clone();
-        if let Some(staged) = &staged_for_write {
-            let session = tx
-                .sessions()
-                .session(&session_for_write)?
-                .ok_or(StorageError::ScopeDenied)?;
+        let session =
+            authorized_session(&mut *tx, &ctx, &session_id, SessionActors::AgentsAndHosts)?;
+        let recheck = payload
+            .document
+            .as_ref()
+            .map_or(Ok(None), |document| document.record(tx, &ctx, &session));
+        let mut provenance = json!({"kind":"ToolResult","sessionId":session_id,"call":key, (SKILL_READ_FIELD): payload.skill_read});
+        let mut document_source = None;
+        let document_result = matches!(&recheck, Ok(Some(_)));
+        let can_publish = match recheck {
+            Ok(None) => true,
+            Ok(Some(evidence)) => {
+                provenance["documentEvidence"] = serde_json::to_value(evidence).map_err(invalid)?;
+                true
+            }
+            Err(StorageError::ScopeDenied) => {
+                outcome = failed("document_evidence_unavailable").0;
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        let published = can_publish && staged_for_write.is_some();
+        if let Some(staged) = staged_for_write.as_ref().filter(|_| can_publish) {
+            if let Some(observation) = &payload.coordinator {
+                provenance["coordinatorObservation"] =
+                    serde_json::to_value(observation).map_err(invalid)?;
+            }
             let scope = session
                 .project_id
+                .clone()
                 .map_or(ArtifactScope::Workspace, ArtifactScope::Project);
             let version = artifacts_for_write.commit_host_bytes_in_scope(
                 tx,
                 staged,
                 HostArtifactPublication {
                     title: "Tool result",
-                    media_type: "application/json",
-                    provenance: json!({
-                        "kind": "ToolResult", "sessionId": session_for_write, "call": key_for_write,
-                        (SKILL_READ_FIELD): opened_skill,
-                    }),
+                    media_type: if document_result {
+                        MEDIA_TYPE
+                    } else {
+                        "application/json"
+                    },
+                    provenance,
                     scope,
-                    owner: ctx_for_write.principal().clone(),
+                    owner: ctx.principal().clone(),
                 },
             )?;
+            let reference = version_ref(&version);
+            if document_result {
+                document_source = Some(ContextSourceInput {
+                    source_id: version.artifact_id,
+                    kind: CONTEXT_SOURCE_KIND.into(),
+                    source_revision: version.version_no,
+                    artifact: Some(reference.clone()),
+                    token_estimate: reference.byte_length.get().div_euclid(4),
+                    disposition: SourceDisposition::Included,
+                });
+            }
             match &mut outcome {
                 ToolOutcome::Completed { artifacts }
                 | ToolOutcome::OperationAccepted { artifacts, .. } => {
-                    *artifacts = vec![version_ref(&version)];
+                    *artifacts = vec![reference];
                 }
                 _ => return Err(invalid("tool result artifact without successful outcome")),
             }
         }
+        let recorded_bytes = payload.bytes.as_deref().filter(|_| published);
         devworks_core::services::evals::production_tools::record(
             tx,
-            &session_for_write,
-            &key_for_write,
+            &session_id,
+            &key,
             &outcome,
-            bytes.as_deref(),
+            recorded_bytes,
         )?;
         let session = tx
             .sessions()
-            .session(&session_for_write)?
+            .session(&session_id)?
             .ok_or(StorageError::ScopeDenied)?;
         let batch = turn::batch_of(
-            &session_for_write,
+            &session_id,
             tx.new_id(IdKind::TranscriptBatch),
             session.context_epoch,
             session.next_sequence,
             vec![TranscriptBody::ToolResponseRecorded {
-                call: key_for_write.clone(),
+                call: key.clone(),
                 outcome,
             }],
             || tx.new_id(IdKind::TranscriptEntry),
         );
-        match SessionWriter::append_in(tx, &ctx_for_write, &SessionBatch::entries(batch))? {
-            accepted @ (BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_)) => Ok(accepted),
+        let mut batch = SessionBatch::entries(batch);
+        batch.context_sources.extend(document_source);
+        match SessionWriter::append_in(tx, &ctx, &batch)? {
+            accepted @ (BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_)) => {
+                Ok((accepted, published))
+            }
             BatchOutcome::Refused(_) => Err(StorageError::ScopeDenied),
         }
     });
     if let Some(staged) = &staged {
-        artifacts.settle_host_bytes(store, staged, committed.is_ok());
+        artifacts.settle_host_bytes(store, staged, matches!(&committed, Ok((_, true))));
     }
-    committed
+    committed.map(|(outcome, _)| outcome)
 }
 
 fn mark_dispatch_started(
@@ -3002,6 +3355,7 @@ mod tests {
             instructions: vec![],
             instruction_stamps: vec![],
             skill_stamp: None,
+            lesson_stamp: None,
             messages: vec![Message {
                 role: MessageRole::User,
                 content: vec![result(Some(first.clone())), result(Some(second.clone()))],
@@ -3041,6 +3395,74 @@ mod tests {
             native_call_id: native.into(),
             ordinal: Counter::new(0).unwrap(),
         }
+    }
+
+    #[test]
+    fn coordinator_evidence_requires_original_tool_provenance() {
+        let session = static_id("test-session");
+        let key = key("provider-call");
+        let artifact: ArtifactRef = serde_json::from_value(json!({
+            "artifactId": "result", "versionId": "version", "sha256": "a".repeat(64),
+            "byteLength": "100", "mediaType": "application/json"
+        }))
+        .unwrap();
+        let raw =
+            r#"{ "kind": "Result", "result": { "kind": "issues.get", "value": {"id":"issue"} } }"#;
+        let original = json!({
+            "principalKind":"Host",
+            "derived":{
+                "kind":"ToolResult", "sessionId":session, "call":key,
+                "coordinatorObservation":{
+                    "operation":"issues.get", "outcomeKind":"ObservedResult", "observedAtMs":"30"
+                }
+            }
+        });
+        let project = |provenance: &Value, capability: &str| {
+            coordinator_tool_result(
+                raw.into(),
+                provenance,
+                &session,
+                capability,
+                &key,
+                23,
+                &artifact,
+            )
+            .unwrap()
+        };
+        let capability = "devworks-query/issues.get";
+        let projected: Value = serde_json::from_str(&project(&original, capability)).unwrap();
+        assert_eq!(
+            projected["coordinatorEvidence"]["observation"]["observedAtMs"],
+            "30"
+        );
+        assert_eq!(projected["coordinatorEvidence"]["transcriptSequence"], "23");
+        assert_eq!(
+            projected["coordinatorEvidence"]["resultArtifact"],
+            json!(artifact)
+        );
+        for (path, replacement) in [
+            ("/principalKind", json!("Agent")),
+            ("/derived/coordinatorObservation", Value::Null),
+            ("/derived/kind", json!("ProviderTurnContinuation")),
+            ("/derived/sessionId", json!("other-session")),
+            ("/derived/call/attemptId", json!("other-attempt")),
+            ("/derived/call/nativeCallId", json!("other-call")),
+            ("/derived/call/ordinal", json!("1")),
+            (
+                "/derived/coordinatorObservation/operation",
+                json!("projects.get"),
+            ),
+            (
+                "/derived/coordinatorObservation/outcomeKind",
+                json!("ToolAttempt"),
+            ),
+        ] {
+            let mut provenance = original.clone();
+            *provenance.pointer_mut(path).unwrap() = replacement;
+            assert_eq!(project(&provenance, capability), raw, "{path}");
+        }
+        assert_eq!(project(&original, "devworks-command/issues.get"), raw);
+        assert_eq!(project(&original, "mcp/issues.get"), raw);
     }
 
     #[test]

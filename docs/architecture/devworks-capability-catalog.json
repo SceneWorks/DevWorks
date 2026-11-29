@@ -144,7 +144,8 @@
         "append_message",
         "context_sources",
         "start",
-        "end"
+        "end",
+        "append_screen_context"
       ],
       "effectAndAuthority": "Read and host-attributed append; conversation and provider state distinct",
       "status": "Proposed; exact command/tool schemas require review"
@@ -334,7 +335,11 @@
         "index",
         "retry",
         "disable_retrieval",
-        "remove_index"
+        "remove_index",
+        "resolve_citation",
+        "transfer_propose",
+        "transfer_respond",
+        "transfer_status"
       ],
       "effectAndAuthority": "Managed artifact ownership/sharing, revision-bound citations and no implicit file deletion",
       "status": "Proposed; exact command/tool schemas require review"
@@ -728,10 +733,14 @@
         "configure",
         "apply",
         "runs",
-        "inspect"
+        "inspect",
+        "settings",
+        "history",
+        "cancel",
+        "sync"
       ],
-      "effectAndAuthority": "Read-only source snapshot and explicit selected work/history import; no legacy live connector",
-      "status": "Proposed native operation contract; exact schemas and actual implementation pending"
+      "effectAndAuthority": "A sealed local CodeGraph work export, workspace-owned selection and apply, project-owned historical evidence, and separately authorized incremental schedules",
+      "status": "Native operation and desktop workflow"
     },
     {
       "family": "maintenance",
@@ -740,7 +749,10 @@
         "prune_diagnostics",
         "prune_index_runs",
         "prune_messages",
-        "prune_sessions"
+        "prune_sessions",
+        "inspect",
+        "scheduled_prune",
+        "cancel"
       ],
       "effectAndAuthority": "Explicit eligible retention/pruning with history, artifact and active-pin protection",
       "status": "Proposed native operation contract; exact schemas and actual implementation pending"

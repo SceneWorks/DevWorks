@@ -31,6 +31,10 @@ pub struct SuiteCriteria {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SuiteCaseProject {
+    /// The approved suite explicitly releases this exact case's public task and
+    /// disposable fixture to untrusted development-build workers. Historical cases are private.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_with_build_workers: bool,
     pub project: ProjectId,
     pub case_identity: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +82,7 @@ pub(crate) fn parse(
     }
     for case in criteria.case_projects.values() {
         match (&case.check_id, &case.scorer_digest) {
-            (None, None) => {} // Historical suites remain readable.
+            (None, None) if !case.share_with_build_workers => {} // Historical suites remain readable.
             (Some(check), Some(_)) if case.snapshot.is_some() && case.fixture.is_some()
                 && checks.iter().any(|defined| &defined.id == check) => {}
             _ => return Err("each native case must bind its snapshot, fixture, defined check and scorer together".into()),

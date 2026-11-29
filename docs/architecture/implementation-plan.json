@@ -10,26 +10,26 @@
     }
   ],
   "sourceSha256": {
-    "implementation-slices.json": "a9ba200f2475c74d827582d2677b03baf1abff55a342443e4331a6ef673474d8",
-    "devworks-capability-catalog.json": "8b625917214a4e0bd7d89cb45d6131bcaaf9d6054cf351185a83c5c4564b7e87",
+    "implementation-slices.json": "e072bb75d2c56ec61529cefb1059a2cdaacca5a02532ec4dc2ac93a0d52cf0b4",
+    "devworks-capability-catalog.json": "c1fb8d8b9438743dcba064f016a59f18f064ae450a648fa873b1487c192fbf1f",
     "devworks-requirements-traceability.json": "85ab62c6e3282f2ba9eaf813aa80a8cd81dc96d614a924c17fae9943e3db232d",
     "codegraph-capability-inventory.json": "285cab4d95f162b118fd965be7c068208dad5fc493604495fcdd8e83298f5d01",
     "capability-validation-contracts.json": "9722c1fe17c9aaed5c65fc43f1f4f412cca2813276e5108c7daf15585ae2ed81",
     "validation-workloads.json": "62c76bba3f262331403a5a38fa3d1aa1c7dc649737e36369ca4736780cfc3dcf",
-    "contracts/family-coverage.json": "c31d0a586d59fe41f116628eb8393909f4312a89a58e571e0e342c27070b7667",
-    "mcp-publication-candidates.json": "83f2755b5277d74d5874301224a57faa7edde6c85c38973fc31173a55ddba889",
+    "contracts/family-coverage.json": "f3c1fa078af257a96202f892520b0fb60f8c203109f7d94fce0df20c2102344f",
+    "mcp-publication-candidates.json": "eb5eba9fec20fac5606549e50d76c13350680f7fc524e3fc48f253f4b959da61",
     "codegraph-work-map.json": "b0c85f12da4d7a6210e7590424ade8466d2f3ef05ace36fc27c4418aa1f0e83e"
   },
   "counts": {
     "slices": 81,
     "operationFamilies": 50,
-    "operations": 395,
+    "operations": 408,
     "requirements": 392,
     "requirementsByStatus": {
       "Confirmed": 243,
       "Proposed": 149
     },
-    "inputSchemaCandidates": 395,
+    "inputSchemaCandidates": 408,
     "inputSchemasPending": 0,
     "sourceEntries": 558,
     "retainedSourceEntries": 494,
@@ -614,6 +614,7 @@
         "sessions.context_sources",
         "sessions.start",
         "sessions.end",
+        "sessions.append_screen_context",
         "history.events",
         "history.work_lineage",
         "history.git_links",
@@ -3063,7 +3064,11 @@
         "documents.index",
         "documents.retry",
         "documents.disable_retrieval",
-        "documents.remove_index"
+        "documents.remove_index",
+        "documents.resolve_citation",
+        "documents.transfer_propose",
+        "documents.transfer_respond",
+        "documents.transfer_status"
       ],
       "primaryRequirements": [
         "RAG-01",
@@ -4293,7 +4298,11 @@
         "imports.configure",
         "imports.apply",
         "imports.runs",
-        "imports.inspect"
+        "imports.inspect",
+        "imports.settings",
+        "imports.history",
+        "imports.cancel",
+        "imports.sync"
       ],
       "primaryRequirements": [
         "IMPORT-01",
@@ -4343,7 +4352,10 @@
         "maintenance.prune_diagnostics",
         "maintenance.prune_index_runs",
         "maintenance.prune_messages",
-        "maintenance.prune_sessions"
+        "maintenance.prune_sessions",
+        "maintenance.inspect",
+        "maintenance.scheduled_prune",
+        "maintenance.cancel"
       ],
       "primaryRequirements": [
         "OPS-01",
@@ -5379,7 +5391,9 @@
       "id": "DW-445",
       "type": "Feature",
       "title": "Measure skill delivery and always-on context size",
-      "operations": [],
+      "operations": [
+        "evals.skill_delivery_report"
+      ],
       "dependsOnKeys": [
         "instructions",
         "eval_recorded"
@@ -5397,7 +5411,9 @@
         "DW-034",
         "DW-071"
       ],
-      "ownedOperations": [],
+      "ownedOperations": [
+        "evals.skill_delivery_report"
+      ],
       "primaryRequirements": [
         "EVAL-16"
       ],
@@ -13966,6 +13982,20 @@
       "acceptanceStatus": "Planned; no production operation acceptance claimed"
     },
     {
+      "operation": "sessions.append_screen_context",
+      "family": "sessions",
+      "serviceOwner": "ConversationService",
+      "primarySlice": "sessions",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "SessionRecord",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
       "operation": "ui.current_screen",
       "family": "ui",
       "serviceOwner": "NavigationContextService",
@@ -14925,7 +14955,7 @@
       "inputSchema": "domain-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "Page<KnowledgeClaim>",
+      "resultValueType": "KnowledgeSearchResult",
       "requestModes": [
         "Query"
       ],
@@ -15347,7 +15377,7 @@
       "inputSchema": "domain-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "KnowledgeWriteReceipt",
+      "resultValueType": "DreamRevertResult",
       "requestModes": [
         "Command"
       ],
@@ -15375,7 +15405,7 @@
       "inputSchema": "domain-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "DocumentRecord",
+      "resultValueType": "DocumentResult",
       "requestModes": [
         "Command"
       ],
@@ -15389,7 +15419,7 @@
       "inputSchema": "domain-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "Page<DocumentRecord>",
+      "resultValueType": "DocumentListResult",
       "requestModes": [
         "Query"
       ],
@@ -15403,7 +15433,7 @@
       "inputSchema": "artifact-query-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "DocumentRecord",
+      "resultValueType": "DocumentResult",
       "requestModes": [
         "Query"
       ],
@@ -15431,7 +15461,7 @@
       "inputSchema": "artifact-command-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "DocumentRecord",
+      "resultValueType": "DocumentResult",
       "requestModes": [
         "Command"
       ],
@@ -15445,7 +15475,7 @@
       "inputSchema": "artifact-command-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "DocumentRecord",
+      "resultValueType": "DocumentResult",
       "requestModes": [
         "Command"
       ],
@@ -15487,7 +15517,7 @@
       "inputSchema": "artifact-command-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "DocumentRecord",
+      "resultValueType": "DocumentResult",
       "requestModes": [
         "Command"
       ],
@@ -15501,9 +15531,65 @@
       "inputSchema": "artifact-command-request.schema.json",
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
-      "resultValueType": "DocumentRecord",
+      "resultValueType": "DocumentResult",
       "requestModes": [
         "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "documents.resolve_citation",
+      "family": "documents",
+      "serviceOwner": "DocumentService",
+      "primarySlice": "documents",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ResolvedDocumentCitation",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "documents.transfer_propose",
+      "family": "documents",
+      "serviceOwner": "DocumentService",
+      "primarySlice": "documents",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "DocumentTransferRecord",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "documents.transfer_respond",
+      "family": "documents",
+      "serviceOwner": "DocumentService",
+      "primarySlice": "documents",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "DocumentTransferRecord",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "documents.transfer_status",
+      "family": "documents",
+      "serviceOwner": "DocumentService",
+      "primarySlice": "documents",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "DocumentTransferRecord",
+      "requestModes": [
+        "Query"
       ],
       "acceptanceStatus": "Planned; no production operation acceptance claimed"
     },
@@ -18115,6 +18201,62 @@
       "acceptanceStatus": "Planned; no production operation acceptance claimed"
     },
     {
+      "operation": "imports.settings",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ImportSettingsView",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "imports.history",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ImportedWorkEvidencePage",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "imports.cancel",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "MutationSummary",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "imports.sync",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ImportRun",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
       "operation": "maintenance.prune_diagnostics",
       "family": "maintenance",
       "serviceOwner": "MaintenanceService",
@@ -18165,6 +18307,48 @@
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
       "resultValueType": "PrunePreview",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "maintenance.inspect",
+      "family": "maintenance",
+      "serviceOwner": "MaintenanceService",
+      "primarySlice": "maintenance",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "PruneInspection",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "family": "maintenance",
+      "serviceOwner": "MaintenanceService",
+      "primarySlice": "maintenance",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "PruneInspection",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "maintenance.cancel",
+      "family": "maintenance",
+      "serviceOwner": "MaintenanceService",
+      "primarySlice": "maintenance",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "PruneInspection",
       "requestModes": [
         "Command"
       ],
@@ -18389,6 +18573,20 @@
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
       "resultValueType": "EvalMcpCommandPage",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "evals.skill_delivery_report",
+      "family": "evals",
+      "serviceOwner": "EvaluationService",
+      "primarySlice": "eval_skill_delivery",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "EvalSkillDeliveryPage",
       "requestModes": [
         "Query"
       ],
@@ -36827,11 +37025,11 @@
   ],
   "mcpPublication": {
     "counts": {
-      "catalogOperations": 393,
-      "modeDispositions": 398,
-      "tools": 161,
-      "readTools": 102,
-      "commandTools": 59
+      "catalogOperations": 408,
+      "modeDispositions": 413,
+      "tools": 165,
+      "readTools": 104,
+      "commandTools": 61
     },
     "queryAdapterSlice": "mcp_server",
     "commandAndAccessSlice": "mcp_server_access",

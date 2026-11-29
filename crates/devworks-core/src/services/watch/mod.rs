@@ -624,7 +624,7 @@ impl WatchService {
     pub fn close_at_shutdown(
         &self,
         stopped: &std::collections::HashSet<Id>,
-        deadline: std::time::Instant,
+        deadline: crate::ports::MonotonicDeadline,
     ) -> Result<usize, StorageError> {
         // The durable records remain open. Reopening acquires new read-only registrations.
         self.attachments.close();
@@ -632,7 +632,7 @@ impl WatchService {
         let mut after: Option<Id> = None;
         loop {
             // Bounded by the shutdown: what is left is observed by the next boot instead.
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired(self.clock.as_ref()) {
                 return Ok(changed);
             }
             let page = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
@@ -649,7 +649,7 @@ impl WatchService {
                     .process_operation_id
                     .as_ref()
                     .is_some_and(|run| stopped.contains(&run.0))
-                    || std::time::Instant::now() >= deadline
+                    || deadline.expired(self.clock.as_ref())
                 {
                     continue;
                 }

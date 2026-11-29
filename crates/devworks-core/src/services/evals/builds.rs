@@ -41,6 +41,8 @@ pub struct ReleasePair {
 pub struct AuthorizedPair {
     pair: ReleasePair,
     identity: Digest,
+    proposal: Option<(super::adoption::Change, String)>,
+    staged_release: Option<super::trial::StagedBuild>,
 }
 impl AuthorizedPair {
     pub fn verify(
@@ -65,6 +67,69 @@ impl AuthorizedPair {
         Self::checked(pair, expected.clone())
     }
 
+    /// Bind a verified, current stage to the kernel-measured baseline and the two
+    /// lengths of the opened installed image and signed candidate entrypoint.
+    pub fn from_verified_update(
+        update: &crate::services::update::BuildEvaluationCandidate,
+        running_image: &Digest,
+        proposal: &Id,
+        project: ProjectId,
+        installed_length: u64,
+    ) -> Result<Self, &'static str> {
+        let old = update
+            .change
+            .baseline
+            .as_ref()
+            .ok_or("installed build unavailable")?;
+        let stage = &update.stage.manifest;
+        if &old.content != running_image
+            || stage.entrypoint().content.sha256 != update.change.candidate.content.as_str()
+        {
+            return Err("selected images differ from the running app or signed stage");
+        }
+        let pin = |byte_length: u64, revision: SubjectRevision, source: String| ReleaseImage {
+            source_commit: source,
+            revision,
+            byte_length,
+            media_type: "application/octet-stream".into(),
+        };
+        let pair = ReleasePair {
+            schema: "devworks-build-trial-pair/v1".into(),
+            repository: stage.product.clone(),
+            project,
+            subject: update.change.source_id.clone(),
+            operating_system: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            worker_protocol: 1,
+            public_cases: Vec::new(),
+            baseline: pin(installed_length, old.clone(), update.baseline_build.clone()),
+            candidate: pin(
+                stage.entrypoint().content.bytes,
+                update.change.candidate.clone(),
+                stage.build.clone(),
+            ),
+        };
+        let identity = crate::fingerprint::sha256_hex(
+            &serde_json::to_vec(&(
+                "verified-update-build-trial-v1",
+                proposal,
+                &update.preparation,
+                &update.stage.manifest_digest,
+                &pair,
+            ))
+            .map_err(|_| "invalid package identity")?,
+        )
+        .try_into()
+        .map_err(|_| "invalid package identity")?;
+        let mut selection = Self::checked(pair, identity)?;
+        selection.proposal = Some((update.change.clone(), update.preparation.clone()));
+        selection.staged_release = Some(
+            crate::services::evals::trial::StagedBuild::from_stage(&update.stage)
+                .ok_or("invalid signed package identity")?,
+        );
+        Ok(selection)
+    }
+
     fn checked(pair: ReleasePair, identity: Digest) -> Result<Self, &'static str> {
         if pair.schema != "devworks-build-trial-pair/v1"
             || pair.repository != "SceneWorks/DevWorks"
@@ -83,7 +148,12 @@ impl AuthorizedPair {
         {
             return Err("incompatible build authorization");
         }
-        Ok(Self { pair, identity })
+        Ok(Self {
+            pair,
+            identity,
+            proposal: None,
+            staged_release: None,
+        })
     }
 
     pub(crate) fn image(&self, role: BuildArm) -> &ReleaseImage {
@@ -115,12 +185,16 @@ impl AuthorizedPair {
             return Err(StorageError::ScopeDenied);
         }
         Ok(BuildEvidence {
+            staged_release: self.staged_release.clone(),
             role,
             authorization: self.identity.clone(),
             source_commit: pin.source_commit.clone(),
             artifact,
             worker_protocol: self.pair.worker_protocol,
         })
+    }
+    pub fn proposal(&self) -> Option<&(super::adoption::Change, String)> {
+        self.proposal.as_ref()
     }
     pub fn permits_public_case(&self, identity: &Digest) -> bool {
         self.pair.public_cases.contains(identity)

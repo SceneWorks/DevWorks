@@ -6,7 +6,7 @@ use devworks_core::ports::IdKind;
 use devworks_core::ports::storage::{
     ActivationOutcome, ActivationPurpose, ApplicationStore, ArtifactScope, AssignmentPurpose,
     AssignmentState, Cancellation, DeliveryFilter, ReadOptions, StorageError, StoredEpoch,
-    WriteOptions, read_snapshot, run_write,
+    StoredPin, WriteOptions, read_snapshot, run_write,
 };
 use devworks_core::ports::usage::{PriceQuery, PriceResolver};
 use devworks_core::protocol::provider::{
@@ -19,7 +19,8 @@ use devworks_core::protocol::provider::{
 use devworks_core::protocol::records::{AgentRecord, EffortName, RouteChoice, RouteIntent};
 use devworks_core::protocol::results::{DomainDecision, OperationResult};
 use devworks_core::protocol::{
-    AttemptId, CommandReply, Counter, Id, OperationState, Protocol, RetryAdvice, Revision,
+    AttemptId, CommandReply, Counter, Id, OperationState, ProjectId, Protocol, RetryAdvice,
+    Revision,
 };
 use devworks_core::providers::context::{
     ContentBlock, GenerationParameters, Message, MessageRole, ProviderContext, ResultBlock,
@@ -587,10 +588,18 @@ async fn run_native_loop(
     // wakes the wait that follows it.
     let mut changes = engine.state_changes();
     let session_id = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
-    ensure_membership_context(engine, ctx, agent)?;
-    let isolated_code_review = agent.role_id.as_str() == AgentRole::CodeReviewer.as_str()
-        && crate::code_review::bound(engine, ctx)?.is_some();
-    let mut recovered = engine.recover_native_context_head(ctx, session_id)?;
+    let isolated_code_review = {
+        let (engine, ctx, agent) = (engine.clone(), ctx.clone(), agent.clone());
+        store::blocking(move || {
+            ensure_membership_context(&engine, &ctx, &agent)?;
+            Ok::<_, TurnError>(
+                agent.role_id.as_str() == AgentRole::CodeReviewer.as_str()
+                    && crate::code_review::bound(&engine, &ctx)?.is_some(),
+            )
+        })
+        .await?
+    };
+    let mut recovered = recover_head(engine, ctx, session_id).await?;
     let mut sweep = ToolWindowSweep::default();
     // The digest of the last context this turn compacted to.
     let mut compacted: Option<String> = None;
@@ -628,9 +637,18 @@ async fn run_native_loop(
         let (mut head, mut binding, observed_sequence) = match recovered.take() {
             Some(value) => value,
             None => {
-                if crate::auto_routing::needs_assignment(engine, ctx)? {
-                    let material =
-                        classifier_assignment_context(engine.store().as_ref(), ctx, agent)?;
+                let material = {
+                    let (engine, ctx, agent) = (engine.clone(), ctx.clone(), agent.clone());
+                    store::blocking(move || {
+                        if !crate::auto_routing::needs_assignment(&engine, &ctx)? {
+                            return Ok(None);
+                        }
+                        classifier_assignment_context(engine.store().as_ref(), &ctx, &agent)
+                            .map(Some)
+                    })
+                    .await?
+                };
+                if let Some(material) = material {
                     crate::auto_routing::assign(
                         engine,
                         ctx,
@@ -684,9 +702,14 @@ async fn run_native_loop(
                 (head, binding, 0)
             }
         };
-        if let Some(unpublished) =
-            unpublished_turn(engine.store().as_ref(), ctx, session_id, observed_sequence)?
-        {
+        let unpublished = {
+            let (engine, ctx, session) = (engine.clone(), ctx.clone(), session_id.clone());
+            store::blocking(move || {
+                unpublished_turn(engine.store().as_ref(), &ctx, &session, observed_sequence)
+            })
+            .await?
+        };
+        if let Some(unpublished) = unpublished {
             let (attempt_id, has_tools) = match unpublished {
                 UnpublishedTurn::Settled {
                     attempt_id,
@@ -697,15 +720,19 @@ async fn run_native_loop(
                     sequence,
                     facts,
                 } => {
-                    publish_interruption(
-                        engine,
-                        ctx,
-                        (&head, &binding),
-                        attempt_id,
-                        sequence,
-                        facts,
-                    )?;
-                    recovered = engine.recover_native_context_head(ctx, session_id)?;
+                    let (worker, worker_ctx) = (engine.clone(), ctx.clone());
+                    store::blocking(move || {
+                        publish_interruption(
+                            &worker,
+                            &worker_ctx,
+                            (&head, &binding),
+                            attempt_id,
+                            sequence,
+                            facts,
+                        )
+                    })
+                    .await?;
+                    recovered = recover_head(engine, ctx, session_id).await?;
                     continue;
                 }
             };
@@ -715,9 +742,14 @@ async fn run_native_loop(
                 engine
                     .dispatch_pending_async(ctx, session_id, Some(cancellation))
                     .await?;
-                if !crate::tool_turn::pending_calls(engine.store().as_ref(), ctx, session_id)?
-                    .is_empty()
-                {
+                let pending = {
+                    let (engine, ctx, session) = (engine.clone(), ctx.clone(), session_id.clone());
+                    store::blocking(move || {
+                        crate::tool_turn::pending_calls(engine.store().as_ref(), &ctx, &session)
+                    })
+                    .await?
+                };
+                if !pending.is_empty() {
                     // A call without an answer yet (an unknown command status, a refusal that
                     // needs reconciliation) is held: dispatch it again only once something
                     // changed, never on a timer that re-admits it every few hundred ms.
@@ -726,21 +758,27 @@ async fn run_native_loop(
                     continue;
                 }
             }
-            let material = crate::tool_turn::continuation_context(
-                engine.store().as_ref(),
-                engine.artifacts(),
-                ctx,
-                crate::tool_turn::TurnSource {
-                    session_id,
-                    attempt_id: &attempt_id,
-                    after_sequence: observed_sequence,
-                    has_tools,
-                },
-                &binding,
-                &head,
-            )?;
-            publish_agent_continuation(engine, ctx, &attempt_id, &binding, material)?;
-            recovered = engine.recover_native_context_head(ctx, session_id)?;
+            {
+                let (engine, ctx, session) = (engine.clone(), ctx.clone(), session_id.clone());
+                store::blocking(move || {
+                    let material = crate::tool_turn::continuation_context(
+                        engine.store().as_ref(),
+                        engine.artifacts(),
+                        &ctx,
+                        crate::tool_turn::TurnSource {
+                            session_id: &session,
+                            attempt_id: &attempt_id,
+                            after_sequence: observed_sequence,
+                            has_tools,
+                        },
+                        &binding,
+                        &head,
+                    )?;
+                    publish_agent_continuation(&engine, &ctx, &attempt_id, &binding, material)
+                })
+                .await?;
+            }
+            recovered = recover_head(engine, ctx, session_id).await?;
             continue;
         }
         wait_for_running_tool_results(engine, ctx, session_id, cancellation, None).await?;
@@ -763,23 +801,20 @@ async fn run_native_loop(
                 stale_preparations = None;
                 prepared
             }
-            Err(TurnError::Store(StorageError::ScopeDenied))
-                if crate::tool_turn::native_head_became_stale(
-                    engine.store().as_ref(),
-                    ctx,
-                    session_id,
-                    &head,
-                )? =>
-            {
-                let failure = (
-                    head.version_id.clone(),
-                    transcript_position(engine.store().as_ref(), session_id)?,
-                );
+            Err(TurnError::Store(StorageError::ScopeDenied)) => {
+                if !head_became_stale(engine, ctx, session_id, &head).await? {
+                    return Err(StorageError::ScopeDenied.into());
+                }
+                let position = {
+                    let (owner, session) = (engine.store().clone(), session_id.clone());
+                    store::blocking(move || transcript_position(owner.as_ref(), &session)).await?
+                };
+                let failure = (head.version_id.clone(), position);
                 if stale_preparations.as_ref() == Some(&failure) {
                     return Err(StorageError::ScopeDenied.into());
                 }
                 stale_preparations = Some(failure);
-                recovered = engine.recover_native_context_head(ctx, session_id)?;
+                recovered = recover_head(engine, ctx, session_id).await?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -792,11 +827,16 @@ async fn run_native_loop(
         }
         // A context this turn just compacted is sent as it is, even if it still reaches the
         // threshold: compacting it again could not shrink it.
-        if !is_plan_reviewer(agent)
+        let due = !is_plan_reviewer(agent)
             && !isolated_code_review
             && compacted.as_deref() != Some(head.sha256.as_str())
-            && compaction_due(engine, ctx, &route, &head, window)?
-        {
+            && {
+                let (engine, ctx, route, head) =
+                    (engine.clone(), ctx.clone(), route.clone(), head.clone());
+                store::blocking(move || compaction_due(&engine, &ctx, &route, &head, window))
+                    .await?
+            };
+        if due {
             match compact(
                 engine,
                 ctx,
@@ -809,21 +849,24 @@ async fn run_native_loop(
             .await
             {
                 Ok(root) => compacted = Some(root.sha256.as_str().to_owned()),
-                Err(TurnError::Store(StorageError::ScopeDenied))
-                    if crate::tool_turn::native_head_became_stale(
-                        engine.store().as_ref(),
-                        ctx,
-                        session_id,
-                        &head,
-                    )? => {}
+                Err(TurnError::Store(StorageError::ScopeDenied)) => {
+                    if !head_became_stale(engine, ctx, session_id, &head).await? {
+                        return Err(StorageError::ScopeDenied.into());
+                    }
+                }
                 Err(error) => return Err(error),
             }
-            recovered = engine.recover_native_context_head(ctx, session_id)?;
+            recovered = recover_head(engine, ctx, session_id).await?;
             continue;
         }
         let invocation = {
-            let (engine, ctx, binding, head) =
-                (engine.clone(), ctx.clone(), binding.clone(), head.clone());
+            let (engine, ctx, binding, head, route) = (
+                engine.clone(),
+                ctx.clone(),
+                binding.clone(),
+                head.clone(),
+                route.clone(),
+            );
             tokio::task::spawn_blocking(move || {
                 plan_generation_window(&engine, &ctx, &route, &binding, &head, window)
             })
@@ -849,14 +892,10 @@ async fn run_native_loop(
         .map_err(|error| TurnError::Worker(format!("agent turn worker: {error}")))?;
         let progress = match progress {
             Ok(progress) => progress,
-            Err(StorageError::ScopeDenied)
-                if crate::tool_turn::native_head_became_stale(
-                    engine.store().as_ref(),
-                    ctx,
-                    session_id,
-                    &head,
-                )? =>
-            {
+            Err(StorageError::ScopeDenied) => {
+                if !head_became_stale(engine, ctx, session_id, &head).await? {
+                    return Err(StorageError::ScopeDenied.into());
+                }
                 // A concurrent publication changes the head or the request on the retry. The
                 // same request refused against the same head again is not a race.
                 stale_refusals = match stale_refusals.take() {
@@ -873,12 +912,29 @@ async fn run_native_loop(
                         version_id.as_str()
                     ))));
                 }
-                recovered = engine.recover_native_context_head(ctx, session_id)?;
+                recovered = recover_head(engine, ctx, session_id).await?;
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
         stale_refusals = None;
+        use devworks_core::services::usage::{accounting::Admission, host::DriveOutcome};
+        if matches!(
+            progress.provider.accounting,
+            DriveOutcome::Refused(Admission::SourceChanged(_))
+        ) {
+            let session = session_id.clone();
+            let changed = store::read(engine.store(), move |read| {
+                Ok(read
+                    .router()
+                    .session_pin(&session)?
+                    .is_some_and(|pin| !route_pin_matches(&pin, &route)))
+            })
+            .await?;
+            if changed {
+                return Err(TurnError::RouteChanged);
+            }
+        }
         if let Some(sequence) = progress.provider.result.turn_start_sequence {
             turn_progress.input_sequence = sequence;
         }
@@ -900,25 +956,27 @@ async fn run_native_loop(
                         // A review may have found a gap that needs the coordinator's disposition
                         // before the same durable effect can dispatch.
                         sweep.restart();
-                        recovered = engine.recover_native_context_head(ctx, session_id)?;
+                        recovered = recover_head(engine, ctx, session_id).await?;
                         continue;
                     }
                     return Ok(());
                 }
-                recovered = engine.recover_native_context_head(ctx, session_id)?;
+                recovered = recover_head(engine, ctx, session_id).await?;
             }
             Some(AttemptEnd::ToolCallsReady) if progress.continuation.is_some() => {
                 sweep.after_tools();
-                recovered = engine.recover_native_context_head(ctx, session_id)?;
+                recovered = recover_head(engine, ctx, session_id).await?;
             }
             Some(AttemptEnd::ToolCallsReady) => {
                 // An approval or a still-running operation can delay the initial result. The
                 // native request is durable: replaying its key resumes the pending dispatches
                 // without sending a second provider request.
                 wait_for_state_change(&mut changes, &mut stop, dispatched).await;
-                recovered = engine
-                    .recover_native_context_head(ctx, session_id)?
-                    .or(Some((head, binding, observed_sequence)));
+                recovered = recover_head(engine, ctx, session_id).await?.or(Some((
+                    head,
+                    binding,
+                    observed_sequence,
+                )));
             }
             Some(AttemptEnd::Cancelled) => return Err(StorageError::Cancelled.into()),
             outcome => {
@@ -936,6 +994,30 @@ async fn run_native_loop(
             }
         }
     }
+}
+
+/// [`TurnEngine::recover_native_context_head`] off the runtime thread.
+async fn recover_head(
+    engine: &TurnEngine,
+    ctx: &InvocationContext,
+    session: &Id,
+) -> Result<Option<(ArtifactRef, NativeBinding, i64)>, StorageError> {
+    let (engine, ctx, session) = (engine.clone(), ctx.clone(), session.clone());
+    store::blocking(move || engine.recover_native_context_head(&ctx, &session)).await
+}
+
+/// [`crate::tool_turn::native_head_became_stale`] off the runtime thread.
+async fn head_became_stale(
+    engine: &TurnEngine,
+    ctx: &InvocationContext,
+    session: &Id,
+    head: &ArtifactRef,
+) -> Result<bool, StorageError> {
+    let (engine, ctx, session, head) = (engine.clone(), ctx.clone(), session.clone(), head.clone());
+    store::blocking(move || {
+        crate::tool_turn::native_head_became_stale(engine.store().as_ref(), &ctx, &session, &head)
+    })
+    .await
 }
 
 pub(crate) fn recover_interrupted_workspace_turn(
@@ -1212,34 +1294,41 @@ async fn wait_for_linked_effects(
             return Err(StorageError::Cancelled.into());
         }
         commits.borrow_and_update();
-        let linked = crate::tool_turn::linked_operations(engine.store().as_ref(), ctx, session_id)?;
-        let pending = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-            let mut pending = Vec::new();
-            for call in &linked {
-                let Some(operation_id) = &call.operation_id else {
-                    continue;
-                };
-                let operation = read
-                    .operations()
-                    .operation(operation_id)?
-                    .ok_or(StorageError::ScopeDenied)?;
-                // An unknown outcome changes only through an explicit reconcile, so the turn ends
-                // with it held; the agent was told the outcome is unknown. An approval waits for
-                // a person: the agent was told, and the decision arrives later as an update.
-                if operation.capability == devworks_core::services::approvals::held::HELD_CAPABILITY
-                {
-                    continue;
+        let (worker, worker_ctx, session) = (engine.clone(), ctx.clone(), session_id.clone());
+        let pending = store::blocking(move || {
+            let store = worker.store().as_ref();
+            let linked = crate::tool_turn::linked_operations(store, &worker_ctx, &session)?;
+            read_snapshot(store, &ReadOptions::default(), |read| {
+                let mut pending = Vec::new();
+                for call in &linked {
+                    let Some(operation_id) = &call.operation_id else {
+                        continue;
+                    };
+                    let operation = read
+                        .operations()
+                        .operation(operation_id)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    // An unknown outcome changes only through an explicit reconcile, so the turn
+                    // ends with it held; the agent was told the outcome is unknown. An approval
+                    // waits for a person: the agent was told, and the decision arrives later as
+                    // an update.
+                    if operation.capability
+                        == devworks_core::services::approvals::held::HELD_CAPABILITY
+                    {
+                        continue;
+                    }
+                    match operation.state {
+                        OperationState::ObservedComplete
+                        | OperationState::Failed
+                        | OperationState::CancelledBeforeDispatch
+                        | OperationState::OutcomeUnknown => {}
+                        _ => pending.push(operation.id),
+                    }
                 }
-                match operation.state {
-                    OperationState::ObservedComplete
-                    | OperationState::Failed
-                    | OperationState::CancelledBeforeDispatch
-                    | OperationState::OutcomeUnknown => {}
-                    _ => pending.push(operation.id),
-                }
-            }
-            Ok(pending)
-        })?;
+                Ok(pending)
+            })
+        })
+        .await?;
         if pending.is_empty() {
             return Ok(false);
         }
@@ -1330,37 +1419,42 @@ pub(crate) async fn wait_for_running_tool_results(
     capacity: Option<&mut crate::dispatch::EffectCapacity<'_>>,
 ) -> Result<(), StorageError> {
     let running = || {
-        if cancellation.is_cancelled() {
-            return Err(StorageError::Cancelled);
-        }
-        let linked = crate::tool_turn::linked_operations(engine.store().as_ref(), ctx, session_id)?;
-        read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-            for operation_id in linked.iter().filter_map(|call| call.operation_id.as_ref()) {
-                let operation = read
-                    .operations()
-                    .operation(operation_id)?
-                    .ok_or(StorageError::ScopeDenied)?;
-                if matches!(
-                    operation.capability.as_str(),
-                    "mcp.tool" | devworks_core::services::router::decisions::OPERATION
-                ) && matches!(
-                    operation.state,
-                    OperationState::IntentRecorded
-                        | OperationState::Preflighted
-                        | OperationState::Dispatching
-                        | OperationState::RetryPending
-                ) {
-                    return Ok(true);
-                }
+        let cancelled = cancellation.is_cancelled();
+        let (engine, ctx, session_id) = (engine.clone(), ctx.clone(), session_id.clone());
+        store::blocking(move || {
+            if cancelled {
+                return Err(StorageError::Cancelled);
             }
-            Ok(false)
+            let store = engine.store().as_ref();
+            let linked = crate::tool_turn::linked_operations(store, &ctx, &session_id)?;
+            read_snapshot(store, &ReadOptions::default(), |read| {
+                for operation_id in linked.iter().filter_map(|call| call.operation_id.as_ref()) {
+                    let operation = read
+                        .operations()
+                        .operation(operation_id)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    if matches!(
+                        operation.capability.as_str(),
+                        "mcp.tool" | devworks_core::services::router::decisions::OPERATION
+                    ) && matches!(
+                        operation.state,
+                        OperationState::IntentRecorded
+                            | OperationState::Preflighted
+                            | OperationState::Dispatching
+                            | OperationState::RetryPending
+                    ) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
         })
     };
-    if !running()? {
+    if !running().await? {
         return Ok(());
     }
     let wait = async {
-        while running()? {
+        while running().await? {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         Ok(())
@@ -1686,12 +1780,23 @@ fn measure(
         .map_err(|error| StorageError::InvalidRecord(format!("agent context: {error}")))?;
     let blocks = || context.messages.iter().flat_map(|message| &message.content);
     let referenced = blocks()
-        .filter_map(|block| match block {
-            ContentBlock::ToolCall { arguments, .. } => Some(arguments.byte_length.get()),
-            ContentBlock::Native { artifact, .. } => Some(artifact.byte_length.get()),
-            _ => None,
+        .try_fold(0i64, |total, block| match block {
+            ContentBlock::ToolCall { arguments, .. } => {
+                total.checked_add(arguments.byte_length.get())
+            }
+            ContentBlock::Native { artifact, .. } => total.checked_add(artifact.byte_length.get()),
+            ContentBlock::ToolResult { content, .. } => {
+                content
+                    .iter()
+                    .try_fold(total, |bytes, result| match result {
+                        ResultBlock::DocumentEvidence { artifact } => {
+                            bytes.checked_add(artifact.byte_length.get())
+                        }
+                        _ => Some(bytes),
+                    })
+            }
+            _ => Some(total),
         })
-        .try_fold(0i64, i64::checked_add)
         .ok_or(StorageError::ScopeDenied)?;
     let natives = blocks()
         .filter(|block| matches!(block, ContentBlock::Native { .. }))
@@ -1777,7 +1882,16 @@ async fn compact(
     cancellation: &Cancellation,
     retry_at_ms: &mut Option<i64>,
 ) -> Result<ArtifactRef, TurnError> {
-    let (source, invocation) = prepare_compaction(engine, ctx, route, binding, head)?;
+    let (source, invocation) = {
+        let (engine, ctx, route, binding, head) = (
+            engine.clone(),
+            ctx.clone(),
+            route.clone(),
+            binding.clone(),
+            head.clone(),
+        );
+        store::blocking(move || prepare_compaction(&engine, &ctx, &route, &binding, &head)).await?
+    };
     let providers = Arc::clone(engine.providers().ok_or(StorageError::ScopeDenied)?);
     let stopped = cancellation.clone();
     let handle = tokio::runtime::Handle::current();
@@ -2309,6 +2423,7 @@ pub(crate) fn render_assignment_context(
         },
         instruction_stamps: Vec::new(),
         skill_stamp: None,
+        lesson_stamp: None,
         messages: vec![Message {
             role: MessageRole::User,
             content: vec![
@@ -2576,8 +2691,10 @@ pub fn ensure_membership_context(
     };
     context.instructions = fresh.instructions;
     context.instruction_stamps.clear();
-    // The replaced instructions carried the bound skills block too; binding adds it afresh.
+    // The replaced instructions carried the bound skills and lesson blocks too; binding adds
+    // them afresh.
     context.skill_stamp = None;
+    context.lesson_stamp = None;
     context.messages.push(Message {
         role: MessageRole::User,
         content: vec![ContentBlock::Text {
@@ -2610,6 +2727,7 @@ pub fn ensure_membership_context(
     let ctx = ctx.clone();
     let assignment_id = agent.assignment_id.clone();
     let root_id = agent.root_id.clone();
+    let lessons = context.lesson_stamp.clone();
     let committed = run_write(
         engine.store().as_ref(),
         WriteOptions::observed(),
@@ -2663,6 +2781,7 @@ pub fn ensure_membership_context(
                 sequence,
                 created_at_ms,
             })?;
+            crate::context_epoch::record_lesson_delivery(tx, &session_id, lessons.as_ref())?;
             Ok(())
         },
     );
@@ -2915,6 +3034,25 @@ pub(crate) fn prepare_first_generation(
     }
 }
 
+fn route_pin_matches(pin: &StoredPin, route: &RouteChoice) -> bool {
+    pin.pin_id == route.pin_id && pin.revision == route.pin_revision.get()
+}
+
+fn require_route_pin(
+    session: &Id,
+    pin: &StoredPin,
+    route: &RouteChoice,
+) -> Result<(), StorageError> {
+    if route_pin_matches(pin, route) {
+        return Ok(());
+    }
+    Err(crate::turn_error::session_route_changed(
+        session,
+        route.pin_revision.get(),
+        pin.revision,
+    ))
+}
+
 /// Validate the first durable pin and derive the native binding shared by new conversations.
 pub(crate) fn initial_route_binding(
     engine: &TurnEngine,
@@ -2938,9 +3076,8 @@ pub(crate) fn initial_route_binding(
             .router()
             .route_model(&route.model_id)?
             .ok_or(StorageError::ScopeDenied)?;
-        if pin.pin_id != route.pin_id
-            || pin.revision != route.pin_revision.get()
-            || connection.id != pin.connection_id
+        require_route_pin(session_id, &pin, route)?;
+        if connection.id != pin.connection_id
             || session.context_epoch != 0
             || connection.account_revision < 1
         {
@@ -3003,6 +3140,31 @@ pub(crate) fn plan_compaction(
     plan_request(engine, ctx, route, binding, input, None)
 }
 
+/// The run and project of a scheduled inference job's agent turn: the job's own agent principal,
+/// in the job's project scope (none for an app-level job), outside any root or assignment.
+pub(crate) fn scheduled_job(ctx: &InvocationContext) -> Option<(&Id, Option<&ProjectId>)> {
+    let run = ctx.job_run_id()?;
+    (ctx.principal_kind() == PrincipalKind::Agent
+        && ctx.root_id().is_none()
+        && ctx.assignment_id().is_none()
+        && ctx.workspace_reply().is_none())
+    .then(|| (run, ctx.project_id()))
+}
+
+/// The usage attribution of a turn outside any root: its scheduled job run, else its workspace
+/// session.
+pub(crate) fn unrooted_attribution(ctx: &InvocationContext, session_id: &Id) -> Attribution {
+    match scheduled_job(ctx) {
+        Some((run, project)) => Attribution::Job {
+            run_id: run.clone(),
+            project_id: project.cloned(),
+        },
+        None => Attribution::Workspace {
+            session_id: session_id.clone(),
+        },
+    }
+}
+
 /// `window` selects the offered tools of a generation request; `None` plans a compaction.
 fn plan_request(
     engine: &TurnEngine,
@@ -3013,8 +3175,10 @@ fn plan_request(
     window: Option<usize>,
 ) -> Result<NativeInvocation, StorageError> {
     let session_id = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let job = scheduled_job(ctx);
     let root_scope = match (ctx.root_id(), ctx.project_id()) {
         (Some(root), Some(project)) => Some((root, project)),
+        (None, _) if job.is_some() => None,
         (None, None)
             if ctx.principal_kind() == PrincipalKind::Agent
                 && ctx.assignment_id().is_none()
@@ -3146,21 +3310,39 @@ fn plan_request(
             }
             Some((control, work.is_feature()))
         } else {
-            if session.project_id.is_some()
-                || session.root_id.is_some()
-                || !principal.as_ref().is_some_and(|binding| {
-                    binding.active
-                        && binding.role == Some(AgentRole::WorkspaceCoordinator)
-                        && binding.project_id.is_none()
-                })
-            {
+            let owned = match job {
+                // A scheduled run's own session, while the run is active under this agent.
+                Some((run, project)) => {
+                    session.project_id.as_ref() == project
+                        && session.agent_id == *ctx.principal()
+                        && principal.as_ref().is_some_and(|binding| {
+                            binding.active
+                                && binding.kind == PrincipalKind::Agent
+                                && binding.project_id.as_ref() == project
+                        })
+                        && read.jobs().job_run(run)?.is_some_and(|run| {
+                            matches!(run.status.as_str(), "Running" | "Holding")
+                                && run.agent_actor.as_ref() == Some(ctx.principal())
+                                && devworks_core::services::jobs::run_target(&run).as_ref()
+                                    == project
+                        })
+                }
+                None => {
+                    session.project_id.is_none()
+                        && principal.as_ref().is_some_and(|binding| {
+                            binding.active
+                                && binding.role == Some(AgentRole::WorkspaceCoordinator)
+                                && binding.project_id.is_none()
+                        })
+                }
+            };
+            if session.root_id.is_some() || !owned {
                 return Err(StorageError::ScopeDenied);
             }
             None
         };
-        if pin.pin_id != route.pin_id
-            || pin.revision != route.pin_revision.get()
-            || pin.model_id != binding.model_id
+        require_route_pin(session_id, &pin, route)?;
+        if pin.model_id != binding.model_id
             || pin.connection_id != binding.connection_id
             || connection.account_revision != binding.account_revision.get()
             || serde_json::from_value::<EndpointProfile>(Value::String(connection.profile.clone()))
@@ -3300,9 +3482,7 @@ fn plan_request(
                 assignment_id: ctx.assignment_id().cloned(),
                 job_run_id: ctx.job_run_id().cloned(),
             },
-            (None, None) => Attribution::Workspace {
-                session_id: session_id.clone(),
-            },
+            (None, None) => unrooted_attribution(ctx, session_id),
             _ => return Err(StorageError::ScopeDenied),
         },
         input: InferenceInput::Generation {
@@ -3328,7 +3508,10 @@ fn plan_request(
             Purpose::Conversation
         },
         session_id: Some(session_id.clone()),
-        project_id: root_scope.map(|(_, project)| project.clone()),
+        project_id: root_scope
+            .map(|(_, project)| project)
+            .or(job.and_then(|(_, project)| project))
+            .cloned(),
         root_id: root_scope.map(|(root, _)| root.clone()),
         model_id: route.model_id.clone(),
         connection_id: route.connection_id.clone(),

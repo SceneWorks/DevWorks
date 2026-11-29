@@ -270,7 +270,11 @@ impl GitHubService {
         project: &ProjectId,
         repository: &Id,
     ) -> Result<DeliveryReviewRules, Failure> {
-        use super::api::Endpoint;
+        use super::{
+            api::{Endpoint, graphql_data},
+            schedule::PollAccount,
+            watch::POLL_INTERVAL_MS,
+        };
         use crate::services::git::github::Fault;
         use serde_json::{Value, json};
 
@@ -281,6 +285,13 @@ impl GitHubService {
             issue_poll::target(snapshot, repository)
         })?
         .ok_or_else(|| super::repositories::api_fault(Fault::Unavailable))?;
+        let account = PollAccount::from(&target.account);
+        let unavailable = || super::repositories::api_fault(Fault::Unavailable);
+        let token = || {
+            self.client
+                .token_for_account(&*self.store, &target.account)
+                .map_err(super::repositories::api_fault)
+        };
         let read = |path: &str| {
             let page = Endpoint::new(
                 &format!(
@@ -290,18 +301,8 @@ impl GitHubService {
                 Some(&format!("/repositories/{}{path}", target.numeric_id)),
             )
             .map_err(super::repositories::api_fault)?;
-            self.client
-                .observe_authenticated_page(
-                    &page,
-                    None,
-                    None,
-                    self.clock.now_ms().get(),
-                    60_000,
-                    self.client
-                        .token_for_account(&*self.store, &target.account)
-                        .map_err(super::repositories::api_fault)?,
-                )
-                .map_err(super::repositories::api_fault)
+            self.observe_watch_page(&account, &page, None, None, &token()?)?
+                .ok_or_else(unavailable)
         };
         let protection = read("/branches/main/protection")?;
         let invalid = || super::repositories::api_fault(Fault::InvalidResponse);
@@ -327,15 +328,26 @@ impl GitHubService {
                 {
                     // Classic protection can be unreadable even when rulesets are visible.
                     // Confirm the exact ref has no classic protection before relying on rulesets.
-                    let token = self
-                        .client
-                        .token_for_account(&*self.store, &target.account)
-                        .map_err(super::repositories::api_fault)?;
-                    let data = self.client.graphql_query(
-                        token,
+                    let now = self.clock.now_ms().get();
+                    if self.is_stopped() {
+                        return Err(StorageError::Cancelled.into());
+                    }
+                    if self.poll_deferred_until(&account, now).is_some() {
+                        return Err(unavailable());
+                    }
+                    let page = self.client.observe_graphql_query(
+                        token()?,
                         "query DeliveryClassicProtection($owner:String!, $name:String!) { repository(owner:$owner, name:$name) { nameWithOwner ref(qualifiedName:\"refs/heads/main\") { name prefix branchProtectionRule { id } } } }",
                         json!({"owner":target.repository.owner,"name":target.repository.name}),
+                        now,
+                        POLL_INTERVAL_MS,
                     ).map_err(super::repositories::api_fault)?;
+                    self.note_poll_pacing(&account, &page);
+                    if page.status != 200 {
+                        return Err(super::repositories::api_fault(Fault::Rejected(page.status)));
+                    }
+                    let data = graphql_data(page.value.ok_or_else(invalid)?)
+                        .map_err(super::repositories::api_fault)?;
                     let repo = &data["repository"];
                     let exact = repo["nameWithOwner"].as_str().is_some_and(|name| {
                         name.eq_ignore_ascii_case(&format!(

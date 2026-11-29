@@ -799,6 +799,57 @@ fn shared_skills_are_discovered_in_place_and_harness_skills_take_precedence() {
 }
 
 #[test]
+fn an_agent_reading_a_binary_skill_resource_receives_a_handle() {
+    use devworks_core::{
+        protocol::records::ArtifactReadContent, protocol::results::OperationResult,
+        services::artifacts::lifecycle::StreamRefusal,
+    };
+    use std::io::Read;
+
+    let fx = Fx::new();
+    let bytes = b"binary skill fixture sentinel\x00\xff";
+    write_skill(
+        &fx.shared,
+        "binary-skill",
+        &[("SKILL.md", "A skill with a binary resource.")],
+    );
+    std::fs::write(fx.shared.join("binary-skill/payload.bin"), bytes).unwrap();
+    runtime().block_on(async {
+        let (user, _, reviewer) = fx.principals();
+        let app = boot(fx.composition()).await.unwrap();
+        confirm_observed(&fx, &app, &user).await;
+        let page = discover(&fx, &app, &reviewer);
+        let skill = find(&page, "binary-skill", "shared");
+        let listed = fx.query_at(&app, &reviewer, "skills.resources", 3, json!({
+            "instructionId":skill["id"],"revision":skill["revision"],"page":{"limit":10}
+        })).unwrap();
+        assert_eq!(listed["items"][0]["path"], "payload.bin");
+        let reference = &listed["items"][0]["artifact"];
+        let frame = serde_json::to_vec(&json!({
+            "protocol":"1.0-draft.1","queryId":"read-binary-skill",
+            "query":{"kind":"Read","artifactId":reference["artifactId"],"versionId":reference["versionId"]},"limit":1
+        })).unwrap();
+        let reply = app.query(&reviewer, "artifacts.read", &frame).unwrap();
+        assert!(!serde_json::to_string(&reply).unwrap().contains("binary skill fixture sentinel"));
+        let DomainQueryReply::Result { result: OperationResult::ArtifactsRead {
+            value: ArtifactReadContent::Binary { artifact, stream_id, first_byte, byte_length, .. },
+        }, .. } = reply else { panic!("expected a principal-bound binary result"); };
+        assert_eq!(&json!(artifact), reference);
+        assert_eq!(artifact.sha256.as_str(), devworks_core::fingerprint::sha256_hex(bytes));
+        assert_eq!(first_byte.get(), 0);
+        assert_eq!(byte_length.get(), bytes.len() as i64);
+        let authority = NativeAuthority { store: fx.store.clone(), clock: fx.h.clock() };
+        let mut captured = Vec::new();
+        app.artifacts().open_stream(&authority, &*fx.store, &reviewer, &stream_id)
+            .unwrap().read_to_end(&mut captured).unwrap();
+        assert_eq!(captured, bytes);
+        assert!(matches!(app.artifacts().open_stream(&authority, &*fx.store, &user, &stream_id), Err(StreamRefusal::NotFound)));
+        assert!(devworks_core::registry::find("artifacts.read_stream").is_none());
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn a_person_disables_and_re_enables_a_skill_without_losing_it() {
     let fx = Fx::new();
     write_skill(&fx.shared, "alpha", &[("SKILL.md", "shared alpha")]);
@@ -1614,6 +1665,20 @@ fn a_skill_revision_records_the_lessons_it_came_from_and_both_sides_show_the_lin
         assert_eq!(skills(&in_graph["lesson"]).len(), 2, "{entity_bundle}");
         assert_eq!(skills(&lesson_of(&a, in_a_scope("project-a"), &of_a, 2)), []);
         assert!(lesson_of(&a, in_a_scope("project-a"), &of_a, 2).get("skills").is_none());
+        // A search page at revision 30 carries the skills (revision 8) and the retrieval mode; the
+        // same claim read at revision 2 has neither, and at revision 1 no lesson (revision 2).
+        let search_at = |revision: u32| fx.query_at(&app, &a, "knowledge.search", revision, json!({"scope":in_a_scope("project-a"),
+            "text":"fridays","tags":[],"kinds":[],"page":{"limit":10},"entityLimit":10,"claimLimit":10})).unwrap();
+        let found = |page: &Value| page["items"].as_array().unwrap().iter().find(|c| c["id"] == of_a).cloned().unwrap();
+        let current = search_at(30);
+        assert_eq!(skills(&found(&current)["lesson"]).len(), 2, "{current}");
+        assert_eq!(current["mode"], "LexicalOnly", "{current}");
+        let second = search_at(2);
+        assert!(found(&second)["lesson"].is_object(), "{second}");
+        assert!(found(&second)["lesson"].get("skills").is_none(), "{second}");
+        assert!(second.get("mode").is_none() && second.get("workLimited").is_none(), "{second}");
+        let first = search_at(1);
+        assert!(found(&first).get("lesson").is_none() && found(&first).get("lifecycle").is_none(), "{first}");
         // Another project sees neither the confined drafts nor the lessons of project A.
         assert_eq!(skills(&lesson_of(&b, json!({"kind":"Workspace"}), &general, 8)), []);
         // A person's save is a workspace revision everyone can read. It names both lessons, and
@@ -2302,6 +2367,7 @@ fn provider_contexts_bind_skills_gate_dispatch_and_adopt_changes_at_an_epoch() {
             }],
             instruction_stamps: vec![],
             skill_stamp: None,
+            lesson_stamp: None,
             messages: vec![devworks_core::providers::context::Message {
                 role: devworks_core::providers::context::MessageRole::User,
                 content: vec![devworks_core::providers::context::ContentBlock::Text {

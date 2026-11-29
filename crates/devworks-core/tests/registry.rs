@@ -31,13 +31,13 @@ fn registry_matches_implementation_plan_and_family_register() {
         .map(|o| (o["operation"].as_str().unwrap(), o))
         .collect();
 
-    assert_eq!(registry::all().len(), 395);
+    assert_eq!(registry::all().len(), 408);
     assert_eq!(registry::all().len(), planned.len());
     assert_eq!(
         registry::all().len() as u64,
         register["operationCount"].as_u64().unwrap()
     );
-    assert_eq!(plan["counts"]["operations"].as_u64().unwrap(), 395);
+    assert_eq!(plan["counts"]["operations"].as_u64().unwrap(), 408);
     assert_eq!(
         registry::families().len() as u64,
         register["familyCount"].as_u64().unwrap()
@@ -159,7 +159,7 @@ fn every_binding_publishes_strict_input_and_result_schemas() {
             count += 1;
         }
     }
-    assert_eq!(count, 400);
+    assert_eq!(count, 413);
 }
 
 /// Every property name declared anywhere in a schema, sorted (the envelope's own negotiated
@@ -216,7 +216,16 @@ fn schema_revisions_match_the_register_and_each_revision_has_its_own_schemas() {
             d.name
         );
         assert_eq!(
-            d.revisions[0],
+            SchemaRevision(
+                o["schemaRevisions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.get("shapeRevision").is_none())
+                    .unwrap()["revision"]
+                    .as_u64()
+                    .unwrap() as u32
+            ),
             SchemaRevision(
                 o.get("introducedRevision")
                     .and_then(Value::as_u64)
@@ -289,6 +298,20 @@ fn schema_revisions_match_the_register_and_each_revision_has_its_own_schemas() {
             "database.execute_write",
             "database.mysql_readonly_query",
             "database.read",
+            "documents.disable_retrieval",
+            "documents.import",
+            "documents.index",
+            "documents.list",
+            "documents.move",
+            "documents.read",
+            "documents.remove_index",
+            "documents.share",
+            "dreaming.propose",
+            "dreaming.report",
+            "dreaming.review",
+            "dreaming.run",
+            "dreaming.runs",
+            "dreaming.settings",
             "desktop.capture",
             "desktop.input",
             "desktop.inspect",
@@ -368,6 +391,9 @@ fn schema_revisions_match_the_register_and_each_revision_has_its_own_schemas() {
             "evals.propose_suite",
             "evals.suite",
             "evals.suite_history",
+            "workspace.approve_install",
+            "evals.grade_mcp_command",
+            "evals.mcp_results",
             "evals.suites",
             "git.integrate",
             "git.pull_request",
@@ -456,6 +482,7 @@ fn schema_revisions_match_the_register_and_each_revision_has_its_own_schemas() {
             "schemas.remove_index",
             "database.configure_sensitive_columns",
             "sessions.append_message",
+            "sessions.append_screen_context",
             "sessions.briefing",
             "sessions.end",
             "sessions.get",
@@ -518,6 +545,37 @@ fn schema_revisions_match_the_register_and_each_revision_has_its_own_schemas() {
             "github.poll_status",
             "issues.link",
             "issues.publish",
+            "imports.apply",
+            "imports.configure",
+            "imports.inspect",
+            "imports.preview",
+            "imports.runs",
+            "documents.disable_retrieval",
+            "documents.import",
+            "documents.index",
+            "documents.list",
+            "documents.move",
+            "documents.read",
+            "documents.remove_index",
+            "documents.share",
+            "dreaming.propose",
+            "dreaming.report",
+            "dreaming.review",
+            "dreaming.run",
+            "dreaming.runs",
+            "dreaming.settings",
+            "repository_docs.generate",
+            "documents.resolve_citation",
+            "documents.transfer_propose",
+            "documents.transfer_respond",
+            "documents.transfer_status",
+            "imports.cancel",
+            "imports.history",
+            "imports.settings",
+            "imports.sync",
+            "maintenance.cancel",
+            "maintenance.inspect",
+            "maintenance.scheduled_prune",
         ])
     );
     // Revision 1 of the history pages is exactly the recorded Page; revision 2 adds the tail

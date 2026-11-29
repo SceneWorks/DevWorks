@@ -35,10 +35,11 @@ use devworks_core::services::usage::{
 use devworks_core::services::web::{DecisionMedia, WebService};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) struct SystemOne {
     pub store: Arc<dyn ApplicationStore>,
+    pub clock: Arc<dyn devworks_core::ports::MonotonicClock>,
     pub artifacts: Arc<ArtifactService>,
     pub router: Arc<InferenceRouter>,
     pub decisions: Arc<DecisionService>,
@@ -100,7 +101,7 @@ impl SystemOne {
         let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
         let author = devworks_core::ports::Authorization::direct().fenced_by(fences.clone());
         let owned = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-            if !devworks_core::authority::service::authorization_holds(read, &author)? {
+            if !devworks_core::services::fences::authorization_holds(read, &author)? {
                 return Err(StorageError::ScopeDenied);
             }
             auxiliary::ownership(read, &info, &context).map_err(|error| match error {
@@ -121,15 +122,19 @@ impl SystemOne {
                 "SystemOne decision cancelled before dispatch".into(),
             ));
         }
-        let deadline = Instant::now()
-            + Duration::from_millis(
-                intent
-                    .input
-                    .timeout_ms
-                    .0
-                    .parse()
-                    .map_err(|_| StorageError::ScopeDenied)?,
-            );
+        let clock = self.clock.as_ref();
+        let deadline = devworks_core::ports::MonotonicDeadline::new(
+            clock,
+            clock.monotonic_now()
+                + Duration::from_millis(
+                    intent
+                        .input
+                        .timeout_ms
+                        .0
+                        .parse()
+                        .map_err(|_| StorageError::ScopeDenied)?,
+                ),
+        );
         let material = OwnedMaterials {
             store: managed.map_or(&*self.store, |m| m.profile.store().as_ref()),
             artifacts: managed.map_or(&*self.artifacts, |m| m.profile.artifacts().as_ref()),
@@ -200,7 +205,7 @@ impl SystemOne {
                 return Ok(EffectOutcome::Failed("SystemOne decision cancelled".into()));
             }
             let prepared = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-                if !devworks_core::authority::service::authorization_holds(read, &author)? {
+                if !devworks_core::services::fences::authorization_holds(read, &author)? {
                     return Err(StorageError::ScopeDenied);
                 }
                 let Some(model) = self.decisions.current_candidate(
@@ -287,9 +292,7 @@ impl SystemOne {
                 AccessCredential::ApiKey(key) => Some(key),
                 AccessCredential::Bearer { .. } => return Err(StorageError::ScopeDenied),
             };
-            let timeout = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
+            let timeout = deadline.remaining(clock).as_millis() as u64;
             if timeout == 0 {
                 return Ok(EffectOutcome::Failed(
                     "SystemOne decision deadline expired before dispatch".into(),
@@ -339,7 +342,9 @@ impl SystemOne {
                     let attempt = attempt.clone();
                     fence.write(store.as_ref(), move |tx| {
                         super::super::sink::validate(tx, &ctx, &attempt)?;
-                        if !devworks_core::authority::fences_hold(tx, &expected)? {
+                        if !devworks_core::services::fences::inference_fences_hold(
+                            tx, &ctx, &expected,
+                        )? {
                             return Err(StorageError::ScopeDenied);
                         }
                         custody.before_send(tx, &attempt)
@@ -673,7 +678,7 @@ impl SystemOne {
             let context = context.clone();
             let cancel = cancel.clone();
             let committed = run_write(store, WriteOptions::observed(), move |tx| {
-                if cancel.is_cancelled() || !devworks_core::authority::service::fences_hold(tx, &intent.authority_fences)? {
+                if cancel.is_cancelled() || !devworks_core::services::fences::fences_hold(tx, &intent.authority_fences)? {
                     return Err(StorageError::ScopeDenied);
                 }
                 let current = tx.operations().operation(&operation.id)?.ok_or(StorageError::ScopeDenied)?;
@@ -1022,7 +1027,7 @@ pub(crate) fn completion(
             && source.root_id() == context.root_id()
             && source.job_run_id() == context.job_run_id()
             && source.ingress_namespace() == context.ingress_namespace()
-            && devworks_core::authority::service::authorization_holds(read, &author)?)
+            && devworks_core::services::fences::authorization_holds(read, &author)?)
         .then_some(operation))
     })
     .map_err(|_| not_found())?

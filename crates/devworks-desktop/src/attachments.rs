@@ -1,12 +1,12 @@
 //! Composer attachments (UI-08/09): files from the dialog, drag-and-drop or paste become durable
-//! workspace artifacts tagged with their conversation, through a user-ingress upload ticket and
+//! artifacts scoped and tagged to their conversation, through a user-ingress upload ticket and
 //! `artifacts.save` — the artifact service hashes, verifies and publishes the bytes. Previews are
 //! decoded off the UI thread; content is never claimed to be analyzed.
 use crate::backend::{Backend, TaskOutput, resolve_command};
 use crate::frame::{self, Negotiate};
 use crate::ops;
 use devworks_core::operations::{OperationInput as In, settings};
-use devworks_core::protocol::data::DataScope;
+use devworks_core::protocol::{ProjectId, data::DataScope};
 use eframe::egui::ColorImage;
 use std::path::{Path, PathBuf};
 
@@ -87,7 +87,7 @@ pub fn max_attachment_bytes(backend: &dyn Backend) -> u64 {
         .unwrap_or(64 << 20)
 }
 
-/// Prepares `path`'s workspace artifact for `session`: hash the file, mint the user's upload
+/// Prepares `path`'s artifact in `session`'s scope: hash the file, mint the user's upload
 /// ticket and build the exact `artifacts.save` frame (with its request key and the
 /// conversation tag). Nothing is admitted yet: the shell keeps the frame in the attachment's
 /// state before submitting it, so a close at any point can still confirm that same request.
@@ -97,17 +97,21 @@ pub fn prepare(
     name: &str,
     media_type: &str,
     session: &str,
+    project: Option<&ProjectId>,
 ) -> Result<TaskOutput, String> {
     let (digest, bytes) = sha256_file(path, max_attachment_bytes(backend))?;
-    let ticket = backend.mint_workspace_upload(path)?;
+    let ticket = match project {
+        Some(project) => backend.mint_project_upload(project, path)?,
+        None => backend.mint_workspace_upload(path)?,
+    };
     let tags: Vec<String> = ops::conversation_tag(session).into_iter().collect();
-    let frame = ops::save_workspace_artifact(
+    let frame = ops::save_artifact_upload(
         backend,
+        project.map(|project| project.0.as_str()),
         ticket.as_str(),
         name,
         media_type,
-        &digest,
-        bytes,
+        (&digest, bytes),
         &tags,
     );
     Ok(TaskOutput::Prepared { frame })
@@ -135,6 +139,28 @@ pub fn prepare_file(
         &digest,
         bytes,
         &[tag.to_owned()],
+    );
+    Ok(TaskOutput::Prepared { frame })
+}
+
+/// Prepare the same exact upload in the selected project so document import can use it there.
+pub fn prepare_project_file(
+    backend: &dyn Backend,
+    project: &devworks_core::protocol::ProjectId,
+    path: &Path,
+    name: &str,
+    media_type: &str,
+) -> Result<TaskOutput, String> {
+    let (digest, bytes) = sha256_file(path, max_attachment_bytes(backend))?;
+    let ticket = backend.mint_project_upload(project, path)?;
+    let frame = ops::save_project_artifact(
+        backend,
+        project.0.as_str(),
+        ticket.as_str(),
+        name,
+        media_type,
+        &digest,
+        bytes,
     );
     Ok(TaskOutput::Prepared { frame })
 }
@@ -381,27 +407,7 @@ mod tests {
                 assert_eq!(size, [3, 2]);
                 assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
             }
-            TaskOutput::Stored { .. }
-            | TaskOutput::Prepared { .. }
-            | TaskOutput::SettingSecret { .. }
-            | TaskOutput::PackagePrepared { .. }
-            | TaskOutput::PackageViews { .. }
-            | TaskOutput::PackageViewData(_)
-            | TaskOutput::Refreshed
-            | TaskOutput::ArtifactPreview(_)
-            | TaskOutput::ArtifactExported(_)
-            | TaskOutput::TextPreview(_)
-            | TaskOutput::WorkspaceReplyStatus(_)
-            | TaskOutput::Convention(_)
-            | TaskOutput::Instruction(_)
-            | TaskOutput::McpContent(_)
-            | TaskOutput::SystemOneCompletion(_)
-            | TaskOutput::EvalRegression(_)
-            | TaskOutput::AnalysisEvidence(_)
-            | TaskOutput::RepositoryDeletionPreview(_)
-            | TaskOutput::RepositoryDeleted(_) => {
-                panic!("expected a preview")
-            }
+            _ => panic!("expected a preview"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

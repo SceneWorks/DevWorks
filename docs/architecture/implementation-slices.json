@@ -1630,7 +1630,9 @@
       "id": "DW-445",
       "type": "Feature",
       "title": "Measure skill delivery and always-on context size",
-      "operations": [],
+      "operations": [
+        "evals.skill_delivery_report"
+      ],
       "dependsOnKeys": [
         "instructions",
         "eval_recorded"

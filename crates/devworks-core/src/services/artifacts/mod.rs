@@ -120,6 +120,7 @@
 pub(crate) mod convention_import;
 mod convention_source;
 pub mod derivation;
+pub(crate) mod documents;
 pub mod evidence;
 pub mod host;
 mod index_source;
@@ -311,7 +312,7 @@ impl<'a> Viewer<'a> {
     }
     /// The workspace-level audience of what `owner` owns: the owner itself, the user, the host
     /// and the unconfined workspace coordinator.
-    fn sees_owned(&self, owner: Option<&crate::protocol::ActorId>) -> bool {
+    pub(crate) fn sees_owned(&self, owner: Option<&crate::protocol::ActorId>) -> bool {
         matches!(
             self.ctx.principal_kind(),
             PrincipalKind::Human | PrincipalKind::Host
@@ -347,6 +348,66 @@ pub(crate) fn visible_in(
     artifact: &StoredArtifact,
     project: Option<&ProjectId>,
 ) -> Result<bool, StorageError> {
+    // Purge can keep a shared document's owner tombstone for lineage. Only a surviving
+    // project may use that ownership or a share to read its retained source.
+    if documents::is_document(artifact)
+        && let Some(project) = project
+        && !read.project_exists(project)?
+    {
+        return Ok(false);
+    }
+    if artifact.provenance["principalKind"] == "Host"
+        && let Some(kind) =
+            DerivedKind::of(&artifact.provenance).filter(|kind| kind.is_document_custody())
+    {
+        let Ok(source) = serde_json::from_value::<ArtifactRef>(
+            artifact.provenance["derived"]["documentSource"].clone(),
+        ) else {
+            return Ok(false);
+        };
+        let Some(document) = read.artifact(&source.artifact_id)?.filter(|document| {
+            document.state == ArtifactState::Live
+                && document.provenance["managedDocument"].as_bool() == Some(true)
+                && !DerivedKind::of(&document.provenance)
+                    .is_some_and(DerivedKind::is_document_custody)
+        }) else {
+            return Ok(false);
+        };
+        let source_owned = matches!(
+            kind,
+            DerivedKind::DocumentVisionInput | DerivedKind::DocumentVisionOutput
+        );
+        let entitled = viewer.authorized.is_some()
+            && (source_owned || viewer.sees_owned(artifact.owner.as_ref()));
+        return Ok(entitled
+            && visible_in(read, viewer, &document, project)?
+            && read.version(&source.version_id)?.is_some_and(|version| {
+                version.live()
+                    && version.artifact_id == document.id
+                    && version.blob_digest == source.sha256.as_str()
+                    && version.byte_count == source.byte_length.get()
+                    && version.media_type == source.media_type
+            }));
+    }
+    // A claim's captured embedding input is the claim's text: readable only by its owner while
+    // the claim is live with exactly that text (a deletion or a new text retires it); the
+    // ordinary scope and owner rules below still apply.
+    if artifact.provenance["principalKind"] == "Host"
+        && DerivedKind::KnowledgeEmbeddingInput.is_in(&artifact.provenance)
+    {
+        let derived = &artifact.provenance["derived"];
+        let (Some(claim), Some(text)) = (
+            derived["knowledgeClaimId"]
+                .as_str()
+                .and_then(|s| crate::protocol::Id::new(s).ok()),
+            derived["textDigest"].as_str(),
+        ) else {
+            return Ok(false);
+        };
+        if read.live_claim_text_digest(&claim)?.as_deref() != Some(text) {
+            return Ok(false);
+        }
+    }
     if database_intent(artifact) {
         return Ok(false);
     }
@@ -434,7 +495,7 @@ pub(crate) fn visible_in(
     {
         return Ok(false);
     }
-    Ok(match (project, &artifact.scope) {
+    let visible = match (project, &artifact.scope) {
         (None, ArtifactScope::Project(_)) => true,
         (None, ArtifactScope::Workspace) => viewer.sees_owned(artifact.owner.as_ref()),
         (Some(p), ArtifactScope::Project(owner)) => {
@@ -446,7 +507,14 @@ pub(crate) fn visible_in(
             read.shares(&artifact.id)?.contains(p)
                 || read.repository_text_readers(&artifact.id)?.contains(p)
         }
-    })
+    };
+    if visible
+        && let Some(evidence) =
+            crate::services::documents::evidence::DocumentEvidence::of_artifact(artifact)?
+    {
+        return evidence.visible_to(read, viewer);
+    }
+    Ok(visible)
 }
 
 /// A skill/role version captured by the host for the instruction owner.
@@ -603,7 +671,7 @@ pub(crate) fn retained_convention(
         DerivedKind::EmbeddingProbeInput => {
             id("candidateId") && id("operationId") && id("requestId") && id("admissionKey")
         }
-        DerivedKind::ConventionEmbeddingInput => {
+        DerivedKind::ConventionEmbeddingInput | DerivedKind::DocumentEmbeddingInput => {
             id("requestId")
                 && digest("contextDigest")
                 && digest("inputDigest")
@@ -611,6 +679,26 @@ pub(crate) fn retained_convention(
                     .as_str()
                     .is_some_and(|s| !s.is_empty())
                 && derived["inputIndex"].as_u64().is_some_and(|n| n < 32)
+        }
+        DerivedKind::KnowledgeEmbeddingInput => {
+            id("requestId")
+                && digest("contextDigest")
+                && digest("inputDigest")
+                && id("knowledgeClaimId")
+                && digest("textDigest")
+                && derived["embeddingSpace"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                && derived["inputIndex"].as_u64().is_some_and(|n| n < 32)
+        }
+        DerivedKind::DocumentEmbeddingOutput | DerivedKind::DocumentVisionOutput => {
+            id("requestId")
+                && id("attemptId")
+                && serde_json::from_value::<ArtifactRef>(derived["documentSource"].clone()).is_ok()
+        }
+        DerivedKind::DocumentVisionInput => {
+            id("requestId")
+                && serde_json::from_value::<ArtifactRef>(derived["documentSource"].clone()).is_ok()
         }
         DerivedKind::HelpTopic
         | DerivedKind::Instruction
@@ -891,7 +979,7 @@ fn event(
         "ArtifactReferenced" | "ArtifactProjectDetached" => {
             (REFERENCES_AGGREGATE, artifact.reference_revision)
         }
-        "ArtifactShared" => (SCOPE_AGGREGATE, artifact.scope_revision),
+        "ArtifactShared" | "ArtifactMoved" => (SCOPE_AGGREGATE, artifact.scope_revision),
         // An export changes no artifact revision: its own aggregate orders by commit.
         "ArtifactExported" => (EXPORT_AGGREGATE, tx.committed_sequence()? + 1),
         _ => (ARTIFACT_AGGREGATE, artifact.revision),
@@ -1023,6 +1111,35 @@ fn read_refusal(r: ReadRefusal) -> Result<Refusal, StorageError> {
 
 // ---------------------------------------------------------------------------------------------
 // The service
+
+pub use crate::kernel::workspace_archive::ArchivePinAuthority;
+
+pub(crate) fn pin_checkpoint_blob(
+    tx: &mut dyn WriteTransaction,
+    holder: &Id,
+    blob: &crate::ports::storage::BlobWitness,
+) -> Result<(), StorageError> {
+    let current = tx.artifacts().blob(&blob.content.sha256)?;
+    if current.is_none_or(|record| {
+        record.state != crate::ports::storage::BlobState::Present
+            || record.generation != blob.generation.as_str()
+            || u64::try_from(record.byte_count).ok() != Some(blob.content.bytes)
+    }) {
+        return Err(StorageError::ScopeDenied);
+    }
+    tx.archive_pin(
+        &ArchivePinAuthority::artifact_owner(),
+        holder,
+        &blob.content.sha256,
+    )
+}
+
+pub(crate) fn release_checkpoint_blobs(
+    tx: &mut dyn WriteTransaction,
+    holder: &Id,
+) -> Result<i64, StorageError> {
+    tx.archive_release_pins(&ArchivePinAuthority::artifact_owner(), holder)
+}
 
 /// The artifact domain service.
 pub struct ArtifactService {
@@ -1844,7 +1961,7 @@ impl ArtifactService {
                     .iter()
                     .any(StoredVersion::live);
                 if !remaining {
-                    self.retire(tx, &mut artifact)?;
+                    Self::retire(tx, &mut artifact)?;
                 }
                 tx.artifacts().update_artifact(&artifact)?;
                 let pending = release_blob(tx, &version.blob_digest)?;
@@ -1895,7 +2012,7 @@ impl ArtifactService {
                 }
                 artifact.current_version_id = None;
                 artifact.revision += 1;
-                self.retire(tx, &mut artifact)?;
+                Self::retire(tx, &mut artifact)?;
                 tx.artifacts().update_artifact(&artifact)?;
                 let mut pending = Vec::new();
                 for d in &digests {
@@ -2031,7 +2148,6 @@ impl ArtifactService {
 
     /// Marks an artifact deleted and removes its (authorized) shares.
     fn retire(
-        &self,
         tx: &mut dyn WriteTransaction,
         artifact: &mut StoredArtifact,
     ) -> Result<(), StorageError> {
@@ -2290,15 +2406,60 @@ impl ArtifactService {
         cursor: Option<&str>,
     ) -> Result<OperationResult, Failure> {
         let (artifact, version, derived) = self.target(snapshot, ctx, artifact_id, version_id)?;
-        let (bytes, reference, textual) = if derived {
-            let (p, r) = self.preview_of(&version, artifact.scope.project())?;
-            (Some(p.bytes), r, true)
+        let preview = if derived {
+            let (preview, reference) = self.preview_of(&version, artifact.scope.project())?;
+            Some((preview.bytes, reference))
         } else {
+            None
+        };
+        let value =
+            self.read_content(&version, preview, cursor, query.schema_revision(), || {
+                let grant = self.streams.issue(
+                    &*self.clock,
+                    ctx,
+                    query,
+                    &artifact,
+                    &version,
+                    StreamPurpose::Read,
+                );
+                (grant.stream_id, grant.expires_at_ms)
+            })?;
+        Ok(OperationResult::ArtifactsRead { value })
+    }
+
+    /// Produce the same bounded tool result from a version resolved by the frozen skill catalog.
+    /// The caller supplies the handle identity in its own isolated namespace.
+    pub(crate) fn read_skill_content(
+        &self,
+        version: &StoredVersion,
+        cursor: Option<&str>,
+        revision: SchemaRevision,
+        stream_id: Id,
+        now_ms: i64,
+    ) -> Result<ArtifactReadContent, Failure> {
+        self.read_content(version, None, cursor, revision, || {
             (
-                None,
-                version_ref(&version),
-                preview::textual(&version.media_type),
+                stream_id,
+                now_ms.saturating_add(lifecycle::STREAM_LIFETIME_MS),
             )
+        })
+    }
+
+    fn read_content(
+        &self,
+        version: &StoredVersion,
+        derived: Option<(Vec<u8>, ArtifactRef)>,
+        cursor: Option<&str>,
+        revision: SchemaRevision,
+        issue_binary: impl FnOnce() -> (Id, i64),
+    ) -> Result<ArtifactReadContent, Failure> {
+        let (bytes, reference, textual) = match derived {
+            Some((bytes, reference)) => (Some(bytes), reference, true),
+            None => (
+                None,
+                version_ref(version),
+                preview::textual(&version.media_type),
+            ),
         };
         let total = reference.byte_length.get() as u64;
         let first = match cursor {
@@ -2309,6 +2470,7 @@ impl ArtifactService {
                 .filter(|o| *o <= total)
                 .ok_or_else(|| Refusal::new(DomainErrorCode::InvalidArgument, "cursor", None))?,
         };
+        let tested_repository = tested_repository(version, revision)?;
         if textual {
             let window = match &bytes {
                 Some(b) => b[first as usize..]
@@ -2316,26 +2478,23 @@ impl ArtifactService {
                     .take(READ_WINDOW)
                     .copied()
                     .collect(),
-                None => self.blob_range(&version, first, READ_WINDOW)?,
+                None => self.blob_range(version, first, READ_WINDOW)?,
             };
             if let Some(text) = preview::utf8_prefix(&window)
                 && (!text.is_empty() || first == total)
             {
                 let next = first + text.len() as u64;
-                return Ok(OperationResult::ArtifactsRead {
-                    value: ArtifactReadContent::Text {
-                        tested_repository: tested_repository(&version, query.schema_revision())?,
-                        artifact: reference,
-                        first_byte: counter(first as i64),
-                        next_byte: counter(next as i64),
-                        content: BoundedText(text.to_owned()),
-                        truncated: next < total,
-                    },
+                return Ok(ArtifactReadContent::Text {
+                    tested_repository,
+                    artifact: reference,
+                    first_byte: counter(first as i64),
+                    next_byte: counter(next as i64),
+                    content: BoundedText(text.to_owned()),
+                    truncated: next < total,
                 });
             }
         }
-        // Binary (or not valid UTF-8): a principal-bound, expiring stream handle, issued only
-        // while the stored file is in place.
+        // Binary and invalid UTF-8 return a handle. The provider result carries no raw bytes.
         if !self
             .files
             .present(
@@ -2347,23 +2506,14 @@ impl ArtifactService {
         {
             return Err(not_found("artifact_file", &version.id).into());
         }
-        let grant = self.streams.issue(
-            &*self.clock,
-            ctx,
-            query,
-            &artifact,
-            &version,
-            StreamPurpose::Read,
-        );
-        Ok(OperationResult::ArtifactsRead {
-            value: ArtifactReadContent::Binary {
-                tested_repository: tested_repository(&version, query.schema_revision())?,
-                artifact: reference,
-                stream_id: grant.stream_id,
-                first_byte: counter(0),
-                byte_length: counter(version.byte_count),
-                expires_at_ms: counter(grant.expires_at_ms),
-            },
+        let (stream_id, expires_at_ms) = issue_binary();
+        Ok(ArtifactReadContent::Binary {
+            tested_repository,
+            artifact: reference,
+            stream_id,
+            first_byte: counter(0),
+            byte_length: counter(version.byte_count),
+            expires_at_ms: counter(expires_at_ms),
         })
     }
 

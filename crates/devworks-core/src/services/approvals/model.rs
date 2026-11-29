@@ -126,7 +126,11 @@ pub(crate) fn generic(
     if full {
         // People and agents read a redacted projection; the stored content stays exact for
         // digest validation and replay.
-        v["payload"] = public(&p.payload["content"]);
+        // Dreaming has an owner-only staging operation. Its review is carried in
+        // reviewedContent and its exact artifact, rather than a public propose input.
+        if p.operation_kind != crate::services::dreaming::proposals::PROPOSAL_OPERATION {
+            v["payload"] = public(&p.payload["content"]);
+        }
         v["reviewedContent"] = public(&p.payload["reviewed"]);
         if let Some(evaluation) = p.payload.get("evaluation") {
             v["reviewedContent"]["evaluation"] = evaluation.clone();

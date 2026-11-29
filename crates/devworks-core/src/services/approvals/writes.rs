@@ -246,7 +246,8 @@ impl ApprovalService {
                 .ok_or_else(|| not_found("approval", id))?;
             let mut before = model::generic(&p, true, None)?;
             use crate::services::evals::adoption::{self, Reader, instructions};
-            let evaluation = instructions::approved_review(&mut Reader::Write(tx), &p)?;
+            let evaluation =
+                crate::services::evals::adoption::proposal_review(&mut Reader::Write(tx), &p)?;
             if approve
                 && evaluation
                     .as_ref()
@@ -293,6 +294,9 @@ impl ApprovalService {
                         {
                             return Err(conflict(id));
                         }
+                    }
+                    Some("DreamingProposal") => {
+                        crate::services::dreaming::proposals::decide_effect(tx, ctx, &p, true)?;
                     }
                     None if p.operation_kind == "github.issue_update" => {
                         let mut work = tx
@@ -435,6 +439,11 @@ impl ApprovalService {
                             "rationale": i.rationale.0}),
                     )?;
                 }
+            }
+            if !approve
+                && p.operation_kind == crate::services::dreaming::proposals::PROPOSAL_OPERATION
+            {
+                crate::services::dreaming::proposals::decide_effect(tx, ctx, &p, false)?;
             }
             let mut changed = p.clone();
             changed.revision += 1;
@@ -593,7 +602,7 @@ fn stage_generic(
         rationale: None,
         restore_epoch: tx.store().restore_epoch,
     };
-    if let Some(evaluation) = crate::services::evals::adoption::instructions::approved_review(
+    if let Some(evaluation) = crate::services::evals::adoption::proposal_review(
         &mut crate::services::evals::adoption::Reader::Write(tx),
         &p,
     )? {

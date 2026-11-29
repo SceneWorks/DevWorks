@@ -3,7 +3,7 @@
 use devworks_core::protocol::provider::Digest;
 
 #[cfg(target_os = "macos")]
-fn open_image() -> Option<std::fs::File> {
+pub fn open_image() -> Option<std::fs::File> {
     use std::os::fd::FromRawFd;
     unsafe extern "C" {
         fn devworks_open_running_image() -> std::ffi::c_int;
@@ -14,8 +14,13 @@ fn open_image() -> Option<std::fs::File> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_image() -> Option<std::fs::File> {
+pub fn open_image() -> Option<std::fs::File> {
     std::fs::File::open("/proc/self/exe").ok() // dev-host: allow-path kernel reference to this process's mapped executable
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn open_image() -> Option<std::fs::File> {
+    None
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

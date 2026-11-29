@@ -305,6 +305,89 @@ fn published_watcher_migrations_preserve_attached_and_delegated_sources() {
 }
 
 #[test]
+fn combined_installer_upgrades_with_watcher_identity_and_pending_events() {
+    let h = Harness::new();
+    let mut config = h.config();
+    config.app_build = "combined-test-installer".into();
+    drop(SqliteStore::open_with(config, &super::combined_test_migrations()).unwrap());
+    let conn = h.raw();
+    conn.execute_batch(
+        "INSERT INTO conversations(id, created_at) VALUES ('watch-chat', 0);
+         INSERT INTO sessions(id, conversation_id, agent_id, context_epoch, revision)
+            VALUES ('watch-session', 'watch-chat', 'host', 0, 1);
+         INSERT INTO watchers(id, revision, phase, source_kind, session_id, actor_id,
+            tail_bytes, output_truncated, stop_requested, created_at, updated_at, github_json)
+            VALUES ('github',1,'Active','GitHub','watch-session','host',0,0,0,0,0,'{}');
+         INSERT INTO watchers(id, revision, phase, source_kind, session_id, actor_id,
+            tail_bytes, output_truncated, stop_requested, created_at, updated_at, attached_pid, attached_birth)
+            VALUES ('attached',1,'Active','AttachedProcess','watch-session','host',0,0,0,0,0,1234,'birth');
+         INSERT INTO watchers(id, revision, phase, source_kind, session_id, actor_id,
+            tail_bytes, output_truncated, stop_requested, created_at, updated_at, assignment_id, child_session_id)
+            VALUES ('assignment',1,'Active','Assignment','watch-session','host',0,0,0,0,0,'child','watch-session');
+         INSERT INTO watcher_events(id,watcher_id,session_id,state,payload_json,created_at)
+            VALUES ('saved-event','attached','watch-session','Pending','{}',0);
+         INSERT INTO app_update_state VALUES(1,'{}');",
+    ).unwrap();
+    let before = super::super::migrations::ledger(&conn).unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        let store = h.store();
+        assert!(store.integrity_check().unwrap().problems.is_empty());
+        drop(store);
+        let conn = h.raw();
+        let identities: (Option<String>, i64, String, String) = conn
+            .query_row(
+                "SELECT g.github_json, p.attached_pid, p.attached_birth, a.assignment_id
+             FROM watchers g, watchers p, watchers a
+             WHERE g.id='github' AND p.id='attached' AND a.id='assignment'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            identities,
+            (Some("{}".into()), 1234, "birth".into(), "child".into())
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT state FROM watcher_events WHERE id='saved-event'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "Pending"
+        );
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            82
+        );
+        let entries = super::super::migrations::ledger(&conn).unwrap();
+        assert_eq!(entries.len(), MIGRATIONS.len());
+        assert_eq!(&entries[..68], &before[..68]);
+        super::assert_rekeyed_rows(
+            &before[68..],
+            &entries,
+            &[79, 80, 81, 82, 71, 72, 73, 74, 75, 76, 69, 70],
+        );
+        assert_eq!(
+            conn.query_row("SELECT record_json FROM app_update_state", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "{}",
+        );
+        assert!(
+            entries
+                .iter()
+                .zip(MIGRATIONS)
+                .all(|(actual, expected)| actual.version == expected.version
+                    && actual.checksum == expected.checksum())
+        );
+    }
+}
+
+#[test]
 fn concurrent_distinct_reservations_have_durable_invocation_identity() {
     let h = Harness::new();
     let s = Arc::new(seeded(&h));

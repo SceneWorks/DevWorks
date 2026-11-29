@@ -14,7 +14,7 @@ use crate::protocol::{
 };
 use crate::services::kernel::{Failure, Refusal};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) fn capture_matches(observed: &overlay::Observed, checkout: &StoredGitWorktree) -> bool {
     checkout.location.is_some()
@@ -44,10 +44,12 @@ pub(crate) fn ensure_current(
             Some(worktree.clone()),
         )
     };
-    let start = Instant::now();
+    let start = env.clock.monotonic_now();
     let allowed = Duration::from_millis(deadline.saturating_sub(env.now()).max(0) as u64);
-    let stopped =
-        || start.elapsed() >= allowed || cancellation.is_some_and(Cancellation::is_cancelled);
+    let stopped = || {
+        env.clock.elapsed_since(start) >= allowed
+            || cancellation.is_some_and(Cancellation::is_cancelled)
+    };
     let options = ReadOptions {
         deadline_ms: Some(deadline),
         cancellation: cancellation.cloned(),
@@ -147,7 +149,7 @@ fn queue_current(
     write_options.cancellation = cancellation.cloned();
     let run = run_write(&*env.store, write_options, move |tx| {
         if worktree_for_write(tx, &ctx2)?.as_ref() != Some(&checkout)
-            || !crate::authority::authorization_holds_in(tx, &ctx2, &auth)?
+            || !crate::services::fences::authorization_holds_in(tx, &ctx2, &auth)?
         {
             return Err(StorageError::ScopeDenied);
         }

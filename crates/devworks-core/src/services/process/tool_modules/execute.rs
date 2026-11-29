@@ -145,6 +145,7 @@ impl ProcessToolService {
                 capture_output: true,
                 merge_output: false,
                 no_child_processes: false,
+                memory_limit_bytes: None,
                 control_pipe: None,
                 pipe_stdin: false,
                 stdin: None,
@@ -499,7 +500,7 @@ impl ProcessToolService {
                 return EffectOutcome::Failed(format!("process launch refused: {reason:?}"));
             }
         };
-        let started = Instant::now();
+        let started = self.processes.monotonic_clock().monotonic_now();
         let output = Arc::new(Mutex::new(BoundedOutput::new(output_limit)));
         self.live_output
             .locked()
@@ -555,7 +556,11 @@ impl ProcessToolService {
             (stdout, stderr),
             streams,
             CapturePolicy {
-                stop_at: Instant::now() + Duration::from_millis(timeout_ms as u64),
+                stop_at: crate::ports::MonotonicDeadline::new(
+                    self.processes.monotonic_clock(),
+                    self.processes.monotonic_clock().monotonic_now()
+                        + Duration::from_millis(timeout_ms as u64),
+                ),
                 term_grace: Duration::from_secs(1),
                 stop_wait: CaptureWait::For(Duration::from_secs(5)),
                 drain_wait: CaptureWait::For(Duration::from_secs(5)),
@@ -635,7 +640,8 @@ impl ProcessToolService {
         if operation.capability == "process.cancel" {
             return self.observe_cancel(operation);
         }
-        if operation.capability != "process.execute" {
+        let install = operation.capability == "process.install_project_dependencies";
+        if operation.capability != "process.execute" && !install {
             return EffectOutcome::Failed("unsupported process effect".into());
         }
         let found = read_snapshot(&*self.store, &ReadOptions::default(), |snapshot| {
@@ -648,20 +654,21 @@ impl ProcessToolService {
         match found {
             Ok(ref records) if records.len() == 1 && records[0].phase == ProcessPhase::Reaped => {
                 let process = &records[0];
+                let value = ProcessRecord {
+                    id: process.id.clone(),
+                    revision: rev(process.revision),
+                    state: OperationState::ObservedComplete,
+                    owner_id: process.actor.0.clone(),
+                    exit_code: process.exit_code.and_then(|code| i32::try_from(code).ok()),
+                    output: None,
+                    truncated: true,
+                };
                 EffectOutcome::Completed(json!({
-                    "result": if operation.capability == "process.install_project_dependencies" {
-                        OperationResult::ProcessInstallProjectDependencies { value: ProcessRecord {
-                            id: process.id.clone(), revision: rev(process.revision),
-                            state: OperationState::ObservedComplete, owner_id: process.actor.0.clone(),
-                            exit_code: process.exit_code.and_then(|code| i32::try_from(code).ok()),
-                            output: None, truncated: true,
-                        } }
-                    } else { OperationResult::ProcessExecute { value: ProcessRecord {
-                        id: process.id.clone(), revision: rev(process.revision),
-                        state: OperationState::ObservedComplete, owner_id: process.actor.0.clone(),
-                        exit_code: process.exit_code.and_then(|code| i32::try_from(code).ok()),
-                        output: None, truncated: true,
-                    } } },
+                    "result": if install {
+                        OperationResult::ProcessInstallProjectDependencies { value }
+                    } else {
+                        OperationResult::ProcessExecute { value }
+                    },
                     "outputLost": true,
                     "truncated": true,
                 }))

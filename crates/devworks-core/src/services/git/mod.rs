@@ -31,7 +31,9 @@ use crate::services::artifacts::{ArtifactService, AuthorizedScope};
 use crate::services::git::client::{Git, GitFault};
 use crate::services::git::helper::{HelperFault, HelperRunner};
 use crate::services::kernel::{Failure, Refusal, query_fault, rev};
+pub(crate) use commands::DOCUMENTATION_PATCH_ARGS;
 pub use commands::{EFFECT_CONSUMER, RegisteredGitRoot};
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +68,12 @@ pub struct GitService {
     config: GitConfig,
     stopping: std::sync::atomic::AtomicBool,
     approval_control: std::sync::RwLock<Option<Arc<crate::services::runs::ControlService>>>,
+    // A weak reference to runtime-owned analysis lets the store close at shutdown.
+    repository_analysis: std::sync::OnceLock<
+        std::sync::Weak<crate::services::graph::repository_analysis::AnalysisService>,
+    >,
+    documentation_approvals:
+        std::sync::OnceLock<std::sync::Weak<crate::services::approvals::ApprovalService>>,
     delivery_github: Option<Arc<crate::services::github::GitHubService>>,
     cleanup_schedule: std::sync::Mutex<commands::CleanupSchedule>,
 }
@@ -151,6 +159,8 @@ impl GitService {
             config,
             stopping: std::sync::atomic::AtomicBool::new(false),
             approval_control: std::sync::RwLock::new(None),
+            repository_analysis: std::sync::OnceLock::new(),
+            documentation_approvals: std::sync::OnceLock::new(),
             delivery_github: None,
             cleanup_schedule: Default::default(),
         }
@@ -165,6 +175,30 @@ impl GitService {
     pub fn set_approval_control(&self, control: Arc<crate::services::runs::ControlService>) {
         *self.approval_control.write_locked() = Some(control);
     }
+    pub fn install_documentation_analysis(
+        &self,
+        analysis: &Arc<crate::services::graph::repository_analysis::AnalysisService>,
+    ) -> bool {
+        self.repository_analysis
+            .set(Arc::downgrade(analysis))
+            .is_ok()
+    }
+
+    fn documentation_analysis(
+        &self,
+    ) -> Option<Arc<crate::services::graph::repository_analysis::AnalysisService>> {
+        self.repository_analysis
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    pub fn install_documentation_approvals(
+        &self,
+        approvals: &Arc<crate::services::approvals::ApprovalService>,
+    ) {
+        let _ = self.documentation_approvals.set(Arc::downgrade(approvals));
+    }
+
     pub fn stop(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -527,7 +561,7 @@ impl GitService {
                     {
                         return Err(crate::ports::storage::StorageError::Cancelled);
                     }
-                    if !crate::authority::authorization_holds_in(tx, &context, &auth)? {
+                    if !crate::services::fences::authorization_holds_in(tx, &context, &auth)? {
                         return Err(crate::ports::storage::StorageError::ScopeDenied);
                     }
                     if let Some(project) = context.project_id()
@@ -820,11 +854,13 @@ impl GitService {
         let Some(binding) = ctx.worktree() else {
             return Ok(None);
         };
-        let started = std::time::Instant::now();
-        let stopped = || self.is_stopped() || stop() || started.elapsed() >= self.config.deadline;
+        let started = self.clock.monotonic_now();
+        let stopped = || {
+            self.is_stopped() || stop() || self.clock.elapsed_since(started) >= self.config.deadline
+        };
         let read_error = |error| {
             read_failure(
-                if started.elapsed() >= self.config.deadline {
+                if self.clock.elapsed_since(started) >= self.config.deadline {
                     GitFault::Helper(HelperFault::TimedOut)
                 } else {
                     error

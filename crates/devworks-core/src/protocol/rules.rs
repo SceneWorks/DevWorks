@@ -1030,7 +1030,11 @@ pub fn record(name: &str, v: &Value) -> Result<(), String> {
                 }
             }
         }
-        "DiagnosticPage" => require(
+        "ImportedWorkEvidencePage" => require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "imported evidence page continuation mismatch",
+        )?,
+        "DiagnosticPage" | "KnowledgeSearchPage" => require(
             v["hasMore"] == present(v, "nextCursor"),
             "page continuation mismatch",
         )?,
@@ -1434,6 +1438,37 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
                 require(unique(a, "memberIds"), "duplicate tier member")?
             }
         }
+        "dreaming.run" => require(
+            !(present(v, "resumeRunId") && present(v, "cancelRunId")),
+            "a Dreaming run cannot resume and cancel together",
+        )?,
+        "dreaming.settings" if v.get("config").is_some() => {
+            let config = &v["config"];
+            let in_range = |key: &str, min: u64, max: u64| {
+                !present(config, key)
+                    || config[key]
+                        .as_str()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .is_some_and(|value| (min..=max).contains(&value))
+            };
+            require(
+                in_range("minimumIntervalMs", 0, 31_536_000_000)
+                    && in_range("maxTurns", 1, 100)
+                    && in_range("maxTokens", 1, 1_000_000)
+                    && in_range("maxElapsedMs", 1_000, 3_600_000),
+                "Dreaming policy bounds are invalid",
+            )?;
+        }
+        "dreaming.propose" => require(
+            ["evidence", "rationale", "prevalence"]
+                .into_iter()
+                .all(|field| present(v, "change") == present(v, field)),
+            "a typed proposal requires its evidence, and vice versa",
+        )?,
+        "dreaming.revert" => require(
+            present(v, "proposalId") ^ (v["allChanges"].as_bool() == Some(true)),
+            "revert one proposal or all changes",
+        )?,
         "router.decide" => {
             let exact = v.get("modelId").is_some() && v.get("expectedModelRevision").is_some();
             let pooled = v.get("modelId").is_none() && v.get("expectedModelRevision").is_none();
@@ -1507,17 +1542,37 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
             }
         }
     }
-    if op.starts_with("maintenance.") && v["previewOnly"] == false {
+    if op.starts_with("maintenance.prune_") {
+        let preview = v["previewOnly"] == true;
         require(
-            present(v, "previewId") && present(v, "expectedRevision"),
-            "prune needs exact preview and revision",
-        )?
+            present(v, "previewId") != preview && present(v, "expectedRevision") != preview,
+            "prune confirmation requires exactly a preview and revision",
+        )?;
+    }
+    if op == "maintenance.scheduled_prune" && v["target"] == "Diagnostics" {
+        require(
+            !present(v, "retentionDays"),
+            "diagnostics use the current retention setting",
+        )?;
     }
     Ok(())
 }
 
 pub fn result(op: &str, v: &Value) -> Result<(), String> {
     let value = &v["value"];
+    let retention_kind = match op {
+        "maintenance.prune_diagnostics" => Some("Diagnostics"),
+        "maintenance.prune_index_runs" => Some("IndexRuns"),
+        "maintenance.prune_messages" => Some("Messages"),
+        "maintenance.prune_sessions" => Some("Sessions"),
+        _ => None,
+    };
+    if let Some(kind) = retention_kind {
+        require(
+            value["kind"] == kind,
+            "retention result must match its selected operation",
+        )?;
+    }
     if op.starts_with("code.") && op != "code.set_trust" || op == "repositories.nodes" {
         let kind = value["result"]["kind"].as_str().unwrap_or("");
         let allowed = match op {

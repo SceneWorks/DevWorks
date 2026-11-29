@@ -138,6 +138,10 @@ fn frames() -> BTreeMap<String, String> {
         ),
         ("sessions_list", ops::sessions_list(b, None)),
         ("session_start", ops::session_start(b, "A title")),
+        (
+            "screen_context",
+            ops::screen_context(b, "session-a", "settings", "Current screen: Settings"),
+        ),
         ("resources_list", ops::resources_list(b, None)),
         (
             "resource_holders_project",
@@ -470,9 +474,9 @@ fn the_registry_lists_the_wire_revisions_the_desktop_expects() {
         ("mcp.capabilities", 8),
         ("mcp.resources", 8),
         ("mcp.prompts", 8),
-        ("sessions.list", 2),
-        ("sessions.start", 2),
-        ("sessions.get", 2),
+        ("sessions.list", 33),
+        ("sessions.start", 33),
+        ("sessions.get", 33),
         ("browser.sessions", 3),
         ("router.catalog", 4),
         ("router.availability", 3),

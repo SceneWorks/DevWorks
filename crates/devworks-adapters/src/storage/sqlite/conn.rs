@@ -47,7 +47,7 @@ pub(crate) fn db<T>(r: rusqlite::Result<T>) -> Result<T, StorageError> {
 /// Registers the bundled sqlite-vec functions on one connection. Per-connection registration
 /// avoids the process-global `sqlite3_auto_extension` table (no global mutable state); user
 /// extensions are never loaded into the internal store.
-fn register_vec(conn: &Connection) -> Result<(), StorageError> {
+pub(super) fn register_vec(conn: &Connection) -> Result<(), StorageError> {
     type Init = unsafe extern "C" fn(
         *mut ffi::sqlite3,
         *mut *mut c_char,
@@ -97,6 +97,15 @@ pub(crate) fn open_probe(path: &Path) -> Result<Connection, StorageError> {
 }
 
 pub(crate) fn open(path: &Path, role: Role, busy: Duration) -> Result<Connection, StorageError> {
+    open_with_durability(path, role, busy, false)
+}
+
+pub(super) fn open_with_durability(
+    path: &Path,
+    role: Role,
+    busy: Duration,
+    relaxed_durability: bool,
+) -> Result<Connection, StorageError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -108,6 +117,8 @@ pub(crate) fn open(path: &Path, role: Role, busy: Duration) -> Result<Connection
     db(conn.busy_timeout(busy))?;
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     db(conn.pragma_update(None, "foreign_keys", true))?;
+    let synchronous = if relaxed_durability { 1 } else { 2 };
+    let fullfsync = cfg!(target_os = "macos") && !relaxed_durability;
     match role {
         Role::Writer => {
             let mode: String =
@@ -118,16 +129,16 @@ pub(crate) fn open(path: &Path, role: Role, busy: Duration) -> Result<Connection
                     format!("journal_mode is {mode}, not WAL"),
                 ));
             }
-            db(conn.pragma_update(None, "synchronous", "FULL"))?;
+            db(conn.pragma_update(None, "synchronous", synchronous))?;
             db(conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES))?;
             if cfg!(target_os = "macos") {
-                db(conn.pragma_update(None, "fullfsync", true))?;
-                db(conn.pragma_update(None, "checkpoint_fullfsync", true))?;
+                db(conn.pragma_update(None, "fullfsync", fullfsync))?;
+                db(conn.pragma_update(None, "checkpoint_fullfsync", fullfsync))?;
             }
         }
         Role::Reader => db(conn.pragma_update(None, "query_only", true))?,
     }
-    verify_effective(&conn, role)?;
+    verify_effective(&conn, role, synchronous, fullfsync)?;
     Ok(conn)
 }
 
@@ -140,10 +151,11 @@ fn pragma_i64(conn: &Connection, name: &str) -> Result<i64, StorageError> {
 pub struct EffectiveSettings {
     pub journal_mode: String,
     pub foreign_keys: bool,
-    /// SQLite numeric level: 2 = FULL.
+    /// SQLite numeric level: 1 = NORMAL, 2 = FULL.
     pub synchronous: i64,
     pub query_only: bool,
     pub fullfsync: bool,
+    pub checkpoint_fullfsync: bool,
 }
 pub(crate) fn effective(conn: &Connection) -> Result<EffectiveSettings, StorageError> {
     Ok(EffectiveSettings {
@@ -152,9 +164,15 @@ pub(crate) fn effective(conn: &Connection) -> Result<EffectiveSettings, StorageE
         synchronous: pragma_i64(conn, "synchronous")?,
         query_only: pragma_i64(conn, "query_only")? == 1,
         fullfsync: pragma_i64(conn, "fullfsync")? == 1,
+        checkpoint_fullfsync: pragma_i64(conn, "checkpoint_fullfsync")? == 1,
     })
 }
-fn verify_effective(conn: &Connection, role: Role) -> Result<(), StorageError> {
+fn verify_effective(
+    conn: &Connection,
+    role: Role,
+    synchronous: i64,
+    fullfsync: bool,
+) -> Result<(), StorageError> {
     let s = effective(conn)?;
     let mut problems = Vec::new();
     if !s.journal_mode.eq_ignore_ascii_case("wal") {
@@ -165,11 +183,16 @@ fn verify_effective(conn: &Connection, role: Role) -> Result<(), StorageError> {
     }
     match role {
         Role::Writer => {
-            if s.synchronous != 2 {
+            if s.synchronous != synchronous {
                 problems.push(format!("synchronous={}", s.synchronous));
             }
-            if cfg!(target_os = "macos") && !s.fullfsync {
-                problems.push("fullfsync off".to_owned());
+            if cfg!(target_os = "macos") {
+                if s.fullfsync != fullfsync {
+                    problems.push(format!("fullfsync={}", s.fullfsync));
+                }
+                if s.checkpoint_fullfsync != fullfsync {
+                    problems.push(format!("checkpoint_fullfsync={}", s.checkpoint_fullfsync));
+                }
             }
         }
         Role::Reader => {

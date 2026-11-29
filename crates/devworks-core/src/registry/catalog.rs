@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 396] = [
+pub(super) static CATALOG: [OperationDescriptor; 408] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -85,6 +85,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.list",
         }),
         modes: &[ModeBinding {
+            operation: "projects.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -111,6 +112,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.get",
         }),
         modes: &[ModeBinding {
+            operation: "projects.get",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -137,6 +139,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.create",
         }),
         modes: &[ModeBinding {
+            operation: "projects.create",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -163,6 +166,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.edit",
         }),
         modes: &[ModeBinding {
+            operation: "projects.edit",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -189,6 +193,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.membership",
         }),
         modes: &[ModeBinding {
+            operation: "projects.membership",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -215,6 +220,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.archive",
         }),
         modes: &[ModeBinding {
+            operation: "projects.archive",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -241,6 +247,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.restore",
         }),
         modes: &[ModeBinding {
+            operation: "projects.restore",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -267,6 +274,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.delete",
         }),
         modes: &[ModeBinding {
+            operation: "projects.delete",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -293,6 +301,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.prepare_purge",
         }),
         modes: &[ModeBinding {
+            operation: "projects.prepare_purge",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -319,6 +328,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.purge_manifest",
         }),
         modes: &[ModeBinding {
+            operation: "projects.purge_manifest",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -345,6 +355,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.purge",
         }),
         modes: &[ModeBinding {
+            operation: "projects.purge",
             mode: Mode::Command,
             authority: AuthorityClass::HumanDecision,
             effect: EffectClass::Journaled,
@@ -371,6 +382,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "projects.purge_status",
         }),
         modes: &[ModeBinding {
+            operation: "projects.purge_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -397,6 +409,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.list",
         }),
         modes: &[ModeBinding {
+            operation: "features.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -423,6 +436,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.get",
         }),
         modes: &[ModeBinding {
+            operation: "features.get",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -449,6 +463,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.create",
         }),
         modes: &[ModeBinding {
+            operation: "features.create",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -475,6 +490,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.edit_plan",
         }),
         modes: &[ModeBinding {
+            operation: "features.edit_plan",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -501,6 +517,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.prioritize",
         }),
         modes: &[ModeBinding {
+            operation: "features.prioritize",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -527,6 +544,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.dependencies",
         }),
         modes: &[ModeBinding {
+            operation: "features.dependencies",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -553,6 +571,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.request_plan_approval",
         }),
         modes: &[ModeBinding {
+            operation: "features.request_plan_approval",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -579,6 +598,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "features.edit",
         }),
         modes: &[ModeBinding {
+            operation: "features.edit",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -605,6 +625,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "issues.list",
         }),
         modes: &[ModeBinding {
+            operation: "issues.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -631,6 +652,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "issues.get",
         }),
         modes: &[ModeBinding {
+            operation: "issues.get",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -657,6 +679,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "issues.create",
         }),
         modes: &[ModeBinding {
+            operation: "issues.create",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -683,6 +706,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "issues.edit",
         }),
         modes: &[ModeBinding {
+            operation: "issues.edit",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -709,6 +733,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "issues.prioritize",
         }),
         modes: &[ModeBinding {
+            operation: "issues.prioritize",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -735,6 +760,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "issues.publish",
         }),
         modes: &[ModeBinding {
+            operation: "issues.publish",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -761,6 +787,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "issues.link",
         }),
         modes: &[ModeBinding {
+            operation: "issues.link",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -787,6 +814,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.list",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -813,6 +841,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.get",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.get",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -839,6 +868,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.create",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.create",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -865,6 +895,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.edit",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.edit",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -891,6 +922,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.prioritize",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.prioritize",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -917,6 +949,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.move",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.move",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -943,6 +976,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.assign",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.assign",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -969,6 +1003,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.dependency_links",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.dependency_links",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -995,6 +1030,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.acceptance_evidence",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.acceptance_evidence",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1021,6 +1057,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.sync_plan",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.sync_plan",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1047,6 +1084,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "tasks.set_feature",
         }),
         modes: &[ModeBinding {
+            operation: "tasks.set_feature",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1073,6 +1111,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workflows.list",
         }),
         modes: &[ModeBinding {
+            operation: "workflows.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1099,6 +1138,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workflows.create_status",
         }),
         modes: &[ModeBinding {
+            operation: "workflows.create_status",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1125,6 +1165,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workflows.rename_status",
         }),
         modes: &[ModeBinding {
+            operation: "workflows.rename_status",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1151,6 +1192,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workflows.order",
         }),
         modes: &[ModeBinding {
+            operation: "workflows.order",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1177,6 +1219,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workflows.reassign_and_remove",
         }),
         modes: &[ModeBinding {
+            operation: "workflows.reassign_and_remove",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1203,6 +1246,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "next_work.claim_project_queue",
         }),
         modes: &[ModeBinding {
+            operation: "next_work.claim_project_queue",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1229,6 +1273,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "next_work.claim_feature_task",
         }),
         modes: &[ModeBinding {
+            operation: "next_work.claim_feature_task",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1255,6 +1300,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "next_work.inspect_claim",
         }),
         modes: &[ModeBinding {
+            operation: "next_work.inspect_claim",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1281,6 +1327,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "next_work.release_claim",
         }),
         modes: &[ModeBinding {
+            operation: "next_work.release_claim",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1307,6 +1354,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "next_work.inspect_queue",
         }),
         modes: &[ModeBinding {
+            operation: "next_work.inspect_queue",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1335,6 +1383,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "runs.start",
         }),
         modes: &[ModeBinding {
+            operation: "runs.start",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -1363,6 +1412,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "runs.pause",
         }),
         modes: &[ModeBinding {
+            operation: "runs.pause",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -1391,6 +1441,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "runs.continue",
         }),
         modes: &[ModeBinding {
+            operation: "runs.continue",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -1417,6 +1468,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "runs.redirect",
         }),
         modes: &[ModeBinding {
+            operation: "runs.redirect",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1445,6 +1497,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "runs.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "runs.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1471,6 +1524,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "runs.stop",
         }),
         modes: &[ModeBinding {
+            operation: "runs.stop",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -1499,6 +1553,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "runs.eligibility",
         }),
         modes: &[ModeBinding {
+            operation: "runs.eligibility",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1525,6 +1580,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "agents.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1551,6 +1607,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.delegate",
         }),
         modes: &[ModeBinding {
+            operation: "agents.delegate",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -1577,6 +1634,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.messages",
         }),
         modes: &[ModeBinding {
+            operation: "agents.messages",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1603,6 +1661,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.post",
         }),
         modes: &[ModeBinding {
+            operation: "agents.post",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1629,6 +1688,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.receive",
         }),
         modes: &[ModeBinding {
+            operation: "agents.receive",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1655,6 +1715,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.ack",
         }),
         modes: &[ModeBinding {
+            operation: "agents.ack",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1681,6 +1742,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.history",
         }),
         modes: &[ModeBinding {
+            operation: "agents.history",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1707,6 +1769,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.events",
         }),
         modes: &[ModeBinding {
+            operation: "agents.events",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1733,6 +1796,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.inbox",
         }),
         modes: &[ModeBinding {
+            operation: "agents.inbox",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1759,6 +1823,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.acknowledge",
         }),
         modes: &[ModeBinding {
+            operation: "agents.acknowledge",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1785,6 +1850,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.checkpoint",
         }),
         modes: &[ModeBinding {
+            operation: "agents.checkpoint",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -1811,6 +1877,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "agents.list",
         }),
         modes: &[ModeBinding {
+            operation: "agents.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1837,6 +1904,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "sessions.list",
         }),
         modes: &[ModeBinding {
+            operation: "sessions.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1847,7 +1915,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "Page<SessionRecord>",
         result_schema: schema_of::<Page<SessionRecord>>,
         completion: false,
-        revisions: &[SchemaRevision(1), SchemaRevision(2)],
+        revisions: &[SchemaRevision(1), SchemaRevision(2), SchemaRevision(33)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -1863,6 +1931,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "sessions.get",
         }),
         modes: &[ModeBinding {
+            operation: "sessions.get",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1873,7 +1942,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "SessionRecord",
         result_schema: schema_of::<SessionRecord>,
         completion: false,
-        revisions: &[SchemaRevision(1), SchemaRevision(2)],
+        revisions: &[SchemaRevision(1), SchemaRevision(2), SchemaRevision(33)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -1888,6 +1957,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         },
         selector: None,
         modes: &[ModeBinding {
+            operation: "sessions.transcript",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1914,6 +1984,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "sessions.briefing",
         }),
         modes: &[ModeBinding {
+            operation: "sessions.briefing",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1939,6 +2010,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         },
         selector: None,
         modes: &[ModeBinding {
+            operation: "sessions.append_message",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -1949,7 +2021,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "SessionRecord",
         result_schema: schema_of::<SessionRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1), SchemaRevision(2), SchemaRevision(3)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(3),
+            SchemaRevision(33),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -1965,6 +2042,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "sessions.context_sources",
         }),
         modes: &[ModeBinding {
+            operation: "sessions.context_sources",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -1991,6 +2069,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "sessions.start",
         }),
         modes: &[ModeBinding {
+            operation: "sessions.start",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -2001,7 +2080,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "SessionRecord",
         result_schema: schema_of::<SessionRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1), SchemaRevision(2)],
+        revisions: &[SchemaRevision(1), SchemaRevision(2), SchemaRevision(33)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -2017,6 +2096,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "sessions.end",
         }),
         modes: &[ModeBinding {
+            operation: "sessions.end",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -2027,7 +2107,34 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "SessionRecord",
         result_schema: schema_of::<SessionRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1), SchemaRevision(2)],
+        revisions: &[SchemaRevision(1), SchemaRevision(2), SchemaRevision(33)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "sessions.append_screen_context",
+        family: "sessions",
+        owner: "ConversationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "sessions.append_screen_context",
+        }),
+        modes: &[ModeBinding {
+            operation: "sessions.append_screen_context",
+            mode: Mode::Command,
+            authority: AuthorityClass::HostMaintenance,
+            effect: EffectClass::Local,
+            input_type: "sessions::AppendScreenContextInput",
+            decode: decode_sessions_append_screen_context_command,
+            input_schema: schema_of::<ops::sessions::AppendScreenContextInput>,
+        }],
+        result_type: "SessionRecord",
+        result_schema: schema_of::<SessionRecord>,
+        completion: true,
+        revisions: &[SchemaRevision(23), SchemaRevision(33)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -2043,6 +2150,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "ui.current_screen",
         }),
         modes: &[ModeBinding {
+            operation: "ui.current_screen",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2071,6 +2179,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "history.events",
         }),
         modes: &[ModeBinding {
+            operation: "history.events",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2097,6 +2206,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "history.work_lineage",
         }),
         modes: &[ModeBinding {
+            operation: "history.work_lineage",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2123,6 +2233,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "history.git_links",
         }),
         modes: &[ModeBinding {
+            operation: "history.git_links",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2149,6 +2260,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "history.evidence_links",
         }),
         modes: &[ModeBinding {
+            operation: "history.evidence_links",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2177,6 +2289,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "history.operation_status",
         }),
         modes: &[ModeBinding {
+            operation: "history.operation_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2203,6 +2316,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "history.tool_usage",
         }),
         modes: &[ModeBinding {
+            operation: "history.tool_usage",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2231,6 +2345,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "history.command_receipt",
         }),
         modes: &[ModeBinding {
+            operation: "history.command_receipt",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2259,6 +2374,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Search",
         }),
         modes: &[ModeBinding {
+            operation: "code.search",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2287,6 +2403,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Overview",
         }),
         modes: &[ModeBinding {
+            operation: "code.architecture",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2315,6 +2432,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Traverse",
         }),
         modes: &[ModeBinding {
+            operation: "code.dependency",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2343,6 +2461,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "NodeImpact",
         }),
         modes: &[ModeBinding {
+            operation: "code.impact",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2371,6 +2490,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Source",
         }),
         modes: &[ModeBinding {
+            operation: "code.source",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2399,6 +2519,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Traverse",
         }),
         modes: &[ModeBinding {
+            operation: "code.traverse",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2427,6 +2548,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "ScopeStatus",
         }),
         modes: &[ModeBinding {
+            operation: "code.graph_scope_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2455,6 +2577,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Overview",
         }),
         modes: &[ModeBinding {
+            operation: "code.overview",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2483,6 +2606,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "NodesByFile",
         }),
         modes: &[ModeBinding {
+            operation: "code.nodes_by_file",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2511,6 +2635,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Node",
         }),
         modes: &[ModeBinding {
+            operation: "code.node_detail",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2539,6 +2664,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "SetTrust",
         }),
         modes: &[ModeBinding {
+            operation: "code.set_trust",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -2567,6 +2693,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "FileImpact",
         }),
         modes: &[ModeBinding {
+            operation: "code.file_impact",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2595,6 +2722,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Schema",
         }),
         modes: &[ModeBinding {
+            operation: "code.graph_schema",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2623,6 +2751,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Path",
         }),
         modes: &[ModeBinding {
+            operation: "code.call_path",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2651,6 +2780,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "DataLineage",
         }),
         modes: &[ModeBinding {
+            operation: "code.data_lineage",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2679,6 +2809,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Consumers",
         }),
         modes: &[ModeBinding {
+            operation: "code.consumers",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2707,6 +2838,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Publishers",
         }),
         modes: &[ModeBinding {
+            operation: "code.publishers",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2735,6 +2867,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Source",
         }),
         modes: &[ModeBinding {
+            operation: "code.snippet",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2763,6 +2896,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "RepositoryDependencies",
         }),
         modes: &[ModeBinding {
+            operation: "code.repository_dependencies",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2789,6 +2923,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "indexing.discover",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.discover",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2815,6 +2950,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "indexing.index",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.index",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -2841,6 +2977,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "indexing.reindex",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.reindex",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -2869,6 +3006,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "RefreshOverlay",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.refresh_overlay",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -2895,6 +3033,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "indexing.retire_view",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.retire_view",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -2923,6 +3062,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Cancel",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.cancel",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -2949,6 +3089,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "indexing.status",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -2975,6 +3116,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "indexing.runs",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.runs",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3001,6 +3143,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "indexing.configure_sources",
         }),
         modes: &[ModeBinding {
+            operation: "indexing.configure_sources",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3027,6 +3170,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.health",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.health",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3053,6 +3197,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.cross_repo_links",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.cross_repo_links",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3079,6 +3224,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.community_analysis",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.community_analysis",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -3105,6 +3251,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.status",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3131,6 +3278,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.clusters",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.clusters",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3157,6 +3305,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.cluster_detail",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.cluster_detail",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3183,6 +3332,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.link_and_detect",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.link_and_detect",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -3209,6 +3359,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.process_batch",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.process_batch",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Inference,
@@ -3235,6 +3386,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.security",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.security",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3261,6 +3413,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.metrics",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.metrics",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3287,6 +3440,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.hotspots",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.hotspots",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3313,6 +3467,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.reanalyze",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.reanalyze",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -3339,6 +3494,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.synthesize",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.synthesize",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Inference,
@@ -3365,6 +3521,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.fleet_health",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.fleet_health",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3391,6 +3548,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.archival_candidates",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.archival_candidates",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3417,6 +3575,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "analysis.file_hotspot",
         }),
         modes: &[ModeBinding {
+            operation: "analysis.file_hotspot",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3443,6 +3602,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.connections",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.connections",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3469,6 +3629,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.objects",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.objects",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3495,6 +3656,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.relationships",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.relationships",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3521,6 +3683,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.code_references",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.code_references",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3547,6 +3710,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.index",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.index",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -3573,6 +3737,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.refresh",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.refresh",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -3599,6 +3764,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.remove_index",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.remove_index",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3625,6 +3791,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "schemas.configure",
         }),
         modes: &[ModeBinding {
+            operation: "schemas.configure",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3651,6 +3818,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.read",
         }),
         modes: &[ModeBinding {
+            operation: "database.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3677,6 +3845,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.execute_write",
         }),
         modes: &[ModeBinding {
+            operation: "database.execute_write",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -3703,6 +3872,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.apply_migration",
         }),
         modes: &[ModeBinding {
+            operation: "database.apply_migration",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -3729,6 +3899,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.direct_schema_change",
         }),
         modes: &[ModeBinding {
+            operation: "database.direct_schema_change",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -3755,6 +3926,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.configure_sensitive_columns",
         }),
         modes: &[ModeBinding {
+            operation: "database.configure_sensitive_columns",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3781,6 +3953,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.mysql_readonly_query",
         }),
         modes: &[ModeBinding {
+            operation: "database.mysql_readonly_query",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3807,6 +3980,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.sensitive_columns",
         }),
         modes: &[ModeBinding {
+            operation: "database.sensitive_columns",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3833,6 +4007,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "database.edit_sensitive_column_rules",
         }),
         modes: &[ModeBinding {
+            operation: "database.edit_sensitive_column_rules",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3859,6 +4034,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.search",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.search",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3866,14 +4042,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_knowledge_search_query,
             input_schema: schema_of::<ops::knowledge::SearchInput>,
         }],
-        result_type: "Page<KnowledgeClaim>",
-        result_schema: schema_of::<Page<KnowledgeClaim>>,
+        result_type: "KnowledgeSearchResult",
+        result_schema: schema_of::<KnowledgeSearchResult>,
         completion: false,
         revisions: &[
             SchemaRevision(1),
             SchemaRevision(2),
             SchemaRevision(3),
             SchemaRevision(8),
+            SchemaRevision(30),
+            SchemaRevision(31),
         ],
         native_execution: false,
         approval_required: false,
@@ -3890,6 +4068,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.read",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -3921,6 +4100,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.record",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.record",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3947,6 +4127,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.revise",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.revise",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3973,6 +4154,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.relate",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.relate",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -3999,6 +4181,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.tag",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.tag",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4025,6 +4208,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.verify",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.verify",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4051,6 +4235,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.retract",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.retract",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4077,6 +4262,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.scope",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.scope",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4103,6 +4289,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.diagnostics",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.diagnostics",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4129,6 +4316,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.delete_by_source",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.delete_by_source",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4155,6 +4343,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.delete_selected",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.delete_selected",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4181,6 +4370,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.write_status",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.write_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4207,6 +4397,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.subgraph",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.subgraph",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4238,6 +4429,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.entity_bundle",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.entity_bundle",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4269,6 +4461,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.entity_graph",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.entity_graph",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4300,6 +4493,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.claim_bundle",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.claim_bundle",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4331,6 +4525,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.expand_frontier",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.expand_frontier",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4362,6 +4557,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.render_summary",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.render_summary",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4388,6 +4584,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.query",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.query",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4419,6 +4616,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.import_user_data",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.import_user_data",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -4445,6 +4643,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.promote",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.promote",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4471,6 +4670,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.challenge",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.challenge",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4497,6 +4697,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "knowledge.tagged_lessons",
         }),
         modes: &[ModeBinding {
+            operation: "knowledge.tagged_lessons",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4528,6 +4729,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "dreaming.run",
         }),
         modes: &[ModeBinding {
+            operation: "dreaming.run",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Inference,
@@ -4538,7 +4740,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "DreamRun",
         result_schema: schema_of::<DreamRun>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(9), SchemaRevision(24)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4554,6 +4756,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "dreaming.runs",
         }),
         modes: &[ModeBinding {
+            operation: "dreaming.runs",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4564,7 +4767,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "Page<DreamRun>",
         result_schema: schema_of::<Page<DreamRun>>,
         completion: false,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(9), SchemaRevision(24)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4580,6 +4783,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "dreaming.report",
         }),
         modes: &[ModeBinding {
+            operation: "dreaming.report",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4590,7 +4794,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "DreamRun",
         result_schema: schema_of::<DreamRun>,
         completion: false,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(9), SchemaRevision(24)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4607,6 +4811,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         }),
         modes: &[
             ModeBinding {
+                operation: "dreaming.settings",
                 mode: Mode::Query,
                 authority: AuthorityClass::ScopedRead,
                 effect: EffectClass::ReadOnly,
@@ -4615,6 +4820,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
                 input_schema: schema_of::<ops::dreaming::SettingsQueryInput>,
             },
             ModeBinding {
+                operation: "dreaming.settings",
                 mode: Mode::Command,
                 authority: AuthorityClass::Scoped,
                 effect: EffectClass::Local,
@@ -4626,7 +4832,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "DreamSettingsRecord",
         result_schema: schema_of::<DreamSettingsRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(9), SchemaRevision(24)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4643,6 +4849,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         }),
         modes: &[
             ModeBinding {
+                operation: "dreaming.instructions",
                 mode: Mode::Query,
                 authority: AuthorityClass::ScopedRead,
                 effect: EffectClass::ReadOnly,
@@ -4651,6 +4858,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
                 input_schema: schema_of::<ops::dreaming::InstructionsQueryInput>,
             },
             ModeBinding {
+                operation: "dreaming.instructions",
                 mode: Mode::Command,
                 authority: AuthorityClass::Scoped,
                 effect: EffectClass::Local,
@@ -4662,7 +4870,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "Page<InstructionRecord>",
         result_schema: schema_of::<Page<InstructionRecord>>,
         completion: true,
-        revisions: &[SchemaRevision(1), SchemaRevision(8)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(8),
+            SchemaRevision(9),
+            SchemaRevision(24),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4678,6 +4891,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "dreaming.propose",
         }),
         modes: &[ModeBinding {
+            operation: "dreaming.propose",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4688,7 +4902,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "ProposalRecord",
         result_schema: schema_of::<ProposalRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(9), SchemaRevision(24)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4704,6 +4918,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "dreaming.revert",
         }),
         modes: &[ModeBinding {
+            operation: "dreaming.revert",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -4711,10 +4926,15 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_dreaming_revert_command,
             input_schema: schema_of::<ops::dreaming::RevertInput>,
         }],
-        result_type: "KnowledgeWriteReceipt",
-        result_schema: schema_of::<KnowledgeWriteReceipt>,
+        result_type: "DreamRevertResult",
+        result_schema: schema_of::<DreamRevertResult>,
         completion: true,
-        revisions: &[SchemaRevision(1), SchemaRevision(2)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(9),
+            SchemaRevision(24),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4730,6 +4950,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "dreaming.review",
         }),
         modes: &[ModeBinding {
+            operation: "dreaming.review",
             mode: Mode::Command,
             authority: AuthorityClass::HumanDecision,
             effect: EffectClass::Local,
@@ -4740,7 +4961,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "ProposalRecord",
         result_schema: schema_of::<ProposalRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(9), SchemaRevision(24)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4756,6 +4977,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "documents.import",
         }),
         modes: &[ModeBinding {
+            operation: "documents.import",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -4763,10 +4985,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_documents_import_command,
             input_schema: schema_of::<ops::documents::ImportInput>,
         }],
-        result_type: "DocumentRecord",
-        result_schema: schema_of::<DocumentRecord>,
+        result_type: "DocumentResult",
+        result_schema: schema_of::<DocumentResult>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(10),
+            SchemaRevision(13),
+            SchemaRevision(25),
+            SchemaRevision(28),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4782,6 +5010,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "documents.list",
         }),
         modes: &[ModeBinding {
+            operation: "documents.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4789,10 +5018,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_documents_list_query,
             input_schema: schema_of::<ops::documents::ListInput>,
         }],
-        result_type: "Page<DocumentRecord>",
-        result_schema: schema_of::<Page<DocumentRecord>>,
+        result_type: "DocumentListResult",
+        result_schema: schema_of::<DocumentListResult>,
         completion: false,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(10),
+            SchemaRevision(13),
+            SchemaRevision(25),
+            SchemaRevision(28),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4810,6 +5045,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Read",
         }),
         modes: &[ModeBinding {
+            operation: "documents.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4817,10 +5053,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_documents_read_query,
             input_schema: schema_of::<crate::protocol::data::ArtifactQueryRequest>,
         }],
-        result_type: "DocumentRecord",
-        result_schema: schema_of::<DocumentRecord>,
+        result_type: "DocumentResult",
+        result_schema: schema_of::<DocumentResult>,
         completion: false,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(10),
+            SchemaRevision(13),
+            SchemaRevision(25),
+            SchemaRevision(28),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4835,6 +5077,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         },
         selector: None,
         modes: &[ModeBinding {
+            operation: "documents.search",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -4863,6 +5106,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Share",
         }),
         modes: &[ModeBinding {
+            operation: "documents.share",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -4870,10 +5114,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_documents_share_command,
             input_schema: schema_of::<crate::protocol::data::ArtifactCommandRequest>,
         }],
-        result_type: "DocumentRecord",
-        result_schema: schema_of::<DocumentRecord>,
+        result_type: "DocumentResult",
+        result_schema: schema_of::<DocumentResult>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(10),
+            SchemaRevision(13),
+            SchemaRevision(25),
+            SchemaRevision(28),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4891,6 +5141,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Move",
         }),
         modes: &[ModeBinding {
+            operation: "documents.move",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -4898,10 +5149,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_documents_move_command,
             input_schema: schema_of::<crate::protocol::data::ArtifactCommandRequest>,
         }],
-        result_type: "DocumentRecord",
-        result_schema: schema_of::<DocumentRecord>,
+        result_type: "DocumentResult",
+        result_schema: schema_of::<DocumentResult>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(10),
+            SchemaRevision(13),
+            SchemaRevision(25),
+            SchemaRevision(28),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4917,6 +5174,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "documents.index",
         }),
         modes: &[ModeBinding {
+            operation: "documents.index",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Inference,
@@ -4927,7 +5185,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "IndexRunRecord",
         result_schema: schema_of::<IndexRunRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(12), SchemaRevision(27)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4943,6 +5201,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "documents.retry",
         }),
         modes: &[ModeBinding {
+            operation: "documents.retry",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Inference,
@@ -4971,6 +5230,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "DisableRetrieval",
         }),
         modes: &[ModeBinding {
+            operation: "documents.disable_retrieval",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -4978,10 +5238,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_documents_disable_retrieval_command,
             input_schema: schema_of::<crate::protocol::data::ArtifactCommandRequest>,
         }],
-        result_type: "DocumentRecord",
-        result_schema: schema_of::<DocumentRecord>,
+        result_type: "DocumentResult",
+        result_schema: schema_of::<DocumentResult>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(10),
+            SchemaRevision(13),
+            SchemaRevision(25),
+            SchemaRevision(28),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -4999,6 +5265,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "RemoveIndex",
         }),
         modes: &[ModeBinding {
+            operation: "documents.remove_index",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -5006,10 +5273,124 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             decode: decode_documents_remove_index_command,
             input_schema: schema_of::<crate::protocol::data::ArtifactCommandRequest>,
         }],
-        result_type: "DocumentRecord",
-        result_schema: schema_of::<DocumentRecord>,
+        result_type: "DocumentResult",
+        result_schema: schema_of::<DocumentResult>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(10),
+            SchemaRevision(13),
+            SchemaRevision(25),
+            SchemaRevision(28),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "documents.resolve_citation",
+        family: "documents",
+        owner: "DocumentService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "documents.resolve_citation",
+        }),
+        modes: &[ModeBinding {
+            operation: "documents.resolve_citation",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "documents::ResolveCitationInput",
+            decode: decode_documents_resolve_citation_query,
+            input_schema: schema_of::<ops::documents::ResolveCitationInput>,
+        }],
+        result_type: "ResolvedDocumentCitation",
+        result_schema: schema_of::<ResolvedDocumentCitation>,
+        completion: false,
+        revisions: &[SchemaRevision(11), SchemaRevision(26)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "documents.transfer_propose",
+        family: "documents",
+        owner: "DocumentService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "documents.transfer_propose",
+        }),
+        modes: &[ModeBinding {
+            operation: "documents.transfer_propose",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "documents::TransferProposeInput",
+            decode: decode_documents_transfer_propose_command,
+            input_schema: schema_of::<ops::documents::TransferProposeInput>,
+        }],
+        result_type: "DocumentTransferRecord",
+        result_schema: schema_of::<DocumentTransferRecord>,
+        completion: true,
+        revisions: &[SchemaRevision(14), SchemaRevision(29)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "documents.transfer_respond",
+        family: "documents",
+        owner: "DocumentService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "documents.transfer_respond",
+        }),
+        modes: &[ModeBinding {
+            operation: "documents.transfer_respond",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "documents::TransferRespondInput",
+            decode: decode_documents_transfer_respond_command,
+            input_schema: schema_of::<ops::documents::TransferRespondInput>,
+        }],
+        result_type: "DocumentTransferRecord",
+        result_schema: schema_of::<DocumentTransferRecord>,
+        completion: true,
+        revisions: &[SchemaRevision(14), SchemaRevision(29)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "documents.transfer_status",
+        family: "documents",
+        owner: "DocumentService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "documents.transfer_status",
+        }),
+        modes: &[ModeBinding {
+            operation: "documents.transfer_status",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "documents::TransferStatusInput",
+            decode: decode_documents_transfer_status_query,
+            input_schema: schema_of::<ops::documents::TransferStatusInput>,
+        }],
+        result_type: "DocumentTransferRecord",
+        result_schema: schema_of::<DocumentTransferRecord>,
+        completion: false,
+        revisions: &[SchemaRevision(14), SchemaRevision(29)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -5027,6 +5408,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Save",
         }),
         modes: &[ModeBinding {
+            operation: "artifacts.save",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -5061,6 +5443,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "List",
         }),
         modes: &[ModeBinding {
+            operation: "artifacts.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5095,6 +5478,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Read",
         }),
         modes: &[ModeBinding {
+            operation: "artifacts.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5123,6 +5507,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Preview",
         }),
         modes: &[ModeBinding {
+            operation: "artifacts.preview",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5151,6 +5536,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Export",
         }),
         modes: &[ModeBinding {
+            operation: "artifacts.export",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5179,6 +5565,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Reference",
         }),
         modes: &[ModeBinding {
+            operation: "artifacts.reference",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -5204,6 +5591,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         },
         selector: None,
         modes: &[ModeBinding {
+            operation: "artifacts.delete",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -5230,6 +5618,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "artifacts.tag",
         }),
         modes: &[ModeBinding {
+            operation: "artifacts.tag",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5256,6 +5645,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.list",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5282,6 +5672,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.read",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5308,6 +5699,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.edit",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.edit",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5334,6 +5726,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.version",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.version",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5360,6 +5753,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.applicability",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.applicability",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5386,6 +5780,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.retire",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.retire",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5412,6 +5807,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.index",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.index",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -5438,6 +5834,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.import",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.import",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -5464,6 +5861,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.delete",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.delete",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5490,6 +5888,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.move",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.move",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5516,6 +5915,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.resources",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.resources",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5542,6 +5942,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.delete_resource",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.delete_resource",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5568,6 +5969,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "conventions.search",
         }),
         modes: &[ModeBinding {
+            operation: "conventions.search",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5594,6 +5996,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.discover",
         }),
         modes: &[ModeBinding {
+            operation: "skills.discover",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5620,6 +6023,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.read",
         }),
         modes: &[ModeBinding {
+            operation: "skills.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5646,6 +6050,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.resources",
         }),
         modes: &[ModeBinding {
+            operation: "skills.resources",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5672,6 +6077,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.draft",
         }),
         modes: &[ModeBinding {
+            operation: "skills.draft",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5698,6 +6104,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.propose",
         }),
         modes: &[ModeBinding {
+            operation: "skills.propose",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5724,6 +6131,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.history",
         }),
         modes: &[ModeBinding {
+            operation: "skills.history",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5750,6 +6158,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.rollback",
         }),
         modes: &[ModeBinding {
+            operation: "skills.rollback",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5776,6 +6185,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "skills.set_enabled",
         }),
         modes: &[ModeBinding {
+            operation: "skills.set_enabled",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5802,6 +6212,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "roles.read",
         }),
         modes: &[ModeBinding {
+            operation: "roles.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5828,6 +6239,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "roles.draft",
         }),
         modes: &[ModeBinding {
+            operation: "roles.draft",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5854,6 +6266,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "roles.propose",
         }),
         modes: &[ModeBinding {
+            operation: "roles.propose",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5880,6 +6293,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "roles.history",
         }),
         modes: &[ModeBinding {
+            operation: "roles.history",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5906,6 +6320,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "roles.rollback",
         }),
         modes: &[ModeBinding {
+            operation: "roles.rollback",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -5932,6 +6347,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "approvals.list",
         }),
         modes: &[ModeBinding {
+            operation: "approvals.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5958,6 +6374,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "approvals.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "approvals.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -5984,6 +6401,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "approvals.propose",
         }),
         modes: &[ModeBinding {
+            operation: "approvals.propose",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6010,6 +6428,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "approvals.record_human_decision",
         }),
         modes: &[ModeBinding {
+            operation: "approvals.record_human_decision",
             mode: Mode::Command,
             authority: AuthorityClass::HumanDecision,
             effect: EffectClass::Local,
@@ -6036,6 +6455,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "approvals.review_queue",
         }),
         modes: &[ModeBinding {
+            operation: "approvals.review_queue",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6062,6 +6482,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "notifications.list",
         }),
         modes: &[ModeBinding {
+            operation: "notifications.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6088,6 +6509,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "notifications.read",
         }),
         modes: &[ModeBinding {
+            operation: "notifications.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6114,6 +6536,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "notifications.acknowledge",
         }),
         modes: &[ModeBinding {
+            operation: "notifications.acknowledge",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6141,6 +6564,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         }),
         modes: &[
             ModeBinding {
+                operation: "notifications.settings",
                 mode: Mode::Query,
                 authority: AuthorityClass::ScopedRead,
                 effect: EffectClass::ReadOnly,
@@ -6149,6 +6573,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
                 input_schema: schema_of::<ops::notifications::SettingsQueryInput>,
             },
             ModeBinding {
+                operation: "notifications.settings",
                 mode: Mode::Command,
                 authority: AuthorityClass::Scoped,
                 effect: EffectClass::Local,
@@ -6176,6 +6601,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "notifications.mark_read",
         }),
         modes: &[ModeBinding {
+            operation: "notifications.mark_read",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6202,6 +6628,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "git.worktree",
         }),
         modes: &[ModeBinding {
+            operation: "git.worktree",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -6228,6 +6655,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "git.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "git.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6254,6 +6682,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "git.diff",
         }),
         modes: &[ModeBinding {
+            operation: "git.diff",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6282,6 +6711,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Commit",
         }),
         modes: &[ModeBinding {
+            operation: "git.commit",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6310,6 +6740,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Push",
         }),
         modes: &[ModeBinding {
+            operation: "git.push",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6338,6 +6769,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "OpenPullRequest",
         }),
         modes: &[ModeBinding {
+            operation: "git.pull_request",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6366,6 +6798,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Integrate",
         }),
         modes: &[ModeBinding {
+            operation: "git.integrate",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6394,6 +6827,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Cleanup",
         }),
         modes: &[ModeBinding {
+            operation: "git.cleanup",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6420,6 +6854,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "reviews.list",
         }),
         modes: &[ModeBinding {
+            operation: "reviews.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6430,7 +6865,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "Page<ReviewRecord>",
         result_schema: schema_of::<Page<ReviewRecord>>,
         completion: false,
-        revisions: &[SchemaRevision(1), SchemaRevision(15)],
+        revisions: &[SchemaRevision(1), SchemaRevision(15), SchemaRevision(32)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -6446,6 +6881,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "reviews.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "reviews.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6472,6 +6908,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "reviews.request",
         }),
         modes: &[ModeBinding {
+            operation: "reviews.request",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -6498,6 +6935,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "reviews.findings",
         }),
         modes: &[ModeBinding {
+            operation: "reviews.findings",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6524,6 +6962,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "reviews.respond",
         }),
         modes: &[ModeBinding {
+            operation: "reviews.respond",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6550,6 +6989,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "reviews.adjudicate",
         }),
         modes: &[ModeBinding {
+            operation: "reviews.adjudicate",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6576,6 +7016,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "reviews.readiness",
         }),
         modes: &[ModeBinding {
+            operation: "reviews.readiness",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6602,6 +7043,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "releases.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "releases.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6630,6 +7072,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Prepare",
         }),
         modes: &[ModeBinding {
+            operation: "releases.prepare",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6658,6 +7101,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Publish",
         }),
         modes: &[ModeBinding {
+            operation: "releases.publish",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6686,6 +7130,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Deploy",
         }),
         modes: &[ModeBinding {
+            operation: "releases.deploy",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -6713,6 +7158,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         }),
         modes: &[
             ModeBinding {
+                operation: "github.account",
                 mode: Mode::Query,
                 authority: AuthorityClass::ScopedRead,
                 effect: EffectClass::ReadOnly,
@@ -6721,6 +7167,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
                 input_schema: schema_of::<ops::github::AccountQueryInput>,
             },
             ModeBinding {
+                operation: "github.account",
                 mode: Mode::Command,
                 authority: AuthorityClass::HumanConfiguration,
                 effect: EffectClass::ActionDependent,
@@ -6748,6 +7195,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "github.repositories",
         }),
         modes: &[ModeBinding {
+            operation: "github.repositories",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6774,6 +7222,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "github.poll_status",
         }),
         modes: &[ModeBinding {
+            operation: "github.poll_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6800,6 +7249,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "github.issue_sync",
         }),
         modes: &[ModeBinding {
+            operation: "github.issue_sync",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -6826,6 +7276,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "github.checks",
         }),
         modes: &[ModeBinding {
+            operation: "github.checks",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6852,6 +7303,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "github.reviews",
         }),
         modes: &[ModeBinding {
+            operation: "github.reviews",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6878,6 +7330,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "resources.list",
         }),
         modes: &[ModeBinding {
+            operation: "resources.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -6904,6 +7357,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "resources.acquire",
         }),
         modes: &[ModeBinding {
+            operation: "resources.acquire",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6930,6 +7384,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "resources.renew",
         }),
         modes: &[ModeBinding {
+            operation: "resources.renew",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6956,6 +7411,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "resources.release",
         }),
         modes: &[ModeBinding {
+            operation: "resources.release",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -6982,6 +7438,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "resources.holders",
         }),
         modes: &[ModeBinding {
+            operation: "resources.holders",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7008,6 +7465,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "resources.waiters",
         }),
         modes: &[ModeBinding {
+            operation: "resources.waiters",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7035,6 +7493,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         }),
         modes: &[
             ModeBinding {
+                operation: "browser.sessions",
                 mode: Mode::Query,
                 authority: AuthorityClass::ScopedRead,
                 effect: EffectClass::ReadOnly,
@@ -7043,6 +7502,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
                 input_schema: schema_of::<ops::browser::SessionsQueryInput>,
             },
             ModeBinding {
+                operation: "browser.sessions",
                 mode: Mode::Command,
                 authority: AuthorityClass::Scoped,
                 effect: EffectClass::ActionDependent,
@@ -7070,6 +7530,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "browser.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "browser.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7096,6 +7557,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "browser.navigate",
         }),
         modes: &[ModeBinding {
+            operation: "browser.navigate",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7122,6 +7584,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "browser.input",
         }),
         modes: &[ModeBinding {
+            operation: "browser.input",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7148,6 +7611,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "browser.upload",
         }),
         modes: &[ModeBinding {
+            operation: "browser.upload",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7174,6 +7638,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "browser.screenshot",
         }),
         modes: &[ModeBinding {
+            operation: "browser.screenshot",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7200,6 +7665,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "browser.console",
         }),
         modes: &[ModeBinding {
+            operation: "browser.console",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7226,6 +7692,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "browser.network",
         }),
         modes: &[ModeBinding {
+            operation: "browser.network",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7252,6 +7719,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "desktop.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "desktop.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7278,6 +7746,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "desktop.capture",
         }),
         modes: &[ModeBinding {
+            operation: "desktop.capture",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7304,6 +7773,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "desktop.request_control",
         }),
         modes: &[ModeBinding {
+            operation: "desktop.request_control",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -7330,6 +7800,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "desktop.input",
         }),
         modes: &[ModeBinding {
+            operation: "desktop.input",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7356,6 +7827,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "desktop.release_control",
         }),
         modes: &[ModeBinding {
+            operation: "desktop.release_control",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -7382,6 +7854,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "process.execute",
         }),
         modes: &[ModeBinding {
+            operation: "process.execute",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7408,6 +7881,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "process.output",
         }),
         modes: &[ModeBinding {
+            operation: "process.output",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7434,6 +7908,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "process.cancel",
         }),
         modes: &[ModeBinding {
+            operation: "process.cancel",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -7460,6 +7935,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "process.install_project_dependencies",
         }),
         modes: &[ModeBinding {
+            operation: "process.install_project_dependencies",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7486,6 +7962,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "process.request_system_install",
         }),
         modes: &[ModeBinding {
+            operation: "process.request_system_install",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -7512,6 +7989,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "web.search",
         }),
         modes: &[ModeBinding {
+            operation: "web.search",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7538,6 +8016,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "web.fetch",
         }),
         modes: &[ModeBinding {
+            operation: "web.fetch",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7564,6 +8043,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.capabilities",
         }),
         modes: &[ModeBinding {
+            operation: "containers.capabilities",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7590,6 +8070,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.build",
         }),
         modes: &[ModeBinding {
+            operation: "containers.build",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7616,6 +8097,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.pull",
         }),
         modes: &[ModeBinding {
+            operation: "containers.pull",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7642,6 +8124,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.create",
         }),
         modes: &[ModeBinding {
+            operation: "containers.create",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7668,6 +8151,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.start",
         }),
         modes: &[ModeBinding {
+            operation: "containers.start",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7694,6 +8178,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.exec",
         }),
         modes: &[ModeBinding {
+            operation: "containers.exec",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7720,6 +8205,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "containers.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7746,6 +8232,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.logs",
         }),
         modes: &[ModeBinding {
+            operation: "containers.logs",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7772,6 +8259,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "containers.stop",
         }),
         modes: &[ModeBinding {
+            operation: "containers.stop",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -7798,6 +8286,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.list",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7824,6 +8313,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.create",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.create",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -7850,6 +8340,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.edit",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.edit",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -7876,6 +8367,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.enable",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.enable",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -7902,6 +8394,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.run_now",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.run_now",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -7928,6 +8421,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -7954,6 +8448,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.cancel",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.cancel",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -7980,6 +8475,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.delete",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.delete",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -8006,6 +8502,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "jobs.disable",
         }),
         modes: &[ModeBinding {
+            operation: "jobs.disable",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -8032,6 +8529,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "settings.read_effective",
         }),
         modes: &[ModeBinding {
+            operation: "settings.read_effective",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8058,6 +8556,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "settings.validate",
         }),
         modes: &[ModeBinding {
+            operation: "settings.validate",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8084,6 +8583,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "settings.save_revision",
         }),
         modes: &[ModeBinding {
+            operation: "settings.save_revision",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::Local,
@@ -8110,6 +8610,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "settings.explain_source",
         }),
         modes: &[ModeBinding {
+            operation: "settings.explain_source",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8136,6 +8637,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.catalog",
         }),
         modes: &[ModeBinding {
+            operation: "router.catalog",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8167,6 +8669,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.connections",
         }),
         modes: &[ModeBinding {
+            operation: "router.connections",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8193,6 +8696,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.route",
         }),
         modes: &[ModeBinding {
+            operation: "router.route",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -8219,6 +8723,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.pin",
         }),
         modes: &[ModeBinding {
+            operation: "router.pin",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -8245,6 +8750,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.availability",
         }),
         modes: &[ModeBinding {
+            operation: "router.availability",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8271,6 +8777,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.usage",
         }),
         modes: &[ModeBinding {
+            operation: "router.usage",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8297,6 +8804,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.request_status",
         }),
         modes: &[ModeBinding {
+            operation: "router.request_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8323,6 +8831,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.price_status",
         }),
         modes: &[ModeBinding {
+            operation: "router.price_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8349,6 +8858,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.price_refresh",
         }),
         modes: &[ModeBinding {
+            operation: "router.price_refresh",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::External,
@@ -8375,6 +8885,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.price_override",
         }),
         modes: &[ModeBinding {
+            operation: "router.price_override",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::Local,
@@ -8401,6 +8912,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.configure",
         }),
         modes: &[ModeBinding {
+            operation: "router.configure",
             mode: Mode::Command,
             authority: AuthorityClass::HumanConfiguration,
             effect: EffectClass::External,
@@ -8432,6 +8944,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.decision_models",
         }),
         modes: &[ModeBinding {
+            operation: "router.decision_models",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8458,6 +8971,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.decide",
         }),
         modes: &[ModeBinding {
+            operation: "router.decide",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Inference,
@@ -8484,6 +8998,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "router.embedding_spaces",
         }),
         modes: &[ModeBinding {
+            operation: "router.embedding_spaces",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8510,6 +9025,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.servers",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.servers",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8536,6 +9052,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.configure",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.configure",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::Local,
@@ -8562,6 +9079,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.connect",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.connect",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -8588,6 +9106,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.disable",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.disable",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::External,
@@ -8614,6 +9133,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.remove",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.remove",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::External,
@@ -8640,6 +9160,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.discover",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.discover",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -8666,6 +9187,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.select_tools",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.select_tools",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::Local,
@@ -8692,6 +9214,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.classify_tool",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.classify_tool",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::Local,
@@ -8718,6 +9241,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.resources",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.resources",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8744,6 +9268,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.prompts",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.prompts",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8770,6 +9295,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp.capabilities",
         }),
         modes: &[ModeBinding {
+            operation: "mcp.capabilities",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8796,6 +9322,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.catalog",
         }),
         modes: &[ModeBinding {
+            operation: "addons.catalog",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -8824,6 +9351,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Install",
         }),
         modes: &[ModeBinding {
+            operation: "addons.install",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -8850,6 +9378,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.configure",
         }),
         modes: &[ModeBinding {
+            operation: "addons.configure",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::Local,
@@ -8878,6 +9407,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Enable",
         }),
         modes: &[ModeBinding {
+            operation: "addons.enable",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -8906,6 +9436,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Disable",
         }),
         modes: &[ModeBinding {
+            operation: "addons.disable",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -8934,6 +9465,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Update",
         }),
         modes: &[ModeBinding {
+            operation: "addons.update",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -8960,6 +9492,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.propose",
         }),
         modes: &[ModeBinding {
+            operation: "addons.propose",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -8986,6 +9519,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.logs",
         }),
         modes: &[ModeBinding {
+            operation: "addons.logs",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9014,6 +9548,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Rollback",
         }),
         modes: &[ModeBinding {
+            operation: "addons.rollback",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -9042,6 +9577,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "Uninstall",
         }),
         modes: &[ModeBinding {
+            operation: "addons.uninstall",
             mode: Mode::Command,
             authority: AuthorityClass::ExistingHostCommand,
             effect: EffectClass::ExistingJournaled,
@@ -9068,6 +9604,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.invoke",
         }),
         modes: &[ModeBinding {
+            operation: "addons.invoke",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -9094,6 +9631,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.run_workflow",
         }),
         modes: &[ModeBinding {
+            operation: "addons.run_workflow",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -9120,6 +9658,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.read_content",
         }),
         modes: &[ModeBinding {
+            operation: "addons.read_content",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -9146,6 +9685,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "addons.invocation",
         }),
         modes: &[ModeBinding {
+            operation: "addons.invocation",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9172,6 +9712,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "help.search",
         }),
         modes: &[ModeBinding {
+            operation: "help.search",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9198,6 +9739,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "help.read",
         }),
         modes: &[ModeBinding {
+            operation: "help.read",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9224,6 +9766,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "help.topic_for_screen",
         }),
         modes: &[ModeBinding {
+            operation: "help.topic_for_screen",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9250,6 +9793,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "help.package_guides",
         }),
         modes: &[ModeBinding {
+            operation: "help.package_guides",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9276,6 +9820,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "help.generate_capability_docs",
         }),
         modes: &[ModeBinding {
+            operation: "help.generate_capability_docs",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -9302,6 +9847,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.diagnostics",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.diagnostics",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9328,6 +9874,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.backup",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.backup",
             mode: Mode::Command,
             authority: AuthorityClass::HumanMaintenance,
             effect: EffectClass::External,
@@ -9354,6 +9901,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.restore",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.restore",
             mode: Mode::Command,
             authority: AuthorityClass::HumanMaintenance,
             effect: EffectClass::External,
@@ -9380,6 +9928,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.migrate",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.migrate",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -9406,6 +9955,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.update_status",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.update_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9432,6 +9982,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.approve_install",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.approve_install",
             mode: Mode::Command,
             authority: AuthorityClass::HumanDecision,
             effect: EffectClass::External,
@@ -9442,11 +9993,11 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "UpdateRecord",
         result_schema: schema_of::<UpdateRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(40)],
         native_execution: false,
-        approval_required: false,
-        human_only: false,
-        assignment_scope: AssignmentScope::Project,
+        approval_required: true,
+        human_only: true,
+        assignment_scope: AssignmentScope::Administration,
     },
     OperationDescriptor {
         name: "workspace.logs",
@@ -9458,6 +10009,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.logs",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.logs",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9484,6 +10036,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "workspace.record_diagnostic",
         }),
         modes: &[ModeBinding {
+            operation: "workspace.record_diagnostic",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -9510,6 +10063,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repositories.list",
         }),
         modes: &[ModeBinding {
+            operation: "repositories.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9536,6 +10090,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repositories.get",
         }),
         modes: &[ModeBinding {
+            operation: "repositories.get",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9562,6 +10117,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repositories.nodes",
         }),
         modes: &[ModeBinding {
+            operation: "repositories.nodes",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9588,6 +10144,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repositories.remove_index",
         }),
         modes: &[ModeBinding {
+            operation: "repositories.remove_index",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -9614,6 +10171,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repositories.readme",
         }),
         modes: &[ModeBinding {
+            operation: "repositories.readme",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9640,6 +10198,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repositories.summary",
         }),
         modes: &[ModeBinding {
+            operation: "repositories.summary",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9666,6 +10225,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repositories.search",
         }),
         modes: &[ModeBinding {
+            operation: "repositories.search",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9692,6 +10252,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "queue.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "queue.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9718,6 +10279,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "queue.resolve",
         }),
         modes: &[ModeBinding {
+            operation: "queue.resolve",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -9744,6 +10306,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "queue.retry",
         }),
         modes: &[ModeBinding {
+            operation: "queue.retry",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -9770,6 +10333,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "queue.consumer_status",
         }),
         modes: &[ModeBinding {
+            operation: "queue.consumer_status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9796,6 +10360,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "queue.reconcile",
         }),
         modes: &[ModeBinding {
+            operation: "queue.reconcile",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -9822,6 +10387,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "imports.preview",
         }),
         modes: &[ModeBinding {
+            operation: "imports.preview",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9832,10 +10398,15 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "ImportRun",
         result_schema: schema_of::<ImportRun>,
         completion: false,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(19),
+            SchemaRevision(34),
+        ],
         native_execution: false,
         approval_required: false,
-        human_only: false,
+        human_only: true,
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
@@ -9848,6 +10419,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "imports.configure",
         }),
         modes: &[ModeBinding {
+            operation: "imports.configure",
             mode: Mode::Command,
             authority: AuthorityClass::Configuration,
             effect: EffectClass::Local,
@@ -9858,11 +10430,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "MutationSummary",
         result_schema: schema_of::<MutationSummary>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(19),
+            SchemaRevision(34),
+        ],
         native_execution: false,
         approval_required: false,
-        human_only: false,
-        assignment_scope: AssignmentScope::Project,
+        human_only: true,
+        assignment_scope: AssignmentScope::Administration,
     },
     OperationDescriptor {
         name: "imports.apply",
@@ -9874,6 +10451,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "imports.apply",
         }),
         modes: &[ModeBinding {
+            operation: "imports.apply",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -9884,11 +10462,16 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "ImportRun",
         result_schema: schema_of::<ImportRun>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(19),
+            SchemaRevision(34),
+        ],
         native_execution: false,
         approval_required: false,
-        human_only: false,
-        assignment_scope: AssignmentScope::Project,
+        human_only: true,
+        assignment_scope: AssignmentScope::Administration,
     },
     OperationDescriptor {
         name: "imports.runs",
@@ -9900,6 +10483,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "imports.runs",
         }),
         modes: &[ModeBinding {
+            operation: "imports.runs",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9910,10 +10494,15 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "Page<ImportRun>",
         result_schema: schema_of::<Page<ImportRun>>,
         completion: false,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(19),
+            SchemaRevision(34),
+        ],
         native_execution: false,
         approval_required: false,
-        human_only: false,
+        human_only: true,
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
@@ -9926,6 +10515,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "imports.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "imports.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -9936,7 +10526,130 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "ImportRun",
         result_schema: schema_of::<ImportRun>,
         completion: false,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(19),
+            SchemaRevision(34),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "imports.settings",
+        family: "imports",
+        owner: "ImportService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "imports.settings",
+        }),
+        modes: &[ModeBinding {
+            operation: "imports.settings",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "imports::SettingsInput",
+            decode: decode_imports_settings_query,
+            input_schema: schema_of::<ops::imports::SettingsInput>,
+        }],
+        result_type: "ImportSettingsView",
+        result_schema: schema_of::<ImportSettingsView>,
+        completion: false,
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(19),
+            SchemaRevision(34),
+        ],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "imports.history",
+        family: "imports",
+        owner: "ImportService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "imports.history",
+        }),
+        modes: &[ModeBinding {
+            operation: "imports.history",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "imports::HistoryInput",
+            decode: decode_imports_history_query,
+            input_schema: schema_of::<ops::imports::HistoryInput>,
+        }],
+        result_type: "ImportedWorkEvidencePage",
+        result_schema: schema_of::<ImportedWorkEvidencePage>,
+        completion: false,
+        revisions: &[SchemaRevision(1), SchemaRevision(19), SchemaRevision(34)],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "imports.cancel",
+        family: "imports",
+        owner: "ImportService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "imports.cancel",
+        }),
+        modes: &[ModeBinding {
+            operation: "imports.cancel",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Local,
+            input_type: "imports::CancelInput",
+            decode: decode_imports_cancel_command,
+            input_schema: schema_of::<ops::imports::CancelInput>,
+        }],
+        result_type: "MutationSummary",
+        result_schema: schema_of::<MutationSummary>,
+        completion: true,
+        revisions: &[SchemaRevision(1), SchemaRevision(19), SchemaRevision(34)],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::Administration,
+    },
+    OperationDescriptor {
+        name: "imports.sync",
+        family: "imports",
+        owner: "ImportService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "imports.sync",
+        }),
+        modes: &[ModeBinding {
+            operation: "imports.sync",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Journaled,
+            input_type: "imports::SyncInput",
+            decode: decode_imports_sync_command,
+            input_schema: schema_of::<ops::imports::SyncInput>,
+        }],
+        result_type: "ImportRun",
+        result_schema: schema_of::<ImportRun>,
+        completion: true,
+        revisions: &[
+            SchemaRevision(1),
+            SchemaRevision(2),
+            SchemaRevision(19),
+            SchemaRevision(34),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -9952,6 +10665,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "maintenance.prune_diagnostics",
         }),
         modes: &[ModeBinding {
+            operation: "maintenance.prune_diagnostics",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -9978,6 +10692,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "maintenance.prune_index_runs",
         }),
         modes: &[ModeBinding {
+            operation: "maintenance.prune_index_runs",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -10004,6 +10719,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "maintenance.prune_messages",
         }),
         modes: &[ModeBinding {
+            operation: "maintenance.prune_messages",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -10030,6 +10746,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "maintenance.prune_sessions",
         }),
         modes: &[ModeBinding {
+            operation: "maintenance.prune_sessions",
             mode: Mode::Command,
             authority: AuthorityClass::HostMaintenance,
             effect: EffectClass::Journaled,
@@ -10047,6 +10764,87 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "maintenance.inspect",
+        family: "maintenance",
+        owner: "MaintenanceService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "maintenance.inspect",
+        }),
+        modes: &[ModeBinding {
+            operation: "maintenance.inspect",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "maintenance::InspectInput",
+            decode: decode_maintenance_inspect_query,
+            input_schema: schema_of::<ops::maintenance::InspectInput>,
+        }],
+        result_type: "PruneInspection",
+        result_schema: schema_of::<PruneInspection>,
+        completion: false,
+        revisions: &[SchemaRevision(1), SchemaRevision(19), SchemaRevision(34)],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
+        name: "maintenance.scheduled_prune",
+        family: "maintenance",
+        owner: "MaintenanceService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "maintenance.scheduled_prune",
+        }),
+        modes: &[ModeBinding {
+            operation: "maintenance.scheduled_prune",
+            mode: Mode::Command,
+            authority: AuthorityClass::HostMaintenance,
+            effect: EffectClass::Journaled,
+            input_type: "maintenance::ScheduledPruneInput",
+            decode: decode_maintenance_scheduled_prune_command,
+            input_schema: schema_of::<ops::maintenance::ScheduledPruneInput>,
+        }],
+        result_type: "PruneInspection",
+        result_schema: schema_of::<PruneInspection>,
+        completion: true,
+        revisions: &[SchemaRevision(1), SchemaRevision(19), SchemaRevision(34)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
+        name: "maintenance.cancel",
+        family: "maintenance",
+        owner: "MaintenanceService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "maintenance.cancel",
+        }),
+        modes: &[ModeBinding {
+            operation: "maintenance.cancel",
+            mode: Mode::Command,
+            authority: AuthorityClass::HumanMaintenance,
+            effect: EffectClass::Local,
+            input_type: "maintenance::CancelInput",
+            decode: decode_maintenance_cancel_command,
+            input_schema: schema_of::<ops::maintenance::CancelInput>,
+        }],
+        result_type: "PruneInspection",
+        result_schema: schema_of::<PruneInspection>,
+        completion: true,
+        revisions: &[SchemaRevision(1), SchemaRevision(19), SchemaRevision(34)],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
         name: "repository_docs.generate",
         family: "repository_docs",
         owner: "DocumentationService",
@@ -10056,9 +10854,10 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "repository_docs.generate",
         }),
         modes: &[ModeBinding {
+            operation: "repository_docs.generate",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
-            effect: EffectClass::Inference,
+            effect: EffectClass::Journaled,
             input_type: "repository_docs::GenerateInput",
             decode: decode_repository_docs_generate_command,
             input_schema: schema_of::<ops::repository_docs::GenerateInput>,
@@ -10066,8 +10865,8 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "OperationRef",
         result_schema: schema_of::<OperationRef>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
-        native_execution: false,
+        revisions: &[SchemaRevision(1), SchemaRevision(14), SchemaRevision(35)],
+        native_execution: true,
         approval_required: false,
         human_only: false,
         assignment_scope: AssignmentScope::Project,
@@ -10082,6 +10881,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp_server.status",
         }),
         modes: &[ModeBinding {
+            operation: "mcp_server.status",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10108,6 +10908,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp_server.configure",
         }),
         modes: &[ModeBinding {
+            operation: "mcp_server.configure",
             mode: Mode::Command,
             authority: AuthorityClass::HumanConfiguration,
             effect: EffectClass::Local,
@@ -10134,6 +10935,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp_server.clients",
         }),
         modes: &[ModeBinding {
+            operation: "mcp_server.clients",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10160,6 +10962,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "mcp_server.set_client_access",
         }),
         modes: &[ModeBinding {
+            operation: "mcp_server.set_client_access",
             mode: Mode::Command,
             authority: AuthorityClass::HumanConfiguration,
             effect: EffectClass::Local,
@@ -10186,6 +10989,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.grade",
         }),
         modes: &[ModeBinding {
+            operation: "evals.grade",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -10212,6 +11016,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.results",
         }),
         modes: &[ModeBinding {
+            operation: "evals.results",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10238,6 +11043,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.suites",
         }),
         modes: &[ModeBinding {
+            operation: "evals.suites",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10248,7 +11054,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalSuitePage",
         result_schema: schema_of::<EvalSuitePage>,
         completion: false,
-        revisions: &[SchemaRevision(23), SchemaRevision(34)],
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -10264,6 +11075,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.suite",
         }),
         modes: &[ModeBinding {
+            operation: "evals.suite",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10274,7 +11086,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalSuiteRecord",
         result_schema: schema_of::<EvalSuiteRecord>,
         completion: false,
-        revisions: &[SchemaRevision(23), SchemaRevision(34)],
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -10290,6 +11107,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.suite_history",
         }),
         modes: &[ModeBinding {
+            operation: "evals.suite_history",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10300,7 +11118,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalSuitePage",
         result_schema: schema_of::<EvalSuitePage>,
         completion: false,
-        revisions: &[SchemaRevision(23), SchemaRevision(34)],
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -10316,6 +11139,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.draft_suite",
         }),
         modes: &[ModeBinding {
+            operation: "evals.draft_suite",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -10326,7 +11150,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalSuiteRecord",
         result_schema: schema_of::<EvalSuiteRecord>,
         completion: true,
-        revisions: &[SchemaRevision(23), SchemaRevision(34)],
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -10342,6 +11171,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.propose_suite",
         }),
         modes: &[ModeBinding {
+            operation: "evals.propose_suite",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -10352,7 +11182,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "ProposalRecord",
         result_schema: schema_of::<ProposalRecord>,
         completion: true,
-        revisions: &[SchemaRevision(23), SchemaRevision(34)],
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -10368,6 +11203,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.activate_suite",
         }),
         modes: &[ModeBinding {
+            operation: "evals.activate_suite",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -10378,7 +11214,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalSuiteRecord",
         result_schema: schema_of::<EvalSuiteRecord>,
         completion: true,
-        revisions: &[SchemaRevision(23), SchemaRevision(34)],
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
         native_execution: false,
         approval_required: true,
         human_only: false,
@@ -10394,6 +11235,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.accept_exception",
         }),
         modes: &[ModeBinding {
+            operation: "evals.accept_exception",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -10404,7 +11246,12 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalSuiteRecord",
         result_schema: schema_of::<EvalSuiteRecord>,
         completion: true,
-        revisions: &[SchemaRevision(23), SchemaRevision(34)],
+        revisions: &[
+            SchemaRevision(23),
+            SchemaRevision(34),
+            SchemaRevision(37),
+            SchemaRevision(38),
+        ],
         native_execution: false,
         approval_required: false,
         human_only: true,
@@ -10420,6 +11267,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.grade_mcp_command",
         }),
         modes: &[ModeBinding {
+            operation: "evals.grade_mcp_command",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Local,
@@ -10430,7 +11278,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalMcpCommandReport",
         result_schema: schema_of::<EvalMcpCommandReport>,
         completion: true,
-        revisions: &[SchemaRevision(35)],
+        revisions: &[SchemaRevision(35), SchemaRevision(39)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -10446,6 +11294,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.mcp_results",
         }),
         modes: &[ModeBinding {
+            operation: "evals.mcp_results",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10456,7 +11305,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         result_type: "EvalMcpCommandPage",
         result_schema: schema_of::<EvalMcpCommandPage>,
         completion: false,
-        revisions: &[SchemaRevision(35)],
+        revisions: &[SchemaRevision(35), SchemaRevision(39)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -10472,6 +11321,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "evals.skill_delivery_report",
         }),
         modes: &[ModeBinding {
+            operation: "evals.skill_delivery_report",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10498,6 +11348,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "watch.create",
         }),
         modes: &[ModeBinding {
+            operation: "watch.create",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::External,
@@ -10524,6 +11375,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "watch.list",
         }),
         modes: &[ModeBinding {
+            operation: "watch.list",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10550,6 +11402,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "watch.inspect",
         }),
         modes: &[ModeBinding {
+            operation: "watch.inspect",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
@@ -10576,6 +11429,7 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
             equals: "watch.cancel",
         }),
         modes: &[ModeBinding {
+            operation: "watch.cancel",
             mode: Mode::Command,
             authority: AuthorityClass::Scoped,
             effect: EffectClass::Journaled,
@@ -10593,6 +11447,54 @@ pub(super) static CATALOG: [OperationDescriptor; 396] = [
         assignment_scope: AssignmentScope::Project,
     },
 ];
+
+pub(super) fn schema_aliases(operation: &str) -> &'static [(u32, u32)] {
+    match operation {
+        "evals.accept_exception" => &[(23, 37), (34, 38)],
+        "evals.activate_suite" => &[(23, 37), (34, 38)],
+        "evals.propose_suite" => &[(23, 37), (34, 38)],
+        "evals.draft_suite" => &[(23, 37), (34, 38)],
+        "evals.suite_history" => &[(23, 37), (34, 38)],
+        "evals.suite" => &[(23, 37), (34, 38)],
+        "evals.suites" => &[(23, 37), (34, 38)],
+        "evals.mcp_results" => &[(35, 39)],
+        "evals.grade_mcp_command" => &[(35, 39)],
+        "dreaming.run" => &[(9, 24)],
+        "dreaming.runs" => &[(9, 24)],
+        "dreaming.report" => &[(9, 24)],
+        "dreaming.settings" => &[(9, 24)],
+        "dreaming.instructions" => &[(9, 24)],
+        "dreaming.propose" => &[(9, 24)],
+        "dreaming.revert" => &[(9, 24)],
+        "dreaming.review" => &[(9, 24)],
+        "documents.import" => &[(10, 25), (13, 28)],
+        "documents.list" => &[(10, 25), (13, 28)],
+        "documents.read" => &[(10, 25), (13, 28)],
+        "documents.share" => &[(10, 25), (13, 28)],
+        "documents.move" => &[(10, 25), (13, 28)],
+        "documents.disable_retrieval" => &[(10, 25), (13, 28)],
+        "documents.remove_index" => &[(10, 25), (13, 28)],
+        "documents.resolve_citation" => &[(11, 26)],
+        "documents.index" => &[(12, 27)],
+        "documents.transfer_propose" => &[(14, 29)],
+        "documents.transfer_respond" => &[(14, 29)],
+        "documents.transfer_status" => &[(14, 29)],
+        "imports.preview" => &[(2, 34), (19, 34)],
+        "imports.configure" => &[(2, 34), (19, 34)],
+        "imports.apply" => &[(2, 34), (19, 34)],
+        "imports.runs" => &[(2, 34), (19, 34)],
+        "imports.inspect" => &[(2, 34), (19, 34)],
+        "imports.settings" => &[(1, 1), (2, 34), (19, 34)],
+        "imports.sync" => &[(1, 1), (2, 34), (19, 34)],
+        "imports.history" => &[(1, 34), (19, 34)],
+        "imports.cancel" => &[(1, 34), (19, 34)],
+        "maintenance.inspect" => &[(1, 34), (19, 34)],
+        "maintenance.cancel" => &[(1, 34), (19, 34)],
+        "maintenance.scheduled_prune" => &[(1, 34), (19, 34)],
+        "repository_docs.generate" => &[(14, 35)],
+        _ => &[],
+    }
+}
 
 pub(super) fn index_of(name: &str) -> Option<usize> {
     match name {
@@ -10671,327 +11573,339 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "sessions.context_sources" => Some(72),
         "sessions.start" => Some(73),
         "sessions.end" => Some(74),
-        "ui.current_screen" => Some(75),
-        "history.events" => Some(76),
-        "history.work_lineage" => Some(77),
-        "history.git_links" => Some(78),
-        "history.evidence_links" => Some(79),
-        "history.operation_status" => Some(80),
-        "history.tool_usage" => Some(81),
-        "history.command_receipt" => Some(82),
-        "code.search" => Some(83),
-        "code.architecture" => Some(84),
-        "code.dependency" => Some(85),
-        "code.impact" => Some(86),
-        "code.source" => Some(87),
-        "code.traverse" => Some(88),
-        "code.graph_scope_status" => Some(89),
-        "code.overview" => Some(90),
-        "code.nodes_by_file" => Some(91),
-        "code.node_detail" => Some(92),
-        "code.set_trust" => Some(93),
-        "code.file_impact" => Some(94),
-        "code.graph_schema" => Some(95),
-        "code.call_path" => Some(96),
-        "code.data_lineage" => Some(97),
-        "code.consumers" => Some(98),
-        "code.publishers" => Some(99),
-        "code.snippet" => Some(100),
-        "code.repository_dependencies" => Some(101),
-        "indexing.discover" => Some(102),
-        "indexing.index" => Some(103),
-        "indexing.reindex" => Some(104),
-        "indexing.refresh_overlay" => Some(105),
-        "indexing.retire_view" => Some(106),
-        "indexing.cancel" => Some(107),
-        "indexing.status" => Some(108),
-        "indexing.runs" => Some(109),
-        "indexing.configure_sources" => Some(110),
-        "analysis.health" => Some(111),
-        "analysis.cross_repo_links" => Some(112),
-        "analysis.community_analysis" => Some(113),
-        "analysis.status" => Some(114),
-        "analysis.clusters" => Some(115),
-        "analysis.cluster_detail" => Some(116),
-        "analysis.link_and_detect" => Some(117),
-        "analysis.process_batch" => Some(118),
-        "analysis.security" => Some(119),
-        "analysis.metrics" => Some(120),
-        "analysis.hotspots" => Some(121),
-        "analysis.reanalyze" => Some(122),
-        "analysis.synthesize" => Some(123),
-        "analysis.fleet_health" => Some(124),
-        "analysis.archival_candidates" => Some(125),
-        "analysis.file_hotspot" => Some(126),
-        "schemas.connections" => Some(127),
-        "schemas.objects" => Some(128),
-        "schemas.relationships" => Some(129),
-        "schemas.code_references" => Some(130),
-        "schemas.index" => Some(131),
-        "schemas.refresh" => Some(132),
-        "schemas.remove_index" => Some(133),
-        "schemas.configure" => Some(134),
-        "database.read" => Some(135),
-        "database.execute_write" => Some(136),
-        "database.apply_migration" => Some(137),
-        "database.direct_schema_change" => Some(138),
-        "database.configure_sensitive_columns" => Some(139),
-        "database.mysql_readonly_query" => Some(140),
-        "database.sensitive_columns" => Some(141),
-        "database.edit_sensitive_column_rules" => Some(142),
-        "knowledge.search" => Some(143),
-        "knowledge.read" => Some(144),
-        "knowledge.record" => Some(145),
-        "knowledge.revise" => Some(146),
-        "knowledge.relate" => Some(147),
-        "knowledge.tag" => Some(148),
-        "knowledge.verify" => Some(149),
-        "knowledge.retract" => Some(150),
-        "knowledge.scope" => Some(151),
-        "knowledge.diagnostics" => Some(152),
-        "knowledge.delete_by_source" => Some(153),
-        "knowledge.delete_selected" => Some(154),
-        "knowledge.write_status" => Some(155),
-        "knowledge.subgraph" => Some(156),
-        "knowledge.entity_bundle" => Some(157),
-        "knowledge.entity_graph" => Some(158),
-        "knowledge.claim_bundle" => Some(159),
-        "knowledge.expand_frontier" => Some(160),
-        "knowledge.render_summary" => Some(161),
-        "knowledge.query" => Some(162),
-        "knowledge.import_user_data" => Some(163),
-        "knowledge.promote" => Some(164),
-        "knowledge.challenge" => Some(165),
-        "knowledge.tagged_lessons" => Some(166),
-        "dreaming.run" => Some(167),
-        "dreaming.runs" => Some(168),
-        "dreaming.report" => Some(169),
-        "dreaming.settings" => Some(170),
-        "dreaming.instructions" => Some(171),
-        "dreaming.propose" => Some(172),
-        "dreaming.revert" => Some(173),
-        "dreaming.review" => Some(174),
-        "documents.import" => Some(175),
-        "documents.list" => Some(176),
-        "documents.read" => Some(177),
-        "documents.search" => Some(178),
-        "documents.share" => Some(179),
-        "documents.move" => Some(180),
-        "documents.index" => Some(181),
-        "documents.retry" => Some(182),
-        "documents.disable_retrieval" => Some(183),
-        "documents.remove_index" => Some(184),
-        "artifacts.save" => Some(185),
-        "artifacts.list" => Some(186),
-        "artifacts.read" => Some(187),
-        "artifacts.preview" => Some(188),
-        "artifacts.export" => Some(189),
-        "artifacts.reference" => Some(190),
-        "artifacts.delete" => Some(191),
-        "artifacts.tag" => Some(192),
-        "conventions.list" => Some(193),
-        "conventions.read" => Some(194),
-        "conventions.edit" => Some(195),
-        "conventions.version" => Some(196),
-        "conventions.applicability" => Some(197),
-        "conventions.retire" => Some(198),
-        "conventions.index" => Some(199),
-        "conventions.import" => Some(200),
-        "conventions.delete" => Some(201),
-        "conventions.move" => Some(202),
-        "conventions.resources" => Some(203),
-        "conventions.delete_resource" => Some(204),
-        "conventions.search" => Some(205),
-        "skills.discover" => Some(206),
-        "skills.read" => Some(207),
-        "skills.resources" => Some(208),
-        "skills.draft" => Some(209),
-        "skills.propose" => Some(210),
-        "skills.history" => Some(211),
-        "skills.rollback" => Some(212),
-        "skills.set_enabled" => Some(213),
-        "roles.read" => Some(214),
-        "roles.draft" => Some(215),
-        "roles.propose" => Some(216),
-        "roles.history" => Some(217),
-        "roles.rollback" => Some(218),
-        "approvals.list" => Some(219),
-        "approvals.inspect" => Some(220),
-        "approvals.propose" => Some(221),
-        "approvals.record_human_decision" => Some(222),
-        "approvals.review_queue" => Some(223),
-        "notifications.list" => Some(224),
-        "notifications.read" => Some(225),
-        "notifications.acknowledge" => Some(226),
-        "notifications.settings" => Some(227),
-        "notifications.mark_read" => Some(228),
-        "git.worktree" => Some(229),
-        "git.inspect" => Some(230),
-        "git.diff" => Some(231),
-        "git.commit" => Some(232),
-        "git.push" => Some(233),
-        "git.pull_request" => Some(234),
-        "git.integrate" => Some(235),
-        "git.cleanup" => Some(236),
-        "reviews.list" => Some(237),
-        "reviews.inspect" => Some(238),
-        "reviews.request" => Some(239),
-        "reviews.findings" => Some(240),
-        "reviews.respond" => Some(241),
-        "reviews.adjudicate" => Some(242),
-        "reviews.readiness" => Some(243),
-        "releases.inspect" => Some(244),
-        "releases.prepare" => Some(245),
-        "releases.publish" => Some(246),
-        "releases.deploy" => Some(247),
-        "github.account" => Some(248),
-        "github.repositories" => Some(249),
-        "github.poll_status" => Some(250),
-        "github.issue_sync" => Some(251),
-        "github.checks" => Some(252),
-        "github.reviews" => Some(253),
-        "resources.list" => Some(254),
-        "resources.acquire" => Some(255),
-        "resources.renew" => Some(256),
-        "resources.release" => Some(257),
-        "resources.holders" => Some(258),
-        "resources.waiters" => Some(259),
-        "browser.sessions" => Some(260),
-        "browser.inspect" => Some(261),
-        "browser.navigate" => Some(262),
-        "browser.input" => Some(263),
-        "browser.upload" => Some(264),
-        "browser.screenshot" => Some(265),
-        "browser.console" => Some(266),
-        "browser.network" => Some(267),
-        "desktop.inspect" => Some(268),
-        "desktop.capture" => Some(269),
-        "desktop.request_control" => Some(270),
-        "desktop.input" => Some(271),
-        "desktop.release_control" => Some(272),
-        "process.execute" => Some(273),
-        "process.output" => Some(274),
-        "process.cancel" => Some(275),
-        "process.install_project_dependencies" => Some(276),
-        "process.request_system_install" => Some(277),
-        "web.search" => Some(278),
-        "web.fetch" => Some(279),
-        "containers.capabilities" => Some(280),
-        "containers.build" => Some(281),
-        "containers.pull" => Some(282),
-        "containers.create" => Some(283),
-        "containers.start" => Some(284),
-        "containers.exec" => Some(285),
-        "containers.inspect" => Some(286),
-        "containers.logs" => Some(287),
-        "containers.stop" => Some(288),
-        "jobs.list" => Some(289),
-        "jobs.create" => Some(290),
-        "jobs.edit" => Some(291),
-        "jobs.enable" => Some(292),
-        "jobs.run_now" => Some(293),
-        "jobs.inspect" => Some(294),
-        "jobs.cancel" => Some(295),
-        "jobs.delete" => Some(296),
-        "jobs.disable" => Some(297),
-        "settings.read_effective" => Some(298),
-        "settings.validate" => Some(299),
-        "settings.save_revision" => Some(300),
-        "settings.explain_source" => Some(301),
-        "router.catalog" => Some(302),
-        "router.connections" => Some(303),
-        "router.route" => Some(304),
-        "router.pin" => Some(305),
-        "router.availability" => Some(306),
-        "router.usage" => Some(307),
-        "router.request_status" => Some(308),
-        "router.price_status" => Some(309),
-        "router.price_refresh" => Some(310),
-        "router.price_override" => Some(311),
-        "router.configure" => Some(312),
-        "router.decision_models" => Some(313),
-        "router.decide" => Some(314),
-        "router.embedding_spaces" => Some(315),
-        "mcp.servers" => Some(316),
-        "mcp.configure" => Some(317),
-        "mcp.connect" => Some(318),
-        "mcp.disable" => Some(319),
-        "mcp.remove" => Some(320),
-        "mcp.discover" => Some(321),
-        "mcp.select_tools" => Some(322),
-        "mcp.classify_tool" => Some(323),
-        "mcp.resources" => Some(324),
-        "mcp.prompts" => Some(325),
-        "mcp.capabilities" => Some(326),
-        "addons.catalog" => Some(327),
-        "addons.install" => Some(328),
-        "addons.configure" => Some(329),
-        "addons.enable" => Some(330),
-        "addons.disable" => Some(331),
-        "addons.update" => Some(332),
-        "addons.propose" => Some(333),
-        "addons.logs" => Some(334),
-        "addons.rollback" => Some(335),
-        "addons.uninstall" => Some(336),
-        "addons.invoke" => Some(337),
-        "addons.run_workflow" => Some(338),
-        "addons.read_content" => Some(339),
-        "addons.invocation" => Some(340),
-        "help.search" => Some(341),
-        "help.read" => Some(342),
-        "help.topic_for_screen" => Some(343),
-        "help.package_guides" => Some(344),
-        "help.generate_capability_docs" => Some(345),
-        "workspace.diagnostics" => Some(346),
-        "workspace.backup" => Some(347),
-        "workspace.restore" => Some(348),
-        "workspace.migrate" => Some(349),
-        "workspace.update_status" => Some(350),
-        "workspace.approve_install" => Some(351),
-        "workspace.logs" => Some(352),
-        "workspace.record_diagnostic" => Some(353),
-        "repositories.list" => Some(354),
-        "repositories.get" => Some(355),
-        "repositories.nodes" => Some(356),
-        "repositories.remove_index" => Some(357),
-        "repositories.readme" => Some(358),
-        "repositories.summary" => Some(359),
-        "repositories.search" => Some(360),
-        "queue.inspect" => Some(361),
-        "queue.resolve" => Some(362),
-        "queue.retry" => Some(363),
-        "queue.consumer_status" => Some(364),
-        "queue.reconcile" => Some(365),
-        "imports.preview" => Some(366),
-        "imports.configure" => Some(367),
-        "imports.apply" => Some(368),
-        "imports.runs" => Some(369),
-        "imports.inspect" => Some(370),
-        "maintenance.prune_diagnostics" => Some(371),
-        "maintenance.prune_index_runs" => Some(372),
-        "maintenance.prune_messages" => Some(373),
-        "maintenance.prune_sessions" => Some(374),
-        "repository_docs.generate" => Some(375),
-        "mcp_server.status" => Some(376),
-        "mcp_server.configure" => Some(377),
-        "mcp_server.clients" => Some(378),
-        "mcp_server.set_client_access" => Some(379),
-        "evals.grade" => Some(380),
-        "evals.results" => Some(381),
-        "evals.suites" => Some(382),
-        "evals.suite" => Some(383),
-        "evals.suite_history" => Some(384),
-        "evals.draft_suite" => Some(385),
-        "evals.propose_suite" => Some(386),
-        "evals.activate_suite" => Some(387),
-        "evals.accept_exception" => Some(388),
-        "evals.grade_mcp_command" => Some(389),
-        "evals.mcp_results" => Some(390),
-        "evals.skill_delivery_report" => Some(391),
-        "watch.create" => Some(392),
-        "watch.list" => Some(393),
-        "watch.inspect" => Some(394),
-        "watch.cancel" => Some(395),
+        "sessions.append_screen_context" => Some(75),
+        "ui.current_screen" => Some(76),
+        "history.events" => Some(77),
+        "history.work_lineage" => Some(78),
+        "history.git_links" => Some(79),
+        "history.evidence_links" => Some(80),
+        "history.operation_status" => Some(81),
+        "history.tool_usage" => Some(82),
+        "history.command_receipt" => Some(83),
+        "code.search" => Some(84),
+        "code.architecture" => Some(85),
+        "code.dependency" => Some(86),
+        "code.impact" => Some(87),
+        "code.source" => Some(88),
+        "code.traverse" => Some(89),
+        "code.graph_scope_status" => Some(90),
+        "code.overview" => Some(91),
+        "code.nodes_by_file" => Some(92),
+        "code.node_detail" => Some(93),
+        "code.set_trust" => Some(94),
+        "code.file_impact" => Some(95),
+        "code.graph_schema" => Some(96),
+        "code.call_path" => Some(97),
+        "code.data_lineage" => Some(98),
+        "code.consumers" => Some(99),
+        "code.publishers" => Some(100),
+        "code.snippet" => Some(101),
+        "code.repository_dependencies" => Some(102),
+        "indexing.discover" => Some(103),
+        "indexing.index" => Some(104),
+        "indexing.reindex" => Some(105),
+        "indexing.refresh_overlay" => Some(106),
+        "indexing.retire_view" => Some(107),
+        "indexing.cancel" => Some(108),
+        "indexing.status" => Some(109),
+        "indexing.runs" => Some(110),
+        "indexing.configure_sources" => Some(111),
+        "analysis.health" => Some(112),
+        "analysis.cross_repo_links" => Some(113),
+        "analysis.community_analysis" => Some(114),
+        "analysis.status" => Some(115),
+        "analysis.clusters" => Some(116),
+        "analysis.cluster_detail" => Some(117),
+        "analysis.link_and_detect" => Some(118),
+        "analysis.process_batch" => Some(119),
+        "analysis.security" => Some(120),
+        "analysis.metrics" => Some(121),
+        "analysis.hotspots" => Some(122),
+        "analysis.reanalyze" => Some(123),
+        "analysis.synthesize" => Some(124),
+        "analysis.fleet_health" => Some(125),
+        "analysis.archival_candidates" => Some(126),
+        "analysis.file_hotspot" => Some(127),
+        "schemas.connections" => Some(128),
+        "schemas.objects" => Some(129),
+        "schemas.relationships" => Some(130),
+        "schemas.code_references" => Some(131),
+        "schemas.index" => Some(132),
+        "schemas.refresh" => Some(133),
+        "schemas.remove_index" => Some(134),
+        "schemas.configure" => Some(135),
+        "database.read" => Some(136),
+        "database.execute_write" => Some(137),
+        "database.apply_migration" => Some(138),
+        "database.direct_schema_change" => Some(139),
+        "database.configure_sensitive_columns" => Some(140),
+        "database.mysql_readonly_query" => Some(141),
+        "database.sensitive_columns" => Some(142),
+        "database.edit_sensitive_column_rules" => Some(143),
+        "knowledge.search" => Some(144),
+        "knowledge.read" => Some(145),
+        "knowledge.record" => Some(146),
+        "knowledge.revise" => Some(147),
+        "knowledge.relate" => Some(148),
+        "knowledge.tag" => Some(149),
+        "knowledge.verify" => Some(150),
+        "knowledge.retract" => Some(151),
+        "knowledge.scope" => Some(152),
+        "knowledge.diagnostics" => Some(153),
+        "knowledge.delete_by_source" => Some(154),
+        "knowledge.delete_selected" => Some(155),
+        "knowledge.write_status" => Some(156),
+        "knowledge.subgraph" => Some(157),
+        "knowledge.entity_bundle" => Some(158),
+        "knowledge.entity_graph" => Some(159),
+        "knowledge.claim_bundle" => Some(160),
+        "knowledge.expand_frontier" => Some(161),
+        "knowledge.render_summary" => Some(162),
+        "knowledge.query" => Some(163),
+        "knowledge.import_user_data" => Some(164),
+        "knowledge.promote" => Some(165),
+        "knowledge.challenge" => Some(166),
+        "knowledge.tagged_lessons" => Some(167),
+        "dreaming.run" => Some(168),
+        "dreaming.runs" => Some(169),
+        "dreaming.report" => Some(170),
+        "dreaming.settings" => Some(171),
+        "dreaming.instructions" => Some(172),
+        "dreaming.propose" => Some(173),
+        "dreaming.revert" => Some(174),
+        "dreaming.review" => Some(175),
+        "documents.import" => Some(176),
+        "documents.list" => Some(177),
+        "documents.read" => Some(178),
+        "documents.search" => Some(179),
+        "documents.share" => Some(180),
+        "documents.move" => Some(181),
+        "documents.index" => Some(182),
+        "documents.retry" => Some(183),
+        "documents.disable_retrieval" => Some(184),
+        "documents.remove_index" => Some(185),
+        "documents.resolve_citation" => Some(186),
+        "documents.transfer_propose" => Some(187),
+        "documents.transfer_respond" => Some(188),
+        "documents.transfer_status" => Some(189),
+        "artifacts.save" => Some(190),
+        "artifacts.list" => Some(191),
+        "artifacts.read" => Some(192),
+        "artifacts.preview" => Some(193),
+        "artifacts.export" => Some(194),
+        "artifacts.reference" => Some(195),
+        "artifacts.delete" => Some(196),
+        "artifacts.tag" => Some(197),
+        "conventions.list" => Some(198),
+        "conventions.read" => Some(199),
+        "conventions.edit" => Some(200),
+        "conventions.version" => Some(201),
+        "conventions.applicability" => Some(202),
+        "conventions.retire" => Some(203),
+        "conventions.index" => Some(204),
+        "conventions.import" => Some(205),
+        "conventions.delete" => Some(206),
+        "conventions.move" => Some(207),
+        "conventions.resources" => Some(208),
+        "conventions.delete_resource" => Some(209),
+        "conventions.search" => Some(210),
+        "skills.discover" => Some(211),
+        "skills.read" => Some(212),
+        "skills.resources" => Some(213),
+        "skills.draft" => Some(214),
+        "skills.propose" => Some(215),
+        "skills.history" => Some(216),
+        "skills.rollback" => Some(217),
+        "skills.set_enabled" => Some(218),
+        "roles.read" => Some(219),
+        "roles.draft" => Some(220),
+        "roles.propose" => Some(221),
+        "roles.history" => Some(222),
+        "roles.rollback" => Some(223),
+        "approvals.list" => Some(224),
+        "approvals.inspect" => Some(225),
+        "approvals.propose" => Some(226),
+        "approvals.record_human_decision" => Some(227),
+        "approvals.review_queue" => Some(228),
+        "notifications.list" => Some(229),
+        "notifications.read" => Some(230),
+        "notifications.acknowledge" => Some(231),
+        "notifications.settings" => Some(232),
+        "notifications.mark_read" => Some(233),
+        "git.worktree" => Some(234),
+        "git.inspect" => Some(235),
+        "git.diff" => Some(236),
+        "git.commit" => Some(237),
+        "git.push" => Some(238),
+        "git.pull_request" => Some(239),
+        "git.integrate" => Some(240),
+        "git.cleanup" => Some(241),
+        "reviews.list" => Some(242),
+        "reviews.inspect" => Some(243),
+        "reviews.request" => Some(244),
+        "reviews.findings" => Some(245),
+        "reviews.respond" => Some(246),
+        "reviews.adjudicate" => Some(247),
+        "reviews.readiness" => Some(248),
+        "releases.inspect" => Some(249),
+        "releases.prepare" => Some(250),
+        "releases.publish" => Some(251),
+        "releases.deploy" => Some(252),
+        "github.account" => Some(253),
+        "github.repositories" => Some(254),
+        "github.poll_status" => Some(255),
+        "github.issue_sync" => Some(256),
+        "github.checks" => Some(257),
+        "github.reviews" => Some(258),
+        "resources.list" => Some(259),
+        "resources.acquire" => Some(260),
+        "resources.renew" => Some(261),
+        "resources.release" => Some(262),
+        "resources.holders" => Some(263),
+        "resources.waiters" => Some(264),
+        "browser.sessions" => Some(265),
+        "browser.inspect" => Some(266),
+        "browser.navigate" => Some(267),
+        "browser.input" => Some(268),
+        "browser.upload" => Some(269),
+        "browser.screenshot" => Some(270),
+        "browser.console" => Some(271),
+        "browser.network" => Some(272),
+        "desktop.inspect" => Some(273),
+        "desktop.capture" => Some(274),
+        "desktop.request_control" => Some(275),
+        "desktop.input" => Some(276),
+        "desktop.release_control" => Some(277),
+        "process.execute" => Some(278),
+        "process.output" => Some(279),
+        "process.cancel" => Some(280),
+        "process.install_project_dependencies" => Some(281),
+        "process.request_system_install" => Some(282),
+        "web.search" => Some(283),
+        "web.fetch" => Some(284),
+        "containers.capabilities" => Some(285),
+        "containers.build" => Some(286),
+        "containers.pull" => Some(287),
+        "containers.create" => Some(288),
+        "containers.start" => Some(289),
+        "containers.exec" => Some(290),
+        "containers.inspect" => Some(291),
+        "containers.logs" => Some(292),
+        "containers.stop" => Some(293),
+        "jobs.list" => Some(294),
+        "jobs.create" => Some(295),
+        "jobs.edit" => Some(296),
+        "jobs.enable" => Some(297),
+        "jobs.run_now" => Some(298),
+        "jobs.inspect" => Some(299),
+        "jobs.cancel" => Some(300),
+        "jobs.delete" => Some(301),
+        "jobs.disable" => Some(302),
+        "settings.read_effective" => Some(303),
+        "settings.validate" => Some(304),
+        "settings.save_revision" => Some(305),
+        "settings.explain_source" => Some(306),
+        "router.catalog" => Some(307),
+        "router.connections" => Some(308),
+        "router.route" => Some(309),
+        "router.pin" => Some(310),
+        "router.availability" => Some(311),
+        "router.usage" => Some(312),
+        "router.request_status" => Some(313),
+        "router.price_status" => Some(314),
+        "router.price_refresh" => Some(315),
+        "router.price_override" => Some(316),
+        "router.configure" => Some(317),
+        "router.decision_models" => Some(318),
+        "router.decide" => Some(319),
+        "router.embedding_spaces" => Some(320),
+        "mcp.servers" => Some(321),
+        "mcp.configure" => Some(322),
+        "mcp.connect" => Some(323),
+        "mcp.disable" => Some(324),
+        "mcp.remove" => Some(325),
+        "mcp.discover" => Some(326),
+        "mcp.select_tools" => Some(327),
+        "mcp.classify_tool" => Some(328),
+        "mcp.resources" => Some(329),
+        "mcp.prompts" => Some(330),
+        "mcp.capabilities" => Some(331),
+        "addons.catalog" => Some(332),
+        "addons.install" => Some(333),
+        "addons.configure" => Some(334),
+        "addons.enable" => Some(335),
+        "addons.disable" => Some(336),
+        "addons.update" => Some(337),
+        "addons.propose" => Some(338),
+        "addons.logs" => Some(339),
+        "addons.rollback" => Some(340),
+        "addons.uninstall" => Some(341),
+        "addons.invoke" => Some(342),
+        "addons.run_workflow" => Some(343),
+        "addons.read_content" => Some(344),
+        "addons.invocation" => Some(345),
+        "help.search" => Some(346),
+        "help.read" => Some(347),
+        "help.topic_for_screen" => Some(348),
+        "help.package_guides" => Some(349),
+        "help.generate_capability_docs" => Some(350),
+        "workspace.diagnostics" => Some(351),
+        "workspace.backup" => Some(352),
+        "workspace.restore" => Some(353),
+        "workspace.migrate" => Some(354),
+        "workspace.update_status" => Some(355),
+        "workspace.approve_install" => Some(356),
+        "workspace.logs" => Some(357),
+        "workspace.record_diagnostic" => Some(358),
+        "repositories.list" => Some(359),
+        "repositories.get" => Some(360),
+        "repositories.nodes" => Some(361),
+        "repositories.remove_index" => Some(362),
+        "repositories.readme" => Some(363),
+        "repositories.summary" => Some(364),
+        "repositories.search" => Some(365),
+        "queue.inspect" => Some(366),
+        "queue.resolve" => Some(367),
+        "queue.retry" => Some(368),
+        "queue.consumer_status" => Some(369),
+        "queue.reconcile" => Some(370),
+        "imports.preview" => Some(371),
+        "imports.configure" => Some(372),
+        "imports.apply" => Some(373),
+        "imports.runs" => Some(374),
+        "imports.inspect" => Some(375),
+        "imports.settings" => Some(376),
+        "imports.history" => Some(377),
+        "imports.cancel" => Some(378),
+        "imports.sync" => Some(379),
+        "maintenance.prune_diagnostics" => Some(380),
+        "maintenance.prune_index_runs" => Some(381),
+        "maintenance.prune_messages" => Some(382),
+        "maintenance.prune_sessions" => Some(383),
+        "maintenance.inspect" => Some(384),
+        "maintenance.scheduled_prune" => Some(385),
+        "maintenance.cancel" => Some(386),
+        "repository_docs.generate" => Some(387),
+        "mcp_server.status" => Some(388),
+        "mcp_server.configure" => Some(389),
+        "mcp_server.clients" => Some(390),
+        "mcp_server.set_client_access" => Some(391),
+        "evals.grade" => Some(392),
+        "evals.results" => Some(393),
+        "evals.suites" => Some(394),
+        "evals.suite" => Some(395),
+        "evals.suite_history" => Some(396),
+        "evals.draft_suite" => Some(397),
+        "evals.propose_suite" => Some(398),
+        "evals.activate_suite" => Some(399),
+        "evals.accept_exception" => Some(400),
+        "evals.grade_mcp_command" => Some(401),
+        "evals.mcp_results" => Some(402),
+        "evals.skill_delivery_report" => Some(403),
+        "watch.create" => Some(404),
+        "watch.list" => Some(405),
+        "watch.inspect" => Some(406),
+        "watch.cancel" => Some(407),
         _ => None,
     }
 }
@@ -11757,6 +12671,18 @@ fn decode_sessions_end_command(
     decode_domain_body::<ops::sessions::EndInput>("sessions.end", Mode::Command, revision, v, |i| {
         OperationInput::Sessions(ops::sessions::Input::End(i))
     })
+}
+fn decode_sessions_append_screen_context_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::sessions::AppendScreenContextInput>(
+        "sessions.append_screen_context",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Sessions(ops::sessions::Input::AppendScreenContext(i)),
+    )
 }
 fn decode_ui_current_screen_query(
     v: Value,
@@ -12956,6 +13882,54 @@ fn decode_documents_remove_index_command(
     decode_specialized::<crate::protocol::data::ArtifactCommandRequest>(v, revision, |i| {
         OperationInput::Documents(ops::documents::Input::RemoveIndex(i))
     })
+}
+fn decode_documents_resolve_citation_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::documents::ResolveCitationInput>(
+        "documents.resolve_citation",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Documents(ops::documents::Input::ResolveCitation(i)),
+    )
+}
+fn decode_documents_transfer_propose_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::documents::TransferProposeInput>(
+        "documents.transfer_propose",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Documents(ops::documents::Input::TransferPropose(i)),
+    )
+}
+fn decode_documents_transfer_respond_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::documents::TransferRespondInput>(
+        "documents.transfer_respond",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Documents(ops::documents::Input::TransferRespond(i)),
+    )
+}
+fn decode_documents_transfer_status_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::documents::TransferStatusInput>(
+        "documents.transfer_status",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Documents(ops::documents::Input::TransferStatus(i)),
+    )
 }
 fn decode_artifacts_save_command(
     v: Value,
@@ -14951,6 +15925,50 @@ fn decode_imports_inspect_query(
         |i| OperationInput::Imports(ops::imports::Input::Inspect(i)),
     )
 }
+fn decode_imports_settings_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::imports::SettingsInput>(
+        "imports.settings",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Imports(ops::imports::Input::Settings(i)),
+    )
+}
+fn decode_imports_history_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::imports::HistoryInput>(
+        "imports.history",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Imports(ops::imports::Input::History(i)),
+    )
+}
+fn decode_imports_cancel_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::imports::CancelInput>(
+        "imports.cancel",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Imports(ops::imports::Input::Cancel(i)),
+    )
+}
+fn decode_imports_sync_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::imports::SyncInput>("imports.sync", Mode::Command, revision, v, |i| {
+        OperationInput::Imports(ops::imports::Input::Sync(i))
+    })
+}
 fn decode_maintenance_prune_diagnostics_command(
     v: Value,
     revision: SchemaRevision,
@@ -14997,6 +16015,42 @@ fn decode_maintenance_prune_sessions_command(
         revision,
         v,
         |i| OperationInput::Maintenance(ops::maintenance::Input::PruneSessions(i)),
+    )
+}
+fn decode_maintenance_inspect_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::maintenance::InspectInput>(
+        "maintenance.inspect",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Maintenance(ops::maintenance::Input::Inspect(i)),
+    )
+}
+fn decode_maintenance_scheduled_prune_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::maintenance::ScheduledPruneInput>(
+        "maintenance.scheduled_prune",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Maintenance(ops::maintenance::Input::ScheduledPrune(i)),
+    )
+}
+fn decode_maintenance_cancel_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::maintenance::CancelInput>(
+        "maintenance.cancel",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Maintenance(ops::maintenance::Input::Cancel(i)),
     )
 }
 fn decode_repository_docs_generate_command(

@@ -239,7 +239,7 @@ impl ApprovalService {
         if full {
             use crate::services::evals::adoption::{Reader, instructions};
             let evaluation = if p.state == "Pending" {
-                instructions::approved_review(&mut Reader::Snapshot(s), &p)?
+                crate::services::evals::adoption::proposal_review(&mut Reader::Snapshot(s), &p)?
             } else {
                 s.decisions()
                     .human_decision(ApprovalSource::Generic, id)?

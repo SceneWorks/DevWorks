@@ -22,6 +22,7 @@ pub enum DecisionsSlot {
     ApprovalRefresh(String),
     ApprovalContent(String),
     ApprovalDecision(String),
+    EvaluateDreaming(String),
     ReviewQueue,
     NotificationsList,
     CompletionList,

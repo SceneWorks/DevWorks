@@ -421,6 +421,14 @@ fn structure(batch: &SessionBatch, path: AppendPath) -> Result<(), BatchRefusal>
     Ok(())
 }
 
+pub(super) fn isolated_plan_review(
+    authority: &dyn crate::ports::storage::AuthorityRead,
+    agent: &ActorId,
+) -> Result<bool, StorageError> {
+    Ok(authority.principal(agent)?.and_then(|binding| binding.role)
+        == Some(crate::settings::catalog::AgentRole::PlanReviewer))
+}
+
 /// Appends `batch`, attributed to `actor`, inside `tx` (see the module documentation). A
 /// refusal undoes everything the call wrote; a storage error is returned for the caller's unit
 /// of work to roll back.
@@ -448,11 +456,7 @@ pub fn append_session_batch(
             )
         })
         && let Some(session) = tx.sessions().session(&batch.batch.session_id)?
-        && tx
-            .authority()
-            .principal(&session.agent_id)?
-            .and_then(|binding| binding.role)
-            == Some(crate::settings::catalog::AgentRole::PlanReviewer)
+        && isolated_plan_review(tx.authority(), &session.agent_id)?
     {
         return Ok(BatchOutcome::Refused(BatchRefusal::Unauthorized(
             "IsolatedPlanReview",
@@ -730,6 +734,25 @@ fn write_batch(
                     called_at_ms: call_entry.created_at_ms,
                     responded_at_ms: now,
                 });
+                let mut history = json!({"sessionId": session.id.as_str(), "sequence": sequence,
+                    "callSequence": recorded.call_sequence, "outcome": name,
+                    "operationId": operation.map(|o| o.0.as_str())});
+                if let ToolOutcome::Completed { artifacts } = outcome
+                    && let Some(evidence) = batch
+                        .context_sources
+                        .iter()
+                        .filter(|source| {
+                            source.kind == crate::services::documents::evidence::CONTEXT_SOURCE_KIND
+                        })
+                        .filter_map(|source| source.artifact.as_ref())
+                        .find(|source| {
+                            artifacts
+                                .iter()
+                                .any(|result| result.version_id == source.version_id)
+                        })
+                {
+                    history["documentEvidence"] = json!(evidence);
+                }
                 pending_links.push((
                     "tool_response",
                     entry.entry_id.clone(),
@@ -737,9 +760,7 @@ fn write_batch(
                         "{name} response to {} (ordinal {}) at transcript {sequence}",
                         recorded.capability_id, recorded.ordinal
                     ),
-                    json!({"sessionId": session.id.as_str(), "sequence": sequence,
-                        "callSequence": recorded.call_sequence, "outcome": name,
-                        "operationId": operation.map(|o| o.0.as_str())}),
+                    history,
                 ));
             }
             TranscriptBody::ContextEpochChanged {

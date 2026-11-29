@@ -25,12 +25,15 @@ pub mod router;
 pub mod secrets;
 pub mod skill_files;
 pub mod storage;
+pub mod update;
 pub mod usage;
 pub mod web;
+pub mod workspace_archive;
 
 use crate::context::InvocationContext;
 use crate::fingerprint::Fingerprint;
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
+use crate::kernel::failure::Refusal;
 use crate::operations::OperationInput;
 use crate::protocol::results::{DomainCommandReply, DomainDecision, OperationResult};
 use crate::protocol::{
@@ -42,8 +45,14 @@ use std::fmt;
 use std::sync::Arc;
 use storage::{ApplicationStore, Cancellation, ReadSnapshot, StorageError, WriteTransaction};
 
-/// UTC wall clock in milliseconds.
-pub trait Clock: Send + Sync {
+mod clock;
+#[cfg(any(test, feature = "test-support"))]
+pub use clock::ManualMonotonicClock;
+pub use clock::{MonotonicClock, MonotonicDeadline, SystemMonotonicClock};
+
+/// The host clock supplies UTC milliseconds for records and independent monotonic time
+/// for deadlines and elapsed measurements.
+pub trait Clock: MonotonicClock {
     fn now_ms(&self) -> Counter;
 }
 
@@ -170,6 +179,18 @@ pub enum AuthorityFence {
     GitWorktree { id: Id, digest: String },
     /// The principal binding revision authority resolved.
     Principal { actor: ActorId, revision: i64 },
+    /// The claimed document index delivery still owns this exact source and lease.
+    DocumentIndex { run: Id, generation: i64 },
+    /// The exact Dreaming delivery and logical request still own the running sweep.
+    DreamingSweep {
+        run: Id,
+        generation: i64,
+        request: Id,
+    },
+    /// Qualified selection required at native embedding admission and egress.
+    QualifiedEmbedding { source_digest: String },
+    /// The owner enabled routed document vision under this exact Settings revision.
+    DocumentVision { settings_witness: String },
     /// Digest of the access-relevant effective policy of the invocation's scope.
     Policy {
         project_id: Option<ProjectId>,
@@ -265,6 +286,16 @@ pub struct QueryAnswer {
     pub stamp: ReadStamp,
     pub result: OperationResult,
 }
+/// Rechecks an answer's domain-specific authority and provenance on the gateway's publication
+/// snapshot. An optional refusal prevents publication. The check must not materialize
+/// unselected content.
+pub type QueryPublicationCheck = fn(
+    &InvocationContext,
+    &AdmittedQuery,
+    &QueryAnswer,
+    &dyn ReadSnapshot,
+) -> Result<Option<Refusal>, StorageError>;
+
 /// Read use cases publish against one read snapshot. Queries never mint grants, clear blockers
 /// or claim work. Owner-admitted auxiliary inference may reserve and account its actual
 /// configured budget during external preparation; it cannot mutate the queried business state.
@@ -273,6 +304,10 @@ pub trait QueryHandler: Send + Sync {
     /// gateway can only tighten the host's read deadline with this hint; it never replaces
     /// cancellation or allows a handler to extend a host bound.
     fn read_deadline_ms(&self, _query: &AdmittedQuery) -> Option<i64> {
+        None
+    }
+    /// Domain references such as document shares can change independently of participant grants.
+    fn publication_check(&self, _query: &AdmittedQuery) -> Option<QueryPublicationCheck> {
         None
     }
     /// Bounded external preparation of an admitted, currently authorized query, outside any read
@@ -472,7 +507,7 @@ pub trait CommandHandler: Send + Sync {
 }
 
 /// What a command that must wait for something waits on ([`CommandHandler::poll_wait`]).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WaitTicket {
     /// The signal that something may have changed.
     pub wake: std::sync::Arc<storage::Wake>,
@@ -483,14 +518,22 @@ pub struct WaitTicket {
     /// The longest pause before looking again even without a signal, for a change the signal
     /// does not announce.
     pub recheck: std::time::Duration,
+    pub(crate) clock: Arc<dyn MonotonicClock>,
+}
+impl fmt::Debug for WaitTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitTicket")
+            .field("wake", &self.wake)
+            .field("generation", &self.generation)
+            .field("deadline", &self.deadline)
+            .field("recheck", &self.recheck)
+            .finish_non_exhaustive()
+    }
 }
 impl WaitTicket {
     /// How long to wait for the signal before looking again: the recheck interval, or less when
     /// the deadline is nearer.
     pub fn pause(&self) -> std::time::Duration {
-        self.recheck.min(
-            self.deadline
-                .saturating_duration_since(std::time::Instant::now()),
-        )
+        self.recheck.min(self.clock.remaining_until(self.deadline))
     }
 }

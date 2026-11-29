@@ -13,8 +13,8 @@ use devworks_core::gateway::{CommandOutcome, QueryOutcome};
 use devworks_core::locks::LockExt;
 use devworks_core::ports::secrets::Secret;
 use devworks_core::protocol::CommandReply;
-use devworks_core::protocol::Id;
 use devworks_core::protocol::helpers::ControlEpoch;
+use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::settings::view::Health;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,15 @@ use tokio::sync::watch;
 
 /// Wakes the frame loop from another thread (egui `request_repaint`).
 pub type Waker = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Clone, serde::Serialize)]
+pub struct BuildEvaluationInput {
+    pub project: ProjectId,
+    pub model: Id,
+    pub suite: Option<Id>,
+    pub repetitions: u16,
+    pub max_output_tokens: u32,
+}
 
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
@@ -81,14 +90,13 @@ pub trait Backend: Send + Sync {
         _selection_key: &str,
     ) {
     }
-    /// Trusted host-only append of the selected coordinator conversation's screen context.
-    fn append_coordinator_notice(
-        &self,
-        _session: &Id,
-        _screen: &str,
-        _context: &str,
-    ) -> Result<(), String> {
-        Err("coordinator context notices are unavailable".into())
+    /// Admits a `sessions.append_screen_context` frame as the host: the screen the user is on
+    /// is host observation, so its notice is the host's, through the same gateway, receipt and
+    /// history as every command. Only the native host implements it.
+    fn append_screen_context(&self, _frame: &[u8]) -> CommandOutcome {
+        Err(devworks_core::gateway::GatewayFailure::NoUseCase(
+            "coordinator screen context".into(),
+        ))
     }
     fn read_coordinator_notice(
         &self,
@@ -98,6 +106,35 @@ pub trait Backend: Send + Sync {
     }
     /// Admits a query frame for `operation` with the host-bound user context.
     fn query(&self, operation: &str, frame: &[u8]) -> QueryOutcome;
+    /// Uses the active native panel's narrower project lineage with the normal gateway.
+    fn query_in_project(
+        &self,
+        _project: &ProjectId,
+        operation: &str,
+        _frame: &[u8],
+    ) -> QueryOutcome {
+        Err(devworks_core::gateway::GatewayFailure::NoUseCase(
+            operation.into(),
+        ))
+    }
+    fn command_in_project(
+        &self,
+        _project: &ProjectId,
+        operation: &str,
+        _frame: &[u8],
+    ) -> CommandOutcome {
+        Err(devworks_core::gateway::GatewayFailure::NoUseCase(
+            operation.into(),
+        ))
+    }
+    fn read_stream_in_project(
+        &self,
+        _project: &ProjectId,
+        _stream: &Id,
+        _max: u64,
+    ) -> Result<Vec<u8>, String> {
+        Err("Project source access is unavailable".into())
+    }
     /// Only a host that forwards the token to the real gateway may advertise this seam.
     fn supports_query_cancellation(&self) -> bool {
         false
@@ -123,6 +160,111 @@ pub trait Backend: Send + Sync {
         devworks_core::protocol::DomainFault,
     > {
         Ok(None)
+    }
+    fn update_status(&self) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn evaluate_dreaming(
+        &self,
+        _request: devworks_engine::trials::native::DreamingComparison,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Dreaming trials are unavailable.".into())
+    }
+    fn evaluate_app_update(
+        &self,
+        _proposal: &Id,
+        _input: BuildEvaluationInput,
+        _received: ControlEpoch,
+    ) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("Build evaluation is unavailable.".into())
+    }
+    fn review_app_update(
+        &self,
+        _proposal: &Id,
+    ) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn poll_updates(&self, _manual: bool) -> Result<(), String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn cancel_update_download(&self) {}
+    fn set_update_channel(
+        &self,
+        _channel: devworks_core::protocol::records::UpdateChannel,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn approve_app_update(
+        &self,
+        _frame: &[u8],
+        _proposal: &Id,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn workspace_archive_command(
+        &self,
+        operation: &str,
+        frame: &[u8],
+        _received: ControlEpoch,
+    ) -> CommandOutcome {
+        self.command(operation, frame)
+    }
+    fn workspace_backup_folder(
+        &self,
+        _path: &Path,
+        _received: ControlEpoch,
+    ) -> Result<(Id, i64), String> {
+        Err("Workspace backup is unavailable.".into())
+    }
+    fn workspace_restore_plan(
+        &self,
+        _path: &Path,
+        _received: ControlEpoch,
+        _cancel: &devworks_core::ports::storage::Cancellation,
+    ) -> Result<devworks_core::ports::storage::StoredWorkspaceArchive, String> {
+        Err("Workspace restore is unavailable.".into())
+    }
+    fn workspace_migration_plan(
+        &self,
+        _received: ControlEpoch,
+    ) -> Result<devworks_core::ports::storage::StoredWorkspaceArchive, String> {
+        Err("Workspace migration check is unavailable.".into())
+    }
+    fn cancel_workspace_archive(
+        &self,
+        _id: &Id,
+        _revision: i64,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Workspace archive cancellation is unavailable.".into())
+    }
+    fn observe_archived_workspace_git(
+        &self,
+        _id: i64,
+        _received: ControlEpoch,
+    ) -> Result<bool, String> {
+        Err("Archived Git observation is unavailable.".into())
+    }
+    fn observe_archived_workspace_export(
+        &self,
+        _id: i64,
+        _path: &Path,
+        _received: ControlEpoch,
+    ) -> Result<bool, String> {
+        Err("Archived export observation is unavailable.".into())
+    }
+    fn workspace_archive_status(&self) -> Result<crate::settings_screen::archives::Status, String> {
+        Err("Workspace archive status is unavailable.".into())
+    }
+    fn request_workspace_restore_shutdown(
+        &self,
+        _proposal: &Id,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Workspace restore is unavailable.".into())
     }
     /// Scoped completion of a journaled desktop input; injection alone is not a test assertion.
     fn desktop_completion(
@@ -233,9 +375,8 @@ pub trait Backend: Send + Sync {
     /// Mints a workspace upload ticket for a file the user picked, dropped or pasted (user
     /// ingress only; the artifact service resolves and verifies it at `artifacts.save`).
     fn mint_workspace_upload(&self, file: &Path) -> Result<Id, String>;
-    /// Mints an upload ticket bound to `project` for a file the app wrote for the user (a
-    /// feature's plan text): it resolves only for an `artifacts.save` into that project, so
-    /// the project's agents can read the artifact.
+    /// Mints a ticket for a user-selected or staged file. The save places the artifact in
+    /// the ticket's project so its authorized agents can read it.
     fn mint_project_upload(
         &self,
         project: &devworks_core::protocol::ProjectId,
@@ -312,6 +453,16 @@ pub trait Backend: Send + Sync {
         _form: &serde_json::Value,
     ) -> Result<devworks_core::protocol::provider::ArtifactRef, String> {
         Err("package view actions are not available here".into())
+    }
+    fn generate_repository_documentation(
+        &self,
+        _run: &Id,
+        _project: &devworks_core::protocol::ProjectId,
+        _binding: &devworks_core::protocol::records::AnalysisViewBinding,
+        _revision: &devworks_core::protocol::Revision,
+        _delivery: devworks_core::protocol::records::RepositoryDocsDelivery,
+    ) -> Result<String, String> {
+        Err("Repository documentation generation is unavailable".into())
     }
     /// The index source configuration of the workspace (or a project) section, read for the
     /// form that edits it through `indexing.configure_sources` (none without indexing).
@@ -394,6 +545,7 @@ pub enum Slot {
     Usage(crate::usage_ops::UsageSlot),
     Graph(crate::graph_ops::GraphSlot),
     Databases(crate::databases_ops::DatabasesSlot),
+    Imports(crate::shell::work_imports::WorkImportsSlot),
     Instructions(crate::instructions_ops::InstructionsSlot),
     Conventions(crate::conventions_ops::ConventionsSlot),
     Artifacts(crate::artifacts_screen::ArtifactsSlot),
@@ -408,8 +560,10 @@ pub enum Slot {
     Decisions(crate::decision_ops::DecisionsSlot),
     Work(crate::work_ops::WorkSlot),
     Settings(crate::settings_ops::SettingsSlot),
+    Updates(crate::shell::updates::UpdateSlot),
     AddOns(crate::addons_ops::AddonsSlot),
     Knowledge(crate::knowledge_ops::KnowledgeSlot),
+    Dreaming(crate::dreaming_screen::DreamingSlot),
     Purge(crate::purge_ops::PurgeSlot),
 }
 impl Slot {
@@ -421,6 +575,7 @@ impl Slot {
             Self::Usage(_) => ScreenId::Usage,
             Self::Graph(_) => ScreenId::Graph,
             Self::Databases(_) => ScreenId::Databases,
+            Self::Imports(_) => ScreenId::Imports,
             Self::Instructions(_) => ScreenId::Instructions,
             Self::Conventions(_) => ScreenId::Conventions,
             Self::Artifacts(_) => ScreenId::Artifacts,
@@ -434,9 +589,10 @@ impl Slot {
             Self::Jobs(_) => ScreenId::Jobs,
             Self::Decisions(_) => ScreenId::Decisions,
             Self::Work(_) => ScreenId::Work,
-            Self::Settings(_) => ScreenId::Settings,
+            Self::Settings(_) | Self::Updates(_) => ScreenId::Settings,
             Self::AddOns(_) => ScreenId::AddOns,
             Self::Knowledge(_) => ScreenId::Knowledge,
+            Self::Dreaming(_) => ScreenId::Dreaming,
             Self::Purge(_) => ScreenId::Purge,
         }
     }
@@ -481,6 +637,10 @@ pub enum TaskOutput {
         key: String,
         value: serde_json::Value,
     },
+    WorkspaceArchive(Box<crate::settings_screen::archives::Status>),
+    AppUpdateStatus(Box<devworks_core::services::update::UpdateStatus>),
+    WorkspaceBackupFolder(Id, i64),
+    WorkspaceEffectObserved(bool),
     /// A prepared command frame (attachment, provider or package), not admitted yet.
     Prepared {
         frame: Vec<u8>,
@@ -505,10 +665,15 @@ pub enum TaskOutput {
     WorkspaceReplyStatus(Option<devworks_engine::WorkspaceReplyStatus>),
     /// An authorized, volatile provider response snapshot.
     TextPreview(Option<devworks_engine::providers::live::LiveTurn>),
+    /// Exact original document text or a completed local export.
+    DocumentSource(Option<String>),
+    /// Exact native document versions still visible in the panel scope.
+    DocumentAccess(Vec<Id>),
     /// A bounded convention editor or transfer task.
     Convention(crate::conventions_ops::TaskResult),
     /// Instruction text read or a staged draft (Roles and skills).
     Instruction(crate::instructions_ops::TaskResult),
+    DreamingReport(String),
     /// Native host state was refreshed or updated.
     Refreshed,
     /// An artifact's preview for the Artifacts screen.
@@ -522,13 +687,23 @@ pub enum TaskOutput {
     PackageViewData(devworks_engine::package_host::native_ui::ViewData),
     /// The text of an MCP resource or prompt a person opened in Settings.
     McpContent(String),
+    WorkImportReport(String),
     AnalysisEvidence(String),
     EvalRegression(serde_json::Value),
+    RepositoryDocumentation(String),
     SystemOneCompletion(Box<Option<devworks_core::protocol::results::OperationCompletion>>),
     /// What deleting a repository's folder would remove, for the person to review.
     RepositoryDeletionPreview(Box<devworks_core::authority::deletion::DeletionPreview>),
     /// The outcome of a confirmed repository folder deletion.
     RepositoryDeleted(devworks_core::authority::destructive::RemovalOutcome),
+    /// The coordinator conversation was told which screen the user is on.
+    ScreenContextNoticed,
+    /// The text of a host notice in a transcript (its artifact version ID, the text).
+    NoticeText(String, String),
+    /// A pasted image staged as a file under the store's custody.
+    PastedImage(PathBuf),
+    /// The workspace section's index source configuration.
+    IndexSources(devworks_core::ports::storage::StoredSourceConfig),
 }
 
 type Job = Box<dyn FnOnce(&dyn Backend) -> Reply + Send>;
@@ -549,10 +724,22 @@ pub fn is_unknown(outcome: &CommandOutcome) -> bool {
 pub fn resolve_command(backend: &dyn Backend, operation: &str, frame: &[u8]) -> CommandOutcome {
     resolve_dispatched(
         backend,
-        CommandDispatch::Generic,
+        &CommandDispatch::Generic,
         operation,
         frame,
         ControlEpoch::UNKNOWN,
+    )
+}
+
+/// [`resolve_command`] for a `sessions.append_screen_context` frame, admitted as the host
+/// ([`Backend::append_screen_context`]).
+pub fn resolve_screen_context(backend: &dyn Backend, frame: &[u8]) -> CommandOutcome {
+    resolve_with(
+        backend,
+        &CommandDispatch::Generic,
+        "sessions.append_screen_context",
+        frame,
+        || backend.append_screen_context(frame),
     )
 }
 
@@ -560,16 +747,31 @@ pub fn resolve_command(backend: &dyn Backend, operation: &str, frame: &[u8]) -> 
 /// only to the human-only dispatches).
 fn resolve_dispatched(
     backend: &dyn Backend,
-    dispatch: CommandDispatch,
+    dispatch: &CommandDispatch,
     operation: &str,
     frame: &[u8],
     received: ControlEpoch,
 ) -> CommandOutcome {
-    let invoke = || match dispatch {
+    resolve_with(backend, dispatch, operation, frame, || match dispatch {
         CommandDispatch::Generic => backend.command(operation, frame),
+        CommandDispatch::Project(project) => backend.command_in_project(project, operation, frame),
         CommandDispatch::HumanDecision => backend.human_decision(frame, received),
         CommandDispatch::ProjectPurge => backend.confirm_project_purge(frame, received),
-    };
+        CommandDispatch::WorkspaceArchive => {
+            backend.workspace_archive_command(operation, frame, received)
+        }
+    })
+}
+
+/// Admits `frame` through `invoke`, resubmitting it identically while its outcome is unknown.
+/// A held receipt is resolved through the same project lineage as `dispatch`.
+fn resolve_with(
+    backend: &dyn Backend,
+    dispatch: &CommandDispatch,
+    operation: &str,
+    frame: &[u8],
+    invoke: impl Fn() -> CommandOutcome,
+) -> CommandOutcome {
     let mut outcome = invoke();
     for _ in 0..UNKNOWN_RESUBMISSIONS {
         if !is_unknown(&outcome) {
@@ -595,11 +797,17 @@ fn resolve_dispatched(
     ) && let devworks_core::admission::CallerKey::Command(request_key) = decoded.key
     {
         let lookup = receipt_lookup(backend, &request_key);
+        let inspected = match dispatch {
+            CommandDispatch::Project(project) => {
+                backend.query_in_project(project, "history.command_receipt", &lookup)
+            }
+            _ => backend.query("history.command_receipt", &lookup),
+        };
         if let Ok(devworks_core::protocol::results::DomainQueryReply::Result {
             result:
                 devworks_core::protocol::results::OperationResult::HistoryCommandReceipt { value },
             ..
-        }) = backend.query("history.command_receipt", &lookup)
+        }) = inspected
             && value.request_key == request_key
             && let Some(purged) = value.purged
             && purged.request_digest.as_str() == decoded.fingerprint.as_str()
@@ -637,16 +845,19 @@ pub(crate) fn receipt_lookup(
 }
 
 /// The host ingress chosen by the native interaction, retained with exact retry frames.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CommandDispatch {
     #[default]
     Generic,
+    Project(ProjectId),
     HumanDecision,
     ProjectPurge,
+    WorkspaceArchive,
 }
 
 struct PendingQuery {
     operation: &'static str,
+    project: Option<ProjectId>,
     frame: Vec<u8>,
     options: Option<devworks_core::ports::storage::ReadOptions>,
 }
@@ -709,10 +920,26 @@ impl Unresolved {
         if dispatch == CommandDispatch::ProjectPurge && operation != "projects.purge" {
             return None;
         }
+        if matches!(dispatch, CommandDispatch::Project(_))
+            && !matches!(
+                operation,
+                "documents.import"
+                    | "documents.index"
+                    | "documents.retry"
+                    | "documents.disable_retrieval"
+                    | "documents.remove_index"
+                    | "indexing.cancel"
+            )
+        {
+            return None;
+        }
         // Restored disk state can resolve an existing receipt, but cannot create
         // a new native Human confirmation. A missing original receipt requires
         // another explicit review; a dispatch flag is never consent.
-        let dispatch = if dispatch == CommandDispatch::ProjectPurge {
+        let dispatch = if matches!(
+            dispatch,
+            CommandDispatch::ProjectPurge | CommandDispatch::WorkspaceArchive
+        ) {
             CommandDispatch::Generic
         } else {
             dispatch
@@ -946,11 +1173,28 @@ impl Client {
         operation: &'static str,
         frame: Vec<u8>,
     ) -> bool {
+        self.query_in(None, slot, label, operation, frame)
+    }
+
+    pub(crate) fn query_in(
+        &mut self,
+        project: Option<ProjectId>,
+        slot: Slot,
+        label: &str,
+        operation: &'static str,
+        frame: Vec<u8>,
+    ) -> bool {
+        let scope = project.clone();
         let kept = frame.clone();
         let ticket = self.submit(
             slot,
             label,
-            Box::new(move |b| Reply::Query(b.query(operation, &frame))),
+            Box::new(move |b| {
+                Reply::Query(match &project {
+                    Some(project) => b.query_in_project(project, operation, &frame),
+                    None => b.query(operation, &frame),
+                })
+            }),
             None,
         );
         if let Some(ticket) = ticket
@@ -958,6 +1202,7 @@ impl Client {
         {
             p.query = Some(PendingQuery {
                 operation,
+                project: scope,
                 frame: kept,
                 options: None,
             });
@@ -986,6 +1231,7 @@ impl Client {
         {
             p.query = Some(PendingQuery {
                 operation,
+                project: None,
                 frame: kept,
                 options: Some(kept_options),
             });
@@ -1005,7 +1251,19 @@ impl Client {
         operation: &'static str,
         frame: Vec<u8>,
     ) -> bool {
-        self.dispatched_command(slot, label, operation, frame, CommandDispatch::Generic)
+        self.command_in(None, slot, label, operation, frame)
+    }
+
+    pub(crate) fn command_in(
+        &mut self,
+        project: Option<ProjectId>,
+        slot: Slot,
+        label: &str,
+        operation: &'static str,
+        frame: Vec<u8>,
+    ) -> bool {
+        let dispatch = project.map_or(CommandDispatch::Generic, CommandDispatch::Project);
+        self.dispatched_command(slot, label, operation, frame, dispatch)
     }
 
     /// Called only by the native approval decision controls, never generic command dispatch.
@@ -1030,6 +1288,22 @@ impl Client {
         )
     }
 
+    pub fn workspace_archive(
+        &mut self,
+        slot: Slot,
+        label: &str,
+        operation: &'static str,
+        frame: Vec<u8>,
+    ) -> bool {
+        self.dispatched_command(
+            slot,
+            label,
+            operation,
+            frame,
+            CommandDispatch::WorkspaceArchive,
+        )
+    }
+
     fn dispatched_command(
         &mut self,
         slot: Slot,
@@ -1050,15 +1324,22 @@ impl Client {
         let kept = frame.clone();
         // Captured as the UI receives the interaction, before any worker runs it.
         let received = self.backend.control_epoch();
+        let live_dispatch = dispatch.clone();
         let job: Job = Box::new(move |b| {
-            Reply::Command(resolve_dispatched(b, dispatch, operation, &frame, received))
+            Reply::Command(resolve_dispatched(
+                b,
+                &live_dispatch,
+                operation,
+                &frame,
+                received,
+            ))
         });
         if self
             .submit(
                 slot.clone(),
                 label,
                 job,
-                Some((operation, kept.clone(), dispatch)),
+                Some((operation, kept.clone(), dispatch.clone())),
             )
             .is_some()
         {
@@ -1101,7 +1382,7 @@ impl Client {
                     label: p.label.clone(),
                     operation,
                     frame: frame.clone(),
-                    dispatch: *dispatch,
+                    dispatch: dispatch.clone(),
                 });
             }
         }
@@ -1187,7 +1468,7 @@ impl Client {
                     label: p.label.clone(),
                     operation,
                     frame: frame.clone(),
-                    dispatch: *dispatch,
+                    dispatch: dispatch.clone(),
                 });
             }
             // Superseded by a newer request for the same slot: drop the stale reply.
@@ -1222,15 +1503,16 @@ impl Client {
                             q.operation,
                             q.frame.clone(),
                             q.options.clone(),
+                            q.project.clone(),
                         )
                     })
             })
             .collect::<Vec<_>>();
-        for (slot, label, op, frame, options) in queries {
+        for (slot, label, op, frame, options, project) in queries {
             if let Some(options) = options {
                 self.query_cancellable(slot, &label, op, frame, options);
             } else {
-                self.query(slot, &label, op, frame);
+                self.query_in(project, slot, &label, op, frame);
             }
         }
     }
@@ -1497,7 +1779,7 @@ mod human_dispatch_tests {
         assert!(matches!(
             resolve_dispatched(
                 &b,
-                CommandDispatch::HumanDecision,
+                &CommandDispatch::HumanDecision,
                 "approvals.record_human_decision",
                 b"exact",
                 ControlEpoch::QUIET
@@ -1512,7 +1794,7 @@ mod human_dispatch_tests {
         assert!(matches!(
             resolve_dispatched(
                 &b,
-                CommandDispatch::ProjectPurge,
+                &CommandDispatch::ProjectPurge,
                 "projects.purge",
                 b"exact",
                 ControlEpoch::QUIET
@@ -1547,7 +1829,7 @@ mod human_dispatch_tests {
         let backend = NoHuman::default();
         let _ = resolve_dispatched(
             &backend,
-            restored.dispatch,
+            &restored.dispatch,
             restored.operation(),
             restored.frame(),
             ControlEpoch::QUIET,
@@ -1558,6 +1840,44 @@ mod human_dispatch_tests {
             &[b"original exact frame".to_vec()]
         );
     }
+    #[test]
+    fn restored_document_dispatch_keeps_its_project_and_refuses_generic_fallback() {
+        use crate::{documents_ops::DocumentSlot, knowledge_ops::KnowledgeSlot};
+        let slot: Slot = KnowledgeSlot::Documents(DocumentSlot::Write).into();
+        let dispatch = CommandDispatch::Project(ProjectId(Id::new("project-documents").unwrap()));
+        let restored = Unresolved::restored_dispatch(
+            slot.clone(),
+            "import".into(),
+            "documents.import",
+            b"exact project frame".to_vec(),
+            dispatch.clone(),
+        )
+        .unwrap();
+        assert_eq!(restored.dispatch, dispatch);
+        let backend = NoHuman::default();
+        assert!(matches!(
+            resolve_dispatched(
+                &backend,
+                &restored.dispatch,
+                restored.operation(),
+                restored.frame(),
+                ControlEpoch::QUIET
+            ),
+            Err(devworks_core::gateway::GatewayFailure::NoUseCase(_))
+        ));
+        assert_eq!(backend.generic.load(Ordering::SeqCst), 0);
+        assert!(
+            Unresolved::restored_dispatch(
+                slot,
+                "other operation".into(),
+                "projects.purge",
+                vec![],
+                dispatch,
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn restart_keeps_the_explicit_dispatch_and_never_upgrades_old_generic_frames() {
         let legacy = Unresolved::restored(

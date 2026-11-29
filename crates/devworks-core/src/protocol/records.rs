@@ -19,6 +19,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum RepositoryDocsDelivery {
+    Stage,
+    Commit,
+    CommitAndPush,
+}
+impl Check for RepositoryDocsDelivery {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PackageContent {
     pub package_id: Id,
@@ -1827,6 +1839,20 @@ pub struct SessionRecord {
     )]
     #[schemars(with = "Counter", extend("x-since" = 2))]
     pub last_activity_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ProjectId", extend("x-since" = 33))]
+    pub project_id: Option<ProjectId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 33))]
+    pub accepts_input: Option<bool>,
 }
 impl Check for SessionRecord {
     fn check(&self) -> Result<(), String> {
@@ -1838,6 +1864,8 @@ impl Check for SessionRecord {
         self.closed.check()?;
         self.created_at_ms.check()?;
         self.last_activity_ms.check()?;
+        self.project_id.check()?;
+        self.accepts_input.check()?;
         crate::protocol::rules::record(
             "SessionRecord",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
@@ -1853,6 +1881,12 @@ impl Revisioned for SessionRecord {
         }
         if revision < 2 {
             self.last_activity_ms = None;
+        }
+        if revision < 33 {
+            self.project_id = None;
+        }
+        if revision < 33 {
+            self.accepts_input = None;
         }
     }
 }
@@ -2932,6 +2966,9 @@ impl Revisioned for AnalysisClusterPageResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
         if let Self::Current(value) = self {
             value.retain_revision(revision);
@@ -4403,6 +4440,13 @@ pub struct DreamRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<ArtifactRef>,
     pub proposal_ids: Items<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "DreamRunDetail", extend("x-since" = 24))]
+    pub detail: Option<DreamRunDetail>,
 }
 impl Check for DreamRun {
     fn check(&self) -> Result<(), String> {
@@ -4413,8 +4457,113 @@ impl Check for DreamRun {
         self.checkpoint.check()?;
         self.report.check()?;
         self.proposal_ids.check()?;
+        self.detail.check()?;
         crate::protocol::rules::record(
             "DreamRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DreamRun {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 24 {
+            self.detail = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DreamRunStatus {
+    Queued,
+    Running,
+    Disabled,
+    Busy,
+    TooSoon,
+    NoSignal,
+    Blocked,
+    BudgetExhausted,
+    Partial,
+    Failed,
+    Cancelled,
+    OutcomeUnknown,
+    ScheduledFanout,
+    Completed,
+}
+impl Check for DreamRunStatus {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DreamRunTrigger {
+    Manual,
+    Scheduled,
+    Resume,
+}
+impl Check for DreamRunTrigger {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamRunDetail {
+    pub status: DreamRunStatus,
+    pub trigger: DreamRunTrigger,
+    pub initiator: ActorId,
+    pub started_at_ms: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<Counter>,
+    pub settings_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_instruction_revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_instruction_revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Id>,
+    pub input_tokens: Counter,
+    pub output_tokens: Counter,
+    pub cost_micro_usd: Counter,
+    pub usage_uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_from: Option<Id>,
+    pub can_continue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Label>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ArtifactRef>,
+}
+impl Check for DreamRunDetail {
+    fn check(&self) -> Result<(), String> {
+        self.status.check()?;
+        self.trigger.check()?;
+        self.initiator.check()?;
+        self.started_at_ms.check()?;
+        self.ended_at_ms.check()?;
+        self.settings_revision.check()?;
+        self.base_instruction_revision.check()?;
+        self.project_instruction_revision.check()?;
+        self.model_id.check()?;
+        self.connection_id.check()?;
+        self.input_tokens.check()?;
+        self.output_tokens.check()?;
+        self.cost_micro_usd.check()?;
+        self.usage_uncertain.check()?;
+        self.continued_from.check()?;
+        self.can_continue.check()?;
+        self.reason.check()?;
+        self.journal_digest.check()?;
+        self.evidence.check()?;
+        crate::protocol::rules::record(
+            "DreamRunDetail",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -4429,6 +4578,55 @@ pub struct DreamConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_id: Option<Id>,
     pub batch_limit: Limit,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 24))]
+    pub model_id: Option<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "EffortName", extend("x-since" = 24))]
+    pub effort: Option<EffortName>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 24))]
+    pub minimum_interval_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "PositiveCounter", extend("x-since" = 24))]
+    pub max_turns: Option<PositiveCounter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "PositiveCounter", extend("x-since" = 24))]
+    pub max_tokens: Option<PositiveCounter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "PositiveCounter", extend("x-since" = 24))]
+    pub max_elapsed_ms: Option<PositiveCounter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 24))]
+    pub max_micro_usd: Option<Counter>,
 }
 impl Check for DreamConfig {
     fn check(&self) -> Result<(), String> {
@@ -4436,8 +4634,229 @@ impl Check for DreamConfig {
         self.instructions.check()?;
         self.schedule_id.check()?;
         self.batch_limit.check()?;
+        self.model_id.check()?;
+        self.effort.check()?;
+        self.minimum_interval_ms.check()?;
+        self.max_turns.check()?;
+        self.max_tokens.check()?;
+        self.max_elapsed_ms.check()?;
+        self.max_micro_usd.check()?;
         crate::protocol::rules::record(
             "DreamConfig",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DreamConfig {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 24 {
+            self.model_id = None;
+        }
+        if revision < 24 {
+            self.effort = None;
+        }
+        if revision < 24 {
+            self.minimum_interval_ms = None;
+        }
+        if revision < 24 {
+            self.max_turns = None;
+        }
+        if revision < 24 {
+            self.max_tokens = None;
+        }
+        if revision < 24 {
+            self.max_elapsed_ms = None;
+        }
+        if revision < 24 {
+            self.max_micro_usd = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DreamEvidenceKind {
+    Knowledge,
+    Lesson,
+    Review,
+    RepositorySource,
+    Graph,
+    Work,
+    PriorAction,
+}
+impl Check for DreamEvidenceKind {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamEvidenceReference {
+    pub kind: DreamEvidenceKind,
+    pub reference: Text,
+    pub fingerprint: Digest,
+    pub summary: Content,
+}
+impl Check for DreamEvidenceReference {
+    fn check(&self) -> Result<(), String> {
+        self.kind.check()?;
+        self.reference.check()?;
+        self.fingerprint.check()?;
+        self.summary.check()?;
+        crate::protocol::rules::record(
+            "DreamEvidenceReference",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum DreamProposalChange {
+    Retract {},
+    Supersede { replacement: ClaimDraft },
+    Merge { other: RevisionedRef },
+    SkillDraft {},
+    HookDraft {},
+    TestDraft {},
+}
+impl Check for DreamProposalChange {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Retract {} => {}
+            Self::Supersede { replacement } => {
+                replacement.check()?;
+            }
+            Self::Merge { other } => {
+                other.check()?;
+            }
+            Self::SkillDraft {} => {}
+            Self::HookDraft {} => {}
+            Self::TestDraft {} => {}
+        }
+        Ok(())
+    }
+}
+
+impl Revisioned for DreamProposalChange {
+    fn retain_revision(&mut self, revision: u32) {
+        if let Self::Supersede { replacement, .. } = self {
+            replacement.retain_revision(revision);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamRevertOutcome {
+    pub run_id: Id,
+    pub applied: Rows<Id>,
+    pub conflicts: Rows<DreamRevertConflict>,
+    pub remaining: Counter,
+}
+impl Check for DreamRevertOutcome {
+    fn check(&self) -> Result<(), String> {
+        self.run_id.check()?;
+        self.applied.check()?;
+        self.conflicts.check()?;
+        self.remaining.check()?;
+        crate::protocol::rules::record(
+            "DreamRevertOutcome",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamRevertConflict {
+    pub action_id: Id,
+    pub target_id: Id,
+    pub expected_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<Revision>,
+}
+impl Check for DreamRevertConflict {
+    fn check(&self) -> Result<(), String> {
+        self.action_id.check()?;
+        self.target_id.check()?;
+        self.expected_revision.check()?;
+        self.current_revision.check()?;
+        crate::protocol::rules::record(
+            "DreamRevertConflict",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "KnowledgeWriteReceipt", "before": 24}))]
+pub enum DreamRevertResult {
+    #[schemars(extend("x-until" = 24))]
+    Legacy(KnowledgeWriteReceipt),
+    #[schemars(extend("x-since" = 24))]
+    Current(DreamRevertOutcome),
+}
+impl Check for DreamRevertResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for DreamRevertResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 24 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 24 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DocumentTransferState {
+    Pending,
+    Shared,
+    Moved,
+    Declined,
+}
+impl Check for DocumentTransferState {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentTransferRecord {
+    pub id: Id,
+    pub revision: Revision,
+    pub state: DocumentTransferState,
+}
+impl Check for DocumentTransferRecord {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.revision.check()?;
+        self.state.check()?;
+        crate::protocol::rules::record(
+            "DocumentTransferRecord",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -4470,6 +4889,338 @@ impl Check for DocumentRecord {
         self.coverage.check()?;
         crate::protocol::rules::record(
             "DocumentRecord",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentIndexAttempt {
+    pub attempt_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub purpose: Id,
+    pub model_id: Id,
+    pub connection_id: Id,
+    pub endpoint_profile: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_model: Option<Label>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced_micro_usd: Option<Counter>,
+    pub pricing_classification: Id,
+    pub monetary_complete: bool,
+    pub state: Id,
+}
+impl Check for DocumentIndexAttempt {
+    fn check(&self) -> Result<(), String> {
+        self.attempt_id.check()?;
+        self.project_id.check()?;
+        self.purpose.check()?;
+        self.model_id.check()?;
+        self.connection_id.check()?;
+        self.endpoint_profile.check()?;
+        self.provider_model.check()?;
+        self.input_tokens.check()?;
+        self.output_tokens.check()?;
+        self.priced_micro_usd.check()?;
+        self.pricing_classification.check()?;
+        self.monetary_complete.check()?;
+        self.state.check()?;
+        crate::protocol::rules::record(
+            "DocumentIndexAttempt",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentIndexActivity {
+    pub run_id: Id,
+    pub stage: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_at_ms: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<Counter>,
+    pub attempts: Items<DocumentIndexAttempt>,
+    pub more_attempts: bool,
+}
+impl Check for DocumentIndexActivity {
+    fn check(&self) -> Result<(), String> {
+        self.run_id.check()?;
+        self.stage.check()?;
+        self.indexed_at_ms.check()?;
+        self.chunk_count.check()?;
+        self.attempts.check()?;
+        self.more_attempts.check()?;
+        crate::protocol::rules::record(
+            "DocumentIndexActivity",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentVisionOccurrence {
+    pub location: Label,
+    pub status: Id,
+}
+impl Check for DocumentVisionOccurrence {
+    fn check(&self) -> Result<(), String> {
+        self.location.check()?;
+        self.status.check()?;
+        crate::protocol::rules::record(
+            "DocumentVisionOccurrence",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentInspection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<Label>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_source: Option<Label>,
+    pub tags: ArtifactTags,
+    pub shares: Items<ProjectId>,
+    pub more_shares: bool,
+    pub vision_status: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_model: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_connection: Option<Id>,
+    pub vision_occurrences: Items<DocumentVisionOccurrence>,
+    pub more_vision_occurrences: bool,
+}
+impl Check for DocumentInspection {
+    fn check(&self) -> Result<(), String> {
+        self.original_name.check()?;
+        self.original_source.check()?;
+        self.tags.check()?;
+        self.shares.check()?;
+        self.more_shares.check()?;
+        self.vision_status.check()?;
+        self.vision_model.check()?;
+        self.vision_connection.check()?;
+        self.vision_occurrences.check()?;
+        self.more_vision_occurrences.check()?;
+        crate::protocol::rules::record(
+            "DocumentInspection",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentDetail {
+    pub id: Id,
+    pub revision: Revision,
+    pub scope_revision: Revision,
+    pub reference_revision: Revision,
+    pub scope: DataScope,
+    pub title: Label,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_version: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_selected_version_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_selected_at_ms: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_current_version_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_current_at_ms: Option<Counter>,
+    pub retained_versions: Rows<ArtifactRef>,
+    pub retained_version_count: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_version_cursor: Option<Cursor>,
+    pub retrieval_enabled: bool,
+    pub extraction_state: ItemState,
+    pub coverage: Coverage,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "DocumentIndexActivity", extend("x-since" = 28))]
+    pub index_activity: Option<DocumentIndexActivity>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "DocumentInspection", extend("x-since" = 28))]
+    pub inspection: Option<DocumentInspection>,
+}
+impl Check for DocumentDetail {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.revision.check()?;
+        self.scope_revision.check()?;
+        self.reference_revision.check()?;
+        self.scope.check()?;
+        self.title.check()?;
+        self.current_version.check()?;
+        self.selected_version.check()?;
+        self.deleted_selected_version_id.check()?;
+        self.deleted_selected_at_ms.check()?;
+        self.deleted_current_version_id.check()?;
+        self.deleted_current_at_ms.check()?;
+        self.retained_versions.check()?;
+        self.retained_version_count.check()?;
+        self.next_version_cursor.check()?;
+        self.retrieval_enabled.check()?;
+        self.extraction_state.check()?;
+        self.coverage.check()?;
+        self.index_activity.check()?;
+        self.inspection.check()?;
+        crate::protocol::rules::record(
+            "DocumentDetail",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DocumentDetail {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 28 {
+            self.index_activity = None;
+        }
+        if revision < 28 {
+            self.inspection = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentLibraryPage {
+    pub items: Rows<DocumentDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+    pub snapshot_revision: Revision,
+}
+impl Check for DocumentLibraryPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        self.snapshot_revision.check()?;
+        crate::protocol::rules::record(
+            "DocumentLibraryPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DocumentLibraryPage {
+    fn retain_revision(&mut self, revision: u32) {
+        self.items.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "DocumentRecord", "before": 25}))]
+pub enum DocumentResult {
+    #[schemars(extend("x-until" = 25))]
+    Legacy(DocumentRecord),
+    #[schemars(extend("x-since" = 25))]
+    Current(DocumentDetail),
+}
+impl Check for DocumentResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for DocumentResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if let Self::Current(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 25 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 25 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "Page", "before": 25}))]
+pub enum DocumentListResult {
+    #[schemars(extend("x-until" = 25))]
+    Legacy(Page<DocumentRecord>),
+    #[schemars(extend("x-since" = 25))]
+    Current(DocumentLibraryPage),
+}
+impl Check for DocumentListResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for DocumentListResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if let Self::Current(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 25 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 25 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolvedDocumentCitation {
+    pub citation: Citation,
+    pub text: Text,
+}
+impl Check for ResolvedDocumentCitation {
+    fn check(&self) -> Result<(), String> {
+        self.citation.check()?;
+        self.text.check()?;
+        crate::protocol::rules::record(
+            "ResolvedDocumentCitation",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -9250,6 +10001,48 @@ pub struct ImportRun {
     pub state: OperationState,
     pub imported_ids: Items<Id>,
     pub report: ArtifactRef,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Digest", extend("x-since" = 34))]
+    pub preview_digest: Option<Digest>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 34))]
+    pub source_namespace: Option<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ImportIntentMode", extend("x-since" = 34))]
+    pub mode: Option<ImportIntentMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub updated_since_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub processed: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub total: Option<Counter>,
 }
 impl Check for ImportRun {
     fn check(&self) -> Result<(), String> {
@@ -9259,8 +10052,152 @@ impl Check for ImportRun {
         self.state.check()?;
         self.imported_ids.check()?;
         self.report.check()?;
+        self.preview_digest.check()?;
+        self.source_namespace.check()?;
+        self.mode.check()?;
+        self.updated_since_ms.check()?;
+        self.processed.check()?;
+        self.total.check()?;
         crate::protocol::rules::record(
             "ImportRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for ImportRun {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 34 {
+            self.preview_digest = None;
+        }
+        if revision < 34 {
+            self.source_namespace = None;
+        }
+        if revision < 34 {
+            self.mode = None;
+        }
+        if revision < 34 {
+            self.updated_since_ms = None;
+        }
+        if revision < 34 {
+            self.processed = None;
+        }
+        if revision < 34 {
+            self.total = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum ImportIntentMode {
+    Full,
+    Delta,
+}
+impl Check for ImportIntentMode {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSettingsView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    pub source_namespace: Id,
+    pub approved: bool,
+    pub config: ImportConfig,
+}
+impl Check for ImportSettingsView {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.revision.check()?;
+        self.source_namespace.check()?;
+        self.approved.check()?;
+        self.config.check()?;
+        crate::protocol::rules::record(
+            "ImportSettingsView",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for ImportSettingsView {
+    fn retain_revision(&mut self, revision: u32) {
+        self.config.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedWorkEvidence {
+    pub id: Id,
+    pub source_namespace: Id,
+    pub source_id: Id,
+    pub kind: Label,
+    pub source_created_at_ms: Counter,
+    pub evidence: DynamicJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_reference: Option<ImportedCodeReference>,
+}
+impl Check for ImportedWorkEvidence {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.source_namespace.check()?;
+        self.source_id.check()?;
+        self.kind.check()?;
+        self.source_created_at_ms.check()?;
+        self.evidence.check()?;
+        self.current_reference.check()?;
+        crate::protocol::rules::record(
+            "ImportedWorkEvidence",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedWorkEvidencePage {
+    pub items: Rows<ImportedWorkEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for ImportedWorkEvidencePage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "ImportedWorkEvidencePage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedCodeReference {
+    pub repository_id: Id,
+    pub view_id: Id,
+    pub commit: Label,
+    pub path: RelativePath,
+}
+impl Check for ImportedCodeReference {
+    fn check(&self) -> Result<(), String> {
+        self.repository_id.check()?;
+        self.view_id.check()?;
+        self.commit.check()?;
+        self.path.check()?;
+        crate::protocol::rules::record(
+            "ImportedCodeReference",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -9275,6 +10212,20 @@ pub struct ImportConfig {
     pub work_ids: Items<Id>,
     pub include_history: bool,
     pub include_git_links: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 34))]
+    pub all_projects: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 34))]
+    pub allow_scheduled_delta: Option<bool>,
 }
 impl Check for ImportConfig {
     fn check(&self) -> Result<(), String> {
@@ -9283,11 +10234,24 @@ impl Check for ImportConfig {
         self.work_ids.check()?;
         self.include_history.check()?;
         self.include_git_links.check()?;
+        self.all_projects.check()?;
+        self.allow_scheduled_delta.check()?;
         crate::protocol::rules::record(
             "ImportConfig",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
+    }
+}
+
+impl Revisioned for ImportConfig {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 34 {
+            self.all_projects = None;
+        }
+        if revision < 34 {
+            self.allow_scheduled_delta = None;
+        }
     }
 }
 
@@ -9311,6 +10275,119 @@ impl Check for PrunePreview {
         self.expires_at_ms.check()?;
         crate::protocol::rules::record(
             "PrunePreview",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum PrunePhase {
+    Previewed,
+    Queued,
+    Applied,
+    Cancelled,
+    Refused,
+}
+impl Check for PrunePhase {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum PruneHold {
+    AuthoredHistory,
+    PublishedEvidence,
+    LiveOperation,
+    CurrentWitness,
+    UnresolvedFailure,
+    OpenConversation,
+    PendingDelivery,
+    HandoverWindow,
+    ReplayHead,
+    Referenced,
+    UnclassifiedReference,
+}
+impl Check for PruneHold {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneHeldRecord {
+    pub id: Id,
+    pub reason: PruneHold,
+}
+impl Check for PruneHeldRecord {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.reason.check()?;
+        crate::protocol::rules::record(
+            "PruneHeldRecord",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneOutcome {
+    pub records_removed: Counter,
+    pub owned_rows_removed: Counter,
+    pub settled_at_ms: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Label>,
+}
+impl Check for PruneOutcome {
+    fn check(&self) -> Result<(), String> {
+        self.records_removed.check()?;
+        self.owned_rows_removed.check()?;
+        self.settled_at_ms.check()?;
+        self.reason.check()?;
+        crate::protocol::rules::record(
+            "PruneOutcome",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneInspection {
+    pub preview: PrunePreview,
+    pub requested_cutoff_ms: Counter,
+    pub effective_cutoff_ms: Counter,
+    pub captured_at_ms: Counter,
+    pub max_items: Limit,
+    pub held: Rows<PruneHeldRecord>,
+    pub more_candidates: bool,
+    pub more_held: bool,
+    pub phase: PrunePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<PruneOutcome>,
+}
+impl Check for PruneInspection {
+    fn check(&self) -> Result<(), String> {
+        self.preview.check()?;
+        self.requested_cutoff_ms.check()?;
+        self.effective_cutoff_ms.check()?;
+        self.captured_at_ms.check()?;
+        self.max_items.check()?;
+        self.held.check()?;
+        self.more_candidates.check()?;
+        self.more_held.check()?;
+        self.phase.check()?;
+        self.operation_id.check()?;
+        self.outcome.check()?;
+        crate::protocol::rules::record(
+            "PruneInspection",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -10720,6 +11797,12 @@ impl Check for DreamSettingsRecord {
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
+    }
+}
+
+impl Revisioned for DreamSettingsRecord {
+    fn retain_revision(&mut self, revision: u32) {
+        self.config.retain_revision(revision);
     }
 }
 
@@ -13552,7 +14635,7 @@ impl Check for EvalMcpCommandPage {
 pub enum EvalSuiteOrigin {
     Shared,
     Harness,
-    #[schemars(extend("x-since" = 34))]
+    #[schemars(extend("x-since" = 38))]
     Package,
 }
 impl Check for EvalSuiteOrigin {
@@ -13564,7 +14647,7 @@ impl Check for EvalSuiteOrigin {
 impl Revisioned for EvalSuiteOrigin {
     fn retain_revision(&mut self, _revision: u32) {}
     fn check_revision(&self, revision: u32) -> Result<(), String> {
-        if revision < 34 && matches!(self, Self::Package) {
+        if revision < 38 && matches!(self, Self::Package) {
             return Err("enum variant predates its introduction: Package".into());
         }
         Ok(())
@@ -13579,7 +14662,7 @@ pub enum EvalSubjectKind {
     LessonRule,
     Routing,
     Build,
-    #[schemars(extend("x-since" = 34))]
+    #[schemars(extend("x-since" = 38))]
     PackageContribution,
 }
 impl Check for EvalSubjectKind {
@@ -13591,7 +14674,7 @@ impl Check for EvalSubjectKind {
 impl Revisioned for EvalSubjectKind {
     fn retain_revision(&mut self, _revision: u32) {}
     fn check_revision(&self, revision: u32) -> Result<(), String> {
-        if revision < 34 && matches!(self, Self::PackageContribution) {
+        if revision < 38 && matches!(self, Self::PackageContribution) {
             return Err("enum variant predates its introduction: PackageContribution".into());
         }
         Ok(())
@@ -13759,7 +14842,7 @@ pub struct EvalSuiteRecord {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "gated_member"
     )]
-    #[schemars(with = "EvalSuitePackage", extend("x-since" = 34))]
+    #[schemars(with = "EvalSuitePackage", extend("x-since" = 38))]
     pub package_origin: Option<EvalSuitePackage>,
 }
 impl Check for EvalSuiteRecord {
@@ -13794,7 +14877,7 @@ impl Check for EvalSuiteRecord {
 
 impl Revisioned for EvalSuiteRecord {
     fn retain_revision(&mut self, revision: u32) {
-        if revision < 34 {
+        if revision < 38 {
             self.package_origin = None;
         }
         self.origin.retain_revision(revision);
@@ -14669,6 +15752,122 @@ impl Check for KnowledgeReviewPage {
 impl Revisioned for KnowledgeReviewPage {
     fn retain_revision(&mut self, revision: u32) {
         self.items.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum KnowledgeRetrievalMode {
+    Hybrid,
+    LexicalOnly,
+}
+impl Check for KnowledgeRetrievalMode {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KnowledgeSearchPage {
+    pub items: Rows<KnowledgeClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+    pub mode: KnowledgeRetrievalMode,
+    pub work_limited: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 31))]
+    pub approximate_tokens: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "TokenBudget", extend("x-since" = 31))]
+    pub budget_tokens: Option<TokenBudget>,
+}
+impl Check for KnowledgeSearchPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        self.mode.check()?;
+        self.work_limited.check()?;
+        self.approximate_tokens.check()?;
+        self.budget_tokens.check()?;
+        crate::protocol::rules::record(
+            "KnowledgeSearchPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for KnowledgeSearchPage {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 31 {
+            self.approximate_tokens = None;
+        }
+        if revision < 31 {
+            self.budget_tokens = None;
+        }
+        self.items.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "Page", "before": 30}))]
+pub enum KnowledgeSearchResult {
+    #[schemars(extend("x-until" = 30))]
+    Legacy(Page<KnowledgeClaim>),
+    #[schemars(extend("x-since" = 30))]
+    Current(KnowledgeSearchPage),
+}
+impl Check for KnowledgeSearchResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for KnowledgeSearchResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 30 {
+            let legacy: Option<Page<KnowledgeClaim>> = match self {
+                Self::Current(page) => Some(Page {
+                    items: page.items.clone(),
+                    next_cursor: page.next_cursor.clone(),
+                    has_more: page.has_more,
+                }),
+                _ => None,
+            };
+            if let Some(legacy) = legacy {
+                *self = Self::Legacy(legacy);
+            }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
+        if let Self::Current(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 30 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 30 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -19368,6 +20567,9 @@ impl Revisioned for ConventionRecordResult {
                 *self = Self::Legacy(legacy);
             }
         }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
         match self {
@@ -19438,6 +20640,9 @@ impl Revisioned for ConventionReadResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
@@ -19515,6 +20720,9 @@ impl Revisioned for ConventionPageResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
         if let Self::Current(value) = self {
             value.retain_revision(revision);
@@ -19630,6 +20838,9 @@ impl Revisioned for ConventionResourcePageResult {
                 *self = Self::Legacy(legacy);
             }
         }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
         if let Self::Current(value) = self {
             value.retain_revision(revision);
         }
@@ -19709,6 +20920,9 @@ impl Revisioned for ConventionSearchPageResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
         if let Self::Current(value) = self {
             value.retain_revision(revision);

@@ -15,20 +15,25 @@ pub mod cursor;
 pub mod database;
 pub mod desktop;
 pub mod diagnostics;
+pub mod documents;
+pub mod dreaming;
 pub mod effect;
 pub(crate) mod effect_job;
 pub mod evals;
+pub mod fences;
 pub use crate::kernel::failure;
 pub mod git;
 pub mod github;
 pub mod graph;
 pub mod help;
 pub mod history;
+pub mod imports;
 pub mod indexing;
 pub mod instructions;
 pub mod jobs;
 pub mod kernel;
 pub mod knowledge;
+pub mod maintenance;
 pub mod mcp;
 pub mod navigation;
 pub mod notifications;
@@ -44,10 +49,12 @@ pub mod router;
 pub mod runs;
 pub mod schemas;
 pub mod sessions;
+pub mod update;
 pub mod usage;
 pub mod watch;
 pub mod web;
 pub mod work;
+pub mod workspace_archive;
 pub mod write_fence;
 
 use crate::context::InvocationContext;
@@ -118,6 +125,10 @@ pub fn queue_service() -> queue::QueueService {
     queue::QueueService::new(vec![
         Arc::new(artifacts::replies::ReplyQueueHook),
         Arc::new(schemas::indexing::QueueHook),
+        Arc::new(imports::QueueHook),
+        Arc::new(maintenance::QueueHook),
+        Arc::new(workspace_archive::QueueHook),
+        Arc::new(documents::indexing::QueueHook),
         Arc::new(graph::repository_analysis::QueueHook),
     ])
 }
@@ -226,6 +237,11 @@ impl UseCases {
         self
     }
 
+    pub fn with_repository_documentation(mut self, service: Arc<git::GitService>) -> Self {
+        self.register("repository_docs.generate", None, Some(service));
+        self
+    }
+
     /// One review use case backs the workspace and agent tools.
     pub fn with_reviews(mut self, service: Arc<reviews::ReviewService>) -> Self {
         for operation in [
@@ -271,9 +287,42 @@ impl UseCases {
         self
     }
 
+    /// Attaches the document library handlers to a selected gateway composition.
+    pub fn with_document_library(mut self, service: Arc<documents::DocumentLibrary>) -> Self {
+        for operation in documents::LIBRARY_OPERATIONS {
+            self.register(operation, Some(service.clone()), Some(service.clone()));
+        }
+        if service.has_indexer() {
+            for operation in documents::INDEX_OPERATIONS {
+                self.register(operation, None, Some(service.clone()));
+            }
+            for operation in documents::RETRIEVAL_OPERATIONS {
+                self.register(operation, Some(service.clone()), None);
+            }
+            if !self.has_command("indexing.cancel") {
+                self.register("indexing.cancel", None, Some(service));
+            }
+        }
+        self
+    }
+
     /// Authored guidance shares one owner across native UI, tools and durable jobs.
     pub fn with_conventions(mut self, service: Arc<conventions::ConventionService>) -> Self {
         for operation in conventions::OPERATIONS {
+            self.register(operation, Some(service.clone()), Some(service.clone()));
+        }
+        self
+    }
+
+    pub fn with_maintenance(mut self, service: Arc<maintenance::MaintenanceService>) -> Self {
+        for operation in maintenance::OPERATIONS {
+            self.register(operation, Some(service.clone()), Some(service.clone()));
+        }
+        self
+    }
+
+    pub fn with_work_imports(mut self, service: Arc<imports::ImportService>) -> Self {
+        for operation in imports::OPERATIONS {
             self.register(operation, Some(service.clone()), Some(service.clone()));
         }
         self
@@ -413,10 +462,36 @@ impl UseCases {
         self
     }
 
+    /// Registers the one Dreaming service when the native sweep owner is composed.
+    pub fn with_dreaming(mut self, service: Arc<dreaming::DreamingService>) -> Self {
+        for operation in dreaming::OPERATIONS {
+            self.register(operation, Some(service.clone()), Some(service.clone()));
+        }
+        self
+    }
+
     /// Registers the diagnostics operations of the workspace family (`DiagnosticService`).
     pub fn with_diagnostics(mut self, service: Arc<diagnostics::DiagnosticService>) -> Self {
         for op in diagnostics::OPERATIONS {
             self.register(op, Some(service.clone()), Some(service.clone()));
+        }
+        self
+    }
+
+    /// Registers the shared, signed application update service.
+    pub fn with_updates(mut self, service: Arc<update::UpdateService>) -> Self {
+        self.register(update::STATUS, Some(service.clone()), None);
+        self.register(update::APPROVE, None, Some(service));
+        self
+    }
+
+    /// Registers the native workspace manual archive and offline migration owner.
+    pub fn with_workspace_archives(
+        mut self,
+        service: Arc<workspace_archive::WorkspaceArchiveService>,
+    ) -> Self {
+        for operation in workspace_archive::OPERATIONS {
+            self.register(operation, None, Some(service.clone()));
         }
         self
     }

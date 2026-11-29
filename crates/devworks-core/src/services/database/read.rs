@@ -17,7 +17,7 @@ use crate::services::artifacts::{check_quota, host::HostArtifactPublication, ver
 use crate::services::schemas::data;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_ROWS: usize = 500;
 const MAX_BYTES: usize = 256 * 1024;
@@ -95,7 +95,9 @@ impl QueryHandler for DataExecutor {
             return Err(fault(query, DomainErrorCode::Cancelled));
         }
         let limits = DataLimits {
-            deadline: Instant::now() + Duration::from_millis(milliseconds as u64),
+            deadline: self.clock.native_deadline(
+                self.clock.monotonic_now() + Duration::from_millis(milliseconds as u64),
+            ),
             rows: (input.row_limit.get() as usize).min(MAX_ROWS),
             bytes: MAX_BYTES,
             columns: MAX_COLUMNS,
@@ -330,7 +332,7 @@ impl DataExecutor {
         let capability = query.descriptor().name.to_owned();
         let to_commit = staged.clone();
         let result = run_write(self.store.as_ref(), WriteOptions::settlement(), move |tx| {
-            if !crate::authority::authorization_holds_in(tx, &context, &authorization)? {
+            if !crate::services::fences::authorization_holds_in(tx, &context, &authorization)? {
                 return Err(StorageError::ScopeDenied);
             }
             let source = data::transaction_source(

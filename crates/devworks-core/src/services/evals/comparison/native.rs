@@ -18,13 +18,13 @@ pub struct NativeTrialPair {
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub build: Option<crate::services::evals::trial::BuildEvidence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub managed: Option<crate::services::evals::trial::ManagedTrialEvidence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_preparation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<crate::services::evals::trial::BuildEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed: Option<crate::services::evals::trial::ManagedTrialEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_evidence: Option<crate::services::evals::trial::TrialSkillEvidence>,
     pub check_id: Id,
@@ -47,6 +47,8 @@ pub struct NativeTrialStepRef {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialRunRef {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_release: Option<crate::services::evals::trial::StagedBuild>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +132,10 @@ pub fn paired_trial_contrast(
             .map(|receipt| {
                 let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
                 Ok(NativeTrialRunRef {
+                    staged_release: receipt
+                        .build
+                        .as_ref()
+                        .and_then(|b| b.staged_release.clone()),
                     verified_subject: receipt.verified_subject,
                     proposal_preparation: receipt.proposal_preparation,
                     run_id: receipt.id,
@@ -250,6 +256,11 @@ fn setup_matches(
     };
     let field = match subject.subject.kind {
         EvalSubjectKind::Routing => Some(TrialSubjectField::Model),
+        EvalSubjectKind::LessonRule
+            if receipt.subject_field == TrialSubjectField::ProposalMaterial =>
+        {
+            Some(TrialSubjectField::ProposalMaterial)
+        }
         EvalSubjectKind::Skill
         | EvalSubjectKind::Role
         | EvalSubjectKind::Convention
@@ -334,10 +345,10 @@ fn observe_trial(
         transcript: None,
         running_images: BTreeMap::new(),
         native_trial: Some(NativeTrialSummary {
-            build: receipt.build,
-            managed: receipt.managed,
             verified_subject: receipt.verified_subject,
             proposal_preparation: receipt.proposal_preparation,
+            build: receipt.build,
+            managed: receipt.managed,
             check_id: receipt.check_id,
             skill_evidence: receipt.skill_evidence,
             case_identity: receipt.case_identity,

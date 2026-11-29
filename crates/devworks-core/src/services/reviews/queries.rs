@@ -7,7 +7,7 @@ use crate::operations::{OperationInput, reviews as ops};
 use crate::ports::storage::{ReadSnapshot, StorageError};
 use crate::ports::{IdKind, QueryAnswer, QueryHandler};
 use crate::protocol::data::DataScope;
-use crate::protocol::records::{ReviewFinding, ReviewRecord};
+use crate::protocol::records::{ReviewFinding, ReviewRecord, ReviewSourceKind};
 use crate::protocol::results::OperationResult;
 use crate::protocol::support::Page;
 use crate::protocol::{CorrelationId, DomainFault, Id, ProjectId};
@@ -57,32 +57,64 @@ impl ReviewService {
             }
             1
         };
+        let repository = input.repository_id.as_ref();
+        if let Some(repository) = repository {
+            let projects = snapshot.projects();
+            crate::services::projects::visible_repository(projects, ctx, repository)?;
+            if let Some(project) = project
+                && ctx.project_id() != Some(project)
+                && !projects.members(project)?.contains(repository)
+            {
+                return Err(not_found("repository", repository).into());
+            }
+        }
         let wire = schema_revision.to_string();
-        let binding = CursorBinding::new(
-            ctx,
-            "reviews.list",
-            &[
-                project.map_or("", |project| project.0.as_str()),
-                input.root_id.as_ref().map_or("", |root| root.0.as_str()),
-                &wire,
-            ],
-            revision,
-        );
+        let mut parts = vec![
+            project.map_or("", |project| project.0.as_str()),
+            input.root_id.as_ref().map_or("", |root| root.0.as_str()),
+            &wire,
+        ];
+        if let Some(repository) = repository {
+            parts.push(repository.as_str());
+        }
+        let binding = CursorBinding::new(ctx, "reviews.list", &parts, revision);
         let page = cursor::page(
             &binding,
             &input.page,
             |after, limit| {
                 let after = page_id(after)?;
-                snapshot
-                    .git()
-                    .code_reviews(project, input.root_id.as_ref(), after.as_ref(), limit)
+                let git = snapshot.git();
+                match repository {
+                    Some(repository) => git.code_reviews_for_repository(
+                        repository,
+                        project,
+                        input.root_id.as_ref(),
+                        after.as_ref(),
+                        limit,
+                    ),
+                    None => {
+                        git.code_reviews(project, input.root_id.as_ref(), after.as_ref(), limit)
+                    }
+                }
             },
             |review| review.id.as_str().to_owned(),
         )?;
         // Local review has no representation under revision 1. Preserve the cursor even
         // when a page contains only local records invisible to an earlier client.
         let states = page.try_into_page(|row| {
-            let result: ReviewStateRecord = decode(&row.body)?;
+            let mut result: ReviewStateRecord = decode(&row.body)?;
+            if let (Some(repository), Some(local)) = (repository, result.local_binding.as_ref())
+                && local.repositories.contains(repository)
+            {
+                for source in &mut result.value.sources.0 {
+                    if &source.repository_id == repository
+                        && matches!(source.source_kind, ReviewSourceKind::InAppIndependent)
+                        && source.run_id.as_ref() == Some(&local.session_id)
+                    {
+                        source.source_id = local.actor.0.clone();
+                    }
+                }
+            }
             Ok::<_, Failure>(result.value)
         })?;
         let records = if schema_revision < super::REVISION {

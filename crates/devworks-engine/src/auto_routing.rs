@@ -61,6 +61,18 @@ pub(crate) fn unpinned_selection(
             .map_err(|error| StorageError::InvalidRecord(error.to_string()))?;
         return Ok((route.intent, route.effort));
     }
+    if let Some((run, _)) = crate::agent_turns::scheduled_job(ctx) {
+        // A scheduled run's first route is the one its job saved.
+        let run = read.jobs().job_run(run)?.ok_or(StorageError::ScopeDenied)?;
+        return match serde_json::from_str(&run.definition)
+            .map_err(|error| StorageError::InvalidRecord(error.to_string()))?
+        {
+            devworks_core::protocol::records::JobDefinition::Inference {
+                route, effort, ..
+            } => Ok((route, effort)),
+            _ => Err(StorageError::ScopeDenied),
+        };
+    }
     let existing = read.router().auto_route(session)?.is_some();
     let managed_auto = if ctx.root_id().is_some() {
         let descriptor = devworks_core::settings::catalog::descriptor(
@@ -643,13 +655,23 @@ async fn wait_for_systemone(
     loop {
         let before = wake.generation();
         check_cancel(cancel)?;
-        match crate::providers::systemone::completion(engine.store().as_ref(), ctx, operation)
-            .map_err(|fault| {
-                failure(
-                    format!("SystemOne classification: {:?}", fault.code),
-                    fault.retry,
-                )
-            })? {
+        let completion = {
+            let (store, ctx, operation) = (engine.store().clone(), ctx.clone(), operation.clone());
+            crate::store::blocking(move || {
+                Ok::<_, StorageError>(crate::providers::systemone::completion(
+                    store.as_ref(),
+                    &ctx,
+                    &operation,
+                ))
+            })
+            .await?
+        };
+        match completion.map_err(|fault| {
+            failure(
+                format!("SystemOne classification: {:?}", fault.code),
+                fault.retry,
+            )
+        })? {
             Some(OperationCompletion::Succeeded {
                 result: OperationResult::RouterDecide { value },
                 ..
@@ -787,33 +809,50 @@ async fn classify_low(
         )
         .as_bytes(),
     );
-    let (request_id, recorded) = recover_low_attempt(engine, &identity)?;
+    let (request_id, recorded) = recover_low_attempt_off_runtime(engine, &identity).await?;
     let result = if let Some(result) = recorded {
         result
     } else {
-        let Some(invocation) = low_invocation(
-            engine,
-            ctx,
-            source,
-            candidate,
-            required,
-            has_images,
-            &request_id,
-        )?
-        else {
+        let invocation = {
+            let (engine, ctx, source, candidate, required, request) = (
+                engine.clone(),
+                ctx.clone(),
+                source.clone(),
+                candidate.clone(),
+                required.to_vec(),
+                request_id.clone(),
+            );
+            crate::store::blocking(move || {
+                low_invocation(
+                    &engine, &ctx, &source, &candidate, &required, has_images, &request,
+                )
+            })
+            .await?
+        };
+        let Some(invocation) = invocation else {
             return Ok(LowResult::Unusable);
         };
-        let produced = match providers
-            .produce_cancellable(invocation, Some(cancel.clone()))
+        // The driver does synchronous store and transport work. It runs exactly as the agent
+        // turn's own provider call does (spawn_blocking + block_on, a join failure reported as a
+        // worker failure), so the two provider paths fail the same way.
+        let produced = {
+            let (providers, stopped) = (std::sync::Arc::clone(providers), cancel.clone());
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(providers.produce_cancellable(invocation, Some(stopped)))
+            })
             .await
-        {
+            .map_err(|error| TurnError::Worker(format!("Low classifier worker: {error}")))?
+        };
+        let produced = match produced {
             Ok(produced) => produced,
             Err(StorageError::Cancelled) => return Err(StorageError::Cancelled.into()),
-            Err(error) => match recover_low_attempt(engine, &identity)? {
+            Err(error) => match recover_low_attempt_off_runtime(engine, &identity).await? {
                 (_, Some(result)) => {
-                    return low_classification_from_result(
+                    return low_classification_off_runtime(
                         engine, ctx, source, candidate, request_id, result,
-                    );
+                    )
+                    .await;
                 }
                 _ if !matches!(error, StorageError::CommitUnknown | StorageError::Busy) => {
                     // A source that failed before the durable transport boundary is safe to skip.
@@ -845,7 +884,37 @@ async fn classify_low(
             _ => produced.result,
         }
     };
-    low_classification_from_result(engine, ctx, source, candidate, request_id, result)
+    low_classification_off_runtime(engine, ctx, source, candidate, request_id, result).await
+}
+
+/// [`recover_low_attempt`] off the runtime thread.
+async fn recover_low_attempt_off_runtime(
+    engine: &TurnEngine,
+    identity: &str,
+) -> Result<(Id, Option<ProviderResult>), TurnError> {
+    let (engine, identity) = (engine.clone(), identity.to_owned());
+    crate::store::blocking(move || recover_low_attempt(&engine, &identity)).await
+}
+
+/// [`low_classification_from_result`] off the runtime thread: it reads the classifier output.
+async fn low_classification_off_runtime(
+    engine: &TurnEngine,
+    ctx: &InvocationContext,
+    source: &Source,
+    candidate: &LowCandidate,
+    request_id: Id,
+    result: ProviderResult,
+) -> Result<LowResult, TurnError> {
+    let (engine, ctx, source, candidate) = (
+        engine.clone(),
+        ctx.clone(),
+        source.clone(),
+        candidate.clone(),
+    );
+    crate::store::blocking(move || {
+        low_classification_from_result(&engine, &ctx, &source, &candidate, request_id, result)
+    })
+    .await
 }
 
 /// A logical receipt may precede admission. Only an attempt that could have dispatched
@@ -1015,9 +1084,10 @@ fn low_invocation(
                     }
                 }
             }
-            (None, None) => Attribution::Workspace {
-                session_id: session.clone(),
-            },
+            (None, None) => crate::agent_turns::unrooted_attribution(ctx, session),
+            (None, Some(_)) if crate::agent_turns::scheduled_job(ctx).is_some() => {
+                crate::agent_turns::unrooted_attribution(ctx, session)
+            }
             _ => return Err(StorageError::ScopeDenied),
         };
         let output_headroom = if candidate.endpoint == "CodexSubscriptionResponses" {

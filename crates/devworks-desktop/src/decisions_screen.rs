@@ -20,6 +20,7 @@ pub struct DecisionsUi {
     pub(crate) inspecting: Option<String>,
     pub(crate) current: Option<ApprovalStatus>,
     pub rationale: String,
+    trial: DreamingControls,
     pub text: Option<ApprovalText>,
     pub decision_error: Option<String>,
     /// The Knowledge review queue of the project, every page read before it shows.
@@ -48,6 +49,108 @@ pub struct DecisionsUi {
     pub(crate) config_kinds_saving: Option<String>,
 }
 
+struct DreamingControls {
+    project: Option<String>,
+    model: String,
+    repetitions: u16,
+    max_pairs: u16,
+    max_tokens: u32,
+}
+impl Default for DreamingControls {
+    fn default() -> Self {
+        Self {
+            project: None,
+            model: String::new(),
+            repetitions: 1,
+            max_pairs: 10,
+            max_tokens: 512,
+        }
+    }
+}
+impl DreamingControls {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        p: &ApprovalViewRecord,
+        result: &serde_json::Value,
+        projects: &[(String, String)],
+        enabled: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        use devworks_core::protocol::{Id, ProjectId, data::DataScope};
+        let Some(suites) = result["suites"].as_array().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(subject) = result["subject"]["sourceId"]
+            .as_str()
+            .and_then(|s| Id::new(s).ok())
+        else {
+            return;
+        };
+        egui::CollapsingHeader::new("Run a proposal evaluation")
+            .id_salt((p.id.as_str(), subject.as_str()))
+            .show(ui, |ui| {
+                let project = match &p.scope {
+                    Some(DataScope::Project { project_id }) => Some(project_id.clone()),
+                    _ => {
+                        project_filter(ui, "Trial project", projects, &mut self.project);
+                        self.project
+                            .as_deref()
+                            .and_then(|p| Id::new(p).ok())
+                            .map(ProjectId)
+                    }
+                };
+                if project.is_none() {
+                    ui.label("Select the project whose trial environment you want to use.");
+                }
+                let label = ui.label("Trial model ID");
+                ui.text_edit_singleline(&mut self.model)
+                    .labelled_by(label.id);
+                ui.horizontal(|ui| {
+                    ui.label("Repetitions per case and arm");
+                    ui.add(egui::DragValue::new(&mut self.repetitions).range(1..=1000));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Maximum output tokens per turn");
+                    ui.add(egui::DragValue::new(&mut self.max_tokens).range(1..=4096));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Maximum total baseline and candidate pairs");
+                    ui.add(egui::DragValue::new(&mut self.max_pairs).range(1..=1000));
+                });
+                let Some(preparation) = result["preparation"].as_str() else {
+                    return;
+                };
+                let model = Id::new(self.model.trim()).ok();
+                for suite in suites {
+                    let Some(id) = suite["id"].as_str().and_then(|s| Id::new(s).ok()) else {
+                        continue;
+                    };
+                    let run = ui.add_enabled(
+                        enabled && project.is_some() && model.is_some(),
+                        egui::Button::new(format!("Evaluate with {}", id.as_str())),
+                    );
+                    if run.clicked()
+                        && let (Some(project), Some(model)) = (project.clone(), model.clone())
+                    {
+                        actions.push(Action::EvaluateDreaming(
+                            devworks_engine::trials::native::DreamingComparison {
+                                project,
+                                proposal: p.id.clone(),
+                                subject: subject.clone(),
+                                suite: id,
+                                model,
+                                repetitions: self.repetitions,
+                                max_pairs: self.max_pairs,
+                                expected_preparation: preparation.into(),
+                                max_tokens: self.max_tokens,
+                            },
+                        ));
+                    }
+                }
+            });
+    }
+}
 impl DecisionsUi {
     pub(crate) fn purge_owned(
         &mut self,
@@ -120,7 +223,7 @@ pub struct ApprovalText {
 }
 
 /// Show measured behavior and coverage alongside the signed-off result.
-fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
+pub(crate) fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or("unknown").to_owned();
     ui.strong(format!(
         "{} · {}",
@@ -408,6 +511,7 @@ pub(crate) enum Action {
     Reload,
     Inspect(String),
     Decide(bool),
+    EvaluateDreaming(devworks_engine::trials::native::DreamingComparison),
     WaitForDesktop,
     ReloadNotifications,
     Read(String),
@@ -462,6 +566,7 @@ pub(crate) fn approval_detail(
     ui: &mut Ui,
     d: &mut DecisionsUi,
     actions: &mut Vec<Action>,
+    projects: &[(String, String)],
     enabled: bool,
 ) {
     if let Some(e) = &d.decision_error {
@@ -710,6 +815,17 @@ pub(crate) fn approval_detail(
     if let Some(results) = evaluation.and_then(|v| v["subjects"].as_array()) {
         for result in results {
             eval_summary(ui, result);
+            if matches!(p.state, ApprovalState::Pending) && p.operation_kind.0 == "dreaming.propose"
+            {
+                d.trial.show(
+                    ui,
+                    p,
+                    result,
+                    projects,
+                    enabled && !stale && !changed,
+                    actions,
+                );
+            }
         }
         if override_required {
             ui.label("This change requires an explicit override. Record why you accept the evaluation result.");

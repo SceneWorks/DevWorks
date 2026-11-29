@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const EFFECT_CONSUMER: &str = "process_tool_effects";
 pub const CANCEL_CONSUMER: &str = "process_tool_cancellations";

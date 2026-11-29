@@ -1,7 +1,0 @@
-{
-  "schema": 74,
-  "policy": "dw73-model-graded-rubric-evidence-ownership-v1",
-  "additionalTables": [
-    {"table": "eval_evidence", "class": "project_owned_rows", "selector": "project_id=P", "disposition": "project_owner"}
-  ]
-}

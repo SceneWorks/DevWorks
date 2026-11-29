@@ -12,6 +12,7 @@
 Cargo.lock linguist-generated
 **/Cargo.lock linguist-generated
 docs/architecture/contracts/*.schema.json linguist-generated
+crates/devworks-core/src/services/artifacts/receipt_reply_schema_archive.tsv text eol=lf linguist-generated
 docs/architecture/contracts/*fixtures.json linguist-generated
 docs/architecture/contracts/fixture*.json linguist-generated
 docs/architecture/contracts/manifest.json linguist-generated
@@ -25,3 +26,7 @@ crates/devworks-core/src/operations/*.rs linguist-generated
 crates/devworks-core/src/registry/catalog.rs linguist-generated
 tools/contracts-eval/src/domain_generated.rs linguist-generated
 crates/devworks-test-support/src/unmodelled_generated.rs linguist-generated
+
+# Byte-exact synthetic PDF and raster fixtures.
+crates/devworks-desktop/tests/fixtures/pdf/*.pdf binary
+crates/devworks-desktop/tests/fixtures/pdf/*.png binary

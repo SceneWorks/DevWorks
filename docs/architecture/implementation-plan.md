@@ -4,9 +4,9 @@ Status: architecture baseline 1.1. This is the complete ownership and dependency
 
 ## Success and remaining commitments
 
-The register assigns all 392 requirements, 395 operations across 50 families, 494 retained source entries, 33 acceptance groups and 12 workloads. The 64 excluded source entries retain their reasons and an exclusion audit. There are 81 local slices and no unowned operations, requirements or retained entries.
+The register assigns all 392 requirements, 408 operations across 50 families, 494 retained source entries, 33 acceptance groups and 12 workloads. The 64 excluded source entries retain their reasons and an exclusion audit. There are 81 local slices and no unowned operations, requirements or retained entries.
 
-All 351 operation inputs now have candidate schema bindings, with typed qualified result tags and fault/receipt/completion contracts; no catalog input remains unbound. Actual adoption of those contracts, host authority/SDK/provider behavior, confinement, full native UI integration and all six OS/CPU builds remain implementation acceptance below. The four original architecture feasibility questions are resolved in the final review. AD76–78 adds incoming MCP support in DW-063/064; actual protocol/authentication and two-client acceptance remain explicit. A material failure returns to architecture review with alternatives, without dropping scope or expanding authority.
+All 408 operation inputs have candidate schema bindings, with typed qualified result tags and fault/receipt/completion contracts; no catalog input remains unbound. Actual adoption of those contracts, host authority/SDK/provider behavior, confinement, full native UI integration and all six OS/CPU builds remain implementation acceptance below. The four original architecture feasibility questions are resolved in the final review. AD76–78 adds incoming MCP support in DW-063/064; actual protocol/authentication and two-client acceptance remain explicit. A material failure returns to architecture review with alternatives, without dropping scope or expanding authority.
 
 [Machine-readable register](implementation-plan.json) preserves each requirement statement/status, every frozen source span/digest, resolved operation binding, acceptance text and workload specification. [Editable slice source](implementation-slices.json) owns sequencing and concrete outcomes. [Handoff gates](architecture-handoff.md) distinguish interface decisions from later production acceptance.
 
@@ -234,7 +234,7 @@ Append attributed ordered batches atomically with calls/results/checkpoints; imm
 
 Implement the recorded strict input/result/error schemas and selected-operation/mode binding, current authority, durable receipt/effect/cancellation/recovery behavior, and meaningful native success/fault cases. Expose the same domain service to native UI and applicable agent tools; no parallel business implementation. Preserve source arguments/results/quirks traced here. Do not advertise unqualified targets or infer product acceptance from fixture tests.
 
-**Operations:** `sessions.list`, `sessions.get`, `sessions.transcript`, `sessions.briefing`, `sessions.append_message`, `sessions.context_sources`, `sessions.start`, `sessions.end`, `history.events`, `history.work_lineage`, `history.git_links`, `history.evidence_links`, `history.operation_status`, `history.tool_usage`, `history.command_receipt`
+**Operations:** `sessions.list`, `sessions.get`, `sessions.transcript`, `sessions.briefing`, `sessions.append_message`, `sessions.context_sources`, `sessions.start`, `sessions.end`, `sessions.append_screen_context`, `history.events`, `history.work_lineage`, `history.git_links`, `history.evidence_links`, `history.operation_status`, `history.tool_usage`, `history.command_receipt`
 
 **Primary requirement cases:** AT-HISTORY-01, AT-HISTORY-02
 
@@ -678,7 +678,7 @@ Native Markdown/text/PDF and modern DOCX extraction, bounded diagnostics/locator
 
 Implement the recorded strict input/result/error schemas and selected-operation/mode binding, current authority, durable receipt/effect/cancellation/recovery behavior, and meaningful native success/fault cases. Expose the same domain service to native UI and applicable agent tools; no parallel business implementation. Preserve source arguments/results/quirks traced here. Do not advertise unqualified targets or infer product acceptance from fixture tests.
 
-**Operations:** `documents.import`, `documents.list`, `documents.read`, `documents.search`, `documents.share`, `documents.move`, `documents.index`, `documents.retry`, `documents.disable_retrieval`, `documents.remove_index`
+**Operations:** `documents.import`, `documents.list`, `documents.read`, `documents.search`, `documents.share`, `documents.move`, `documents.index`, `documents.retry`, `documents.disable_retrieval`, `documents.remove_index`, `documents.resolve_citation`, `documents.transfer_propose`, `documents.transfer_respond`, `documents.transfer_status`
 
 **Primary requirement cases:** AT-RAG-01, AT-RAG-02, AT-RAG-03, AT-RAG-09, AT-RAG-10, AT-RAG-04, AT-RAG-05, AT-RAG-06, AT-RAG-07, AT-RAG-08, AT-RAG-11, AT-RAG-12, AT-RAG-13, AT-DOC-01, AT-DOC-02
 
@@ -982,7 +982,7 @@ Preview/configure/apply/runs/inspection bind source snapshots and identity maps;
 
 Implement the recorded strict input/result/error schemas and selected-operation/mode binding, current authority, durable receipt/effect/cancellation/recovery behavior, and meaningful native success/fault cases. Expose the same domain service to native UI and applicable agent tools; no parallel business implementation. Preserve source arguments/results/quirks traced here. Do not advertise unqualified targets or infer product acceptance from fixture tests.
 
-**Operations:** `imports.preview`, `imports.configure`, `imports.apply`, `imports.runs`, `imports.inspect`
+**Operations:** `imports.preview`, `imports.configure`, `imports.apply`, `imports.runs`, `imports.inspect`, `imports.settings`, `imports.history`, `imports.cancel`, `imports.sync`
 
 **Primary requirement cases:** AT-IMPORT-01, AT-IMPORT-02
 
@@ -998,7 +998,7 @@ Diagnostics/index runs/messages/sessions have distinct eligibility, authored his
 
 Implement the recorded strict input/result/error schemas and selected-operation/mode binding, current authority, durable receipt/effect/cancellation/recovery behavior, and meaningful native success/fault cases. Expose the same domain service to native UI and applicable agent tools; no parallel business implementation. Preserve source arguments/results/quirks traced here. Do not advertise unqualified targets or infer product acceptance from fixture tests.
 
-**Operations:** `maintenance.prune_diagnostics`, `maintenance.prune_index_runs`, `maintenance.prune_messages`, `maintenance.prune_sessions`
+**Operations:** `maintenance.prune_diagnostics`, `maintenance.prune_index_runs`, `maintenance.prune_messages`, `maintenance.prune_sessions`, `maintenance.inspect`, `maintenance.scheduled_prune`, `maintenance.cancel`
 
 **Primary requirement cases:** AT-OPS-01, AT-OPS-02
 
@@ -1342,7 +1342,7 @@ Production grading shows which skills reach sessions and get opened, and how muc
 
 Implement the recorded strict input/result/error schemas and selected-operation/mode binding, current authority, durable receipt/effect/cancellation/recovery behavior, and meaningful native success/fault cases. Expose the same domain service to native UI and applicable agent tools; no parallel business implementation. Preserve source arguments/results/quirks traced here. Do not advertise unqualified targets or infer product acceptance from fixture tests.
 
-**Operations:** DW-71 owns evals.grade/results; additional operation contracts are introduced with their owning implementation items
+**Operations:** `evals.skill_delivery_report`
 
 **Primary requirement cases:** AT-EVAL-16
 

@@ -44,6 +44,39 @@ impl EvalSupervisor {
         pairs: Vec<NativeTrialPair>,
         rubrics: Vec<RubricSelection>,
     ) -> Result<(), StorageError> {
+        self.record_checked_proposal_comparison(
+            ctx,
+            scope,
+            change,
+            prepared,
+            project,
+            definition,
+            pairs,
+            rubrics,
+            |_, _, _| Ok(()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_checked_proposal_comparison(
+        &self,
+        ctx: &InvocationContext,
+        scope: ConfigScope,
+        change: Change,
+        prepared: String,
+        project: ProjectId,
+        definition: ComparisonDefinition,
+        pairs: Vec<NativeTrialPair>,
+        rubrics: Vec<RubricSelection>,
+        check: impl FnOnce(
+            &mut dyn devworks_core::ports::storage::WriteTransaction,
+            &Change,
+            &ComparisonEvidence,
+        ) -> Result<(), StorageError>
+        + Send
+        + 'static,
+    ) -> Result<(), StorageError> {
         let cohorts = ComparisonCohorts::NativeTrials {
             project_id: project.clone(),
             pairs,
@@ -53,6 +86,7 @@ impl EvalSupervisor {
             .await?;
         let owner = ctx.clone();
         store::write(&self.store, WriteOptions::observed(), move |tx| {
+            check(tx, &change, &evidence)?;
             adoption::attach_comparison(tx, &owner, &scope, &change, &prepared, &project, &evidence)
         })
         .await

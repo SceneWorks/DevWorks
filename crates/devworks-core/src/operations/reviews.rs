@@ -26,18 +26,30 @@ pub struct ListInput {
     pub scope: DataScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<RootId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 32))]
+    pub repository_id: Option<Id>,
     pub page: PageRequest,
 }
 impl Check for ListInput {
     fn check(&self) -> Result<(), String> {
         self.scope.check()?;
         self.root_id.check()?;
+        self.repository_id.check()?;
         self.page.check()?;
         Ok(())
     }
 }
 impl Revisioned for ListInput {
-    fn retain_revision(&mut self, _: u32) {}
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 32 {
+            self.repository_id = None;
+        }
+    }
 }
 
 /// `reviews.inspect` Query input.

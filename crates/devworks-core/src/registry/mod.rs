@@ -122,6 +122,7 @@ pub(crate) type DecodeFn = fn(Value, SchemaRevision) -> Result<Decoded, Admissio
 /// One allowed mode of an operation.
 #[derive(Clone, Copy)]
 pub struct ModeBinding {
+    operation: &'static str,
     pub mode: Mode,
     pub authority: AuthorityClass,
     pub effect: EffectClass,
@@ -134,7 +135,7 @@ impl ModeBinding {
     /// JSON Schema of this mode's input at `revision` (the domain body without `kind`, or the
     /// specialized envelope without its `schemaRevision` member).
     pub fn input_schema(&self, revision: SchemaRevision) -> Schema {
-        schema_at((self.input_schema)(), revision)
+        wire_schema((self.input_schema)(), self.operation, revision)
     }
 }
 impl std::fmt::Debug for ModeBinding {
@@ -164,7 +165,7 @@ pub struct OperationDescriptor {
     /// The register binds an `OperationCompletion` contract for asynchronous outcomes. Only such
     /// an operation may answer a command with `Accepted` (a durable operation still running).
     pub completion: bool,
-    /// Every schema revision this operation accepts, ascending, starting at its explicit introduction revision.
+    /// Every schema revision this operation accepts, ascending, including recognized installer revisions.
     pub revisions: &'static [SchemaRevision],
     /// The command runs native code with the desktop user's rights or writes outside DevWorks
     /// storage. Under Project scope it needs a reviewed native grant.
@@ -204,7 +205,11 @@ impl OperationDescriptor {
     }
     /// JSON Schema of this operation's result value at `revision`.
     pub fn result_schema(&self, revision: SchemaRevision) -> Schema {
-        schema_at((self.result_schema)(), revision)
+        wire_schema((self.result_schema)(), self.name, revision)
+    }
+    /// Shape of this revision. A recognized installer alias changes only the DTO projection.
+    pub fn shape_revision(&self, revision: SchemaRevision) -> SchemaRevision {
+        shape_revision(self.name, revision)
     }
     /// Whether a request may negotiate `revision` for this operation.
     pub fn supports(&self, revision: SchemaRevision) -> bool {
@@ -220,6 +225,56 @@ impl std::fmt::Debug for OperationDescriptor {
             .field("modes", &self.modes)
             .field("revisions", &self.revisions)
             .finish_non_exhaustive()
+    }
+}
+
+/// Looks up a published installer alias for an exact operation and negotiated revision.
+pub(crate) fn aliased_schema_revision(operation: &str, revision: u32) -> Option<u32> {
+    catalog::schema_aliases(operation)
+        .iter()
+        .find_map(|&(wire, shape)| (wire == revision).then_some(shape))
+}
+
+fn shape_revision(operation: &str, revision: SchemaRevision) -> SchemaRevision {
+    SchemaRevision(aliased_schema_revision(operation, revision.0).unwrap_or(revision.0))
+}
+
+/// An earlier installer bound native schemas by both structure and their revision metadata.
+fn wire_schema(schema: Schema, operation: &str, revision: SchemaRevision) -> Schema {
+    let Some(shape) = aliased_schema_revision(operation, revision.0) else {
+        return schema_at(schema, revision);
+    };
+    let mut projected = revision_document(&schema.to_value(), shape);
+    restore_wire_markers(
+        &mut projected,
+        catalog::schema_aliases(operation),
+        revision.0,
+    );
+    Schema::try_from(projected).expect("an installer revision document is still a schema")
+}
+
+fn restore_wire_markers(schema: &mut Value, aliases: &[(u32, u32)], wire: u32) {
+    match schema {
+        Value::Object(fields) => {
+            if let Some(since) = fields.get_mut("x-since")
+                && let Some(canonical) = since.as_u64()
+                && let Some(original) = aliases
+                    .iter()
+                    .filter_map(|&(alias, shape)| {
+                        (alias <= wire && canonical == u64::from(shape)).then_some(alias)
+                    })
+                    .max()
+            {
+                *since = Value::from(original);
+            }
+            fields
+                .values_mut()
+                .for_each(|value| restore_wire_markers(value, aliases, wire));
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|value| restore_wire_markers(value, aliases, wire)),
+        _ => {}
     }
 }
 

@@ -18,14 +18,15 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -146,6 +147,15 @@ pub(super) fn spawn(spec: &ProcessSpec) -> Result<Box<dyn ProcessTree>, ProcessE
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
     }
+    if let Some(memory) = spec.memory_limit_bytes {
+        if memory == 0 {
+            return Err(ProcessError::EnforcementUnavailable(
+                "zero memory limit".into(),
+            ));
+        }
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = memory;
+    }
     // SAFETY: a correctly sized extended limit structure for this information class.
     let ok = unsafe {
         SetInformationJobObject(
@@ -161,6 +171,27 @@ pub(super) fn spawn(spec: &ProcessSpec) -> Result<Box<dyn ProcessTree>, ProcessE
         } else {
             ProcessError::Ownership(last_error("configure the job"))
         });
+    }
+    if let Some(memory) = spec.memory_limit_bytes {
+        // SAFETY: the owned job and fully sized output hold the extended limit record.
+        let mut observed: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        let read = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&mut observed as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if read == 0
+            || observed.ProcessMemoryLimit != memory
+            || observed.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY == 0
+        {
+            return Err(ProcessError::EnforcementUnavailable(
+                "job memory ceiling readback failed".into(),
+            ));
+        }
     }
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
@@ -498,6 +529,29 @@ pub(super) fn inspect_external(identity: &NativeIdentity) -> ExternalProcessStat
         },
         Err(status) => status,
     }
+}
+
+pub(super) fn parent_pid() -> Option<u32> {
+    // SAFETY: the snapshot owns its handle and the entry advertises the Win32 structure size.
+    let snapshot = Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if snapshot.0 == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let own = std::process::id();
+    // SAFETY: handle and entry remain valid for each call.
+    let mut valid = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while valid != 0 {
+        if entry.th32ProcessID == own {
+            return Some(entry.th32ParentProcessID);
+        }
+        // SAFETY: same validated snapshot and writable fixed-size entry as above.
+        valid = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    None
 }
 
 pub(super) fn current_identity() -> Option<NativeIdentity> {

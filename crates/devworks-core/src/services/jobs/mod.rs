@@ -109,20 +109,17 @@ pub const RUN_CAPABILITY: &str = "jobs.run";
 /// retained CodeGraph job type to (`job:src/CodeGraph.Jobs/Jobs/*`), plus approved native schema sync.
 /// Only those with a registered
 /// use case are offered and accepted ([`NativeCatalog::qualified`]).
-pub const MAINTENANCE_OPERATIONS: [&str; 15] = [
-    "maintenance.prune_diagnostics",
+pub const MAINTENANCE_OPERATIONS: [&str; 12] = [
+    super::maintenance::SCHEDULED_OPERATION,
     "analysis.community_analysis",
     "indexing.discover",
     "dreaming.run",
-    "maintenance.prune_index_runs",
     "conventions.index",
     "analysis.link_and_detect",
     "analysis.process_batch",
-    "maintenance.prune_messages",
-    "maintenance.prune_sessions",
     "indexing.reindex",
     "help.generate_capability_docs",
-    "imports.apply",
+    super::imports::SYNC_OPERATION,
     "schemas.index",
     crate::services::packages::workflow::OPERATION,
 ];
@@ -320,7 +317,7 @@ pub(crate) fn job_target(job: &StoredJob) -> Option<ProjectId> {
 }
 /// The project a run acts on: [`target_project`] of the run's own snapshot (the definition it
 /// was queued with), never its job's current definition, which an edit may have retargeted.
-pub(crate) fn run_target(run: &StoredJobRun) -> Option<ProjectId> {
+pub fn run_target(run: &StoredJobRun) -> Option<ProjectId> {
     target_project(run.project_id.as_ref(), &run.definition)
 }
 /// A project's archive epoch (advanced by every archival); 0 for an app-level scope.
@@ -618,6 +615,80 @@ impl JobService {
     pub fn config(&self) -> JobConfig {
         self.config
     }
+    /// Install the retained nightly Dreaming schedule once. The saved job is then managed by
+    /// the ordinary JobService, including edits, disabling, deletion and restore holds.
+    pub fn install_nightly_dreaming(
+        &self,
+        store: &dyn crate::ports::storage::ApplicationStore,
+    ) -> Result<(), StorageError> {
+        use crate::ports::storage::{WriteOptions, run_write};
+        use crate::protocol::records::SchemaValue;
+        use crate::protocol::support::DynamicJson;
+        let operation = "dreaming.run";
+        let capability = capability_id(operation);
+        if self.catalog.resolve(&capability) != Some(operation) {
+            return Ok(());
+        }
+        let revision = SchemaRevision(crate::services::dreaming::REVISION);
+        let schema = argument_schema(operation, revision).ok_or(StorageError::ViewUnavailable)?;
+        let schedule = Schedule::Calendar {
+            expression: BoundedText("0 2 * * *".into()),
+            timezone: BoundedText("UTC".into()),
+        };
+        let (plan, timezone) = plan_of(&schedule)
+            .map_err(|_| StorageError::InvalidRecord("invalid native Dreaming schedule".into()))?;
+        let definition = JobDefinition::Native {
+            capability_id: capability,
+            arguments: SchemaValue {
+                schema,
+                value: DynamicJson(json!({
+                    "scope":{"kind":"Workspace"},"expectedSettingsRevision":"1"
+                })),
+            },
+        };
+        run_write(store, WriteOptions::host_state(), move |tx| {
+            let id =
+                Id::new(crate::services::dreaming::NIGHTLY_JOB_ID).expect("native job identity");
+            if tx.jobs().job(&id)?.is_some() {
+                return Ok(());
+            }
+            let now = tx.now_ms();
+            let host = tx.store().host_actor.clone();
+            let epoch = tx.store().restore_epoch;
+            let job = tx.jobs().insert_job(&StoredJob {
+                id,
+                revision: 1,
+                project_id: None,
+                title: "Nightly Dreaming".into(),
+                kind: "Native".into(),
+                schedule: canonical(&schedule),
+                timezone,
+                definition: canonical(&definition),
+                enabled: true,
+                authorized: true,
+                authorized_by: Some(host.clone()),
+                hold: None,
+                activated_epoch: epoch,
+                project_epoch: 0,
+                anchor_at_ms: now,
+                next_at_ms: plan.next_after(now, now),
+                interrupted_run_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+                deleted_at_ms: None,
+            })?;
+            event(
+                tx,
+                &host,
+                None,
+                None,
+                (JOB_AGGREGATE, job.id.as_str(), job.revision),
+                "JobCreated",
+                json!({"title":job.title,"kind":job.kind,"enabled":true,"nativeDefault":true}),
+            )?;
+            Ok(())
+        })
+    }
     fn correlation(&self, ctx: &InvocationContext) -> CorrelationId {
         CorrelationId(ctx.invocation_id().clone())
     }
@@ -684,6 +755,12 @@ impl JobService {
                 let binding = descriptor
                     .binding(Mode::Command)
                     .ok_or_else(|| invalid("capability"))?;
+                if op == super::imports::SYNC_OPERATION {
+                    super::imports::validate_schedule(tx, ctx, project, &body)?;
+                }
+                if op == super::maintenance::SCHEDULED_OPERATION {
+                    super::maintenance::validate_schedule(ctx, project, &body)?;
+                }
                 (binding.decode)(body, revision).map_err(|_| invalid("arguments"))?;
                 Ok("Native")
             }
@@ -1141,6 +1218,15 @@ impl JobService {
         i: &ops::RunNowInput,
     ) -> Result<(DomainDecision, Option<OperationId>), Failure> {
         let job = visible_job(tx.jobs(), ctx, &i.job_id)?;
+        if super::maintenance::is_retention_job(&job.definition)?
+            && (!authorizes(ctx) || !job.enabled || !job.authorized)
+        {
+            return Err(refuse(
+                DomainErrorCode::PermissionDenied,
+                JOB,
+                Some(&job.id),
+            ));
+        }
         if job.revision != i.expected_revision.get() {
             return Err(conflict(
                 JOB,

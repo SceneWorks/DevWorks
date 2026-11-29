@@ -1,7 +1,0 @@
-{
-  "schema": 73,
-  "policy": "dw81-recorded-mcp-command-eval-ownership-v1",
-  "additionalTables": [
-    {"table": "mcp_eval_runs", "class": "project_owned_rows", "selector": "project_id=P", "disposition": "project_owner"}
-  ]
-}

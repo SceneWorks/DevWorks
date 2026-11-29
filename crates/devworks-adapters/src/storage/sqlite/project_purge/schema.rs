@@ -7,7 +7,7 @@ use rusqlite::Connection;
 type Definitions = Vec<(String, String, String, Option<String>)>;
 
 /// SHA-256 of the persistent schema (every `main.sqlite_schema` row) whose ownership the project
-/// purge policy documents under `docs/architecture/validation/project-purge/` were reviewed
+/// purge policy documents under `project_purge/policy/` were reviewed
 /// against. A test rebuilds that schema from `MIGRATIONS` and fails when it no longer matches, so
 /// any schema change, including a new column on an existing table, needs a deliberate policy
 /// review before purge accepts it.
@@ -69,18 +69,51 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// and session owners. The source is an observation selector and adds no ownership reference.
 /// Migration 70 gives watchers external process and direct child identities. The owning
 /// project and session are retained unchanged.
-/// Migration 71 rebuilds instructions to admit the eval suite kind, with the same columns and
+/// Migration 71 adds retrieval preferences and three per-version document index tables. The
+/// document lineage propagates from the managed artifact version to its extraction and text.
+/// Explicit version tombstones remove derived rows, and project purge classifies each row.
+/// Migration 72 adds a published lexical row per extracted block. It is classified through
+/// that block's retained version. FTS5 segments follow the projection and are maintained
+/// by the virtual table when a canonical lexical row changes.
+/// Migrations 73 and 74 add derivative embedding runs, vectors, and vision units and keys.
+/// Each follows its exact extraction or version and has a separate ownership entry.
+/// Migration 75 indexes existing embedding preparation rows and keeps the publication time on
+/// the exact document index version. Both tables retain their existing purge policies, so a
+/// retained document keeps its publication time after its previous owner's events are purged.
+/// Migration 76 adds scoped Dreaming settings, immutable instruction revisions and run and
+/// action records, plus scoped source observations. A project's settings and runs belong to
+/// that project; action evidence follows
+/// its parent run. Workspace/base records remain independent.
+/// Migration 77 adds document transfer proposals. Their custody follows both participating
+/// projects and the retained artifact, as recorded in the document-transfers policy. It uses
+/// plain foreign keys so the guarded purge deletes every reviewed row explicitly.
+/// Migration 78 adds knowledge_claim_vectors (schema78 extension): the rebuildable vector of a
+/// claim's text follows its claim (claim_id in ownedClaims), so a project's purge removes the
+/// vectors of its claims and keeps every other. It adds one foreign key to knowledge_claims
+/// and one to the shared embedding_spaces row, which it does not own; a row without a vector
+/// records an unusable provider vector. It also adds the partial expression index
+/// artifacts_knowledge_embedding_input on artifacts (no table, column or ownership edge); the
+/// Host KnowledgeEmbeddingInput artifacts it finds are deleted with the project's claims
+/// (ownedKnowledgeInferenceArtifacts).
+/// Migration 79 adds workspace-owned import configurations and run history, and project-owned
+/// mappings and retry rows. Purge selects both project-owned tables by their mapped project.
+/// Migration 80 adds workspace-owned retention previews, a diagnostics retention generation
+/// and lookup indexes. It adds no project ownership edge.
+/// Migration 81 adds workspace archive grants, proposals and restore history. The archived
+/// effect and receipt evidence has no foreign key to an active project.
+/// Migration 82 adds workspace-owned update discovery and approval state.
+/// Migration 83 rebuilds instructions to admit the eval suite kind, with the same columns and
 /// indexes. A suite is always a workspace item; a project-confined suite draft is owned through
 /// the existing confined_project_id like a confined skill draft, so the same purge rule applies.
-/// Migration 72 admits workspace package suites and keeps the same instruction item,
+/// Migration 84 admits workspace package suites and keeps the same instruction item,
 /// revision and artifact ownership. A package suite row cannot carry project confinement.
-/// Migration 73 adds immutable MCP command reports, which follow their recorded project
-/// (schema73 extension). The partial source and completion indexes change no ownership. Report deletion
+/// Migration 85 adds immutable MCP command reports, which follow their recorded project
+/// (schema85 extension). The partial source and completion indexes change no ownership. Report deletion
 /// uses the same reviewed project-purge permit as native session reports.
-/// Migration 74 stores rubric manifests, votes and human calibration labels, all owned by the
+/// Migration 86 stores rubric manifests, votes and human calibration labels, all owned by the
 /// recorded project. The calibration index adds no ownership edge.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "2eadf16b23cc55278b07d3d71be5a57a8cabf947f324da36ff99277a49b6fa97";
+    "785df920ed5d3d176ab95679e63760c3b72a0cec379a5c45aba356620026e5e9";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(
@@ -130,7 +163,7 @@ mod tests {
             actual, REVIEWED_SCHEMA_SHA256,
             "the schema built from MIGRATIONS changed, so project purge refuses every store. \
              Review each new or changed table, column, index and trigger against the purge \
-             ownership policy (docs/architecture/validation/project-purge/ and the policy \
+             ownership policy (project_purge/policy/ and the policy \
              documents loaded in project_purge/classification.rs), add a policy document for any \
              new owning shape, then set REVIEWED_SCHEMA_SHA256 in \
              crates/devworks-adapters/src/storage/sqlite/project_purge/schema.rs to {actual}."
@@ -151,7 +184,7 @@ mod tests {
         }
         let baseline: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/architecture/validation/project-purge/schema-baseline.json"
+            "/src/storage/sqlite/project_purge/policy/schema-baseline.json"
         )))
         .unwrap();
         let mut stale = Vec::new();
@@ -205,7 +238,7 @@ mod tests {
         assert!(
             stale.is_empty(),
             "schema-baseline.json lists schema objects the migrations dropped; remove them from \
-             docs/architecture/validation/project-purge/schema-baseline.json: {stale:#?}"
+             crates/devworks-adapters/src/storage/sqlite/project_purge/policy/schema-baseline.json: {stale:#?}"
         );
     }
 }

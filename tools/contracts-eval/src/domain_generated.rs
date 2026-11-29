@@ -14,6 +14,96 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub const SCHEMA_ALIASES: &[(&str, u32, u32)] = &[
+    ("evals.accept_exception", 23, 37),
+    ("evals.accept_exception", 34, 38),
+    ("evals.activate_suite", 23, 37),
+    ("evals.activate_suite", 34, 38),
+    ("evals.propose_suite", 23, 37),
+    ("evals.propose_suite", 34, 38),
+    ("evals.draft_suite", 23, 37),
+    ("evals.draft_suite", 34, 38),
+    ("evals.suite_history", 23, 37),
+    ("evals.suite_history", 34, 38),
+    ("evals.suite", 23, 37),
+    ("evals.suite", 34, 38),
+    ("evals.suites", 23, 37),
+    ("evals.suites", 34, 38),
+    ("evals.mcp_results", 35, 39),
+    ("evals.grade_mcp_command", 35, 39),
+    ("dreaming.run", 9, 24),
+    ("dreaming.runs", 9, 24),
+    ("dreaming.report", 9, 24),
+    ("dreaming.settings", 9, 24),
+    ("dreaming.instructions", 9, 24),
+    ("dreaming.propose", 9, 24),
+    ("dreaming.revert", 9, 24),
+    ("dreaming.review", 9, 24),
+    ("documents.import", 10, 25),
+    ("documents.import", 13, 28),
+    ("documents.list", 10, 25),
+    ("documents.list", 13, 28),
+    ("documents.read", 10, 25),
+    ("documents.read", 13, 28),
+    ("documents.share", 10, 25),
+    ("documents.share", 13, 28),
+    ("documents.move", 10, 25),
+    ("documents.move", 13, 28),
+    ("documents.disable_retrieval", 10, 25),
+    ("documents.disable_retrieval", 13, 28),
+    ("documents.remove_index", 10, 25),
+    ("documents.remove_index", 13, 28),
+    ("documents.resolve_citation", 11, 26),
+    ("documents.index", 12, 27),
+    ("documents.transfer_propose", 14, 29),
+    ("documents.transfer_respond", 14, 29),
+    ("documents.transfer_status", 14, 29),
+    ("imports.preview", 2, 34),
+    ("imports.preview", 19, 34),
+    ("imports.configure", 2, 34),
+    ("imports.configure", 19, 34),
+    ("imports.apply", 2, 34),
+    ("imports.apply", 19, 34),
+    ("imports.runs", 2, 34),
+    ("imports.runs", 19, 34),
+    ("imports.inspect", 2, 34),
+    ("imports.inspect", 19, 34),
+    ("imports.settings", 1, 1),
+    ("imports.settings", 2, 34),
+    ("imports.settings", 19, 34),
+    ("imports.sync", 1, 1),
+    ("imports.sync", 2, 34),
+    ("imports.sync", 19, 34),
+    ("imports.history", 1, 34),
+    ("imports.history", 19, 34),
+    ("imports.cancel", 1, 34),
+    ("imports.cancel", 19, 34),
+    ("maintenance.inspect", 1, 34),
+    ("maintenance.inspect", 19, 34),
+    ("maintenance.cancel", 1, 34),
+    ("maintenance.cancel", 19, 34),
+    ("maintenance.scheduled_prune", 1, 34),
+    ("maintenance.scheduled_prune", 19, 34),
+    ("repository_docs.generate", 14, 35),
+];
+fn aliased_schema_revision(operation: &str, wire: u32) -> Option<u32> {
+    SCHEMA_ALIASES
+        .iter()
+        .find_map(|&(name, alias, shape)| (name == operation && wire == alias).then_some(shape))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum RepositoryDocsDelivery {
+    Stage,
+    Commit,
+    CommitAndPush,
+}
+impl Check for RepositoryDocsDelivery {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PackageContent {
@@ -1823,6 +1913,20 @@ pub struct SessionRecord {
     )]
     #[schemars(with = "Counter", extend("x-since" = 2))]
     pub last_activity_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ProjectId", extend("x-since" = 33))]
+    pub project_id: Option<ProjectId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 33))]
+    pub accepts_input: Option<bool>,
 }
 impl Check for SessionRecord {
     fn check(&self) -> Result<(), String> {
@@ -1834,6 +1938,8 @@ impl Check for SessionRecord {
         self.closed.check()?;
         self.created_at_ms.check()?;
         self.last_activity_ms.check()?;
+        self.project_id.check()?;
+        self.accepts_input.check()?;
         super::domain_rules::record(
             "SessionRecord",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
@@ -1849,6 +1955,12 @@ impl Revisioned for SessionRecord {
         }
         if revision < 2 {
             self.last_activity_ms = None;
+        }
+        if revision < 33 {
+            self.project_id = None;
+        }
+        if revision < 33 {
+            self.accepts_input = None;
         }
     }
 }
@@ -2928,6 +3040,9 @@ impl Revisioned for AnalysisClusterPageResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
         if let Self::Current(value) = self {
             value.retain_revision(revision);
@@ -4399,6 +4514,13 @@ pub struct DreamRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<ArtifactRef>,
     pub proposal_ids: Items<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "DreamRunDetail", extend("x-since" = 24))]
+    pub detail: Option<DreamRunDetail>,
 }
 impl Check for DreamRun {
     fn check(&self) -> Result<(), String> {
@@ -4409,8 +4531,113 @@ impl Check for DreamRun {
         self.checkpoint.check()?;
         self.report.check()?;
         self.proposal_ids.check()?;
+        self.detail.check()?;
         super::domain_rules::record(
             "DreamRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DreamRun {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 24 {
+            self.detail = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DreamRunStatus {
+    Queued,
+    Running,
+    Disabled,
+    Busy,
+    TooSoon,
+    NoSignal,
+    Blocked,
+    BudgetExhausted,
+    Partial,
+    Failed,
+    Cancelled,
+    OutcomeUnknown,
+    ScheduledFanout,
+    Completed,
+}
+impl Check for DreamRunStatus {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DreamRunTrigger {
+    Manual,
+    Scheduled,
+    Resume,
+}
+impl Check for DreamRunTrigger {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamRunDetail {
+    pub status: DreamRunStatus,
+    pub trigger: DreamRunTrigger,
+    pub initiator: ActorId,
+    pub started_at_ms: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<Counter>,
+    pub settings_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_instruction_revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_instruction_revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Id>,
+    pub input_tokens: Counter,
+    pub output_tokens: Counter,
+    pub cost_micro_usd: Counter,
+    pub usage_uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_from: Option<Id>,
+    pub can_continue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Label>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ArtifactRef>,
+}
+impl Check for DreamRunDetail {
+    fn check(&self) -> Result<(), String> {
+        self.status.check()?;
+        self.trigger.check()?;
+        self.initiator.check()?;
+        self.started_at_ms.check()?;
+        self.ended_at_ms.check()?;
+        self.settings_revision.check()?;
+        self.base_instruction_revision.check()?;
+        self.project_instruction_revision.check()?;
+        self.model_id.check()?;
+        self.connection_id.check()?;
+        self.input_tokens.check()?;
+        self.output_tokens.check()?;
+        self.cost_micro_usd.check()?;
+        self.usage_uncertain.check()?;
+        self.continued_from.check()?;
+        self.can_continue.check()?;
+        self.reason.check()?;
+        self.journal_digest.check()?;
+        self.evidence.check()?;
+        super::domain_rules::record(
+            "DreamRunDetail",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -4425,6 +4652,55 @@ pub struct DreamConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_id: Option<Id>,
     pub batch_limit: Limit,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 24))]
+    pub model_id: Option<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "EffortName", extend("x-since" = 24))]
+    pub effort: Option<EffortName>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 24))]
+    pub minimum_interval_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "PositiveCounter", extend("x-since" = 24))]
+    pub max_turns: Option<PositiveCounter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "PositiveCounter", extend("x-since" = 24))]
+    pub max_tokens: Option<PositiveCounter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "PositiveCounter", extend("x-since" = 24))]
+    pub max_elapsed_ms: Option<PositiveCounter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 24))]
+    pub max_micro_usd: Option<Counter>,
 }
 impl Check for DreamConfig {
     fn check(&self) -> Result<(), String> {
@@ -4432,8 +4708,232 @@ impl Check for DreamConfig {
         self.instructions.check()?;
         self.schedule_id.check()?;
         self.batch_limit.check()?;
+        self.model_id.check()?;
+        self.effort.check()?;
+        self.minimum_interval_ms.check()?;
+        self.max_turns.check()?;
+        self.max_tokens.check()?;
+        self.max_elapsed_ms.check()?;
+        self.max_micro_usd.check()?;
         super::domain_rules::record(
             "DreamConfig",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DreamConfig {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 24 {
+            self.model_id = None;
+        }
+        if revision < 24 {
+            self.effort = None;
+        }
+        if revision < 24 {
+            self.minimum_interval_ms = None;
+        }
+        if revision < 24 {
+            self.max_turns = None;
+        }
+        if revision < 24 {
+            self.max_tokens = None;
+        }
+        if revision < 24 {
+            self.max_elapsed_ms = None;
+        }
+        if revision < 24 {
+            self.max_micro_usd = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DreamEvidenceKind {
+    Knowledge,
+    Lesson,
+    Review,
+    RepositorySource,
+    Graph,
+    Work,
+    PriorAction,
+}
+impl Check for DreamEvidenceKind {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamEvidenceReference {
+    pub kind: DreamEvidenceKind,
+    pub reference: Text,
+    pub fingerprint: Digest,
+    pub summary: Content,
+}
+impl Check for DreamEvidenceReference {
+    fn check(&self) -> Result<(), String> {
+        self.kind.check()?;
+        self.reference.check()?;
+        self.fingerprint.check()?;
+        self.summary.check()?;
+        super::domain_rules::record(
+            "DreamEvidenceReference",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum DreamProposalChange {
+    Retract {},
+    Supersede { replacement: ClaimDraft },
+    Merge { other: RevisionedRef },
+    SkillDraft {},
+    HookDraft {},
+    TestDraft {},
+}
+impl Check for DreamProposalChange {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Retract {} => {}
+            Self::Supersede { replacement } => {
+                replacement.check()?;
+            }
+            Self::Merge { other } => {
+                other.check()?;
+            }
+            Self::SkillDraft {} => {}
+            Self::HookDraft {} => {}
+            Self::TestDraft {} => {}
+        }
+        Ok(())
+    }
+}
+
+impl Revisioned for DreamProposalChange {
+    fn retain_revision(&mut self, revision: u32) {
+        match self {
+            Self::Supersede { replacement, .. } => {
+                replacement.retain_revision(revision);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamRevertOutcome {
+    pub run_id: Id,
+    pub applied: Rows<Id>,
+    pub conflicts: Rows<DreamRevertConflict>,
+    pub remaining: Counter,
+}
+impl Check for DreamRevertOutcome {
+    fn check(&self) -> Result<(), String> {
+        self.run_id.check()?;
+        self.applied.check()?;
+        self.conflicts.check()?;
+        self.remaining.check()?;
+        super::domain_rules::record(
+            "DreamRevertOutcome",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DreamRevertConflict {
+    pub action_id: Id,
+    pub target_id: Id,
+    pub expected_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<Revision>,
+}
+impl Check for DreamRevertConflict {
+    fn check(&self) -> Result<(), String> {
+        self.action_id.check()?;
+        self.target_id.check()?;
+        self.expected_revision.check()?;
+        self.current_revision.check()?;
+        super::domain_rules::record(
+            "DreamRevertConflict",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "KnowledgeWriteReceipt", "before": 24}))]
+pub enum DreamRevertResult {
+    #[schemars(extend("x-until" = 24))]
+    Legacy(KnowledgeWriteReceipt),
+    #[schemars(extend("x-since" = 24))]
+    Current(DreamRevertOutcome),
+}
+impl Check for DreamRevertResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for DreamRevertResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 24 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 24 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum DocumentTransferState {
+    Pending,
+    Shared,
+    Moved,
+    Declined,
+}
+impl Check for DocumentTransferState {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentTransferRecord {
+    pub id: Id,
+    pub revision: Revision,
+    pub state: DocumentTransferState,
+}
+impl Check for DocumentTransferRecord {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.revision.check()?;
+        self.state.check()?;
+        super::domain_rules::record(
+            "DocumentTransferRecord",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -4466,6 +4966,338 @@ impl Check for DocumentRecord {
         self.coverage.check()?;
         super::domain_rules::record(
             "DocumentRecord",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentIndexAttempt {
+    pub attempt_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub purpose: Id,
+    pub model_id: Id,
+    pub connection_id: Id,
+    pub endpoint_profile: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_model: Option<Label>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced_micro_usd: Option<Counter>,
+    pub pricing_classification: Id,
+    pub monetary_complete: bool,
+    pub state: Id,
+}
+impl Check for DocumentIndexAttempt {
+    fn check(&self) -> Result<(), String> {
+        self.attempt_id.check()?;
+        self.project_id.check()?;
+        self.purpose.check()?;
+        self.model_id.check()?;
+        self.connection_id.check()?;
+        self.endpoint_profile.check()?;
+        self.provider_model.check()?;
+        self.input_tokens.check()?;
+        self.output_tokens.check()?;
+        self.priced_micro_usd.check()?;
+        self.pricing_classification.check()?;
+        self.monetary_complete.check()?;
+        self.state.check()?;
+        super::domain_rules::record(
+            "DocumentIndexAttempt",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentIndexActivity {
+    pub run_id: Id,
+    pub stage: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_at_ms: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<Counter>,
+    pub attempts: Items<DocumentIndexAttempt>,
+    pub more_attempts: bool,
+}
+impl Check for DocumentIndexActivity {
+    fn check(&self) -> Result<(), String> {
+        self.run_id.check()?;
+        self.stage.check()?;
+        self.indexed_at_ms.check()?;
+        self.chunk_count.check()?;
+        self.attempts.check()?;
+        self.more_attempts.check()?;
+        super::domain_rules::record(
+            "DocumentIndexActivity",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentVisionOccurrence {
+    pub location: Label,
+    pub status: Id,
+}
+impl Check for DocumentVisionOccurrence {
+    fn check(&self) -> Result<(), String> {
+        self.location.check()?;
+        self.status.check()?;
+        super::domain_rules::record(
+            "DocumentVisionOccurrence",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentInspection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<Label>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_source: Option<Label>,
+    pub tags: ArtifactTags,
+    pub shares: Items<ProjectId>,
+    pub more_shares: bool,
+    pub vision_status: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_model: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_connection: Option<Id>,
+    pub vision_occurrences: Items<DocumentVisionOccurrence>,
+    pub more_vision_occurrences: bool,
+}
+impl Check for DocumentInspection {
+    fn check(&self) -> Result<(), String> {
+        self.original_name.check()?;
+        self.original_source.check()?;
+        self.tags.check()?;
+        self.shares.check()?;
+        self.more_shares.check()?;
+        self.vision_status.check()?;
+        self.vision_model.check()?;
+        self.vision_connection.check()?;
+        self.vision_occurrences.check()?;
+        self.more_vision_occurrences.check()?;
+        super::domain_rules::record(
+            "DocumentInspection",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentDetail {
+    pub id: Id,
+    pub revision: Revision,
+    pub scope_revision: Revision,
+    pub reference_revision: Revision,
+    pub scope: DataScope,
+    pub title: Label,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_version: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_selected_version_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_selected_at_ms: Option<Counter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_current_version_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_current_at_ms: Option<Counter>,
+    pub retained_versions: Rows<ArtifactRef>,
+    pub retained_version_count: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_version_cursor: Option<Cursor>,
+    pub retrieval_enabled: bool,
+    pub extraction_state: ItemState,
+    pub coverage: Coverage,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "DocumentIndexActivity", extend("x-since" = 28))]
+    pub index_activity: Option<DocumentIndexActivity>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "DocumentInspection", extend("x-since" = 28))]
+    pub inspection: Option<DocumentInspection>,
+}
+impl Check for DocumentDetail {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.revision.check()?;
+        self.scope_revision.check()?;
+        self.reference_revision.check()?;
+        self.scope.check()?;
+        self.title.check()?;
+        self.current_version.check()?;
+        self.selected_version.check()?;
+        self.deleted_selected_version_id.check()?;
+        self.deleted_selected_at_ms.check()?;
+        self.deleted_current_version_id.check()?;
+        self.deleted_current_at_ms.check()?;
+        self.retained_versions.check()?;
+        self.retained_version_count.check()?;
+        self.next_version_cursor.check()?;
+        self.retrieval_enabled.check()?;
+        self.extraction_state.check()?;
+        self.coverage.check()?;
+        self.index_activity.check()?;
+        self.inspection.check()?;
+        super::domain_rules::record(
+            "DocumentDetail",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DocumentDetail {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 28 {
+            self.index_activity = None;
+        }
+        if revision < 28 {
+            self.inspection = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentLibraryPage {
+    pub items: Rows<DocumentDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+    pub snapshot_revision: Revision,
+}
+impl Check for DocumentLibraryPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        self.snapshot_revision.check()?;
+        super::domain_rules::record(
+            "DocumentLibraryPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for DocumentLibraryPage {
+    fn retain_revision(&mut self, revision: u32) {
+        self.items.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "DocumentRecord", "before": 25}))]
+pub enum DocumentResult {
+    #[schemars(extend("x-until" = 25))]
+    Legacy(DocumentRecord),
+    #[schemars(extend("x-since" = 25))]
+    Current(DocumentDetail),
+}
+impl Check for DocumentResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for DocumentResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if let Self::Current(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 25 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 25 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "Page", "before": 25}))]
+pub enum DocumentListResult {
+    #[schemars(extend("x-until" = 25))]
+    Legacy(Page<DocumentRecord>),
+    #[schemars(extend("x-since" = 25))]
+    Current(DocumentLibraryPage),
+}
+impl Check for DocumentListResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for DocumentListResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if let Self::Current(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 25 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 25 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolvedDocumentCitation {
+    pub citation: Citation,
+    pub text: Text,
+}
+impl Check for ResolvedDocumentCitation {
+    fn check(&self) -> Result<(), String> {
+        self.citation.check()?;
+        self.text.check()?;
+        super::domain_rules::record(
+            "ResolvedDocumentCitation",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -9257,6 +10089,48 @@ pub struct ImportRun {
     pub state: OperationState,
     pub imported_ids: Items<Id>,
     pub report: ArtifactRef,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Digest", extend("x-since" = 34))]
+    pub preview_digest: Option<Digest>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 34))]
+    pub source_namespace: Option<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ImportIntentMode", extend("x-since" = 34))]
+    pub mode: Option<ImportIntentMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub updated_since_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub processed: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub total: Option<Counter>,
 }
 impl Check for ImportRun {
     fn check(&self) -> Result<(), String> {
@@ -9266,8 +10140,152 @@ impl Check for ImportRun {
         self.state.check()?;
         self.imported_ids.check()?;
         self.report.check()?;
+        self.preview_digest.check()?;
+        self.source_namespace.check()?;
+        self.mode.check()?;
+        self.updated_since_ms.check()?;
+        self.processed.check()?;
+        self.total.check()?;
         super::domain_rules::record(
             "ImportRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for ImportRun {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 34 {
+            self.preview_digest = None;
+        }
+        if revision < 34 {
+            self.source_namespace = None;
+        }
+        if revision < 34 {
+            self.mode = None;
+        }
+        if revision < 34 {
+            self.updated_since_ms = None;
+        }
+        if revision < 34 {
+            self.processed = None;
+        }
+        if revision < 34 {
+            self.total = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum ImportIntentMode {
+    Full,
+    Delta,
+}
+impl Check for ImportIntentMode {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSettingsView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    pub source_namespace: Id,
+    pub approved: bool,
+    pub config: ImportConfig,
+}
+impl Check for ImportSettingsView {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.revision.check()?;
+        self.source_namespace.check()?;
+        self.approved.check()?;
+        self.config.check()?;
+        super::domain_rules::record(
+            "ImportSettingsView",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for ImportSettingsView {
+    fn retain_revision(&mut self, revision: u32) {
+        self.config.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedWorkEvidence {
+    pub id: Id,
+    pub source_namespace: Id,
+    pub source_id: Id,
+    pub kind: Label,
+    pub source_created_at_ms: Counter,
+    pub evidence: DynamicJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_reference: Option<ImportedCodeReference>,
+}
+impl Check for ImportedWorkEvidence {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.source_namespace.check()?;
+        self.source_id.check()?;
+        self.kind.check()?;
+        self.source_created_at_ms.check()?;
+        self.evidence.check()?;
+        self.current_reference.check()?;
+        super::domain_rules::record(
+            "ImportedWorkEvidence",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedWorkEvidencePage {
+    pub items: Rows<ImportedWorkEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for ImportedWorkEvidencePage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        super::domain_rules::record(
+            "ImportedWorkEvidencePage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedCodeReference {
+    pub repository_id: Id,
+    pub view_id: Id,
+    pub commit: Label,
+    pub path: RelativePath,
+}
+impl Check for ImportedCodeReference {
+    fn check(&self) -> Result<(), String> {
+        self.repository_id.check()?;
+        self.view_id.check()?;
+        self.commit.check()?;
+        self.path.check()?;
+        super::domain_rules::record(
+            "ImportedCodeReference",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -9282,6 +10300,20 @@ pub struct ImportConfig {
     pub work_ids: Items<Id>,
     pub include_history: bool,
     pub include_git_links: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 34))]
+    pub all_projects: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 34))]
+    pub allow_scheduled_delta: Option<bool>,
 }
 impl Check for ImportConfig {
     fn check(&self) -> Result<(), String> {
@@ -9290,11 +10322,24 @@ impl Check for ImportConfig {
         self.work_ids.check()?;
         self.include_history.check()?;
         self.include_git_links.check()?;
+        self.all_projects.check()?;
+        self.allow_scheduled_delta.check()?;
         super::domain_rules::record(
             "ImportConfig",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
+    }
+}
+
+impl Revisioned for ImportConfig {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 34 {
+            self.all_projects = None;
+        }
+        if revision < 34 {
+            self.allow_scheduled_delta = None;
+        }
     }
 }
 
@@ -9318,6 +10363,119 @@ impl Check for PrunePreview {
         self.expires_at_ms.check()?;
         super::domain_rules::record(
             "PrunePreview",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum PrunePhase {
+    Previewed,
+    Queued,
+    Applied,
+    Cancelled,
+    Refused,
+}
+impl Check for PrunePhase {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum PruneHold {
+    AuthoredHistory,
+    PublishedEvidence,
+    LiveOperation,
+    CurrentWitness,
+    UnresolvedFailure,
+    OpenConversation,
+    PendingDelivery,
+    HandoverWindow,
+    ReplayHead,
+    Referenced,
+    UnclassifiedReference,
+}
+impl Check for PruneHold {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneHeldRecord {
+    pub id: Id,
+    pub reason: PruneHold,
+}
+impl Check for PruneHeldRecord {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.reason.check()?;
+        super::domain_rules::record(
+            "PruneHeldRecord",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneOutcome {
+    pub records_removed: Counter,
+    pub owned_rows_removed: Counter,
+    pub settled_at_ms: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Label>,
+}
+impl Check for PruneOutcome {
+    fn check(&self) -> Result<(), String> {
+        self.records_removed.check()?;
+        self.owned_rows_removed.check()?;
+        self.settled_at_ms.check()?;
+        self.reason.check()?;
+        super::domain_rules::record(
+            "PruneOutcome",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneInspection {
+    pub preview: PrunePreview,
+    pub requested_cutoff_ms: Counter,
+    pub effective_cutoff_ms: Counter,
+    pub captured_at_ms: Counter,
+    pub max_items: Limit,
+    pub held: Rows<PruneHeldRecord>,
+    pub more_candidates: bool,
+    pub more_held: bool,
+    pub phase: PrunePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<PruneOutcome>,
+}
+impl Check for PruneInspection {
+    fn check(&self) -> Result<(), String> {
+        self.preview.check()?;
+        self.requested_cutoff_ms.check()?;
+        self.effective_cutoff_ms.check()?;
+        self.captured_at_ms.check()?;
+        self.max_items.check()?;
+        self.held.check()?;
+        self.more_candidates.check()?;
+        self.more_held.check()?;
+        self.phase.check()?;
+        self.operation_id.check()?;
+        self.outcome.check()?;
+        super::domain_rules::record(
+            "PruneInspection",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -10727,6 +11885,12 @@ impl Check for DreamSettingsRecord {
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
+    }
+}
+
+impl Revisioned for DreamSettingsRecord {
+    fn retain_revision(&mut self, revision: u32) {
+        self.config.retain_revision(revision);
     }
 }
 
@@ -13562,7 +14726,7 @@ impl Check for EvalMcpCommandPage {
 pub enum EvalSuiteOrigin {
     Shared,
     Harness,
-    #[schemars(extend("x-since" = 34))]
+    #[schemars(extend("x-since" = 38))]
     Package,
 }
 impl Check for EvalSuiteOrigin {
@@ -13574,7 +14738,7 @@ impl Check for EvalSuiteOrigin {
 impl Revisioned for EvalSuiteOrigin {
     fn retain_revision(&mut self, _revision: u32) {}
     fn check_revision(&self, revision: u32) -> Result<(), String> {
-        if revision < 34 && matches!(self, Self::Package) {
+        if revision < 38 && matches!(self, Self::Package) {
             return Err("enum variant predates its introduction: Package".into());
         }
         Ok(())
@@ -13589,7 +14753,7 @@ pub enum EvalSubjectKind {
     LessonRule,
     Routing,
     Build,
-    #[schemars(extend("x-since" = 34))]
+    #[schemars(extend("x-since" = 38))]
     PackageContribution,
 }
 impl Check for EvalSubjectKind {
@@ -13601,7 +14765,7 @@ impl Check for EvalSubjectKind {
 impl Revisioned for EvalSubjectKind {
     fn retain_revision(&mut self, _revision: u32) {}
     fn check_revision(&self, revision: u32) -> Result<(), String> {
-        if revision < 34 && matches!(self, Self::PackageContribution) {
+        if revision < 38 && matches!(self, Self::PackageContribution) {
             return Err("enum variant predates its introduction: PackageContribution".into());
         }
         Ok(())
@@ -13769,7 +14933,7 @@ pub struct EvalSuiteRecord {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "gated_member"
     )]
-    #[schemars(with = "EvalSuitePackage", extend("x-since" = 34))]
+    #[schemars(with = "EvalSuitePackage", extend("x-since" = 38))]
     pub package_origin: Option<EvalSuitePackage>,
 }
 impl Check for EvalSuiteRecord {
@@ -13806,7 +14970,7 @@ impl Revisioned for EvalSuiteRecord {
     fn retain_revision(&mut self, revision: u32) {
         self.origin.retain_revision(revision);
         self.measures.retain_revision(revision);
-        if revision < 34 {
+        if revision < 38 {
             self.package_origin = None;
         }
     }
@@ -14679,6 +15843,122 @@ impl Check for KnowledgeReviewPage {
 impl Revisioned for KnowledgeReviewPage {
     fn retain_revision(&mut self, revision: u32) {
         self.items.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum KnowledgeRetrievalMode {
+    Hybrid,
+    LexicalOnly,
+}
+impl Check for KnowledgeRetrievalMode {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KnowledgeSearchPage {
+    pub items: Rows<KnowledgeClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+    pub mode: KnowledgeRetrievalMode,
+    pub work_limited: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 31))]
+    pub approximate_tokens: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "TokenBudget", extend("x-since" = 31))]
+    pub budget_tokens: Option<TokenBudget>,
+}
+impl Check for KnowledgeSearchPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        self.mode.check()?;
+        self.work_limited.check()?;
+        self.approximate_tokens.check()?;
+        self.budget_tokens.check()?;
+        super::domain_rules::record(
+            "KnowledgeSearchPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for KnowledgeSearchPage {
+    fn retain_revision(&mut self, revision: u32) {
+        self.items.retain_revision(revision);
+        if revision < 31 {
+            self.approximate_tokens = None;
+        }
+        if revision < 31 {
+            self.budget_tokens = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("x-earlier" = {"name": "Page", "before": 30}))]
+pub enum KnowledgeSearchResult {
+    #[schemars(extend("x-until" = 30))]
+    Legacy(Page<KnowledgeClaim>),
+    #[schemars(extend("x-since" = 30))]
+    Current(KnowledgeSearchPage),
+}
+impl Check for KnowledgeSearchResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(value) => value.check(),
+            Self::Current(value) => value.check(),
+        }
+    }
+}
+impl Revisioned for KnowledgeSearchResult {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 30 {
+            let legacy: Option<Page<KnowledgeClaim>> = match self {
+                Self::Current(page) => Some(Page {
+                    items: page.items.clone(),
+                    next_cursor: page.next_cursor.clone(),
+                    has_more: page.has_more,
+                }),
+                _ => None,
+            };
+            if let Some(legacy) = legacy {
+                *self = Self::Legacy(legacy);
+            }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
+        if let Self::Current(value) = self {
+            value.retain_revision(revision);
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) if revision >= 30 => {
+                Err("legacy result requires its recorded revision".into())
+            }
+            Self::Current(_) if revision < 30 => {
+                Err("current result cannot be represented at this revision".into())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -19381,6 +20661,9 @@ impl Revisioned for ConventionRecordResult {
                 *self = Self::Legacy(legacy);
             }
         }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
         match self {
@@ -19451,6 +20734,9 @@ impl Revisioned for ConventionReadResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
@@ -19528,6 +20814,9 @@ impl Revisioned for ConventionPageResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
         if let Self::Current(value) = self {
             value.retain_revision(revision);
@@ -19643,6 +20932,9 @@ impl Revisioned for ConventionResourcePageResult {
                 *self = Self::Legacy(legacy);
             }
         }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
+        }
         if let Self::Current(value) = self {
             value.retain_revision(revision);
         }
@@ -19722,6 +21014,9 @@ impl Revisioned for ConventionSearchPageResult {
             if let Some(legacy) = legacy {
                 *self = Self::Legacy(legacy);
             }
+        }
+        if let Self::Legacy(value) = self {
+            value.retain_revision(revision);
         }
         if let Self::Current(value) = self {
             value.retain_revision(revision);
@@ -21742,6 +23037,13 @@ pub enum DomainQuery {
         )]
         #[schemars(with = "bool", extend("x-since" = 2))]
         stale: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "TokenBudget", extend("x-since" = 31))]
+        budget_tokens: Option<TokenBudget>,
     },
     #[serde(rename = "knowledge.read")]
     KnowledgeRead {
@@ -21862,7 +23164,19 @@ pub enum DomainQuery {
     #[serde(rename = "dreaming.settings")]
     DreamingSettings { scope: DataScope },
     #[serde(rename = "dreaming.instructions")]
-    DreamingInstructions { scope: DataScope },
+    DreamingInstructions {
+        scope: DataScope,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "PageRequest", extend("x-since" = 24))]
+        page: Option<PageRequest>,
+    },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_status")]
+    DocumentsTransferStatus { transfer_id: Id },
     #[serde(rename = "documents.list")]
     DocumentsList {
         scope: DataScope,
@@ -21870,6 +23184,9 @@ pub enum DomainQuery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retrieval_enabled: Option<bool>,
     },
+    #[schemars(extend("x-since" = 26))]
+    #[serde(rename = "documents.resolve_citation")]
+    DocumentsResolveCitation { citation: Citation },
     #[serde(rename = "conventions.list")]
     ConventionsList {
         scope: DataScope,
@@ -22107,6 +23424,13 @@ pub enum DomainQuery {
         scope: DataScope,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_id: Option<RootId>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Id", extend("x-since" = 32))]
+        repository_id: Option<Id>,
         page: PageRequest,
     },
     #[serde(rename = "reviews.inspect")]
@@ -22749,11 +24073,55 @@ pub enum DomainQuery {
     #[serde(rename = "queue.consumer_status")]
     QueueConsumerStatus { consumer_id: Id },
     #[serde(rename = "imports.preview")]
-    ImportsPreview { config: ImportConfig },
+    ImportsPreview {
+        config: ImportConfig,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "ImportIntentMode", extend("x-since" = 34))]
+        mode: Option<ImportIntentMode>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Counter", extend("x-since" = 34))]
+        updated_since_ms: Option<Counter>,
+    },
     #[serde(rename = "imports.runs")]
-    ImportsRuns { page: PageRequest },
+    ImportsRuns {
+        page: PageRequest,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Id", extend("x-since" = 34))]
+        source_namespace: Option<Id>,
+    },
     #[serde(rename = "imports.inspect")]
     ImportsInspect { run_id: Id },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.settings")]
+    ImportsSettings {
+        source_namespace: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ImportConfig>,
+    },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.history")]
+    ImportsHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        page: PageRequest,
+    },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "maintenance.inspect")]
+    MaintenanceInspect { preview_id: Id },
     #[serde(rename = "mcp_server.status")]
     McpServerStatus {},
     #[serde(rename = "mcp_server.clients")]
@@ -22768,24 +24136,24 @@ pub enum DomainQuery {
         end_ms: Counter,
         page: PageRequest,
     },
-    #[schemars(extend("x-since" = 35))]
+    #[schemars(extend("x-since" = 39))]
     #[serde(rename = "evals.mcp_results")]
     EvalsMcpResults {
         project_id: ProjectId,
         command_id: Id,
         page: PageRequest,
     },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suites")]
     EvalsSuites { page: PageRequest },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suite")]
     EvalsSuite {
         suite_id: Id,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<Revision>,
     },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suite_history")]
     EvalsSuiteHistory { suite_id: Id, page: PageRequest },
     #[schemars(extend("x-since" = 3))]
@@ -22906,7 +24274,9 @@ impl DomainQuery {
             Self::DreamingReport { .. } => "dreaming.report",
             Self::DreamingSettings { .. } => "dreaming.settings",
             Self::DreamingInstructions { .. } => "dreaming.instructions",
+            Self::DocumentsTransferStatus { .. } => "documents.transfer_status",
             Self::DocumentsList { .. } => "documents.list",
+            Self::DocumentsResolveCitation { .. } => "documents.resolve_citation",
             Self::ConventionsList { .. } => "conventions.list",
             Self::ConventionsSearch { .. } => "conventions.search",
             Self::ConventionsResources { .. } => "conventions.resources",
@@ -22988,6 +24358,9 @@ impl DomainQuery {
             Self::ImportsPreview { .. } => "imports.preview",
             Self::ImportsRuns { .. } => "imports.runs",
             Self::ImportsInspect { .. } => "imports.inspect",
+            Self::ImportsSettings { .. } => "imports.settings",
+            Self::ImportsHistory { .. } => "imports.history",
+            Self::MaintenanceInspect { .. } => "maintenance.inspect",
             Self::McpServerStatus { .. } => "mcp_server.status",
             Self::McpServerClients { .. } => "mcp_server.clients",
             Self::EvalsResults { .. } => "evals.results",
@@ -23461,6 +24834,7 @@ impl Check for DomainQuery {
                 entry_kinds,
                 source,
                 stale,
+                budget_tokens,
             } => {
                 scope.check()?;
                 text.check()?;
@@ -23473,6 +24847,7 @@ impl Check for DomainQuery {
                 entry_kinds.check()?;
                 source.check()?;
                 stale.check()?;
+                budget_tokens.check()?;
             }
             Self::KnowledgeRead {
                 scope,
@@ -23553,8 +24928,12 @@ impl Check for DomainQuery {
             Self::DreamingSettings { scope } => {
                 scope.check()?;
             }
-            Self::DreamingInstructions { scope } => {
+            Self::DreamingInstructions { scope, page } => {
                 scope.check()?;
+                page.check()?;
+            }
+            Self::DocumentsTransferStatus { transfer_id } => {
+                transfer_id.check()?;
             }
             Self::DocumentsList {
                 scope,
@@ -23564,6 +24943,9 @@ impl Check for DomainQuery {
                 scope.check()?;
                 page.check()?;
                 retrieval_enabled.check()?;
+            }
+            Self::DocumentsResolveCitation { citation } => {
+                citation.check()?;
             }
             Self::ConventionsList {
                 scope,
@@ -23736,10 +25118,12 @@ impl Check for DomainQuery {
             Self::ReviewsList {
                 scope,
                 root_id,
+                repository_id,
                 page,
             } => {
                 scope.check()?;
                 root_id.check()?;
+                repository_id.check()?;
                 page.check()?;
             }
             Self::ReviewsInspect { review_id } => {
@@ -24228,14 +25612,43 @@ impl Check for DomainQuery {
             Self::QueueConsumerStatus { consumer_id } => {
                 consumer_id.check()?;
             }
-            Self::ImportsPreview { config } => {
+            Self::ImportsPreview {
+                config,
+                mode,
+                updated_since_ms,
+            } => {
                 config.check()?;
+                mode.check()?;
+                updated_since_ms.check()?;
             }
-            Self::ImportsRuns { page } => {
+            Self::ImportsRuns {
+                page,
+                source_namespace,
+            } => {
                 page.check()?;
+                source_namespace.check()?;
             }
             Self::ImportsInspect { run_id } => {
                 run_id.check()?;
+            }
+            Self::ImportsSettings {
+                source_namespace,
+                proposal,
+            } => {
+                source_namespace.check()?;
+                proposal.check()?;
+            }
+            Self::ImportsHistory {
+                work_id,
+                project_id,
+                page,
+            } => {
+                work_id.check()?;
+                project_id.check()?;
+                page.check()?;
+            }
+            Self::MaintenanceInspect { preview_id } => {
+                preview_id.check()?;
             }
             Self::McpServerStatus {} => {}
             Self::McpServerClients { page } => {
@@ -24346,6 +25759,7 @@ impl Check for DomainQuery {
 
 impl Revisioned for DomainQuery {
     fn retain_revision(&mut self, revision: u32) {
+        let revision = aliased_schema_revision(self.operation(), revision).unwrap_or(revision);
         match self {
             Self::SessionsBriefing {
                 item,
@@ -24456,6 +25870,7 @@ impl Revisioned for DomainQuery {
                 entry_kinds,
                 source,
                 stale,
+                budget_tokens,
                 ..
             } => {
                 if revision < 2 {
@@ -24469,6 +25884,9 @@ impl Revisioned for DomainQuery {
                 }
                 if revision < 2 {
                     *stale = None;
+                }
+                if revision < 31 {
+                    *budget_tokens = None;
                 }
             }
             Self::KnowledgeDiagnostics {
@@ -24510,6 +25928,11 @@ impl Revisioned for DomainQuery {
                 }
                 if revision < 2 {
                     *view = None;
+                }
+            }
+            Self::DreamingInstructions { page, .. } => {
+                if revision < 24 {
+                    *page = None;
                 }
             }
             Self::ConventionsList {
@@ -24595,6 +26018,11 @@ impl Revisioned for DomainQuery {
                 }
                 if revision < 3 {
                     *completion_only = None;
+                }
+            }
+            Self::ReviewsList { repository_id, .. } => {
+                if revision < 32 {
+                    *repository_id = None;
                 }
             }
             Self::ReviewsReadiness { local_target, .. } => {
@@ -24817,66 +26245,107 @@ impl Revisioned for DomainQuery {
                     *scope = None;
                 }
             }
+            Self::ImportsPreview {
+                config,
+                mode,
+                updated_since_ms,
+                ..
+            } => {
+                config.retain_revision(revision);
+                if revision < 34 {
+                    *mode = None;
+                }
+                if revision < 34 {
+                    *updated_since_ms = None;
+                }
+            }
+            Self::ImportsRuns {
+                source_namespace, ..
+            } => {
+                if revision < 34 {
+                    *source_namespace = None;
+                }
+            }
+            Self::ImportsSettings { proposal, .. } => {
+                proposal.retain_revision(revision);
+            }
             _ => {}
         }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
+        let alias = aliased_schema_revision(self.operation(), revision);
+        let revision = alias.unwrap_or(revision);
         match self {
-            Self::AgentsList { .. } if revision < 21 => {
+            Self::AgentsList { .. } if revision < 21 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AgentsHistory { .. } if revision < 7 => {
+            Self::AgentsHistory { .. } if revision < 7 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AgentsEvents { .. } if revision < 7 => {
+            Self::AgentsEvents { .. } if revision < 7 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::DatabaseMysqlReadonlyQuery { .. } if revision < 9 => {
+            Self::DatabaseMysqlReadonlyQuery { .. } if revision < 9 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::DatabaseSensitiveColumns { .. } if revision < 9 => {
+            Self::DatabaseSensitiveColumns { .. } if revision < 9 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AddonsInvocation { .. } if revision < 8 => {
+            Self::DocumentsTransferStatus { .. } if revision < 29 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsSkillDeliveryReport { .. } if revision < 36 => {
+            Self::DocumentsResolveCitation { .. } if revision < 26 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsMcpResults { .. } if revision < 35 => {
+            Self::AddonsInvocation { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsSuites { .. } if revision < 23 => {
+            Self::ImportsSettings { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsSuite { .. } if revision < 23 => {
+            Self::ImportsHistory { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsSuiteHistory { .. } if revision < 23 => {
+            Self::MaintenanceInspect { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::NextWorkInspectQueue { .. } if revision < 3 => {
+            Self::EvalsSkillDeliveryReport { .. } if revision < 36 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::ApprovalsReviewQueue { .. } if revision < 3 => {
+            Self::EvalsMcpResults { .. } if revision < 39 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::RouterEmbeddingSpaces { .. } if revision < 3 => {
+            Self::EvalsSuites { .. } if revision < 37 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::ProjectsPurgeManifest { .. } if revision < 6 => {
+            Self::EvalsSuite { .. } if revision < 37 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::ProjectsPurgeStatus { .. } if revision < 6 => {
+            Self::EvalsSuiteHistory { .. } if revision < 37 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::WatchList { .. } if revision < 8 => {
+            Self::NextWorkInspectQueue { .. } if revision < 3 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::WatchInspect { .. } if revision < 8 => {
+            Self::ApprovalsReviewQueue { .. } if revision < 3 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::SchemasCodeReferences { .. } if revision < 8 => {
+            Self::RouterEmbeddingSpaces { .. } if revision < 3 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::ProjectsPurgeManifest { .. } if revision < 6 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::ProjectsPurgeStatus { .. } if revision < 6 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::WatchList { .. } if revision < 8 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::WatchInspect { .. } if revision < 8 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::SchemasCodeReferences { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
             Self::RepositoriesNodes { scope, .. } if revision >= 3 && scope.is_none() => {
@@ -25364,6 +26833,13 @@ pub enum DomainCommand {
         session_id: Id,
         expected_revision: Revision,
     },
+    #[schemars(extend("x-since" = 23))]
+    #[serde(rename = "sessions.append_screen_context")]
+    SessionsAppendScreenContext {
+        session_id: Id,
+        screen_id: Id,
+        context: Text,
+    },
     #[serde(rename = "indexing.index")]
     IndexingIndex {
         scope: DataScope,
@@ -25753,6 +27229,13 @@ pub enum DomainCommand {
         expected_settings_revision: Revision,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_run_id: Option<Id>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Id", extend("x-since" = 24))]
+        cancel_run_id: Option<Id>,
     },
     #[serde(rename = "dreaming.settings")]
     DreamingSettings {
@@ -25772,13 +27255,55 @@ pub enum DomainCommand {
         expected_revision: Revision,
         claim_ids: NonEmpty<RevisionedRef>,
         content: ArtifactRef,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "DreamProposalChange", extend("x-since" = 24))]
+        change: Option<DreamProposalChange>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "NonEmpty<DreamEvidenceReference>", extend("x-since" = 24))]
+        evidence: Option<NonEmpty<DreamEvidenceReference>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Content", extend("x-since" = 24))]
+        rationale: Option<Content>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Content", extend("x-since" = 24))]
+        prevalence: Option<Content>,
     },
     #[serde(rename = "dreaming.revert")]
+    #[schemars(extend("oneOf" = [{"required": ["kind", "runId", "expectedRevision", "proposalId", "expectedChangeDigest"], "x-until": 24}, {"required": ["kind", "runId", "expectedRevision", "proposalId", "expectedChangeDigest"], "not": {"anyOf": [{"required": ["allChanges"]}]}, "x-since": 24}, {"required": ["kind", "runId", "expectedRevision", "expectedChangeDigest", "allChanges"], "not": {"anyOf": [{"required": ["proposalId"]}]}, "x-since": 24}]))]
     DreamingRevert {
         run_id: Id,
         expected_revision: Revision,
-        proposal_id: Id,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Id")]
+        proposal_id: Option<Id>,
         expected_change_digest: Digest,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "bool", extend("x-since" = 24, "const" = true))]
+        all_changes: Option<bool>,
     },
     #[serde(rename = "dreaming.review")]
     DreamingReview {
@@ -25786,6 +27311,23 @@ pub enum DomainCommand {
         expected_revision: Revision,
         decision: ProposalDecision,
         rationale: Content,
+    },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_propose")]
+    DocumentsTransferPropose {
+        document_id: Id,
+        expected_document_revision: Revision,
+        expected_scope_revision: Revision,
+        destination_root_id: RootId,
+        source_needs_document: bool,
+        summary: Label,
+    },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_respond")]
+    DocumentsTransferRespond {
+        transfer_id: Id,
+        expected_revision: Revision,
+        destination_needs_document: bool,
     },
     #[serde(rename = "documents.import")]
     DocumentsImport {
@@ -25802,6 +27344,13 @@ pub enum DomainCommand {
         document_id: Id,
         version_id: Id,
         expected_revision: Revision,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "bool", extend("x-since" = 27))]
+        reextract: Option<bool>,
     },
     #[serde(rename = "documents.retry")]
     DocumentsRetry {
@@ -26733,6 +28282,13 @@ pub enum DomainCommand {
         expected_revision: Revision,
         binary_digest: Digest,
         proposal_id: Id,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Text", extend("x-since" = 40))]
+        evaluation_reason: Option<Text>,
     },
     #[serde(rename = "repositories.remove_index")]
     RepositoriesRemoveIndex {
@@ -26770,6 +28326,13 @@ pub enum DomainCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<Revision>,
         config: ImportConfig,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "bool", extend("x-since" = 34))]
+        approve: Option<bool>,
     },
     #[serde(rename = "imports.apply")]
     ImportsApply {
@@ -26777,6 +28340,18 @@ pub enum DomainCommand {
         expected_revision: Revision,
         source_snapshot: Digest,
         preview_digest: Digest,
+    },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.cancel")]
+    ImportsCancel {
+        run_id: Id,
+        expected_revision: Revision,
+    },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.sync")]
+    ImportsSync {
+        config_id: Id,
+        expected_revision: Revision,
     },
     #[serde(rename = "maintenance.prune_diagnostics")]
     MaintenancePruneDiagnostics {
@@ -26818,6 +28393,20 @@ pub enum DomainCommand {
         older_than_ms: Counter,
         max_items: Limit,
     },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "maintenance.cancel")]
+    MaintenanceCancel {
+        preview_id: Id,
+        expected_revision: Revision,
+    },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "maintenance.scheduled_prune")]
+    MaintenanceScheduledPrune {
+        target: PruneKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention_days: Option<Limit>,
+        max_items: Limit,
+    },
     #[serde(rename = "repository_docs.generate")]
     RepositoryDocsGenerate {
         repository_id: Id,
@@ -26825,6 +28414,20 @@ pub enum DomainCommand {
         expected_revision: Revision,
         output_root_id: Id,
         topics: NonEmpty<Label>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Id", extend("x-since" = 35))]
+        analysis_run_id: Option<Id>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "RepositoryDocsDelivery", extend("x-since" = 35))]
+        delivery: Option<RepositoryDocsDelivery>,
     },
     #[serde(rename = "mcp_server.configure")]
     McpServerConfigure {
@@ -26878,14 +28481,14 @@ pub enum DomainCommand {
         session_id: Id,
         suite: EvalSuiteSnapshot,
     },
-    #[schemars(extend("x-since" = 35))]
+    #[schemars(extend("x-since" = 39))]
     #[serde(rename = "evals.grade_mcp_command")]
     EvalsGradeMcpCommand {
         project_id: ProjectId,
         command_id: Id,
         suite: EvalSuiteSnapshot,
     },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.draft_suite")]
     EvalsDraftSuite {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26900,14 +28503,14 @@ pub enum DomainCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<Content>,
     },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.propose_suite")]
     EvalsProposeSuite {
         suite_id: Id,
         expected_revision: Revision,
         content_digest: Digest,
     },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.activate_suite")]
     EvalsActivateSuite {
         suite_id: Id,
@@ -26916,7 +28519,7 @@ pub enum DomainCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal_id: Option<Id>,
     },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.accept_exception")]
     EvalsAcceptException {
         suite_id: Id,
@@ -27040,6 +28643,7 @@ impl DomainCommand {
             Self::AgentsCheckpoint { .. } => "agents.checkpoint",
             Self::SessionsStart { .. } => "sessions.start",
             Self::SessionsEnd { .. } => "sessions.end",
+            Self::SessionsAppendScreenContext { .. } => "sessions.append_screen_context",
             Self::IndexingIndex { .. } => "indexing.index",
             Self::IndexingReindex { .. } => "indexing.reindex",
             Self::IndexingRetireView { .. } => "indexing.retire_view",
@@ -27078,6 +28682,8 @@ impl DomainCommand {
             Self::DreamingPropose { .. } => "dreaming.propose",
             Self::DreamingRevert { .. } => "dreaming.revert",
             Self::DreamingReview { .. } => "dreaming.review",
+            Self::DocumentsTransferPropose { .. } => "documents.transfer_propose",
+            Self::DocumentsTransferRespond { .. } => "documents.transfer_respond",
             Self::DocumentsImport { .. } => "documents.import",
             Self::DocumentsIndex { .. } => "documents.index",
             Self::DocumentsRetry { .. } => "documents.retry",
@@ -27166,10 +28772,14 @@ impl DomainCommand {
             Self::QueueReconcile { .. } => "queue.reconcile",
             Self::ImportsConfigure { .. } => "imports.configure",
             Self::ImportsApply { .. } => "imports.apply",
+            Self::ImportsCancel { .. } => "imports.cancel",
+            Self::ImportsSync { .. } => "imports.sync",
             Self::MaintenancePruneDiagnostics { .. } => "maintenance.prune_diagnostics",
             Self::MaintenancePruneIndexRuns { .. } => "maintenance.prune_index_runs",
             Self::MaintenancePruneMessages { .. } => "maintenance.prune_messages",
             Self::MaintenancePruneSessions { .. } => "maintenance.prune_sessions",
+            Self::MaintenanceCancel { .. } => "maintenance.cancel",
+            Self::MaintenanceScheduledPrune { .. } => "maintenance.scheduled_prune",
             Self::RepositoryDocsGenerate { .. } => "repository_docs.generate",
             Self::McpServerConfigure { .. } => "mcp_server.configure",
             Self::McpServerSetClientAccess { .. } => "mcp_server.set_client_access",
@@ -27685,6 +29295,15 @@ impl Check for DomainCommand {
                 session_id.check()?;
                 expected_revision.check()?;
             }
+            Self::SessionsAppendScreenContext {
+                session_id,
+                screen_id,
+                context,
+            } => {
+                session_id.check()?;
+                screen_id.check()?;
+                context.check()?;
+            }
             Self::IndexingIndex {
                 scope,
                 repository_ids,
@@ -28066,10 +29685,12 @@ impl Check for DomainCommand {
                 scope,
                 expected_settings_revision,
                 resume_run_id,
+                cancel_run_id,
             } => {
                 scope.check()?;
                 expected_settings_revision.check()?;
                 resume_run_id.check()?;
+                cancel_run_id.check()?;
             }
             Self::DreamingSettings {
                 scope,
@@ -28094,22 +29715,32 @@ impl Check for DomainCommand {
                 expected_revision,
                 claim_ids,
                 content,
+                change,
+                evidence,
+                rationale,
+                prevalence,
             } => {
                 run_id.check()?;
                 expected_revision.check()?;
                 claim_ids.check()?;
                 content.check()?;
+                change.check()?;
+                evidence.check()?;
+                rationale.check()?;
+                prevalence.check()?;
             }
             Self::DreamingRevert {
                 run_id,
                 expected_revision,
                 proposal_id,
                 expected_change_digest,
+                all_changes,
             } => {
                 run_id.check()?;
                 expected_revision.check()?;
                 proposal_id.check()?;
                 expected_change_digest.check()?;
+                all_changes.check()?;
             }
             Self::DreamingReview {
                 proposal_id,
@@ -28121,6 +29752,30 @@ impl Check for DomainCommand {
                 expected_revision.check()?;
                 decision.check()?;
                 rationale.check()?;
+            }
+            Self::DocumentsTransferPropose {
+                document_id,
+                expected_document_revision,
+                expected_scope_revision,
+                destination_root_id,
+                source_needs_document,
+                summary,
+            } => {
+                document_id.check()?;
+                expected_document_revision.check()?;
+                expected_scope_revision.check()?;
+                destination_root_id.check()?;
+                source_needs_document.check()?;
+                summary.check()?;
+            }
+            Self::DocumentsTransferRespond {
+                transfer_id,
+                expected_revision,
+                destination_needs_document,
+            } => {
+                transfer_id.check()?;
+                expected_revision.check()?;
+                destination_needs_document.check()?;
             }
             Self::DocumentsImport {
                 scope,
@@ -28139,10 +29794,12 @@ impl Check for DomainCommand {
                 document_id,
                 version_id,
                 expected_revision,
+                reextract,
             } => {
                 document_id.check()?;
                 version_id.check()?;
                 expected_revision.check()?;
+                reextract.check()?;
             }
             Self::DocumentsRetry {
                 document_id,
@@ -28995,11 +30652,13 @@ impl Check for DomainCommand {
                 expected_revision,
                 binary_digest,
                 proposal_id,
+                evaluation_reason,
             } => {
                 update_id.check()?;
                 expected_revision.check()?;
                 binary_digest.check()?;
                 proposal_id.check()?;
+                evaluation_reason.check()?;
             }
             Self::RepositoriesRemoveIndex {
                 repository_id,
@@ -29051,10 +30710,12 @@ impl Check for DomainCommand {
                 config_id,
                 expected_revision,
                 config,
+                approve,
             } => {
                 config_id.check()?;
                 expected_revision.check()?;
                 config.check()?;
+                approve.check()?;
             }
             Self::ImportsApply {
                 config_id,
@@ -29066,6 +30727,20 @@ impl Check for DomainCommand {
                 expected_revision.check()?;
                 source_snapshot.check()?;
                 preview_digest.check()?;
+            }
+            Self::ImportsCancel {
+                run_id,
+                expected_revision,
+            } => {
+                run_id.check()?;
+                expected_revision.check()?;
+            }
+            Self::ImportsSync {
+                config_id,
+                expected_revision,
+            } => {
+                config_id.check()?;
+                expected_revision.check()?;
             }
             Self::MaintenancePruneDiagnostics {
                 preview_only,
@@ -29119,18 +30794,38 @@ impl Check for DomainCommand {
                 older_than_ms.check()?;
                 max_items.check()?;
             }
+            Self::MaintenanceCancel {
+                preview_id,
+                expected_revision,
+            } => {
+                preview_id.check()?;
+                expected_revision.check()?;
+            }
+            Self::MaintenanceScheduledPrune {
+                target,
+                retention_days,
+                max_items,
+            } => {
+                target.check()?;
+                retention_days.check()?;
+                max_items.check()?;
+            }
             Self::RepositoryDocsGenerate {
                 repository_id,
                 views,
                 expected_revision,
                 output_root_id,
                 topics,
+                analysis_run_id,
+                delivery,
             } => {
                 repository_id.check()?;
                 views.check()?;
                 expected_revision.check()?;
                 output_root_id.check()?;
                 topics.check()?;
+                analysis_run_id.check()?;
+                delivery.check()?;
             }
             Self::McpServerConfigure {
                 expected_revision,
@@ -29320,6 +31015,7 @@ impl Check for DomainCommand {
 
 impl Revisioned for DomainCommand {
     fn retain_revision(&mut self, revision: u32) {
+        let revision = aliased_schema_revision(self.operation(), revision).unwrap_or(revision);
         match self {
             Self::ProjectsCreate { initial_plan, .. } => {
                 initial_plan.retain_revision(revision);
@@ -29550,6 +31246,46 @@ impl Revisioned for DomainCommand {
                 }
                 if revision < 2 {
                     *reason = None;
+                }
+            }
+            Self::DreamingRun { cancel_run_id, .. } => {
+                if revision < 24 {
+                    *cancel_run_id = None;
+                }
+            }
+            Self::DreamingSettings { config, .. } => {
+                config.retain_revision(revision);
+            }
+            Self::DreamingPropose {
+                change,
+                evidence,
+                rationale,
+                prevalence,
+                ..
+            } => {
+                if revision < 24 {
+                    *change = None;
+                } else {
+                    change.retain_revision(revision);
+                }
+                if revision < 24 {
+                    *evidence = None;
+                }
+                if revision < 24 {
+                    *rationale = None;
+                }
+                if revision < 24 {
+                    *prevalence = None;
+                }
+            }
+            Self::DreamingRevert { all_changes, .. } => {
+                if revision < 24 {
+                    *all_changes = None;
+                }
+            }
+            Self::DocumentsIndex { reextract, .. } => {
+                if revision < 27 {
+                    *reextract = None;
                 }
             }
             Self::ConventionsEdit {
@@ -29836,6 +31572,33 @@ impl Revisioned for DomainCommand {
                     *output = None;
                 }
             }
+            Self::WorkspaceApproveInstall {
+                evaluation_reason, ..
+            } => {
+                if revision < 40 {
+                    *evaluation_reason = None;
+                }
+            }
+            Self::ImportsConfigure {
+                config, approve, ..
+            } => {
+                config.retain_revision(revision);
+                if revision < 34 {
+                    *approve = None;
+                }
+            }
+            Self::RepositoryDocsGenerate {
+                analysis_run_id,
+                delivery,
+                ..
+            } => {
+                if revision < 35 {
+                    *analysis_run_id = None;
+                }
+                if revision < 35 {
+                    *delivery = None;
+                }
+            }
             Self::TasksPrioritize { placement, .. } => {
                 if revision < 2 {
                     *placement = None;
@@ -29864,68 +31627,91 @@ impl Revisioned for DomainCommand {
         }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
+        let alias = aliased_schema_revision(self.operation(), revision);
+        let revision = alias.unwrap_or(revision);
         match self {
-            Self::AgentsPost { .. } if revision < 7 => {
+            Self::AgentsPost { .. } if revision < 7 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AgentsReceive { .. } if revision < 7 => {
+            Self::AgentsReceive { .. } if revision < 7 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AgentsAck { .. } if revision < 7 => {
+            Self::AgentsAck { .. } if revision < 7 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::DatabaseEditSensitiveColumnRules { .. } if revision < 9 => {
+            Self::SessionsAppendScreenContext { .. } if revision < 23 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::SkillsSetEnabled { .. } if revision < 8 => {
+            Self::DatabaseEditSensitiveColumnRules { .. } if revision < 9 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::McpDisable { .. } if revision < 8 => {
+            Self::DocumentsTransferPropose { .. } if revision < 29 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::McpRemove { .. } if revision < 8 => {
+            Self::DocumentsTransferRespond { .. } if revision < 29 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::McpClassifyTool { .. } if revision < 8 => {
+            Self::SkillsSetEnabled { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AddonsInvoke { .. } if revision < 8 => {
+            Self::McpDisable { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AddonsReadContent { .. } if revision < 9 => {
+            Self::McpRemove { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::AddonsRunWorkflow { .. } if revision < 9 => {
+            Self::McpClassifyTool { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsGradeMcpCommand { .. } if revision < 35 => {
+            Self::AddonsInvoke { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsDraftSuite { .. } if revision < 23 => {
+            Self::AddonsReadContent { .. } if revision < 9 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsProposeSuite { .. } if revision < 23 => {
+            Self::AddonsRunWorkflow { .. } if revision < 9 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsActivateSuite { .. } if revision < 23 => {
+            Self::ImportsCancel { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::EvalsAcceptException { .. } if revision < 23 => {
+            Self::ImportsSync { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::NotificationsMarkRead { .. } if revision < 3 => {
+            Self::MaintenanceCancel { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::ProjectsPreparePurge { .. } if revision < 6 => {
+            Self::MaintenanceScheduledPrune { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::ProjectsPurge { .. } if revision < 6 => {
+            Self::EvalsGradeMcpCommand { .. } if revision < 39 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::WatchCreate { .. } if revision < 8 => {
+            Self::EvalsDraftSuite { .. } if revision < 37 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
-            Self::WatchCancel { .. } if revision < 8 => {
+            Self::EvalsProposeSuite { .. } if revision < 37 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsActivateSuite { .. } if revision < 37 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsAcceptException { .. } if revision < 37 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::NotificationsMarkRead { .. } if revision < 3 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::ProjectsPreparePurge { .. } if revision < 6 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::ProjectsPurge { .. } if revision < 6 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::WatchCreate { .. } if revision < 8 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::WatchCancel { .. } if revision < 8 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
             Self::DesktopInput { action, .. } => {
@@ -30135,6 +31921,9 @@ pub enum OperationResult {
     SessionsStart { value: SessionRecord },
     #[serde(rename = "sessions.end")]
     SessionsEnd { value: SessionRecord },
+    #[schemars(extend("x-since" = 23))]
+    #[serde(rename = "sessions.append_screen_context")]
+    SessionsAppendScreenContext { value: SessionRecord },
     #[serde(rename = "ui.current_screen")]
     UiCurrentScreen { value: ScreenContext },
     #[serde(rename = "history.work_lineage")]
@@ -30227,7 +32016,7 @@ pub enum OperationResult {
     #[serde(rename = "database.edit_sensitive_column_rules")]
     DatabaseEditSensitiveColumnRules { value: DatabaseSensitiveRuleSet },
     #[serde(rename = "knowledge.search")]
-    KnowledgeSearch { value: Page<KnowledgeClaim> },
+    KnowledgeSearch { value: KnowledgeSearchResult },
     #[serde(rename = "knowledge.read")]
     KnowledgeRead { value: KnowledgeBundle },
     #[serde(rename = "knowledge.record")]
@@ -30287,13 +32076,25 @@ pub enum OperationResult {
     #[serde(rename = "dreaming.propose")]
     DreamingPropose { value: ProposalRecord },
     #[serde(rename = "dreaming.revert")]
-    DreamingRevert { value: KnowledgeWriteReceipt },
+    DreamingRevert { value: DreamRevertResult },
     #[serde(rename = "dreaming.review")]
     DreamingReview { value: ProposalRecord },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_propose")]
+    DocumentsTransferPropose { value: DocumentTransferRecord },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_respond")]
+    DocumentsTransferRespond { value: DocumentTransferRecord },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_status")]
+    DocumentsTransferStatus { value: DocumentTransferRecord },
     #[serde(rename = "documents.import")]
-    DocumentsImport { value: DocumentRecord },
+    DocumentsImport { value: DocumentResult },
     #[serde(rename = "documents.list")]
-    DocumentsList { value: Page<DocumentRecord> },
+    DocumentsList { value: DocumentListResult },
+    #[schemars(extend("x-since" = 26))]
+    #[serde(rename = "documents.resolve_citation")]
+    DocumentsResolveCitation { value: ResolvedDocumentCitation },
     #[serde(rename = "documents.index")]
     DocumentsIndex { value: IndexRunRecord },
     #[serde(rename = "documents.retry")]
@@ -30628,6 +32429,18 @@ pub enum OperationResult {
     ImportsRuns { value: Page<ImportRun> },
     #[serde(rename = "imports.inspect")]
     ImportsInspect { value: ImportRun },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.settings")]
+    ImportsSettings { value: ImportSettingsView },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.history")]
+    ImportsHistory { value: ImportedWorkEvidencePage },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.cancel")]
+    ImportsCancel { value: MutationSummary },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "imports.sync")]
+    ImportsSync { value: ImportRun },
     #[serde(rename = "maintenance.prune_diagnostics")]
     MaintenancePruneDiagnostics { value: PrunePreview },
     #[serde(rename = "maintenance.prune_index_runs")]
@@ -30636,6 +32449,15 @@ pub enum OperationResult {
     MaintenancePruneMessages { value: PrunePreview },
     #[serde(rename = "maintenance.prune_sessions")]
     MaintenancePruneSessions { value: PrunePreview },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "maintenance.inspect")]
+    MaintenanceInspect { value: PruneInspection },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "maintenance.cancel")]
+    MaintenanceCancel { value: PruneInspection },
+    #[schemars(extend("x-since" = 34))]
+    #[serde(rename = "maintenance.scheduled_prune")]
+    MaintenanceScheduledPrune { value: PruneInspection },
     #[serde(rename = "repository_docs.generate")]
     RepositoryDocsGenerate { value: OperationRef },
     #[serde(rename = "mcp_server.status")]
@@ -30656,34 +32478,34 @@ pub enum OperationResult {
     EvalsGrade { value: EvalReport },
     #[serde(rename = "evals.results")]
     EvalsResults { value: EvalReportPage },
-    #[schemars(extend("x-since" = 35))]
+    #[schemars(extend("x-since" = 39))]
     #[serde(rename = "evals.grade_mcp_command")]
     EvalsGradeMcpCommand { value: EvalMcpCommandReport },
     #[schemars(extend("x-since" = 36))]
     #[serde(rename = "evals.skill_delivery_report")]
     EvalsSkillDeliveryReport { value: EvalSkillDeliveryPage },
-    #[schemars(extend("x-since" = 35))]
+    #[schemars(extend("x-since" = 39))]
     #[serde(rename = "evals.mcp_results")]
     EvalsMcpResults { value: EvalMcpCommandPage },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suites")]
     EvalsSuites { value: EvalSuitePage },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suite")]
     EvalsSuite { value: EvalSuiteRecord },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suite_history")]
     EvalsSuiteHistory { value: EvalSuitePage },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.draft_suite")]
     EvalsDraftSuite { value: EvalSuiteRecord },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.propose_suite")]
     EvalsProposeSuite { value: ProposalRecord },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.activate_suite")]
     EvalsActivateSuite { value: EvalSuiteRecord },
-    #[schemars(extend("x-since" = 23))]
+    #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.accept_exception")]
     EvalsAcceptException { value: EvalSuiteRecord },
     #[schemars(extend("x-since" = 3))]
@@ -30764,19 +32586,19 @@ pub enum OperationResult {
     #[serde(rename = "indexing.cancel")]
     IndexingCancel { value: IndexRunRecord },
     #[serde(rename = "documents.share")]
-    DocumentsShare { value: DocumentRecord },
+    DocumentsShare { value: DocumentResult },
     #[serde(rename = "documents.move")]
-    DocumentsMove { value: DocumentRecord },
+    DocumentsMove { value: DocumentResult },
     #[serde(rename = "documents.disable_retrieval")]
-    DocumentsDisableRetrieval { value: DocumentRecord },
+    DocumentsDisableRetrieval { value: DocumentResult },
     #[serde(rename = "documents.remove_index")]
-    DocumentsRemoveIndex { value: DocumentRecord },
+    DocumentsRemoveIndex { value: DocumentResult },
     #[serde(rename = "artifacts.save")]
     ArtifactsSave { value: ArtifactRecord },
     #[serde(rename = "artifacts.reference")]
     ArtifactsReference { value: MutationSummary },
     #[serde(rename = "documents.read")]
-    DocumentsRead { value: DocumentRecord },
+    DocumentsRead { value: DocumentResult },
     #[serde(rename = "artifacts.list")]
     ArtifactsList { value: Page<ArtifactRecord> },
     #[serde(rename = "artifacts.read")]
@@ -30906,6 +32728,7 @@ impl OperationResult {
             Self::SessionsContextSources { .. } => "sessions.context_sources",
             Self::SessionsStart { .. } => "sessions.start",
             Self::SessionsEnd { .. } => "sessions.end",
+            Self::SessionsAppendScreenContext { .. } => "sessions.append_screen_context",
             Self::UiCurrentScreen { .. } => "ui.current_screen",
             Self::HistoryWorkLineage { .. } => "history.work_lineage",
             Self::HistoryGitLinks { .. } => "history.git_links",
@@ -30983,8 +32806,12 @@ impl OperationResult {
             Self::DreamingPropose { .. } => "dreaming.propose",
             Self::DreamingRevert { .. } => "dreaming.revert",
             Self::DreamingReview { .. } => "dreaming.review",
+            Self::DocumentsTransferPropose { .. } => "documents.transfer_propose",
+            Self::DocumentsTransferRespond { .. } => "documents.transfer_respond",
+            Self::DocumentsTransferStatus { .. } => "documents.transfer_status",
             Self::DocumentsImport { .. } => "documents.import",
             Self::DocumentsList { .. } => "documents.list",
+            Self::DocumentsResolveCitation { .. } => "documents.resolve_citation",
             Self::DocumentsIndex { .. } => "documents.index",
             Self::DocumentsRetry { .. } => "documents.retry",
             Self::ConventionsList { .. } => "conventions.list",
@@ -31150,10 +32977,17 @@ impl OperationResult {
             Self::ImportsApply { .. } => "imports.apply",
             Self::ImportsRuns { .. } => "imports.runs",
             Self::ImportsInspect { .. } => "imports.inspect",
+            Self::ImportsSettings { .. } => "imports.settings",
+            Self::ImportsHistory { .. } => "imports.history",
+            Self::ImportsCancel { .. } => "imports.cancel",
+            Self::ImportsSync { .. } => "imports.sync",
             Self::MaintenancePruneDiagnostics { .. } => "maintenance.prune_diagnostics",
             Self::MaintenancePruneIndexRuns { .. } => "maintenance.prune_index_runs",
             Self::MaintenancePruneMessages { .. } => "maintenance.prune_messages",
             Self::MaintenancePruneSessions { .. } => "maintenance.prune_sessions",
+            Self::MaintenanceInspect { .. } => "maintenance.inspect",
+            Self::MaintenanceCancel { .. } => "maintenance.cancel",
+            Self::MaintenanceScheduledPrune { .. } => "maintenance.scheduled_prune",
             Self::RepositoryDocsGenerate { .. } => "repository_docs.generate",
             Self::McpServerStatus { .. } => "mcp_server.status",
             Self::McpServerConfigure { .. } => "mcp_server.configure",
@@ -31312,6 +33146,7 @@ impl Check for OperationResult {
             Self::SessionsContextSources { value } => value.check()?,
             Self::SessionsStart { value } => value.check()?,
             Self::SessionsEnd { value } => value.check()?,
+            Self::SessionsAppendScreenContext { value } => value.check()?,
             Self::UiCurrentScreen { value } => value.check()?,
             Self::HistoryWorkLineage { value } => value.check()?,
             Self::HistoryGitLinks { value } => value.check()?,
@@ -31387,8 +33222,12 @@ impl Check for OperationResult {
             Self::DreamingPropose { value } => value.check()?,
             Self::DreamingRevert { value } => value.check()?,
             Self::DreamingReview { value } => value.check()?,
+            Self::DocumentsTransferPropose { value } => value.check()?,
+            Self::DocumentsTransferRespond { value } => value.check()?,
+            Self::DocumentsTransferStatus { value } => value.check()?,
             Self::DocumentsImport { value } => value.check()?,
             Self::DocumentsList { value } => value.check()?,
+            Self::DocumentsResolveCitation { value } => value.check()?,
             Self::DocumentsIndex { value } => value.check()?,
             Self::DocumentsRetry { value } => value.check()?,
             Self::ConventionsList { value } => value.check()?,
@@ -31552,10 +33391,17 @@ impl Check for OperationResult {
             Self::ImportsApply { value } => value.check()?,
             Self::ImportsRuns { value } => value.check()?,
             Self::ImportsInspect { value } => value.check()?,
+            Self::ImportsSettings { value } => value.check()?,
+            Self::ImportsHistory { value } => value.check()?,
+            Self::ImportsCancel { value } => value.check()?,
+            Self::ImportsSync { value } => value.check()?,
             Self::MaintenancePruneDiagnostics { value } => value.check()?,
             Self::MaintenancePruneIndexRuns { value } => value.check()?,
             Self::MaintenancePruneMessages { value } => value.check()?,
             Self::MaintenancePruneSessions { value } => value.check()?,
+            Self::MaintenanceInspect { value } => value.check()?,
+            Self::MaintenanceCancel { value } => value.check()?,
+            Self::MaintenanceScheduledPrune { value } => value.check()?,
             Self::RepositoryDocsGenerate { value } => value.check()?,
             Self::McpServerStatus { value } => value.check()?,
             Self::McpServerConfigure { value } => value.check()?,
@@ -31657,6 +33503,7 @@ impl Check for OperationResult {
 
 impl Revisioned for OperationResult {
     fn retain_revision(&mut self, revision: u32) {
+        let revision = aliased_schema_revision(self.operation(), revision).unwrap_or(revision);
         match self {
             Self::FeaturesList { value } => value.retain_revision(revision),
             Self::FeaturesGet { value } => value.retain_revision(revision),
@@ -31691,6 +33538,7 @@ impl Revisioned for OperationResult {
             Self::SessionsGet { value } => value.retain_revision(revision),
             Self::SessionsStart { value } => value.retain_revision(revision),
             Self::SessionsEnd { value } => value.retain_revision(revision),
+            Self::SessionsAppendScreenContext { value } => value.retain_revision(revision),
             Self::HistoryWorkLineage { value } => value.retain_revision(revision),
             Self::HistoryGitLinks { value } => value.retain_revision(revision),
             Self::HistoryEvidenceLinks { value } => value.retain_revision(revision),
@@ -31738,8 +33586,14 @@ impl Revisioned for OperationResult {
             Self::KnowledgeImportUserData { value } => value.retain_revision(revision),
             Self::KnowledgePromote { value } => value.retain_revision(revision),
             Self::KnowledgeTaggedLessons { value } => value.retain_revision(revision),
+            Self::DreamingRun { value } => value.retain_revision(revision),
+            Self::DreamingRuns { value } => value.retain_revision(revision),
+            Self::DreamingReport { value } => value.retain_revision(revision),
+            Self::DreamingSettings { value } => value.retain_revision(revision),
             Self::DreamingInstructions { value } => value.retain_revision(revision),
             Self::DreamingRevert { value } => value.retain_revision(revision),
+            Self::DocumentsImport { value } => value.retain_revision(revision),
+            Self::DocumentsList { value } => value.retain_revision(revision),
             Self::ConventionsList { value } => value.retain_revision(revision),
             Self::ConventionsSearch { value } => value.retain_revision(revision),
             Self::ConventionsResources { value } => value.retain_revision(revision),
@@ -31838,6 +33692,12 @@ impl Revisioned for OperationResult {
             Self::WorkspaceLogs { value } => value.retain_revision(revision),
             Self::WorkspaceRecordDiagnostic { value } => value.retain_revision(revision),
             Self::RepositoriesNodes { value } => value.retain_revision(revision),
+            Self::ImportsPreview { value } => value.retain_revision(revision),
+            Self::ImportsApply { value } => value.retain_revision(revision),
+            Self::ImportsRuns { value } => value.retain_revision(revision),
+            Self::ImportsInspect { value } => value.retain_revision(revision),
+            Self::ImportsSettings { value } => value.retain_revision(revision),
+            Self::ImportsSync { value } => value.retain_revision(revision),
             Self::TasksSetFeature { value } => value.retain_revision(revision),
             Self::EvalsSuites { value } => value.retain_revision(revision),
             Self::EvalsSuite { value } => value.retain_revision(revision),
@@ -31867,7 +33727,12 @@ impl Revisioned for OperationResult {
             Self::AddonsDisable { value } => value.retain_revision(revision),
             Self::AddonsRollback { value } => value.retain_revision(revision),
             Self::AddonsUninstall { value } => value.retain_revision(revision),
+            Self::DocumentsShare { value } => value.retain_revision(revision),
+            Self::DocumentsMove { value } => value.retain_revision(revision),
+            Self::DocumentsDisableRetrieval { value } => value.retain_revision(revision),
+            Self::DocumentsRemoveIndex { value } => value.retain_revision(revision),
             Self::ArtifactsSave { value } => value.retain_revision(revision),
+            Self::DocumentsRead { value } => value.retain_revision(revision),
             Self::ArtifactsList { value } => value.retain_revision(revision),
             Self::ArtifactsRead { value } => value.retain_revision(revision),
             Self::CodeSearch { value } => value.retain_revision(revision),
@@ -31892,125 +33757,163 @@ impl Revisioned for OperationResult {
         }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
+        let alias = aliased_schema_revision(self.operation(), revision);
+        let revision = alias.unwrap_or(revision);
         match self {
-            Self::AgentsList { .. } if revision < 21 => {
+            Self::AgentsList { .. } if revision < 21 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsPost { .. } if revision < 7 => {
+            Self::AgentsPost { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsReceive { .. } if revision < 7 => {
+            Self::AgentsReceive { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsAck { .. } if revision < 7 => {
+            Self::AgentsAck { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsHistory { .. } if revision < 7 => {
+            Self::AgentsHistory { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsEvents { .. } if revision < 7 => {
+            Self::AgentsEvents { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::DatabaseMysqlReadonlyQuery { .. } if revision < 9 => {
+            Self::SessionsAppendScreenContext { .. } if revision < 23 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::DatabaseSensitiveColumns { .. } if revision < 9 => {
+            Self::DatabaseMysqlReadonlyQuery { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::DatabaseEditSensitiveColumnRules { .. } if revision < 9 => {
+            Self::DatabaseSensitiveColumns { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::SkillsSetEnabled { .. } if revision < 8 => {
+            Self::DatabaseEditSensitiveColumnRules { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::McpDisable { .. } if revision < 8 => {
+            Self::DocumentsTransferPropose { .. } if revision < 29 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::McpRemove { .. } if revision < 8 => {
+            Self::DocumentsTransferRespond { .. } if revision < 29 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::McpClassifyTool { .. } if revision < 8 => {
+            Self::DocumentsTransferStatus { .. } if revision < 29 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsInvoke { .. } if revision < 8 => {
+            Self::DocumentsResolveCitation { .. } if revision < 26 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsReadContent { .. } if revision < 9 => {
+            Self::SkillsSetEnabled { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsRunWorkflow { .. } if revision < 9 => {
+            Self::McpDisable { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsInvocation { .. } if revision < 8 => {
+            Self::McpRemove { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsGradeMcpCommand { .. } if revision < 35 => {
+            Self::McpClassifyTool { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsSkillDeliveryReport { .. } if revision < 36 => {
+            Self::AddonsInvoke { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsMcpResults { .. } if revision < 35 => {
+            Self::AddonsReadContent { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsSuites { .. } if revision < 23 => {
+            Self::AddonsRunWorkflow { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsSuite { .. } if revision < 23 => {
+            Self::AddonsInvocation { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsSuiteHistory { .. } if revision < 23 => {
+            Self::ImportsSettings { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsDraftSuite { .. } if revision < 23 => {
+            Self::ImportsHistory { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsProposeSuite { .. } if revision < 23 => {
+            Self::ImportsCancel { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsActivateSuite { .. } if revision < 23 => {
+            Self::ImportsSync { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsAcceptException { .. } if revision < 23 => {
+            Self::MaintenanceInspect { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::NextWorkInspectQueue { .. } if revision < 3 => {
+            Self::MaintenanceCancel { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ApprovalsReviewQueue { .. } if revision < 3 => {
+            Self::MaintenanceScheduledPrune { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::NotificationsMarkRead { .. } if revision < 3 => {
+            Self::EvalsGradeMcpCommand { .. } if revision < 39 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::RouterEmbeddingSpaces { .. } if revision < 3 => {
+            Self::EvalsSkillDeliveryReport { .. } if revision < 36 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ProjectsPreparePurge { .. } if revision < 6 => {
+            Self::EvalsMcpResults { .. } if revision < 39 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ProjectsPurgeManifest { .. } if revision < 6 => {
+            Self::EvalsSuites { .. } if revision < 37 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ProjectsPurge { .. } if revision < 6 => {
+            Self::EvalsSuite { .. } if revision < 37 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ProjectsPurgeStatus { .. } if revision < 6 => {
+            Self::EvalsSuiteHistory { .. } if revision < 37 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchCreate { .. } if revision < 8 => {
+            Self::EvalsDraftSuite { .. } if revision < 37 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchList { .. } if revision < 8 => {
+            Self::EvalsProposeSuite { .. } if revision < 37 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchInspect { .. } if revision < 8 => {
+            Self::EvalsActivateSuite { .. } if revision < 37 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchCancel { .. } if revision < 8 => {
+            Self::EvalsAcceptException { .. } if revision < 37 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::SchemasCodeReferences { .. } if revision < 8 => {
+            Self::NextWorkInspectQueue { .. } if revision < 3 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::ApprovalsReviewQueue { .. } if revision < 3 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::NotificationsMarkRead { .. } if revision < 3 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::RouterEmbeddingSpaces { .. } if revision < 3 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::ProjectsPreparePurge { .. } if revision < 6 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::ProjectsPurgeManifest { .. } if revision < 6 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::ProjectsPurge { .. } if revision < 6 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::ProjectsPurgeStatus { .. } if revision < 6 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchCreate { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchList { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchInspect { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchCancel { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::SchemasCodeReferences { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::IssuesPublish { value } => value.check_revision(revision),
@@ -32024,6 +33927,10 @@ impl Revisioned for OperationResult {
             Self::AnalysisFleetHealth { value } => value.check_revision(revision),
             Self::AnalysisArchivalCandidates { value } => value.check_revision(revision),
             Self::AnalysisFileHotspot { value } => value.check_revision(revision),
+            Self::KnowledgeSearch { value } => value.check_revision(revision),
+            Self::DreamingRevert { value } => value.check_revision(revision),
+            Self::DocumentsImport { value } => value.check_revision(revision),
+            Self::DocumentsList { value } => value.check_revision(revision),
             Self::ConventionsList { value } => value.check_revision(revision),
             Self::ConventionsSearch { value } => value.check_revision(revision),
             Self::ConventionsResources { value } => value.check_revision(revision),
@@ -32067,6 +33974,11 @@ impl Revisioned for OperationResult {
             Self::WatchList { value } => value.check_revision(revision),
             Self::WatchInspect { value } => value.check_revision(revision),
             Self::WatchCancel { value } => value.check_revision(revision),
+            Self::DocumentsShare { value } => value.check_revision(revision),
+            Self::DocumentsMove { value } => value.check_revision(revision),
+            Self::DocumentsDisableRetrieval { value } => value.check_revision(revision),
+            Self::DocumentsRemoveIndex { value } => value.check_revision(revision),
+            Self::DocumentsRead { value } => value.check_revision(revision),
             Self::CodeSearch { value } => value.check_revision(revision),
             Self::CodeArchitecture { value } => value.check_revision(revision),
             Self::CodeDependency { value } => value.check_revision(revision),

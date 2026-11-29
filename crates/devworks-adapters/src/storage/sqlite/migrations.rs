@@ -11,6 +11,8 @@ use devworks_core::fingerprint::sha256_hex;
 use devworks_core::ports::storage::{AccessMode, AppliedMigration, StorageError};
 use rusqlite::{Connection, OptionalExtension, params};
 
+mod installer;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Migration {
     pub version: i64,
@@ -790,38 +792,136 @@ pub const MIGRATIONS: &[Migration] = &[
         expected_sha256: "7e3c3df3cf96d962469169ba453d7437afb505b060ecb89cb00d6021fd0d0db3",
         rebuilds_tables: true,
     },
+    // DW-F8 document and Dreaming tables. Earlier readers ignore them, so each keeps the
+    // reader floor of migration 70 and raises only the writer floor.
+    Migration {
+        version: 71,
+        minimum_reader: 70,
+        minimum_writer: 71,
+        sql: include_str!("migrations/0071_document_index.sql"),
+        expected_sha256: "86858d73dcabddcf74b3962cd4640748ff124cdbd878c82c6d5e08bd27e6515f",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 72,
+        minimum_reader: 70,
+        minimum_writer: 72,
+        sql: include_str!("migrations/0072_document_lexical.sql"),
+        expected_sha256: "468f2f78d01262bff6935776e3cfd34f0e04a6d94c360219c048aa40eaaf38f6",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 73,
+        minimum_reader: 70,
+        minimum_writer: 73,
+        sql: include_str!("migrations/0073_document_vectors.sql"),
+        expected_sha256: "62eb7aba9b1a09afb4e34d4a29051da30a82d88f0d8139bad07be6aff763e269",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 74,
+        minimum_reader: 70,
+        minimum_writer: 74,
+        sql: include_str!("migrations/0074_document_vision.sql"),
+        expected_sha256: "e8f23f6b6cd58789dbbc05676dbb8ea9f22d0de36145101a5960094997941c1c",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 75,
+        minimum_reader: 70,
+        minimum_writer: 75,
+        sql: include_str!("migrations/0075_document_activity.sql"),
+        expected_sha256: "0c06990075b6703f1be0dd23e6720a3dedd6f2ea84e90a77307b70bce42781c3",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 76,
+        minimum_reader: 70,
+        minimum_writer: 76,
+        sql: include_str!("migrations/0076_dreaming.sql"),
+        expected_sha256: "8e2fe487746aaa58fc4c80bd692a181fd17934f934ccee4c808fb9e921d7e72c",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 77,
+        minimum_reader: 70,
+        minimum_writer: 77,
+        sql: include_str!("migrations/0077_document_transfers.sql"),
+        expected_sha256: "7e4772630d9f1125814cb53ffa641fcf371afea8c7801d2c6065c590b61b95d4",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 78,
+        minimum_reader: 70,
+        minimum_writer: 78,
+        sql: include_str!("migrations/0078_knowledge_claim_vectors.sql"),
+        expected_sha256: "74ed5afacd1d0e2ad09016af8c9621b0b164d68c42cf458c3506f324693c33c6",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 79,
+        minimum_reader: 70,
+        minimum_writer: 79,
+        sql: include_str!("migrations/0079_selected_work_import.sql"),
+        expected_sha256: "dab03fc587c9d7b3fb8cfc1a3ad9f9caedff1ba7bd0f52739e02552982267ce6",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 80,
+        minimum_reader: 70,
+        minimum_writer: 80,
+        sql: include_str!("migrations/0080_operational_retention.sql"),
+        expected_sha256: "9cf44f5dc2de0ab5b235807f1abedca2866b83b2b1724729bd120bebe0c6548a",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 81,
+        minimum_reader: 70,
+        minimum_writer: 81,
+        sql: include_str!("migrations/0081_workspace_archive.sql"),
+        expected_sha256: "ebf85fad80712a1b22f554570f1fa668c15a807fe69095cd6891e302a5eefcde",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 82,
+        minimum_reader: 70,
+        minimum_writer: 82,
+        sql: include_str!("migrations/0082_app_updates.sql"),
+        expected_sha256: "d1ebef486a64086c5867aee1e1e62bdda234bfc91a5306b0565e01cb9401a945",
+        rebuilds_tables: false,
+    },
     // Eval suite items (DW-72). An earlier build cannot parse the Suite kind, so neither reads
     // nor writes a store that may hold one.
     Migration {
-        version: 71,
-        minimum_reader: 71,
-        minimum_writer: 71,
-        sql: include_str!("migrations/0071_eval_suites.sql"),
+        version: 83,
+        minimum_reader: 83,
+        minimum_writer: 83,
+        sql: include_str!("migrations/0083_eval_suites.sql"),
         expected_sha256: "320f11e42691e478c63819c81ec73bf1717e2ef39bcc1f585242870b6e85e6c9",
         rebuilds_tables: true,
     },
     // A previous reader cannot decode the Package instruction origin.
     Migration {
-        version: 72,
-        minimum_reader: 72,
-        minimum_writer: 72,
-        sql: include_str!("migrations/0072_package_eval_suites.sql"),
+        version: 84,
+        minimum_reader: 84,
+        minimum_writer: 84,
+        sql: include_str!("migrations/0084_package_eval_suites.sql"),
         expected_sha256: "be0892801bb876b5f6f3108c432be356ffe75e676a1c51dd72b0048ce257e7db",
         rebuilds_tables: true,
     },
     Migration {
-        version: 73,
-        minimum_reader: 72,
-        minimum_writer: 73,
-        sql: include_str!("migrations/0073_mcp_eval_runs.sql"),
+        version: 85,
+        minimum_reader: 84,
+        minimum_writer: 85,
+        sql: include_str!("migrations/0085_mcp_eval_runs.sql"),
         expected_sha256: "bcfc46e0c54be259302c0e186e0a4e6a1f3f813bef447bceb05b623ef3ecf3ff",
         rebuilds_tables: false,
     },
     Migration {
-        version: 74,
-        minimum_reader: 72,
-        minimum_writer: 74,
-        sql: include_str!("migrations/0074_eval_evidence.sql"),
+        version: 86,
+        minimum_reader: 84,
+        minimum_writer: 86,
+        sql: include_str!("migrations/0086_eval_evidence.sql"),
         expected_sha256: "728a83d8d38b58f8edd5faff10b8a3dc2ce9be72f68391229bf7bea01e9cfbec",
         rebuilds_tables: false,
     },
@@ -945,7 +1045,7 @@ fn user_tables(conn: &Connection) -> Result<i64, StorageError> {
     ))
 }
 
-fn verify_after(conn: &Connection) -> Result<(), StorageError> {
+pub(super) fn verify_after(conn: &Connection) -> Result<(), StorageError> {
     let fk: i64 = db(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)
@@ -1339,6 +1439,300 @@ fn reconcile_legacy_watchers(
     outcome
 }
 
+const AUTO_ROUTING_0066_SHA256: &str =
+    "ff33a5f40322cc4f8524b653d2e2418531fabcbaba261311a6bcfd25829da83f";
+const COMMON_DOCUMENT_BASE: usize = 63;
+const DEPLOYED_ROUTER_VERSION: usize = 66;
+const MAIN_WATCHER_VERSION: usize = 70;
+/// DW-F8's document, Dreaming and document transfer migrations, in their canonical order.
+const FEATURE_DOCUMENT_DIGESTS: [&str; 7] = [
+    "86858d73dcabddcf74b3962cd4640748ff124cdbd878c82c6d5e08bd27e6515f",
+    "468f2f78d01262bff6935776e3cfd34f0e04a6d94c360219c048aa40eaaf38f6",
+    "62eb7aba9b1a09afb4e34d4a29051da30a82d88f0d8139bad07be6aff763e269",
+    "e8f23f6b6cd58789dbbc05676dbb8ea9f22d0de36145101a5960094997941c1c",
+    "0c06990075b6703f1be0dd23e6720a3dedd6f2ea84e90a77307b70bce42781c3",
+    "8e2fe487746aaa58fc4c80bd692a181fd17934f934ccee4c808fb9e921d7e72c",
+    "7e4772630d9f1125814cb53ffa641fcf371afea8c7801d2c6065c590b61b95d4",
+];
+const RECONCILED_DOCUMENT_VERSION: usize = MAIN_WATCHER_VERSION + FEATURE_DOCUMENT_DIGESTS.len();
+
+/// DW-F8 published its feature SQL under two earlier ledgers: the five document migrations at
+/// 64–68 on top of 63, and all seven at 67–73 on top of main's 66. Main's migrations 67–70 now
+/// own those numbers. Recognize only a complete, exact prefix of either published ledger, and
+/// return its base version and its number of feature migrations.
+fn document_lineage(
+    migrations: &[Migration],
+    meta: &Meta,
+    applied: &[AppliedMigration],
+    sqlite_version: i64,
+) -> Option<(usize, usize)> {
+    let (base, published) = match meta.minimum_reader {
+        57 => (COMMON_DOCUMENT_BASE, 5),
+        66 => (DEPLOYED_ROUTER_VERSION, FEATURE_DOCUMENT_DIGESTS.len()),
+        _ => return None,
+    };
+    let version = usize::try_from(meta.schema_version).ok()?;
+    let count = version.checked_sub(base)?;
+    if sqlite_version != meta.schema_version
+        || !(1..=published).contains(&count)
+        || meta.minimum_writer != meta.schema_version
+        || applied.len() != version
+    {
+        return None;
+    }
+    let common = migrations.get(..base)?;
+    if !applied[..base].iter().zip(common).all(|(saved, expected)| {
+        saved.version == expected.version && saved.checksum == expected.checksum()
+    }) {
+        return None;
+    }
+    let deployed = migrations.get(COMMON_DOCUMENT_BASE..DEPLOYED_ROUTER_VERSION)?;
+    let digests = [
+        SYSTEMONE_0064_SHA256,
+        KEEP_WORKING_SHA256,
+        AUTO_ROUTING_0066_SHA256,
+    ];
+    let main = migrations.get(DEPLOYED_ROUTER_VERSION..MAIN_WATCHER_VERSION)?;
+    let documents = migrations.get(MAIN_WATCHER_VERSION..RECONCILED_DOCUMENT_VERSION)?;
+    if !deployed
+        .iter()
+        .zip(digests)
+        .enumerate()
+        .all(|(index, (migration, digest))| {
+            migration.version == (COMMON_DOCUMENT_BASE + index + 1) as i64
+                && !migration.rebuilds_tables
+                && migration.checksum() == digest
+        })
+        || !main.iter().enumerate().all(|(index, migration)| {
+            migration.version == (DEPLOYED_ROUTER_VERSION + index + 1) as i64
+        })
+        || !documents
+            .iter()
+            .zip(FEATURE_DOCUMENT_DIGESTS)
+            .enumerate()
+            .all(|(index, (migration, digest))| {
+                migration.version == (MAIN_WATCHER_VERSION + index + 1) as i64
+                    && !migration.rebuilds_tables
+                    && migration.checksum() == digest
+            })
+        || !applied[base..]
+            .iter()
+            .zip(FEATURE_DOCUMENT_DIGESTS)
+            .enumerate()
+            .all(|(index, (saved, digest))| {
+                saved.version == (base + index + 1) as i64 && saved.checksum == digest
+            })
+    {
+        return None;
+    }
+    Some((base, count))
+}
+
+/// Move only the feature ledger keys, retaining their original checksums and provenance. The
+/// missing router, watcher, document and application migrations commit with the ledger move. Main's watcher
+/// migrations rebuild tables, so foreign keys are off for the whole reconciliation.
+fn reconcile_documents(
+    conn: &Connection,
+    migrations: &[Migration],
+    (base, count): (usize, usize),
+    now_ms: i64,
+    app_build: &str,
+) -> Result<i64, StorageError> {
+    db(conn.pragma_update(None, "foreign_keys", false))?;
+    let outcome = (|| {
+        let tx = db(rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        let current = read_meta(&tx)?.ok_or_else(document_lineage_changed)?;
+        if document_lineage(migrations, &current, &ledger(&tx)?, user_version(&tx)?)
+            != Some((base, count))
+        {
+            return Err(document_lineage_changed());
+        }
+        // Move high keys first because the old and new feature ranges can overlap.
+        for index in (0..count).rev() {
+            let updated = db(tx.execute(
+                "UPDATE schema_migrations SET version=?1 WHERE version=?2 AND checksum=?3",
+                params![
+                    (MAIN_WATCHER_VERSION + index + 1) as i64,
+                    (base + index + 1) as i64,
+                    FEATURE_DOCUMENT_DIGESTS[index]
+                ],
+            ))?;
+            if updated != 1 {
+                return Err(document_lineage_changed());
+            }
+        }
+        let missing_main = &migrations[base..MAIN_WATCHER_VERSION];
+        let target = if migrations.len() >= installer::TRANSITION_TARGET {
+            installer::TRANSITION_TARGET
+        } else {
+            RECONCILED_DOCUMENT_VERSION
+        };
+        let missing_feature = &migrations[MAIN_WATCHER_VERSION + count..target];
+        for migration in missing_main.iter().chain(missing_feature) {
+            db(tx.execute_batch(migration.sql))?;
+            db(tx.execute(
+                "INSERT INTO schema_migrations(version,checksum,applied_at,app_build) VALUES(?1,?2,?3,?4)",
+                params![migration.version, migration.checksum(), now_ms, app_build],
+            ))?;
+        }
+        let latest = &migrations[target - 1];
+        db(tx.execute(
+            "UPDATE store_meta SET schema_version=?1,minimum_reader=?2,minimum_writer=?3 WHERE singleton=1",
+            params![latest.version, latest.minimum_reader, latest.minimum_writer],
+        ))?;
+        db(tx.pragma_update(None, "user_version", latest.version))?;
+        verify_reconciled_schema(&tx, &migrations[..target])?;
+        db(tx.commit())?;
+        Ok(latest.version)
+    })();
+    db(conn.pragma_update(None, "foreign_keys", true))?;
+    outcome
+}
+
+/// The ledger only establishes which migrations ran. Verify the resulting tables,
+/// indexes and triggers before committing a recognized historical profile.
+fn verify_reconciled_schema(
+    conn: &Connection,
+    migrations: &[Migration],
+) -> Result<(), StorageError> {
+    verify_after(conn)?;
+    if super::workspace_archive::schema_digest(conn)?
+        != super::workspace_archive::expected_digest(migrations)?
+    {
+        return Err(StorageError::IncompatibleSchema(
+            "reconciled store differs from the shipped schema".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn document_lineage_changed() -> StorageError {
+    StorageError::IncompatibleSchema(
+        "document migration lineage changed before reconciliation".into(),
+    )
+}
+
+fn user_version(conn: &Connection) -> Result<i64, StorageError> {
+    db(conn.pragma_query_value(None, "user_version", |row| row.get(0)))
+}
+
+fn matches_catalogue(applied: &[AppliedMigration], migrations: &[Migration]) -> bool {
+    applied.len() == migrations.len()
+        && applied.iter().zip(migrations).all(|(saved, expected)| {
+            saved.version == expected.version && saved.checksum == expected.checksum()
+        })
+}
+
+fn exact_catalogue<'a>(
+    migrations: &'a [Migration],
+    meta: &Meta,
+    applied: &[AppliedMigration],
+    sqlite_version: i64,
+) -> Option<&'a [Migration]> {
+    let known = migrations.get(..usize::try_from(meta.schema_version).ok()?)?;
+    let last = known.last()?;
+    (sqlite_version == last.version
+        && meta.schema_version == last.version
+        && meta.minimum_reader == last.minimum_reader
+        && meta.minimum_writer == last.minimum_writer
+        && matches_catalogue(applied, known))
+    .then_some(known)
+}
+
+/// Reconstruct a recognized source catalogue for archive attestation, without modifying it.
+pub(super) fn checkpoint_catalogue(
+    conn: &Connection,
+    migrations: &[Migration],
+) -> Result<(Meta, Vec<Migration>), StorageError> {
+    let meta = read_meta(conn)?.ok_or_else(|| {
+        StorageError::IncompatibleSchema("the checkpoint has no workspace store metadata".into())
+    })?;
+    let applied = ledger(conn)?;
+    let sqlite_version = user_version(conn)?;
+    let catalogue = if let Some(known) =
+        exact_catalogue(migrations, &meta, &applied, sqlite_version)
+    {
+        known.to_vec()
+    } else if let Some(lineage) = installer::identify(migrations, &meta, &applied, sqlite_version) {
+        lineage.catalogue()
+    } else if let Some((base, count)) =
+        document_lineage(migrations, &meta, &applied, sqlite_version)
+    {
+        let mut source = migrations[..base].to_vec();
+        source.extend(
+            migrations[MAIN_WATCHER_VERSION..MAIN_WATCHER_VERSION + count]
+                .iter()
+                .enumerate()
+                .map(|(index, migration)| {
+                    let version = (base + index + 1) as i64;
+                    Migration {
+                        version,
+                        minimum_reader: meta.minimum_reader,
+                        minimum_writer: version,
+                        ..*migration
+                    }
+                }),
+        );
+        source
+    } else if sqlite_version == meta.schema_version
+        && let Some(suffix) = intelligence_branch(migrations, &meta, &applied)
+    {
+        let mut source = migrations[..63].to_vec();
+        source.extend(
+            suffix[3..]
+                .iter()
+                .enumerate()
+                .map(|(index, migration)| Migration {
+                    version: migration.version - 3,
+                    minimum_reader: 57,
+                    minimum_writer: if index == 0 { 63 } else { 65 },
+                    ..*migration
+                }),
+        );
+        source
+    } else if watcher_branch(conn, migrations, &meta, &applied)? {
+        let mut source = migrations[..66].to_vec();
+        source.push(Migration {
+            version: 67,
+            minimum_reader: 67,
+            minimum_writer: 67,
+            ..migrations[68]
+        });
+        source
+    } else if sqlite_version == meta.schema_version
+        && let Some((prefix, assignment)) = legacy_watcher_branch(migrations, &meta, &applied)
+    {
+        let mut source = migrations[..prefix].to_vec();
+        source.push(Migration {
+            version: (prefix + 1) as i64,
+            minimum_reader: (prefix + 1) as i64,
+            minimum_writer: (prefix + 1) as i64,
+            sql: include_str!("migrations/0067_external_process_watchers.sql"),
+            expected_sha256: "a23ddfe3134f16970b55a18a91f6582fd3e3fe9f087a3ed5224e04288211b8e2",
+            rebuilds_tables: true,
+        });
+        if assignment {
+            source.push(Migration {
+                version: 68,
+                minimum_reader: 68,
+                minimum_writer: 68,
+                sql: include_str!("migrations/0068_assignment_watchers.sql"),
+                expected_sha256: "b2432a633eec00d44bc5f9bcd7cb23161e4f6dd303755fad5d27e245afdc50b1",
+                rebuilds_tables: true,
+            });
+        }
+        source
+    } else {
+        return Err(StorageError::IncompatibleSchema(
+            "checkpoint ledger differs from the shipped migration catalogue".into(),
+        ));
+    };
+    Ok((meta, catalogue))
+}
+
 /// Checks store identity, minimum reader/writer versions and the migration ledger without
 /// writing anything. `Ok(None)` means an empty file that may be bootstrapped.
 pub(crate) fn check(
@@ -1362,32 +1756,56 @@ pub(crate) fn check(
         )));
     }
     let applied = ledger(conn)?;
+    if let Some(last) = applied.last()
+        && last.version > meta.schema_version
+    {
+        return Err(StorageError::IncompatibleSchema(format!(
+            "migration {} is recorded above store schema {}",
+            last.version, meta.schema_version
+        )));
+    }
+    let sqlite_version = user_version(conn)?;
+    if document_lineage(migrations, &meta, &applied, sqlite_version).is_some()
+        || installer::identify(migrations, &meta, &applied, sqlite_version).is_some()
+    {
+        return Ok(Some((meta, AccessMode::ReadWrite)));
+    }
     let intelligence = intelligence_branch(migrations, &meta, &applied);
     let watcher_history = watcher_branch(conn, migrations, &meta, &applied)?;
-    let legacy_watchers = legacy_watcher_branch(migrations, &meta, &applied);
-    for m in migrations
-        .iter()
-        .filter(|m| m.version <= meta.schema_version)
-    {
-        match applied.iter().find(|a| a.version == m.version) {
-            Some(a) if a.checksum == m.checksum() => {}
-            Some(a) if split_migration(migrations, &meta, a).is_some() => {}
-            Some(_) if matches!(m.version, 64 | 65) && intelligence.is_some() => {}
-            Some(_) if m.version == 67 && watcher_history => {}
-            Some(_) if legacy_watchers.is_some_and(|(prefix, _)| m.version > prefix as i64) => {}
-            Some(a) => {
-                return Err(StorageError::IncompatibleSchema(format!(
-                    "migration {} checksum {} does not match this build ({})",
-                    m.version,
-                    a.checksum,
-                    m.checksum()
-                )));
+    let legacy_watchers = (sqlite_version == meta.schema_version)
+        .then(|| legacy_watcher_branch(migrations, &meta, &applied))
+        .flatten();
+    if !watcher_history && legacy_watchers.is_none() {
+        if (67..=build).contains(&meta.schema_version) {
+            if exact_catalogue(migrations, &meta, &applied, sqlite_version).is_none() {
+                return Err(StorageError::IncompatibleSchema(
+                    "store version witnesses differ from the known migration catalogue".into(),
+                ));
             }
-            None => {
-                return Err(StorageError::IncompatibleSchema(format!(
-                    "migration {} missing from the ledger",
-                    m.version
-                )));
+        } else {
+            for m in migrations
+                .iter()
+                .filter(|m| m.version <= meta.schema_version)
+            {
+                match applied.iter().find(|a| a.version == m.version) {
+                    Some(a) if a.checksum == m.checksum() => {}
+                    Some(a) if split_migration(migrations, &meta, a).is_some() => {}
+                    Some(_) if matches!(m.version, 64 | 65) && intelligence.is_some() => {}
+                    Some(a) => {
+                        return Err(StorageError::IncompatibleSchema(format!(
+                            "migration {} checksum {} does not match this build ({})",
+                            m.version,
+                            a.checksum,
+                            m.checksum()
+                        )));
+                    }
+                    None => {
+                        return Err(StorageError::IncompatibleSchema(format!(
+                            "migration {} missing from the ledger",
+                            m.version
+                        )));
+                    }
+                }
             }
         }
     }
@@ -1430,7 +1848,13 @@ pub(crate) fn prepare(
         return Ok((meta, access));
     }
     let mut version = meta.schema_version;
-    if legacy_watcher_branch(migrations, &meta, &ledger(conn)?).is_some() {
+    let applied = ledger(conn)?;
+    let sqlite_version = user_version(conn)?;
+    if let Some(lineage) = installer::identify(migrations, &meta, &applied, sqlite_version) {
+        version = installer::reconcile(conn, migrations, lineage, now_ms, app_build)?;
+    } else if let Some(lineage) = document_lineage(migrations, &meta, &applied, sqlite_version) {
+        version = reconcile_documents(conn, migrations, lineage, now_ms, app_build)?;
+    } else if legacy_watcher_branch(migrations, &meta, &applied).is_some() {
         version = reconcile_legacy_watchers(conn, migrations, now_ms, app_build)?;
     }
     if matches!(version, 64 | 65) {

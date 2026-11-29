@@ -2,7 +2,7 @@ use super::*;
 use crate::ports::{Preparation, Prepared};
 use crate::protocol::records::{McpPrompt, McpResource};
 use crate::services::artifacts::observed::{Observed, ObservedFailure};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 enum ContentAnswer {
     Resources {
@@ -60,7 +60,10 @@ impl McpClientService {
                 if snapshot.stamp().store_id != *ctx.store_id()
                     || snapshot.stamp().restore_epoch != ctx.restore_epoch().get()
                     || snapshot.actors().actor_kind(ctx.principal())? != Some(ctx.principal_kind())
-                    || !crate::authority::authorization_holds(snapshot, query.authorization())?
+                    || !crate::services::fences::authorization_holds(
+                        snapshot,
+                        query.authorization(),
+                    )?
                 {
                     return Err(StorageError::ScopeDenied);
                 }
@@ -89,9 +92,16 @@ impl McpClientService {
             .deadline_ms
             .map(|until| {
                 let now = env.write(|tx| Ok(tx.now_ms()))?;
-                Ok::<_, StorageError>(Instant::now().checked_add(Duration::from_millis(
-                    until.saturating_sub(now).max(0) as u64,
-                )))
+                Ok::<_, StorageError>(
+                    self.clock
+                        .monotonic_now()
+                        .checked_add(Duration::from_millis(
+                            until.saturating_sub(now).max(0) as u64
+                        ))
+                        .map(|deadline| {
+                            crate::ports::MonotonicDeadline::new(self.clock.as_ref(), deadline)
+                        }),
+                )
             })
             .transpose()
             .map_err(|error| self.fault(error))?
@@ -330,11 +340,11 @@ impl McpClientService {
     fn content_budget(
         &self,
         env: &Preparation<'_>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::ports::MonotonicDeadline>,
     ) -> Result<Duration, DomainFault> {
         env.read(|_| Ok(())).map_err(|error| self.fault(error))?;
         let remaining = deadline.map_or(Duration::from_secs(15), |until| {
-            until.saturating_duration_since(Instant::now())
+            until.remaining(self.clock.as_ref())
         });
         if remaining.is_zero() {
             return Err(self.fault(StorageError::Cancelled));
@@ -348,7 +358,7 @@ impl McpClientService {
         ctx: &InvocationContext,
         query: &AdmittedQuery,
         env: &Preparation<'_>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::ports::MonotonicDeadline>,
         native: &Native,
         scope: &ConfigScope,
         server: &StoredServer,
@@ -401,7 +411,7 @@ impl McpClientService {
             .as_str()
             .strip_prefix("mcp-")
             .ok_or(StorageError::ScopeDenied)?;
-        if !crate::authority::authorization_holds(snapshot, query.authorization())?
+        if !crate::services::fences::authorization_holds(snapshot, query.authorization())?
             || !matches!(
                 crate::authority::policy::outgoing_mcp_tool_visibility(
                     ctx,
@@ -434,7 +444,7 @@ impl McpClientService {
         ctx: &InvocationContext,
         query: &AdmittedQuery,
         env: &Preparation<'_>,
-        deadline: Option<Instant>,
+        deadline: Option<crate::ports::MonotonicDeadline>,
         native: &Native,
         scope: &ConfigScope,
         server: &StoredServer,
@@ -454,6 +464,7 @@ impl McpClientService {
         let capability_id = cap.id.clone();
         let cancellation = env.cancellation.cloned();
         let deadline_ms = env.deadline_ms;
+        let clock = self.clock.clone();
         let observed = Observed {
             project: ctx
                 .project_id()
@@ -477,7 +488,7 @@ impl McpClientService {
                     if cancellation
                         .as_ref()
                         .is_some_and(crate::ports::storage::Cancellation::is_cancelled)
-                        || deadline.is_some_and(|until| Instant::now() >= until)
+                        || deadline.is_some_and(|until| until.expired(clock.as_ref()))
                         || deadline_ms.is_some_and(|until| tx.now_ms() >= until)
                     {
                         return Err(StorageError::Cancelled);

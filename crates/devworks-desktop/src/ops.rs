@@ -6,8 +6,8 @@ use crate::frame::{self, Negotiate};
 use crate::paged::Page;
 use devworks_core::gateway::{CommandOutcome, GatewayFailure, QueryOutcome};
 use devworks_core::operations::{
-    OperationInput as In, artifacts, browser, containers, git, indexing, jobs, mcp, projects,
-    repositories, resources, router, sessions, settings, web, workspace,
+    OperationInput as In, artifacts, browser, containers, desktop, git, indexing, jobs, mcp,
+    projects, repositories, resources, router, sessions, settings, web, workspace,
 };
 use devworks_core::protocol::OperationId;
 use devworks_core::protocol::ProjectId;
@@ -22,11 +22,11 @@ use devworks_core::protocol::provider::{
     TranscriptPage, UserContent,
 };
 use devworks_core::protocol::records::{
-    AccessMode, ArtifactRecord, BrowserSession, ConnectionRecord, ContainerCapability,
-    DiagnosticEntry, EffortName, JobDefinition, JobInspection, JobRecord, JobRun, LeaseRecord,
-    MutationSummary, ProjectRecord, RepositoryRecord, RepositoryText, ResourceRecord,
-    RouteAvailability, RouteCatalogModel, RouteChoice, RouteIntent, Schedule, SessionRecord,
-    SettingEntry, ValidationReport, WebDocument, WebResult,
+    AccessMode, ArtifactRecord, BrowserObservation, BrowserSession, ConnectionRecord,
+    ContainerCapability, DesktopRecord, DiagnosticEntry, EffortName, JobDefinition, JobInspection,
+    JobRecord, JobRun, LeaseRecord, MutationSummary, ProjectRecord, RepositoryRecord,
+    RepositoryText, ResourceRecord, RouteAvailability, RouteCatalogModel, RouteChoice, RouteIntent,
+    Schedule, SessionRecord, SettingEntry, ValidationReport, WebDocument, WebResult,
 };
 use devworks_core::protocol::records::{
     BrowserSessionAction, IndexSourceConfig, ProjectPatch, ProjectPurgeManifest,
@@ -39,13 +39,9 @@ use devworks_core::settings::view::SettingsView;
 use serde_json::Value;
 
 pub const PROTOCOL: &str = "1.0-draft.1";
-/// Workspace artifacts (attachments without a project) need artifact schema revision 3. The
-/// registry lists a newer one for `artifacts.save`; the desktop keeps sending the revision its
-/// workspace saves were written against.
-const WORKSPACE_ARTIFACT_NEGOTIATION: Negotiate = Negotiate::pinned(
-    3,
-    "workspace artifact saves are written against schema revision 3",
-);
+/// Workspace saves and tagged attachments use the revision that introduced those fields.
+const TAGGED_ARTIFACT_NEGOTIATION: Negotiate =
+    Negotiate::pinned(3, "workspace saves and conversation tags use revision 3");
 /// Most rows one page request asks for.
 pub const PAGE_LIMIT: u16 = 200;
 
@@ -499,13 +495,17 @@ pub fn settings_saved(outcome: CommandOutcome) -> Result<(), Failure> {
 // Sessions (UI-01..04, UI-11..13)
 
 pub fn sessions_list(backend: &dyn Backend, cursor: Option<&str>) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
-        Some(In::Sessions(sessions::Input::List(sessions::ListInput {
-            scope: DataScope::Workspace,
-            page: frame::page(PAGE_LIMIT.into(), cursor)?,
-            closed: None,
-        })))
-    })
+    frame::with(
+        backend,
+        Negotiate::pinned(2, "the workspace history needs session activity timestamps"),
+        || {
+            Some(In::Sessions(sessions::Input::List(sessions::ListInput {
+                scope: DataScope::Workspace,
+                page: frame::page(PAGE_LIMIT.into(), cursor)?,
+                closed: None,
+            })))
+        },
+    )
 }
 pub fn sessions(outcome: QueryOutcome) -> Result<Page<SessionRecord>, Failure> {
     match query_result(outcome)? {
@@ -519,18 +519,75 @@ pub fn sessions(outcome: QueryOutcome) -> Result<Page<SessionRecord>, Failure> {
     }
 }
 pub fn session_start(backend: &dyn Backend, title: &str) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
-        Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
-            scope: DataScope::Workspace,
-            root_id: None,
-            title: frame::text(title)?,
-        })))
-    })
+    frame::with(
+        backend,
+        Negotiate::pinned(2, "the workspace start needs session activity timestamps"),
+        || {
+            Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
+                scope: DataScope::Workspace,
+                root_id: None,
+                title: frame::text(title)?,
+            })))
+        },
+    )
 }
 pub fn started(outcome: CommandOutcome) -> Result<SessionRecord, Failure> {
     match command_result(outcome)? {
         OperationResult::SessionsStart { value } => Ok(value),
         other => Err(unexpected("sessions.start", &other)),
+    }
+}
+/// The `sessions.append_screen_context` notice of `screen` for `session`.
+pub fn screen_context(
+    backend: &dyn Backend,
+    session: &str,
+    screen: &str,
+    context: &str,
+) -> Vec<u8> {
+    frame::with(
+        backend,
+        Negotiate::pinned(
+            23,
+            "the workspace screen notice needs its original revision",
+        ),
+        || {
+            Some(In::Sessions(sessions::Input::AppendScreenContext(
+                sessions::AppendScreenContextInput {
+                    session_id: frame::id(session)?,
+                    screen_id: frame::id(screen)?,
+                    context: frame::text(context)?,
+                },
+            )))
+        },
+    )
+}
+/// Tells `session`'s coordinator that the user is on `screen`, described by `context` and the
+/// version of the screen's local Help topic when Help has one. Blocking: run it as a task.
+pub fn append_screen_context(
+    backend: &dyn Backend,
+    session: &str,
+    screen: &str,
+    context: &str,
+) -> Result<SessionRecord, Failure> {
+    let topic = crate::help_ops::topics(backend.query(
+        "help.topic_for_screen",
+        &crate::help_ops::context(backend, screen, None),
+    ))
+    .ok()
+    .and_then(|page| {
+        page.items
+            .0
+            .into_iter()
+            .find(|topic| topic.id.as_str() == screen)
+    });
+    let context = topic.map_or_else(
+        || context.to_owned(),
+        |topic| format!("{context} ({})", topic.version.0),
+    );
+    let frame = screen_context(backend, session, screen, &context);
+    match command_result(crate::backend::resolve_screen_context(backend, &frame))? {
+        OperationResult::SessionsAppendScreenContext { value } => Ok(value),
+        other => Err(unexpected("sessions.append_screen_context", &other)),
     }
 }
 /// One transcript page after `after` (the projection's tail cursor).
@@ -574,10 +631,51 @@ pub fn append_message_with_route(
     route: Option<ConversationRoutePreference>,
 ) -> Vec<u8> {
     let revision_mode = if route.is_some() {
-        Negotiate::Latest
+        Negotiate::pinned(3, "the workspace reply route travels with its message")
     } else {
         Negotiate::pinned(2, "message append without workspace routing preferences")
     };
+    append_message_frame(
+        backend,
+        session,
+        revision,
+        text,
+        attachments,
+        route,
+        revision_mode,
+    )
+}
+
+pub(crate) fn append_managed_message(
+    backend: &dyn Backend,
+    session: &str,
+    revision: i64,
+    text: &str,
+    attachments: &[ArtifactRef],
+) -> Vec<u8> {
+    append_message_frame(
+        backend,
+        session,
+        revision,
+        text,
+        attachments,
+        None,
+        Negotiate::pinned(
+            devworks_core::services::sessions::INTERACTIVE_SESSION_REVISION,
+            "managed sends check whether the exact assignment still accepts input",
+        ),
+    )
+}
+
+fn append_message_frame(
+    backend: &dyn Backend,
+    session: &str,
+    revision: i64,
+    text: &str,
+    attachments: &[ArtifactRef],
+    route: Option<ConversationRoutePreference>,
+    revision_mode: Negotiate,
+) -> Vec<u8> {
     frame::with(backend, revision_mode, || {
         let mut content = Vec::new();
         if !text.trim().is_empty() {
@@ -610,8 +708,7 @@ pub fn appended(outcome: CommandOutcome) -> Result<SessionRecord, Failure> {
 // ---------------------------------------------------------------------------------------------
 // Artifacts (UI-09) and resources
 
-/// The tag that keeps a workspace attachment's conversation provenance (UI-09) until it is
-/// associated with work.
+/// The tag that identifies an attachment's conversation.
 pub fn conversation_tag(session: &str) -> Option<String> {
     let tag = format!("conversation:{session}");
     (tag.chars().count() <= devworks_core::protocol::data::MAX_ARTIFACT_TAG_CHARS).then_some(tag)
@@ -627,38 +724,17 @@ pub fn save_workspace_artifact(
     bytes: u64,
     tags: &[String],
 ) -> Vec<u8> {
-    frame::with(backend, WORKSPACE_ARTIFACT_NEGOTIATION, || {
-        artifact_save(
-            backend,
-            ArtifactCommand::Save {
-                project_id: None,
-                workspace: Some(true),
-                title: title.to_owned(),
-                media_type: media_type.to_owned(),
-                source: ArtifactSource::Upload {
-                    ticket_id: frame::id(ticket)?,
-                },
-                expected_digest: frame::text(digest)?,
-                expected_bytes: frame::text(&bytes.to_string())?,
-                tags: if tags.is_empty() {
-                    None
-                } else {
-                    Some(ArtifactTags::new(tags.to_vec()).ok()?)
-                },
-            },
-        )
-    })
+    save_artifact_upload(
+        backend,
+        None,
+        ticket,
+        title,
+        media_type,
+        (digest, bytes),
+        tags,
+    )
 }
-/// The `artifacts.save` input of one save command.
-fn artifact_save(backend: &dyn Backend, command: ArtifactCommand) -> Option<In> {
-    Some(In::Artifacts(artifacts::Input::Save(
-        ArtifactCommandRequest {
-            protocol: frame::protocol(),
-            request_key: frame::request_key(backend)?,
-            command,
-        },
-    )))
-}
+
 /// An `artifacts.save` frame storing an upload into `project` (ticket from
 /// `mint_project_upload`).
 pub fn save_project_artifact(
@@ -670,22 +746,56 @@ pub fn save_project_artifact(
     digest: &str,
     bytes: u64,
 ) -> Vec<u8> {
-    frame::with(backend, Negotiate::Initial, || {
-        artifact_save(
-            backend,
-            ArtifactCommand::Save {
-                project_id: Some(ProjectId(frame::id(project)?)),
-                workspace: None,
-                title: title.to_owned(),
-                media_type: media_type.to_owned(),
-                source: ArtifactSource::Upload {
-                    ticket_id: frame::id(ticket)?,
-                },
-                expected_digest: frame::text(digest)?,
-                expected_bytes: frame::text(&bytes.to_string())?,
-                tags: None,
+    save_artifact_upload(
+        backend,
+        Some(project),
+        ticket,
+        title,
+        media_type,
+        (digest, bytes),
+        &[],
+    )
+}
+
+/// Store an upload within the scope of its ticket. Conversation tags require revision 3.
+pub(crate) fn save_artifact_upload(
+    backend: &dyn Backend,
+    project: Option<&str>,
+    ticket: &str,
+    title: &str,
+    media_type: &str,
+    (digest, bytes): (&str, u64),
+    tags: &[String],
+) -> Vec<u8> {
+    let negotiate = if project.is_some() && tags.is_empty() {
+        Negotiate::Initial
+    } else {
+        TAGGED_ARTIFACT_NEGOTIATION
+    };
+    frame::with(backend, negotiate, || {
+        let command = ArtifactCommand::Save {
+            project_id: frame::lift(project.map(|id| frame::id(id).map(ProjectId)))?,
+            workspace: project.is_none().then_some(true),
+            title: title.to_owned(),
+            media_type: media_type.to_owned(),
+            source: ArtifactSource::Upload {
+                ticket_id: frame::id(ticket)?,
             },
-        )
+            expected_digest: frame::text(digest)?,
+            expected_bytes: frame::text(&bytes.to_string())?,
+            tags: if tags.is_empty() {
+                None
+            } else {
+                Some(ArtifactTags::new(tags.to_vec()).ok()?)
+            },
+        };
+        Some(In::Artifacts(artifacts::Input::Save(
+            ArtifactCommandRequest {
+                protocol: frame::protocol(),
+                request_key: frame::request_key(backend)?,
+                command,
+            },
+        )))
     })
 }
 pub fn saved_artifact(outcome: CommandOutcome) -> Result<ArtifactRecord, Failure> {
@@ -722,46 +832,94 @@ pub fn artifact_read_after(
 /// The complete bytes of `artifact` through `artifacts.read` (paged by byte cursor, or a
 /// verified stream for non-text bytes), checked against the reference's length and digest.
 pub fn read_artifact_bytes(b: &dyn Backend, artifact: &ArtifactRef) -> Result<Vec<u8>, String> {
-    use sha2::{Digest, Sha256};
+    read_artifact_bytes_in(b, None, artifact)
+}
+
+pub(crate) fn read_artifact_bytes_in(
+    b: &dyn Backend,
+    project: Option<&ProjectId>,
+    artifact: &ArtifactRef,
+) -> Result<Vec<u8>, String> {
     let expected = artifact.byte_length.get() as u64;
     let mut bytes: Vec<u8> = Vec::with_capacity(expected as usize);
     let mut cursor: Option<String> = None;
     loop {
         let frame = artifact_read_after(b, artifact, cursor.as_deref());
-        match read_content(b.query("artifacts.read", &frame)).map_err(|e| e.describe())? {
-            devworks_core::protocol::records::ArtifactReadContent::Text {
-                content,
-                truncated,
-                next_byte,
-                ..
-            } => {
-                bytes.extend_from_slice(content.0.as_bytes());
-                if bytes.len() as u64 > expected {
-                    return Err("The text exceeded its recorded length.".into());
-                }
-                if !truncated {
-                    break;
-                }
-                let next = next_byte.get().to_string();
-                if cursor.as_deref() == Some(next.as_str()) {
-                    return Err("The text read did not advance.".into());
-                }
-                cursor = Some(next);
-            }
+        let reply = match project {
+            Some(project) => b.query_in_project(project, "artifacts.read", &frame),
+            None => b.query("artifacts.read", &frame),
+        };
+        match read_content(reply).map_err(|e| e.describe())? {
             devworks_core::protocol::records::ArtifactReadContent::Binary { stream_id, .. } => {
-                bytes = b.read_stream(&stream_id, expected)?;
+                bytes = match project {
+                    Some(project) => b.read_stream_in_project(project, &stream_id, expected)?,
+                    None => b.read_stream(&stream_id, expected)?,
+                };
                 break;
             }
+            text => match append_text_page(&mut bytes, artifact, cursor.as_deref(), text)? {
+                TextPage::More(next) => cursor = Some(next),
+                TextPage::Done => break,
+            },
         }
     }
-    let digest: String = Sha256::digest(&bytes)
+    verify_artifact_bytes(&bytes, artifact)?;
+    Ok(bytes)
+}
+
+/// What remains of an artifact's text after one `artifacts.read` page.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TextPage {
+    /// Read the page at this byte cursor next.
+    More(String),
+    /// The whole text is read.
+    Done,
+}
+
+/// Appends one text page of `artifact`, read at `cursor` (`None`: the first page), to `bytes`.
+/// Refuses text beyond the recorded length, a truncated page whose next byte does not advance
+/// past where it was read (it would be read again forever), and a binary reply.
+pub fn append_text_page(
+    bytes: &mut Vec<u8>,
+    artifact: &ArtifactRef,
+    cursor: Option<&str>,
+    page: devworks_core::protocol::records::ArtifactReadContent,
+) -> Result<TextPage, String> {
+    let devworks_core::protocol::records::ArtifactReadContent::Text {
+        content,
+        truncated,
+        next_byte,
+        ..
+    } = page
+    else {
+        return Err("The artifact is not stored as text.".into());
+    };
+    bytes.extend_from_slice(content.0.as_bytes());
+    if bytes.len() as u64 > artifact.byte_length.get() as u64 {
+        return Err("The text exceeded its recorded length.".into());
+    }
+    if !truncated {
+        return Ok(TextPage::Done);
+    }
+    let start: i64 = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
+    if next_byte.get() <= start {
+        return Err("The text read did not advance.".into());
+    }
+    Ok(TextPage::More(next_byte.get().to_string()))
+}
+
+/// Checks complete bytes against the reference's recorded length and SHA-256.
+pub fn verify_artifact_bytes(bytes: &[u8], artifact: &ArtifactRef) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if bytes.len() as u64 != expected || digest != artifact.sha256.as_str() {
+    if bytes.len() as u64 != artifact.byte_length.get() as u64 || digest != artifact.sha256.as_str()
+    {
         return Err("The text did not match its recorded length and digest.".into());
     }
-    Ok(bytes)
+    Ok(())
 }
 pub fn read_content(
     outcome: QueryOutcome,
@@ -1076,6 +1234,91 @@ pub fn browser_closed(outcome: CommandOutcome) -> Result<bool, Failure> {
         CommandReply::CommandStatusUnknown { .. } => Err(Failure::Unknown),
     }
 }
+/// One page of a browser session's console messages (`browser.console`) or its network
+/// requests (`browser.network`), each an evidence artifact, from its first observation.
+pub fn browser_notices_list(
+    backend: &dyn Backend,
+    network: bool,
+    session: &str,
+    cursor: Option<&str>,
+) -> Vec<u8> {
+    frame::with(backend, Negotiate::Latest, || {
+        let session_id = frame::id(session)?;
+        let after_sequence = frame::number(0)?;
+        let page = frame::page(PAGE_LIMIT.into(), cursor)?;
+        Some(In::Browser(if network {
+            browser::Input::Network(browser::NetworkInput {
+                session_id,
+                after_sequence,
+                page,
+            })
+        } else {
+            browser::Input::Console(browser::ConsoleInput {
+                session_id,
+                after_sequence,
+                page,
+            })
+        }))
+    })
+}
+pub fn browser_notices(outcome: QueryOutcome) -> Result<Page<BrowserObservation>, Failure> {
+    match query_result(outcome)? {
+        (OperationResult::BrowserConsole { value }, _) => page_of(
+            "browser.console",
+            value.items.0,
+            value.has_more,
+            value.next_cursor,
+        ),
+        (OperationResult::BrowserNetwork { value }, _) => page_of(
+            "browser.network",
+            value.items.0,
+            value.has_more,
+            value.next_cursor,
+        ),
+        (other, _) => Err(unexpected("browser.console", &other)),
+    }
+}
+/// The desktop's control state (`desktop.inspect`) at revision 1: no accessibility tree.
+pub fn desktop_inspect(backend: &dyn Backend) -> Vec<u8> {
+    frame::with(backend, Negotiate::Initial, || {
+        Some(In::Desktop(desktop::Input::Inspect(
+            desktop::InspectInput {},
+        )))
+    })
+}
+pub fn desktop_inspected(outcome: QueryOutcome) -> Result<DesktopRecord, Failure> {
+    match query_result(outcome)? {
+        (OperationResult::DesktopInspect { value }, _) => Ok(value),
+        (other, _) => Err(unexpected("desktop.inspect", &other)),
+    }
+}
+/// Ends the desktop-control lease `lease` at `fence` (`desktop.release_control`).
+pub fn desktop_release(backend: &dyn Backend, desktop: &str, lease: &str, fence: &str) -> Vec<u8> {
+    frame::with(backend, Negotiate::Initial, || {
+        Some(In::Desktop(desktop::Input::ReleaseControl(
+            desktop::ReleaseControlInput {
+                desktop_id: frame::id(desktop)?,
+                lease_id: frame::id(lease)?,
+                expected_fence: frame::text(fence)?,
+            },
+        )))
+    })
+}
+/// `true` when the release ended (or began ending) the lease, `false` when it had already
+/// ended.
+pub fn desktop_released(outcome: CommandOutcome) -> Result<bool, Failure> {
+    match outcome.map_err(gateway)? {
+        CommandReply::Recorded { receipt, .. } => match receipt.decision {
+            DomainDecision::Applied { .. } => Ok(true),
+            DomainDecision::NoChange { .. } => Ok(false),
+            DomainDecision::Accepted { .. } => Ok(true),
+            DomainDecision::Refused { fault } => Err(Failure::Refused(fault)),
+        },
+        CommandReply::Rejected { code, .. } => Err(Failure::Rejected(format!("{code:?}"))),
+        CommandReply::ReceiptPurged { outcome, .. } => Err(Failure::Purged(outcome)),
+        CommandReply::CommandStatusUnknown { .. } => Err(Failure::Unknown),
+    }
+}
 /// One page of a resource's held leases (`resources.holders`) or its queue
 /// (`resources.waiters`), naming the project of a project resource.
 pub fn resource_leases(
@@ -1163,11 +1406,18 @@ pub fn route_models(
     }
 }
 pub fn session_get(backend: &dyn Backend, session: &str) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
-        Some(In::Sessions(sessions::Input::Get(sessions::GetInput {
-            session_id: frame::id(session)?,
-        })))
-    })
+    frame::with(
+        backend,
+        Negotiate::pinned(
+            devworks_core::services::sessions::INTERACTIVE_SESSION_REVISION,
+            "conversation editing requires authoritative project scope and input availability",
+        ),
+        || {
+            Some(In::Sessions(sessions::Input::Get(sessions::GetInput {
+                session_id: frame::id(session)?,
+            })))
+        },
+    )
 }
 pub fn session_record(outcome: QueryOutcome) -> Result<SessionRecord, Failure> {
     match query_result(outcome)? {
@@ -1235,6 +1485,17 @@ pub fn router_route(
     intent: &RouteIntent,
     effort: &EffortName,
 ) -> Vec<u8> {
+    router_route_for(backend, session, context_epoch, intent, effort, &[])
+}
+
+pub(crate) fn router_route_for(
+    backend: &dyn Backend,
+    session: &str,
+    context_epoch: i64,
+    intent: &RouteIntent,
+    effort: &EffortName,
+    required: &[&str],
+) -> Vec<u8> {
     frame::with(backend, Negotiate::Latest, || {
         Some(In::Router(router::Input::Route(router::RouteInput {
             session_id: frame::id(session)?,
@@ -1242,7 +1503,12 @@ pub fn router_route(
             expected_pin_revision: Some(frame::number(0)?),
             intent: intent.clone(),
             effort: effort.clone(),
-            required_capabilities: BoundedList(Vec::new()),
+            required_capabilities: BoundedList(
+                required
+                    .iter()
+                    .map(|value| frame::text(value))
+                    .collect::<Option<_>>()?,
+            ),
         })))
     })
 }

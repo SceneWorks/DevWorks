@@ -189,6 +189,9 @@ pub struct SettingsMemory {
     pub query: String,
     /// Unsaved drafts by setting key; re-applied (and re-validated) once settings load.
     pub drafts: BTreeMap<String, Value>,
+    /// Most recently reviewed retention preview, including an accepted operation after restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_preview: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -204,6 +207,9 @@ pub struct Memory {
     pub intelligence_open: bool,
     pub coordinator_open: bool,
     pub selected_session: Option<String>,
+    /// A linked conversation open in the shared center pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_session: Option<String>,
     /// The project the navigation selected (dropped if it no longer exists).
     #[serde(default)]
     pub selected_project: Option<String>,
@@ -236,6 +242,7 @@ impl Default for Memory {
             intelligence_open: true,
             coordinator_open: false,
             selected_session: None,
+            linked_session: None,
             selected_project: None,
             sidebar_tab: SidebarTab::Current,
             history_query: String::new(),

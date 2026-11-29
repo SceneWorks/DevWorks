@@ -478,6 +478,19 @@ impl DecisionsCtl<'_, '_> {
                     }
                 }
             }
+            (DecisionsSlot::EvaluateDreaming(id), Reply::Task(result)) => {
+                if self
+                    .decisions
+                    .selected
+                    .as_ref()
+                    .is_some_and(|p| p.id.as_str() == id)
+                {
+                    match result {
+                        Ok(_) => self.inspect_approval(id),
+                        Err(e) => self.decisions.decision_error = Some(e),
+                    }
+                }
+            }
             (DecisionsSlot::ApprovalDecision(id), Reply::Command(q)) => {
                 let selected = self
                     .decisions
@@ -714,6 +727,20 @@ impl DecisionsCtl<'_, '_> {
                 }
                 Action::Inspect(id) => self.inspect_approval(id),
                 Action::Decide(approve) => self.decide(approve),
+                Action::EvaluateDreaming(request) => {
+                    if let Some(client) = &mut self.client {
+                        let received = client.control_epoch();
+                        client.network_task(
+                            DecisionsSlot::EvaluateDreaming(request.proposal.as_str().into())
+                                .into(),
+                            "Running proposal trials",
+                            move |backend| {
+                                backend.evaluate_dreaming(request, received)?;
+                                Ok(crate::backend::TaskOutput::Refreshed)
+                            },
+                        );
+                    }
+                }
                 Action::WaitForDesktop => {
                     self.decisions.selected = None;
                     self.decisions.rationale.clear();
@@ -909,7 +936,8 @@ impl DecisionsCtl<'_, '_> {
             .collect();
         let pending = self.decisions.inspecting.is_some()
             || self.decisions.selected.as_ref().is_some_and(|p| {
-                self.pending(&DecisionsSlot::ApprovalDecision(p.id.as_str().into()))
+                self.pending(&DecisionsSlot::EvaluateDreaming(p.id.as_str().into()))
+                    || self.pending(&DecisionsSlot::ApprovalDecision(p.id.as_str().into()))
                     || self.unresolved(&DecisionsSlot::ApprovalDecision(p.id.as_str().into()))
             });
         let tab = self.decisions.tab;
@@ -1073,7 +1101,13 @@ impl DecisionsCtl<'_, '_> {
                         egui::ScrollArea::vertical()
                             .id_salt("approval-details")
                             .show(ui, |ui| {
-                                approval_detail(ui, state.0, state.1, online && !pending);
+                                approval_detail(
+                                    ui,
+                                    state.0,
+                                    state.1,
+                                    &projects,
+                                    online && !pending,
+                                );
                             });
                     });
             },

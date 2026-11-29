@@ -1,7 +1,7 @@
 """Structural coverage fixtures plus independent adversarial contract cases; no effects."""
 from pathlib import Path
 import copy,json,re
-from domain_spec import TYPES,OPS,LEGACY_RESULTS,REVISIONS
+from domain_spec import TYPES,OPS,LEGACY_RESULTS,REVISIONS,ALIASES,alias_entry
 ROOT=Path(__file__).resolve().parents[2];D=ROOT/'docs/architecture/contracts'
 ALL=[c for n in ['fixtures','provider-package-fixtures','data-delivery-fixtures'] for c in json.loads((D/(n+'.json')).read_text())]
 def valid(entry):return json.loads(next(c['raw'] for c in ALL if c['entry']==entry and c['typedValid']))
@@ -11,7 +11,8 @@ BASE={'Id':'id-a','Revision':'1','Counter':'0','ProjectId':'project-a','RootId':
  'Label':'fixture','Text':'fixture','DefaultValueText':'fixture','GraphUnitKey':'src/main.rs','GraphText':'fixture source','Content':'Fixture content','Cursor':'cursor-a','RelativePath':'src/main.rs','Url':'https://fixture.invalid/path','Money':'0','SignedCounter':'-1','PositiveCounter':'1','Finite':0.5,'Probability':0.5,'bool':False,'i32':1,'Limit':20,'Depth':2,'Port':8765,'ByteLimit':4096,'TokenBudget':1500,'ArtifactTags':['evidence'],'PathSet':['src/lib.rs'],'DynamicJson':{'input':'fixture'},'SavedCommandInput':{'input':'fixture'},
  'DataScope':{'kind':'Workspace'},'ViewSelection':{'kind':'Published','repositoryIds':['repo-a']},'Coverage':{'state':'Complete','gaps':[],'moreGaps':False},'Digest':'a'*64,'ArtifactRef':ART,'SchemaRef':{'schemaId':'fixture/object','revision':'1','sha256':'a'*64},'Attribution':{'kind':'Workspace','sessionId':'session-a'},'GitOid':{'format':'Sha1','hex':'a'*40},'ReadStamp':STAMP,'OperationState':'ObservedComplete',
  'RootControl':{'rootId':'root-a','revision':'1','desiredState':'Enabled'},'Blockers':{'items':[],'hasMore':False},'EligibilityTarget':{'kind':'root','id':'root-a'},'Purpose':'Planning',
- 'DeliveryBarrier':valid('delivery-barrier'),'DeliverySnapshot':valid('delivery-snapshot'),'GraphPage':valid('graph-page'),'RetrievalPage':valid('retrieval-page'),'TranscriptPage':valid('transcript-page'),'Event':valid('event')}
+ 'DeliveryBarrier':valid('delivery-barrier'),'DeliverySnapshot':valid('delivery-snapshot'),'GraphPage':valid('graph-page'),'RetrievalPage':valid('retrieval-page'),'TranscriptPage':valid('transcript-page'),'Event':valid('event'),
+ 'Citation':{'source':{'kind':'Managed','version':ART,'extractionRevision':'1'},'blockId':'block-a','contentDigest':'b'*64,'locator':{'kind':'Text','firstLine':1,'lastLine':1}}}
 def camel(s):return re.sub(r'_([a-z])',lambda m:m[1].upper(),s)
 def sample(t):
  if t.startswith('?'):return None
@@ -63,7 +64,7 @@ def request(name,mode):
  if name in ['knowledge.entity_bundle','knowledge.entity_graph','knowledge.expand_frontier']:body['query']['entityIds']=['entity-a']
  if name=='knowledge.claim_bundle':body['query']['claimIds']=['claim-a']
  if name=='queue.reconcile':body['resolution']='Reconcile'
- if name.startswith('maintenance.'):body['previewOnly']=True
+ if name.startswith('maintenance.prune_'):body['previewOnly']=True
  if name=='watch.create':body['process']=sample('ProcessSpec')
  frame={'mode':mode,'protocol':'1.0-draft.1',('queryId' if mode=='Query' else 'requestKey'):'request-a','body':body}
  if d.get('introducedRevision',1)>1:frame['schemaRevision']=d['introducedRevision']
@@ -71,6 +72,9 @@ def request(name,mode):
 
 def result(name,t):
  value=sample(t)
+ if t=='PrunePreview':
+  value['kind']={'maintenance.prune_diagnostics':'Diagnostics','maintenance.prune_index_runs':'IndexRuns',
+    'maintenance.prune_messages':'Messages','maintenance.prune_sessions':'Sessions'}[name]
  if t=='GraphPage':
   if name in ['code.source','code.snippet']:value['result']={'kind':'Source','citation':copy.deepcopy(BASE['GraphPage']['result']['nodes'][0]['citation']),'text':'fixture source'}
   elif name=='code.graph_schema':value['result']={'kind':'Schema','schema':copy.deepcopy(ART)}
@@ -309,6 +313,13 @@ mutate('reject-single-choice','input-router.decide-Command',['body','questions',
 mutate('reject-duplicate-choice-name','input-router.decide-Command',['body','questions',0,'question','criteria'],[{'name':'same'},{'name':'same','description':'different'}],schema=True)
 mutate('reject-queue-action-substitution','input-queue.retry-Command',['body','resolution'],'Reconcile',schema=True)
 mutate('reject-prune-without-preview','input-maintenance.prune_messages-Command',['body','previewOnly'],False,schema=True)
+mutate('reject-prune-preview-with-confirmation-id','input-maintenance.prune_messages-Command',['body','previewId'],'reviewed',schema=True)
+mutate('reject-prune-result-for-another-kind','result-maintenance.prune_messages',['value','kind'],'Sessions',schema=True)
+mutate('reject-diagnostics-job-with-explicit-age','input-maintenance.scheduled_prune-Command',['body','retentionDays'],30,schema=True)
+mutate('reject-retention-inspection-as-command','input-maintenance.inspect-Query',['mode'],'Command')
+confirmation=copy.deepcopy(POS['input-maintenance.prune_messages-Command'])
+confirmation['body'].update(previewOnly=False,previewId='reviewed',expectedRevision='1')
+case('confirm-exact-operational-retention-preview','domain-request',confirmation)
 mutate('reject-page-missing-cursor','result-projects.list',['value','hasMore'],True,schema=True)
 mutate('reject-work-result-kind','result-tasks.get',['value','kind'],'Feature',schema=True)
 mutate('reject-graph-result-kind','result-code.search',['value','result'],{'kind':'Source','citation':copy.deepcopy(BASE['GraphPage']['result']['nodes'][0]['citation']),'text':'fixture source'},schema=True)
@@ -525,6 +536,31 @@ def domain(name,revision=2,**extra):
  obj=request(name,'Query')
  if revision is not None:obj['schemaRevision']=revision
  obj['body'].update(extra);return obj
+# Canonical selected-work import contracts use revision 34. The signed revision-2 frames
+# appear in the operation-specific compatibility documents below.
+import_config={**sample('ImportConfig'),'allowScheduledDelta':True}
+import_run={**sample('ImportRun'),'previewDigest':sample('Digest'),'sourceNamespace':'codegraph-source',
+            'mode':'Delta','updatedSinceMs':'1000','processed':'1','total':'1'}
+for name,fields,value in [
+ ('imports.preview',{'config':import_config,'mode':'Delta','updatedSinceMs':'1000'},import_run),
+ ('imports.configure',{'config':import_config,'approve':True},sample('MutationSummary')),
+ ('imports.apply',{},import_run),
+ ('imports.runs',{'sourceNamespace':'codegraph-source'},{'items':[import_run],'hasMore':False}),
+ ('imports.inspect',{},import_run),
+ ('imports.settings',{'proposal':import_config},{**sample('ImportSettingsView'),'config':import_config}),
+ ('imports.sync',{},import_run),
+]:
+ frame=request(name,OPS[name]['mode'])
+ frame['schemaRevision']=34
+ frame['body'].update(fields)
+ case('dw54-r34-input-'+name,'domain-request.r34',frame)
+ case('dw54-r34-result-'+name,'operation-result.r34',{'kind':name,'value':value})
+ # An unrelated earlier revision cannot borrow import fields or introduce an operation.
+ if fields or OPS[name].get('introducedRevision',1)>1:
+  case('reject-dw54-r3-input-'+name,'domain-request.r3',{**frame,'schemaRevision':3},False,False)
+ if name!='imports.configure':
+  case('reject-dw54-r3-result-'+name,'operation-result.r3',{'kind':name,'value':value},False,False)
+
 for name in ['history.work_lineage','history.git_links','history.evidence_links','history.tool_usage']:
  case('r2-input-'+name,'domain-request.r2',domain(name))
 case('r2-input-sessions.briefing','domain-request.r2',domain('sessions.briefing',item='root-a',paths=['src/lib.rs','crates/core'],budgetTokens=1500))
@@ -1556,6 +1592,77 @@ claim_skills={**claim_r2,'lesson':{**lesson_record,'skills':[{'instructionId':'s
 for name in ['knowledge.search','knowledge.tagged_lessons']:
  case('r8-result-'+name+'-skills','operation-result.r8',{'kind':name,'value':{'items':[claim_skills],'hasMore':False}})
  case('reject-r2-result-'+name+'-skills','operation-result.r2',{'kind':name,'value':{'items':[claim_skills],'hasMore':False}},False,False)
+# Exact source identity and publication mode are revision-35 documentation inputs.
+docs=request('repository_docs.generate','Command')
+docs['schemaRevision']=35
+docs['body']['analysisRunId']='analysis-run-a'
+for delivery in ['Stage','Commit','CommitAndPush']:
+ frame=copy.deepcopy(docs);frame['body']['delivery']=delivery
+ case('repository-docs-'+delivery,'domain-request.r35',frame)
+early=copy.deepcopy(frame);early.pop('schemaRevision')
+case('repository-docs-r35-fields-before-r35','domain-request',early,False,False)
+
+# Revision 30 (DW-249): a search page reports its retrieval mode and whether a candidate cap limited it.
+case('r30-input-knowledge.search','domain-request.r30',{**request('knowledge.search','Query'),'schemaRevision':30})
+search_r30={'kind':'knowledge.search','value':{'items':[claim_skills],'hasMore':False,'mode':'Hybrid','workLimited':True}}
+case('r30-result-knowledge.search-mode','operation-result.r30',search_r30)
+case('r30-result-knowledge.search-lexical-empty','operation-result.r30',{'kind':'knowledge.search','value':{'items':[],'hasMore':False,'mode':'LexicalOnly','workLimited':False}})
+case('reject-r29-result-knowledge.search-mode','operation-result.r29',search_r30,False,False)
+case('reject-r30-result-knowledge.search-without-mode','operation-result.r30',{'kind':'knowledge.search','value':{'items':[claim_skills],'hasMore':False}},False,False)
+# Revision 31 (DW-250): a caller may bound a search page by approximate tokens; the page reports its tokens and the budget that applied.
+case('r31-input-knowledge.search-budget','domain-request.r31',domain('knowledge.search',31,budgetTokens=8000))
+case('r31-input-knowledge.search-plain','domain-request.r31',domain('knowledge.search',31))
+case('reject-r30-input-knowledge.search-budget','domain-request.r30',domain('knowledge.search',30,budgetTokens=8000),False,False)
+case('reject-r31-input-knowledge.search-zero-budget','domain-request.r31',domain('knowledge.search',31,budgetTokens=0),False,False)
+case('reject-r31-input-knowledge.search-budget-above-bound','domain-request.r31',domain('knowledge.search',31,budgetTokens=1000001),False,False)
+search_r31={'kind':'knowledge.search','value':{'items':[claim_skills],'nextCursor':'v1.6865.abc','hasMore':True,'mode':'Hybrid','workLimited':False,'approximateTokens':'42','budgetTokens':8000}}
+case('r31-result-knowledge.search-budget','operation-result.r31',search_r31)
+case('r31-result-knowledge.search-unbounded','operation-result.r31',{'kind':'knowledge.search','value':{'items':[],'hasMore':False,'mode':'LexicalOnly','workLimited':False,'approximateTokens':'0'}})
+case('r31-result-knowledge.search-r30-shape','operation-result.r31',search_r30)
+case('reject-r30-result-knowledge.search-tokens','operation-result.r30',search_r31,False,False)
+# DW-456 adds repository-scoped review history without changing older requests.
+case('r32-input-reviews.list-repository','domain-request.r32',domain('reviews.list',32,repositoryId='repo-a'))
+case('reject-r15-input-reviews.list-repository','domain-request.r15',domain('reviews.list',15,repositoryId='repo-a'),False,False)
+case('reject-r1-input-reviews.list-repository','domain-request',domain('reviews.list',1,repositoryId='repo-a'),False,False)
+# Revisions 25 and 28 change document results and retain the existing request envelopes.
+for revision in (25,28):
+ for name,mode in [('documents.import','Command'),('documents.list','Query')]:
+  case(f'r{revision}-input-{name}',f'domain-request.r{revision}',{**request(name,mode),'schemaRevision':revision})
+ case(f'r{revision}-input-documents.read','artifact-query-request',{**recorded('artifact-query-Read'),'schemaRevision':revision})
+ for variant,name in [('Share','share'),('Move','move'),('DisableRetrieval','disable_retrieval'),('RemoveIndex','remove_index')]:
+  case(f'r{revision}-input-documents.{name}','artifact-command-request',{**recorded('artifact-'+variant),'schemaRevision':revision})
+reextract=request('documents.index','Command')
+reextract['schemaRevision']=27
+reextract['body']['reextract']=True
+case('r27-input-documents.index','domain-request.r27',reextract)
+for name in ('run','runs','report','settings','instructions','propose','revert','review'):
+ operation='dreaming.'+name
+ modes=['Query','Command'] if OPS[operation]['mode']=='Hybrid' else [OPS[operation]['mode']]
+ for mode in modes:
+  frame={**request(operation,mode),'schemaRevision':24}
+  if name=='run':frame['body']['cancelRunId']='run-a'
+  if name=='settings' and mode=='Command':
+   frame['body']['config'].update(modelId='model-a',effort='High',minimumIntervalMs='3600000',
+    maxTurns='12',maxTokens='128000',maxElapsedMs='1200000',maxMicroUsd='1000')
+  if name=='instructions' and mode=='Query':frame['body']['page']={'limit':20}
+  if name=='propose':
+   frame['body'].update(change={'kind':'Retract'},rationale='conflicting evidence',prevalence='scope only',
+    evidence=[sample('DreamEvidenceReference')])
+  if name=='revert':
+   del frame['body']['proposalId']
+   frame['body']['allChanges']=True
+  case(f'r24-input-dreaming.{name}-{mode}','domain-request.r24',frame)
+ payload=result(operation,OPS[operation]['result'])
+ if name in ('run','report'):payload['value']['detail']=sample('DreamRunDetail')
+ if name=='runs':
+  payload['value']['items']=[{**sample('DreamRun'),'detail':sample('DreamRunDetail')}]
+ if name=='settings':payload['value']['config']['modelId']='model-a'
+ if name=='revert':payload['value']=sample('DreamRevertOutcome')
+ case(f'r24-result-dreaming.{name}','operation-result.r24',payload)
+mutate('reject-dream-run-resume-and-cancel','r24-input-dreaming.run-Command',['body','resumeRunId'],'run-b',schema=True)
+mutate('reject-dream-revert-both-targets','r24-input-dreaming.revert-Command',['body','proposalId'],'proposal-a')
+mutate('reject-dream-settings-too-many-turns','r24-input-dreaming.settings-Command',['body','config','maxTurns'],'101',schema=True)
+mutate('reject-dream-proposal-without-evidence','r24-input-dreaming.propose-Command',['body','evidence'],DELETE,schema=True)
 # Schema revision 3 (GitHub sync, DW-40): verified issue links, account diagnostics and resumable poll status.
 for name in ['issues.publish','issues.link']:
  case('r3-input-'+name,'domain-request.r3',{**request(name,'Command'),'schemaRevision':3})
@@ -1575,6 +1682,71 @@ case('reject-r1-input-github.poll_status-page','domain-request',poll_page_r1,Fal
 github_poll_view={**sample('GithubPollStatusView'),'endpoints':[sample('GithubPollEndpoint')],'intake':{'items':[{**sample('GithubIssueIntakeView'),'url':'https://github.com/Acme/kit/issues/42'}],'hasMore':False}}
 case('r3-result-github.poll_status','operation-result.r3',{'kind':'github.poll_status','value':github_poll_view})
 case('reject-r1-result-github.poll_status-view','operation-result',{'kind':'github.poll_status','value':github_poll_view},False,False)
+# DW-458: scoped conversation metadata, with all older session result shapes retained.
+def session_case(case_id):
+ return json.loads(next(c['raw'] for c in CASES if c['id']==case_id))
+
+session33=request('sessions.get','Query')
+case('r33-input-sessions.get','domain-request.r33',{**session33,'schemaRevision':33})
+session_value=session_case('r2-result-sessions.get')['value']
+project_session33={**session_value,'projectId':'project-a','acceptsInput':True}
+output={'kind':'sessions.get','value':project_session33}
+case('r33-result-sessions.get-project','operation-result.r33',output)
+case('r33-result-sessions.get-workspace','operation-result.r33',
+ {'kind':'sessions.get','value':{**session_value,'acceptsInput':True}})
+case('r33-result-sessions.get-retired','operation-result.r33',
+ {'kind':'sessions.get','value':{**project_session33,'rootId':'root-a','acceptsInput':False}})
+case('reject-r1-session-scope','operation-result',output,False,False)
+case('reject-r2-session-scope','operation-result.r2',output,False,False)
+for name, mode in [('sessions.list','Query'),('sessions.start','Command'),('sessions.end','Command')]:
+ case(f'r33-input-{name}','domain-request.r33',{**request(name,mode),'schemaRevision':33})
+ result33={'items':[project_session33],'hasMore':False} if name=='sessions.list' else project_session33
+ case(f'r33-result-{name}','operation-result.r33',{'kind':name,'value':result33})
+managed_append=session_case('r3-input-sessions.append_message')
+managed_append.pop('replyRoute')
+case('r33-input-sessions.append_message','session-command-request.r3',
+ {**managed_append,'schemaRevision':33})
+case('r33-input-sessions.append_screen_context','domain-request.r33',
+ {**session_case('input-sessions.append_screen_context-Command'),'schemaRevision':33})
+for name in ['sessions.append_message','sessions.append_screen_context']:
+ case(f'r33-result-{name}','operation-result.r33',{'kind':name,'value':project_session33})
+# Retain the raw request and result examples recorded at the source of each older installer.
+# The enclosed revision stays unchanged even when the canonical DTO shape has since moved.
+archive = json.loads(Path(__file__).with_name('installer-wire-fixtures.json').read_text())
+for sha, fixtures in archive.items():
+ for fixture in fixtures:
+  operation = fixture['operation']
+  wire, shape = fixture['negotiatedRevision'], fixture['shapeRevision']
+  assert ALIASES[operation][wire] == shape
+  base = fixture['entry']
+  if base in ('domain-request','operation-result'):
+   entry = alias_entry(base,wire,shape)
+  else:
+   entry = next((f'{base}.r{k}' for k in range(wire,1,-1)
+                 if (D/f'{base}.r{k}.schema.json').exists()),base)
+  identifier = f'installer-{sha[:9]}-r{wire}-{fixture["fixtureId"]}'
+  case(identifier,entry,json.loads(fixture['raw']))
+
+# These aliases had request fixtures but no result examples at the exact revision in the
+# archived candidate. Exercise each accepted shape, including the versioned document values.
+for name, revisions in ALIASES.items():
+ for wire, shape in revisions.items():
+  entry = alias_entry('operation-result',wire,shape)
+  if any(c['entry']==entry and json.loads(c['raw']).get('kind')==name for c in CASES):
+   continue
+  result_type = OPS[name]['result'] if name in OPS else LEGACY_RESULTS[name]
+  definition = TYPES.get(result_type,{})
+  if definition.get('kind')=='versioned' and shape>=definition['revision']:
+   result_type = definition['current']
+  case(f'compat-r{wire}-result-{name}',entry,result(name,result_type))
+
+# The installer alias still refuses members that first appeared at its later shape.
+early_settings = request('imports.settings','Query')
+early_settings.pop('schemaRevision')
+early_settings['body']['proposal'] = import_config
+case('reject-signed-r1-import-settings-delta','domain-request.compat1to1',early_settings,False,False)
+early_doc = {**reextract,'schemaRevision':10}
+case('reject-document-reextract-r10','domain-request.compat10to25',early_doc,False,False)
 # DW-80 keeps package provenance and exact owned subjects in revision 34.
 package_suite = {
  **sample('EvalSuiteRecord'), 'origin':'Package', 'name':'fixture/tool-quality',
@@ -1583,14 +1755,27 @@ package_suite = {
  'measures':[{'kind':'PackageContribution','name':'fixture/echo'}],
 }
 package_suite_result = {'kind':'evals.suite','value':package_suite}
-case('dw80-r34-package-suite','operation-result.r34',package_suite_result)
-case('dw80-package-suite-refused-at-r23','operation-result.r23',package_suite_result,False,False)
+case('dw80-r34-package-suite','operation-result.compat34to38',package_suite_result)
+case('dw80-package-suite-refused-at-r23','operation-result.compat23to37',package_suite_result,False,False)
 bad_package_suite = copy.deepcopy(package_suite_result)
 bad_package_suite['value']['packageOrigin']['manifestDigest']='invalid'
-case('dw80-invalid-package-suite-digest','operation-result.r34',bad_package_suite,False,False)
+case('dw80-invalid-package-suite-digest','operation-result.compat34to38',bad_package_suite,False,False)
 for operation in ('evals.suites','evals.suite','evals.suite_history','evals.draft_suite',
                   'evals.propose_suite','evals.activate_suite','evals.accept_exception'):
- case('dw80-r34-input-'+operation,'domain-request.r34',
+ case('dw80-r34-input-'+operation,'domain-request.compat34to38',
       {**request(operation,OPS[operation]['mode']),'schemaRevision':34})
+# Keep both the original F13 wire bindings and their canonical replacements in the fixture set.
+for name, aliases in ALIASES.items():
+ if not name.startswith('evals.'):
+  continue
+ for wire, shape in aliases.items():
+  frame=request(name,OPS[name]['mode'])
+  for revision,entry in ((wire,alias_entry('domain-request',wire,shape)),(shape,f'domain-request.r{shape}')):
+   if not any(c['typedValid'] and c['entry']==entry and json.loads(c['raw']).get('body',{}).get('kind')==name for c in CASES):
+    case(f'eval-r{revision}-input-{name}',entry,{**frame,'schemaRevision':revision})
+update_review=request('workspace.approve_install','Command')
+update_review['schemaRevision']=40
+update_review['body']['evaluationReason']='Override eval digest\nReviewed signed binary against observed baseline.'
+case('signed-update-exact-eval-review','domain-request.r40',update_review)
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

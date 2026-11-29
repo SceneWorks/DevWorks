@@ -3,17 +3,17 @@
   "architectureVersion": "1.1",
   "status": "Reviewed architecture publication candidates; actual MCP schema projection and client interoperability unimplemented",
   "source": "contracts/family-coverage.json",
-  "sourceSha256": "5dc0bf5ba65e68de964a7043284a2d8770738f9f4bfff2e3c373b7129ef3d740",
+  "sourceSha256": "f3c1fa078af257a96202f892520b0fb60f8c203109f7d94fce0df20c2102344f",
   "contract": "mcp-server-contracts.html",
   "argumentProjection": "Existing selected request schema and exact mode; adapter pins protocol and operation and derives authenticated actor/context. A JSON-RPC ID is not a command idempotency key.",
   "newRegistrationPolicy": "Disabled and no grants; human approval selects reads/scopes; commands remain separately opt-in.",
   "resourcePolicy": "Static safe devworks:// templates; object enumeration/read is an authenticated scoped tool/resource projection of these exact queries, preserving the query stamp and citations.",
   "counts": {
-    "catalogOperations": 393,
-    "modeDispositions": 398,
-    "tools": 161,
-    "readTools": 102,
-    "commandTools": 59
+    "catalogOperations": 408,
+    "modeDispositions": 413,
+    "tools": 165,
+    "readTools": 104,
+    "commandTools": 61
   },
   "tools": [
     {
@@ -2804,6 +2804,90 @@
       "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
     },
     {
+      "name": "devworks_documents_resolve_citation",
+      "operation": "documents.resolve_citation",
+      "mode": "Query",
+      "inputSchema": "contracts/domain-request.schema.json",
+      "inputSelection": {
+        "pointer": "/body/kind",
+        "equals": "documents.resolve_citation"
+      },
+      "resultSchema": "contracts/operation-result.schema.json",
+      "resultSelection": {
+        "pointer": "/kind",
+        "equals": "documents.resolve_citation"
+      },
+      "authority": "Scoped",
+      "effect": "ReadOnly",
+      "clientGrant": "SelectedRead",
+      "defaultForNewRegistration": false,
+      "requiresApplicationIdempotencyKey": false,
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+    },
+    {
+      "name": "devworks_documents_transfer_propose",
+      "operation": "documents.transfer_propose",
+      "mode": "Command",
+      "inputSchema": "contracts/domain-request.schema.json",
+      "inputSelection": {
+        "pointer": "/body/kind",
+        "equals": "documents.transfer_propose"
+      },
+      "resultSchema": "contracts/operation-result.schema.json",
+      "resultSelection": {
+        "pointer": "/kind",
+        "equals": "documents.transfer_propose"
+      },
+      "authority": "Scoped",
+      "effect": "Local",
+      "clientGrant": "ExplicitCommand",
+      "defaultForNewRegistration": false,
+      "requiresApplicationIdempotencyKey": true,
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+    },
+    {
+      "name": "devworks_documents_transfer_respond",
+      "operation": "documents.transfer_respond",
+      "mode": "Command",
+      "inputSchema": "contracts/domain-request.schema.json",
+      "inputSelection": {
+        "pointer": "/body/kind",
+        "equals": "documents.transfer_respond"
+      },
+      "resultSchema": "contracts/operation-result.schema.json",
+      "resultSelection": {
+        "pointer": "/kind",
+        "equals": "documents.transfer_respond"
+      },
+      "authority": "Scoped",
+      "effect": "Local",
+      "clientGrant": "ExplicitCommand",
+      "defaultForNewRegistration": false,
+      "requiresApplicationIdempotencyKey": true,
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+    },
+    {
+      "name": "devworks_documents_transfer_status",
+      "operation": "documents.transfer_status",
+      "mode": "Query",
+      "inputSchema": "contracts/domain-request.schema.json",
+      "inputSelection": {
+        "pointer": "/body/kind",
+        "equals": "documents.transfer_status"
+      },
+      "resultSchema": "contracts/operation-result.schema.json",
+      "resultSelection": {
+        "pointer": "/kind",
+        "equals": "documents.transfer_status"
+      },
+      "authority": "Scoped",
+      "effect": "ReadOnly",
+      "clientGrant": "SelectedRead",
+      "defaultForNewRegistration": false,
+      "requiresApplicationIdempotencyKey": false,
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+    },
+    {
       "name": "devworks_artifacts_list",
       "operation": "artifacts.list",
       "mode": "Query",
@@ -3844,6 +3928,12 @@
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },
     {
+      "operation": "sessions.append_screen_context",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
       "operation": "ui.current_screen",
       "mode": "Query",
       "disposition": "InternalOnly",
@@ -4514,6 +4604,30 @@
       "mode": "Command",
       "disposition": "PublishCandidate",
       "reason": "Explicit command grant plus all existing domain authority and recovery."
+    },
+    {
+      "operation": "documents.resolve_citation",
+      "mode": "Query",
+      "disposition": "PublishCandidate",
+      "reason": "Eligible scoped read; explicit client selection required."
+    },
+    {
+      "operation": "documents.transfer_propose",
+      "mode": "Command",
+      "disposition": "PublishCandidate",
+      "reason": "Explicit command grant plus all existing domain authority and recovery."
+    },
+    {
+      "operation": "documents.transfer_respond",
+      "mode": "Command",
+      "disposition": "PublishCandidate",
+      "reason": "Explicit command grant plus all existing domain authority and recovery."
+    },
+    {
+      "operation": "documents.transfer_status",
+      "mode": "Query",
+      "disposition": "PublishCandidate",
+      "reason": "Eligible scoped read; explicit client selection required."
     },
     {
       "operation": "artifacts.save",
@@ -5650,6 +5764,30 @@
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },
     {
+      "operation": "imports.settings",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "imports.history",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "imports.cancel",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "imports.sync",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
       "operation": "maintenance.prune_diagnostics",
       "mode": "Command",
       "disposition": "InternalOnly",
@@ -5669,6 +5807,24 @@
     },
     {
       "operation": "maintenance.prune_sessions",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "maintenance.inspect",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "maintenance.cancel",
       "mode": "Command",
       "disposition": "InternalOnly",
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
@@ -5754,6 +5910,24 @@
     {
       "operation": "evals.accept_exception",
       "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.grade_mcp_command",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.mcp_results",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.skill_delivery_report",
+      "mode": "Query",
       "disposition": "InternalOnly",
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },

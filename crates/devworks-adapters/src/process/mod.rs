@@ -32,6 +32,16 @@ use devworks_core::ports::process::{
 pub struct NativeProcessHost;
 
 impl NativeProcessHost {
+    /// Bind a private child handoff to the actual parent and its native birth witness.
+    pub fn has_parent(&self, expected: &NativeIdentity) -> bool {
+        #[cfg(unix)]
+        // SAFETY: this no-argument syscall observes this process's parent.
+        let parent = Some(unsafe { libc::getppid() } as u32);
+        #[cfg(windows)]
+        let parent = windows::parent_pid();
+        parent == Some(expected.pid) && matches!(self.probe(expected), Probe::Alive)
+    }
+
     /// The birth token that identifies a live PID for a read-only process watch.
     pub fn identity(pid: u32) -> Option<NativeIdentity> {
         #[cfg(unix)]

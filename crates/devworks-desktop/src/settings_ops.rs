@@ -7,6 +7,18 @@ use crate::backend::screen_slot;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SettingsSlot {
     SettingsRead,
+    RetentionPreview,
+    RetentionApply(String),
+    RetentionInspect,
+    RetentionCancel,
+    WorkspaceStatus,
+    WorkspaceFolder,
+    WorkspaceReview,
+    WorkspaceMigrationPlan,
+    WorkspaceCancel,
+    WorkspaceObserve,
+    WorkspaceCommand,
+    WorkspaceClose,
     GithubAccount,
     GithubAccountChange,
     GithubRepositories,

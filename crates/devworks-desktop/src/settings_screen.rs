@@ -21,6 +21,8 @@ use devworks_core::settings::view::{Health, Item, SettingsView, Source, Status};
 use eframe::egui::{self, RichText, Ui};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub mod archives;
+pub(crate) mod retention;
 mod secrets;
 
 /// The keys whose runtime health is checked: configured directories and keep-awake.
@@ -44,6 +46,8 @@ pub struct SettingsScreen {
     pub message: Option<(Tone, String)>,
     pub category: Option<Category>,
     pub query: String,
+    pub(crate) retention: retention::Panel,
+    pub(crate) archives: archives::Panel,
     /// Drafts restored from the previous launch, applied once the view loads.
     pub restored: BTreeMap<String, Value>,
     pub explained: BTreeSet<String>,
@@ -107,6 +111,10 @@ pub enum SettingsAction {
     /// Scheduled jobs (schedules and their controls, JOB-01).
     OpenJobs,
     OpenNotifications,
+    OpenImports,
+    OpenUpdates,
+    OpenRetention,
+    OpenWorkspaceArchives,
     /// The provider-connections topic was opened (load connections and the catalog).
     OpenConnections,
     OpenHelp(String),
@@ -132,6 +140,8 @@ impl SettingsScreen {
             .and_then(|l| Category::ALL.into_iter().find(|c| c.label() == l));
         self.query = m.query.clone();
         self.restored = m.drafts.clone();
+        self.retention
+            .restore_preview(m.retention_preview.as_deref());
     }
     pub fn memory(&self) -> SettingsMemory {
         let drafts = match &self.view {
@@ -146,6 +156,7 @@ impl SettingsScreen {
             category: self.category.map(|c| c.label().to_owned()),
             query: self.query.clone(),
             drafts,
+            retention_preview: self.retention.preview_id(),
         }
     }
 
@@ -471,7 +482,25 @@ impl SettingsScreen {
                 if widgets::secondary_button(ui, "Notification preferences").clicked() {
                     actions.push(SettingsAction::OpenNotifications);
                 }
+                if widgets::secondary_button(ui, "Import work history").clicked() {
+                    actions.push(SettingsAction::OpenImports);
+                }
+                if widgets::secondary_button(ui, "App updates").clicked() {
+                    actions.push(SettingsAction::OpenUpdates);
+                }
                 host(ui, HostSection::Indexing);
+            }
+            if matches!(self.category, None | Some(Category::Storage))
+                && online.is_ok()
+                && widgets::secondary_button(ui, "Workspace backup and restore").clicked()
+            {
+                actions.push(SettingsAction::OpenWorkspaceArchives);
+            }
+            if matches!(self.category, None | Some(Category::Storage))
+                && self.query.trim().is_empty()
+                && widgets::secondary_button(ui, "Review operational retention").clicked()
+            {
+                actions.push(SettingsAction::OpenRetention);
             }
             if self.category == Some(Category::GitHub) {
                 self.github_account_ui(ui, actions);

@@ -84,7 +84,7 @@ impl AdmittedQuery {
     }
     /// What current authority established for this query (its fences and grants). A use case
     /// that writes during preparation re-checks it inside that write
-    /// ([`crate::authority::authorization_holds_in`]), as a command's unit of work does.
+    /// ([`crate::authority::authorization_holds_in_with`]), as a command's unit of work does.
     pub fn authorization(&self) -> &Authorization {
         &self.authorization
     }
@@ -107,6 +107,10 @@ impl AdmittedQuery {
     /// The schema revision the query negotiated; the gateway projects the result onto it.
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
+    }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
     }
 }
 
@@ -146,6 +150,20 @@ impl AdmittedCommand {
     /// The schema revision the command negotiated; its receipt is recorded under it.
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
+    }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
+    }
+    /// Previous main builds moved F8's stored wire revision up by 15 while retaining the
+    /// original revision-bound fingerprint. A matching original request can recover that
+    /// receipt. A genuine request at the newer revision always has a different fingerprint.
+    fn matches_receipt(&self, stored_revision: SchemaRevision, fingerprint: &Fingerprint) -> bool {
+        self.fingerprint == *fingerprint
+            && (self.revision == stored_revision
+                || ((9..=14).contains(&self.revision.0)
+                    && stored_revision.0 == self.revision.0 + 15
+                    && self.shape_revision() == stored_revision))
     }
     /// Effective effect class (action-dependent bindings already classified).
     pub fn effect(&self) -> EffectClass {
@@ -265,14 +283,19 @@ impl Gateway<'_> {
             || !(graph_request::is_graph_read(input)
                 || matches!(
                     operation,
-                    "indexing.status" | "indexing.refresh_overlay" | "git.cleanup"
+                    "indexing.status"
+                        | "indexing.refresh_overlay"
+                        | "git.cleanup"
+                        | "analysis.reanalyze"
+                        | "analysis.synthesize"
+                        | "repository_docs.generate"
                 ))
         {
             return Ok(None);
         }
         read_snapshot(self.store, options, |read| {
             use crate::kernel::checkout::AssignmentCheckout;
-            use crate::operations::{git, indexing, repositories};
+            use crate::operations::{analysis, git, indexing, repositories, repository_docs};
             use crate::protocol::data::{GitCommand, IndexCommand, ViewSelection};
             let (repository, worktree) = match input {
                 OperationInput::Indexing(indexing::Input::RefreshOverlay(request)) => {
@@ -305,6 +328,27 @@ impl Gateway<'_> {
                     };
                     (None, Some(worktree_id.clone()))
                 }
+                OperationInput::RepositoryDocs(repository_docs::Input::Generate(request)) => {
+                    (Some(request.repository_id.clone()), None)
+                }
+                OperationInput::Analysis(
+                    analysis::Input::Reanalyze(analysis::ReanalyzeInput { views, .. })
+                    | analysis::Input::Synthesize(analysis::SynthesizeInput { views, .. }),
+                ) => match views {
+                    ViewSelection::Published { repository_ids } if repository_ids.len() == 1 => {
+                        (repository_ids.first().cloned(), None)
+                    }
+                    ViewSelection::Exact { view_ids } if view_ids.len() == 1 => {
+                        let Some(view) = read.indexing().view(&view_ids[0])? else {
+                            return Ok(None);
+                        };
+                        let id = view.worktree_id.or_else(|| {
+                            serde_json::from_value::<Id>(view.coverage["worktreeId"].clone()).ok()
+                        });
+                        (Some(view.repository_id), id)
+                    }
+                    _ => return Ok(None),
+                },
                 operation => {
                     let (view, repository, cursor) =
                         if let Some(request) = graph_request::graph_input(operation) {
@@ -501,24 +545,54 @@ impl Gateway<'_> {
         });
         // Publication point: authority that was revoked or narrowed while the answer was being
         // prepared denies the output. Checked on a fresh snapshot, after the answer exists.
+        let recheck = handler.publication_check(&admitted);
         let scoped_worktree = ctx.worktree().is_some()
             && checkout::applies(ctx)
             && (graph_request::is_graph_read(&admitted.input) || operation == "indexing.status");
-        if matches!(answered, Ok(Some((Ok(_), _))))
-            && (scoped_worktree
+        if let Ok(Some((Ok(answer), _))) = &answered
+            && (recheck.is_some()
+                || scoped_worktree
                 || !authorization.fences().is_empty()
                 || !authorization.authority_grants().is_empty())
         {
-            let holds = read_snapshot(self.store, &options, |s| {
-                Ok(crate::authority::authorization_holds(s, &authorization)?
-                    && (!scoped_worktree || checkout::live_custody(s, ctx)?))
+            let fresh = if recheck.is_some() {
+                read_options.clone()
+            } else {
+                options.clone()
+            };
+            let holds = read_snapshot(self.store, &fresh, |s| {
+                if !(crate::authority::authorization_holds_with(
+                    s,
+                    &authorization,
+                    &crate::authority::AuthorityFencesOnly,
+                )? && (!scoped_worktree || checkout::live_custody(s, ctx)?))
+                {
+                    return Ok((false, None));
+                }
+                recheck
+                    .map_or(Ok(None), |check| check(ctx, &admitted, answer, s))
+                    .map(|refusal| (true, refusal))
             });
-            if !matches!(holds, Ok(true)) {
-                return Ok(self.query_fault(
-                    admitted.query_id,
-                    DomainErrorCode::PermissionDenied,
-                    RetryAdvice::Never,
-                ));
+            match holds {
+                Ok((true, None)) => {}
+                Ok((true, Some(refusal))) => {
+                    return Ok(DomainQueryReply::Rejected {
+                        protocol: Protocol::Draft1,
+                        query_id: admitted.query_id,
+                        fault: refusal.fault(self.correlation()),
+                    });
+                }
+                Err(error) if recheck.is_some() => {
+                    let (code, retry) = storage_fault(&error);
+                    return Ok(self.query_fault(admitted.query_id, code, retry));
+                }
+                _ => {
+                    return Ok(self.query_fault(
+                        admitted.query_id,
+                        DomainErrorCode::PermissionDenied,
+                        RetryAdvice::Never,
+                    ));
+                }
             }
         }
         let reply = match answered {
@@ -1151,7 +1225,12 @@ fn unit_of_work(
         // Receipts and history are attributed to a host-registered principal.
         return Ok(Unit::Denied);
     }
-    if !crate::authority::fences_hold(tx, authorization.fences())? {
+    if !crate::authority::fences_hold_with(
+        tx,
+        None,
+        authorization.fences(),
+        &crate::authority::AuthorityFencesOnly,
+    )? {
         // Authority changed after it was resolved (revoked or re-bound principal, narrowed
         // policy). Checked before the receipt lookup, so a revoked caller is denied rather
         // than handed an old receipt.
@@ -1162,8 +1241,7 @@ fn unit_of_work(
     // operation is a different intent. The stored contract and schema revision are checked before
     // the fingerprint because the fingerprint embeds the schema revision: a receipt under a
     // revision the operation no longer registers would otherwise be misreported as a changed
-    // intent instead of an incompatible record. A receipt under another *registered* revision is
-    // a different intent of the same key (its fingerprint differs), never a replay.
+    // intent instead of an incompatible record. The fingerprint always binds the original wire revision.
     match tx.receipts().lookup(&command.identity)? {
         Some(LedgerEntry::Purged(stored)) => {
             if stored.operation != command.descriptor.name {
@@ -1173,9 +1251,7 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             return Ok(if command.revision.0 >= 6 {
@@ -1192,15 +1268,13 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             // Replayed under the projection of the revision it was recorded under (the
             // negotiated one): an older receipt is never widened, a newer one never narrowed.
             let mut receipt = stored.receipt;
-            if let Err(error) = project_decision(&mut receipt.decision, stored.schema_revision) {
+            if let Err(error) = project_decision(&mut receipt.decision, command.revision) {
                 return Ok(Unit::Contract(error));
             }
             return Ok(Unit::Replayed(receipt));
@@ -1227,10 +1301,21 @@ fn unit_of_work(
     // savepoint it leaves open is discarded when this outer savepoint is unwound.
     let savepoint = tx.savepoint()?;
     let mut handler_tx = HandlerTx::new(tx, ingress);
-    let refusal = check
-        .map(|check| check(&mut handler_tx, ctx, command.input()))
-        .transpose()?
-        .flatten();
+    let refusal = if crate::kernel::workspace_archive::restore_effect_held(
+        &mut handler_tx,
+        None,
+        Some(command.descriptor.name),
+    )? {
+        Some(
+            UseCaseRefusal::new(DomainErrorCode::Conflict, "workspace-restore-effect", None)
+                .retry(RetryAdvice::AfterBlockerClears),
+        )
+    } else {
+        check
+            .map(|check| check(&mut handler_tx, ctx, command.input()))
+            .transpose()?
+            .flatten()
+    };
     let outcome = match refusal {
         Some(refusal) => Ok(Decided {
             decision: DomainDecision::Refused {
@@ -1588,8 +1673,8 @@ impl HistoryLog for HandlerTx<'_> {
 // on its own transaction) are refused, so a use case can neither block collection, remove a
 // file, nor create, replace or retire a receipt's reply.
 use crate::ports::storage::{
-    ArtifactLink, ArtifactRead, ArtifactRetention, BlobRecord, BlobState, ListPosition,
-    StoredArtifact, StoredVersion, SubjectKey,
+    ArtifactLink, ArtifactRead, ArtifactRetention, ArtifactScope, BlobRecord, BlobState,
+    ListPosition, StoredArtifact, StoredVersion, SubjectKey,
 };
 use crate::protocol::{OperationId, ProjectId};
 fn artifact_owned() -> StorageError {
@@ -1623,6 +1708,12 @@ impl ArtifactRead for HandlerTx<'_> {
     fn project_exists(&self, project: &ProjectId) -> Result<bool, StorageError> {
         self.inner.borrow_mut().artifacts().project_exists(project)
     }
+    fn live_claim_text_digest(&self, claim: &Id) -> Result<Option<String>, StorageError> {
+        self.inner
+            .borrow_mut()
+            .artifacts()
+            .live_claim_text_digest(claim)
+    }
     fn subject_exists(
         &self,
         project: &ProjectId,
@@ -1641,6 +1732,24 @@ impl ArtifactRead for HandlerTx<'_> {
     }
     fn versions(&self, artifact: &Id) -> Result<Vec<StoredVersion>, StorageError> {
         self.inner.borrow_mut().artifacts().versions(artifact)
+    }
+    fn version_history(
+        &self,
+        artifact: &Id,
+        before: Option<i64>,
+        live_only: bool,
+        limit: u16,
+    ) -> Result<Vec<StoredVersion>, StorageError> {
+        self.inner
+            .borrow_mut()
+            .artifacts()
+            .version_history(artifact, before, live_only, limit)
+    }
+    fn retained_version_count(&self, artifact: &Id) -> Result<i64, StorageError> {
+        self.inner
+            .borrow_mut()
+            .artifacts()
+            .retained_version_count(artifact)
     }
     fn build_trial_version(
         &self,
@@ -1686,6 +1795,19 @@ impl ArtifactRead for HandlerTx<'_> {
             .borrow_mut()
             .artifacts()
             .list_workspace(owner, tags, after, limit)
+    }
+    fn document_artifacts(
+        &self,
+        scope: &ArtifactScope,
+        actor: Option<&ActorId>,
+        filter: crate::ports::storage::DocumentListFilter,
+        after: Option<&ListPosition>,
+        limit: u16,
+    ) -> Result<Vec<StoredArtifact>, StorageError> {
+        self.inner
+            .borrow_mut()
+            .artifacts()
+            .document_artifacts(scope, actor, filter, after, limit)
     }
     fn tags(&self, artifact: &Id) -> Result<Vec<String>, StorageError> {
         self.inner.borrow_mut().artifacts().tags(artifact)
@@ -2137,11 +2259,55 @@ impl WriteTransaction for HandlerTx<'_> {
     fn watchers(&mut self) -> &mut dyn crate::ports::storage::WatcherRepository {
         self.inner.get_mut().watchers()
     }
+    fn retention(
+        &mut self,
+    ) -> Result<&mut dyn crate::ports::storage::RetentionRepository, StorageError> {
+        self.inner.get_mut().retention()
+    }
+    fn archive_pin(
+        &mut self,
+        authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+        digest: &str,
+    ) -> Result<(), StorageError> {
+        self.inner.get_mut().archive_pin(authority, holder, digest)
+    }
+
+    fn archive_release_pins(
+        &mut self,
+        authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+    ) -> Result<i64, StorageError> {
+        self.inner.get_mut().archive_release_pins(authority, holder)
+    }
+
+    fn updates(&mut self) -> Result<&mut dyn crate::ports::update::UpdateRepository, StorageError> {
+        self.inner.get_mut().updates()
+    }
+
+    fn workspace_archives(
+        &mut self,
+    ) -> Result<&mut dyn crate::ports::storage::WorkspaceArchiveRepository, StorageError> {
+        self.inner.get_mut().workspace_archives()
+    }
+    fn work_imports(
+        &mut self,
+    ) -> Result<&mut dyn crate::ports::storage::WorkImportRepository, StorageError> {
+        self.inner.get_mut().work_imports()
+    }
     fn conventions(&mut self) -> &mut dyn crate::ports::storage::ConventionRepository {
         self.inner.get_mut().conventions()
     }
     fn schemas(&mut self) -> &mut dyn crate::ports::storage::SchemaRepository {
         self.inner.get_mut().schemas()
+    }
+    fn documents(&mut self) -> &mut dyn crate::ports::storage::DocumentRepository {
+        self.inner.get_mut().documents()
+    }
+    fn dreaming(
+        &mut self,
+    ) -> Result<&mut dyn crate::ports::storage::DreamingRepository, StorageError> {
+        self.inner.get_mut().dreaming()
     }
     fn help(&mut self) -> &mut dyn crate::ports::storage::HelpRepository {
         self.inner.get_mut().help()

@@ -159,6 +159,17 @@ impl Reader<'_> {
     }
 }
 
+pub(crate) fn proposal_review(
+    read: &mut Reader<'_>,
+    p: &StoredApproval,
+) -> Result<Option<Value>, StorageError> {
+    if p.operation_kind == crate::services::dreaming::proposals::PROPOSAL_OPERATION {
+        crate::services::dreaming::proposals::draft_review(read, p)
+    } else {
+        instructions::approved_review(read, p)
+    }
+}
+
 fn namespace(change: &Change, suite: Option<&Id>) -> String {
     format!("eval.proposal.{}", digest(&json!([change, suite])))
 }
@@ -307,6 +318,31 @@ pub(crate) fn preparation_in(
     fingerprint(read, scope, change, &suites)
 }
 
+fn application(change: &Change) -> bool {
+    matches!(
+        change.subject.kind,
+        crate::protocol::records::EvalSubjectKind::Build
+    ) && change.subject.name.0 == "DevWorks"
+        && change.source_id.as_str() == "devworks-app"
+}
+fn staged_build(
+    read: &mut Reader<'_>,
+    change: &Change,
+) -> Result<Option<super::trial::StagedBuild>, StorageError> {
+    if !application(change) {
+        return Ok(None);
+    }
+    let current = match read {
+        Reader::Snapshot(s) => s.updates()?.update_state()?,
+        Reader::Write(tx) => tx.updates()?.update_state()?,
+    };
+    Ok(current
+        .update
+        .filter(|u| u.record.signature_verified && u.record.digest == change.candidate.content)
+        .and_then(|u| super::trial::StagedBuild::from_stage(&u.stage))
+        .filter(|b| b.executable == change.candidate.content))
+}
+
 fn fingerprint(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
@@ -346,6 +382,13 @@ fn fingerprint(
             preparation,
             read.running_image(),
             read.price_revision()?
+        ])));
+    }
+    if application(change) {
+        return Ok(digest(&json!([
+            "staged-build-preparation-v1",
+            preparation,
+            staged_build(read, change)?
         ])));
     }
     Ok(preparation)
@@ -412,11 +455,13 @@ pub fn attach_comparison(
             "proposal suite is no longer active".into(),
         ));
     };
+    let selected = staged_build(&mut Reader::Write(tx), change)?;
     let owner_verified=evidence.baseline().reports.iter().chain(&evidence.candidate().reports).all(|report| {
         let Some(native)=report.native_trial.as_ref() else{return false;};
         let Some(subject)=native.verified_subject.as_ref() else{return false;};
         matches!(&report.source,super::comparison::WorkSource::NativeTrial{project_id,..} if project_id==trial_project)
             && native.proposal_preparation.as_deref()==Some(prepared) && json!(subject)==json!(change.subject)
+            && (!application(change) || selected.is_some() && native.build.as_ref().and_then(|b|b.staged_release.as_ref())==selected.as_ref())
     });
     let skill_access = if matches!(
         change.subject.kind,
@@ -524,7 +569,11 @@ fn measurement_matches(
         && cases.len() == suite.case_projects.len()
         && suite.case_projects.values().all(|approved| {
             cases.iter().any(|case| {
-                case.case_identity.as_ref() == Some(&approved.case_identity)
+                (!matches!(
+                    definition.subject.subject.kind,
+                    crate::protocol::records::EvalSubjectKind::Build
+                ) || approved.share_with_build_workers)
+                    && case.case_identity.as_ref() == Some(&approved.case_identity)
                     && approved.snapshot.as_ref() == Some(&case.snapshot)
                     && approved.fixture.as_ref() == Some(&case.fixture)
                     && approved.check_id.is_some()
@@ -587,7 +636,11 @@ pub fn authorize_trial_case(
         };
         if binding == Some(&suite.measurement.binding()?)
             && suite.case_projects.values().any(|approved| {
-                &approved.case_identity == case
+                (!matches!(
+                    subject.kind,
+                    crate::protocol::records::EvalSubjectKind::Build
+                ) || approved.share_with_build_workers)
+                    && &approved.case_identity == case
                     && approved.snapshot.as_ref() == Some(snapshot)
                     && approved.fixture.as_ref() == Some(fixture)
                     && approved.permits(check, scorer)
@@ -622,8 +675,11 @@ pub fn attach_contrast(
         return Err(StorageError::ScopeDenied);
     }
     super::authorize_regrade(tx, owner, Some(project))?;
+    let selected = staged_build(&mut Reader::Write(tx), change)?;
     if contrast.runs().any(|r| {
         &r.project_id != project
+            || (application(change)
+                && (selected.is_none() || r.staged_release.as_ref() != selected.as_ref()))
             || r.proposal_preparation.as_deref() != Some(prepared)
             || r.verified_subject
                 .as_ref()

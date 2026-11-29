@@ -2,6 +2,7 @@
 //! result keeps the reservation until observation proves the requested postcondition.
 mod attach;
 mod auto_cleanup;
+mod documentation;
 pub(super) use auto_cleanup::CleanupSchedule;
 mod delivery;
 pub(crate) use delivery::{
@@ -21,7 +22,7 @@ use crate::locks::RwLockExt;
 use crate::ports::storage::*;
 use crate::ports::{AuthorityFence, CommandHandler, Decided, HandlerFailure};
 use crate::protocol::data::GitCommand;
-use crate::protocol::records::GitActionKind;
+use crate::protocol::records::{GitActionKind, OperationRef};
 use crate::protocol::results::DomainDecision;
 use crate::protocol::{ActorId, AssignmentId, EventId, OperationId, ProjectId, RootId};
 use crate::services::effect::{EffectOutcome, JournaledEffect};
@@ -32,6 +33,8 @@ use std::io::Read;
 use std::path::PathBuf;
 
 pub const EFFECT_CONSUMER: &str = "git_effects";
+pub(crate) const DOCUMENTATION_PATCH_ARGS: [&str; 4] =
+    ["apply", "--index", "--whitespace=nowarn", "-"];
 
 /// Host-registered root for newly created worktrees. A tool selects only the opaque ID.
 #[derive(Clone)]
@@ -88,6 +91,7 @@ enum Action {
     },
     Create,
     Inspect,
+    Documentation(Box<crate::services::graph::repository_analysis::DocumentationDraft>),
     Cleanup,
     Commit {
         message: String,
@@ -452,6 +456,46 @@ impl GitService {
         let mut merge_reservation = None;
         let mut cleanup_proof = None;
         let (mut tree, repository, work, action) = match command.input() {
+            OperationInput::RepositoryDocs(
+                crate::operations::repository_docs::Input::Generate(input),
+            ) => {
+                let ownership = ctx.worktree().ok_or_else(|| {
+                    refuse(
+                        DomainErrorCode::PermissionDenied,
+                        "owned_worktree",
+                        &input.repository_id,
+                    )
+                })?;
+                let (tree, repository, work) = self.owned_command(tx, ctx, ownership.id())?;
+                let prepared = command
+                    .prepared::<documentation::PreparedDocs>()
+                    .ok_or_else(|| {
+                        refuse(
+                            DomainErrorCode::Conflict,
+                            "documentation_preparation",
+                            &tree.id,
+                        )
+                    })?;
+                let draft = prepared.as_ref().map_err(Clone::clone)?.clone();
+                if draft.evidence.repository != repository.id
+                    || tree.registered_root_id != input.output_root_id
+                    || tree.ownership_revision != ownership.ownership_revision()
+                    || tree.head != draft.evidence.view.snapshot.head
+                    || !draft.evidence.validate_in(tx, ctx)?
+                {
+                    return Err(refuse(
+                        DomainErrorCode::SourceChanged,
+                        "documentation_source",
+                        &tree.id,
+                    ));
+                }
+                (
+                    tree,
+                    repository,
+                    work,
+                    Action::Documentation(Box::new(draft)),
+                )
+            }
             OperationInput::Git(ops::Input::Worktree(input)) => {
                 let work = tx
                     .work()
@@ -875,7 +919,7 @@ impl GitService {
                 .git()
                 .git_worktree(&j.tree.id)?
                 .ok_or(StorageError::ScopeDenied)?;
-            if tree != j.tree || !crate::authority::fences_hold(tx, &j.fences)? {
+            if tree != j.tree || !crate::services::fences::fences_hold(tx, &j.fences)? {
                 return Err(StorageError::ScopeDenied);
             }
             let work = tx
@@ -976,6 +1020,7 @@ impl GitService {
         job: &Job,
         operation: &OperationId,
         observation: crate::services::git::client::RevisionObservation,
+        published_docs: Option<Value>,
     ) -> EffectOutcome {
         if observation.branch.as_deref() != Some(&job.tree.branch) {
             return EffectOutcome::Unknown("owned branch changed".into());
@@ -1045,6 +1090,12 @@ impl GitService {
             evidence: crate::protocol::support::BoundedList(vec![]),
         };
         let result = match &job.action {
+            Action::Documentation(_) => OperationResult::RepositoryDocsGenerate {
+                value: OperationRef {
+                    operation_id: operation.clone(),
+                    state: OperationState::ObservedComplete,
+                },
+            },
             Action::Commit { .. } => OperationResult::GitCommit { value },
             Action::Push { .. } => OperationResult::GitPush { value },
             Action::Cleanup => unreachable!("cleanup settles without a live checkout"),
@@ -1055,6 +1106,27 @@ impl GitService {
             }
             _ => OperationResult::GitWorktree { value },
         };
+        use crate::protocol::records::RepositoryDocsDelivery;
+        let staged_message = if matches!(&job.action, Action::Documentation(draft)
+            if matches!(draft.delivery, Some(RepositoryDocsDelivery::Commit | RepositoryDocsDelivery::CommitAndPush)))
+        {
+            match self.artifacts.stage_host_bytes(
+                &*self.store,
+                b"Update repository documentation\n",
+                json!({"kind":"RepositoryDocumentationCommitMessage","operationId":operation}),
+            ) {
+                Ok(Ok(staged)) => Some(staged),
+                _ => {
+                    return EffectOutcome::Unknown(
+                        "documentation commit message could not be staged".into(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let message = staged_message.clone();
+        let artifacts = self.artifacts.clone();
         let j = job.clone();
         let op = operation.clone();
         let checkpoint = json!({"result":result});
@@ -1104,11 +1176,126 @@ impl GitService {
                     "head": head
                 }),
             })?;
+            if let Action::Documentation(draft) = &j.action {
+                let event = EventId(tx.new_id(IdKind::Event));
+                let commit_message = message
+                    .as_ref()
+                    .map(|staged| {
+                        let version = artifacts.commit_host_bytes_in_scope(
+                            tx,
+                            staged,
+                            crate::services::artifacts::host::HostArtifactPublication {
+                                title: "Repository documentation commit message",
+                                media_type: "text/plain; charset=utf-8",
+                                provenance: json!({"operationId":op}),
+                                scope: crate::ports::storage::ArtifactScope::Project(
+                                    j.project.clone(),
+                                ),
+                                owner: j.actor.clone(),
+                            },
+                        )?;
+                        Ok::<_, StorageError>(crate::services::artifacts::version_ref(&version))
+                    })
+                    .transpose()?;
+                let evidence = json!({
+                    "repositoryId": updated.repository_id,
+                    "workId": updated.work_id,
+                    "worktreeId": updated.id,
+                    "analysisRunId": draft.evidence.run,
+                    "analysisRevision": draft.evidence.revision,
+                    "viewId": draft.evidence.view.view_id,
+                    "viewDigest": draft.evidence.view.view_digest,
+                    "sourceHead": head,
+                    "paths": draft.files.keys().collect::<Vec<_>>(),
+                    "files": draft.files.iter().map(|(path, text)| json!({
+                        "path": path, "sha256": crate::fingerprint::sha256_hex(text.as_bytes())
+                    })).collect::<Vec<_>>(),
+                    "missingProjects": draft.missing_projects,
+                    "complete": draft.complete,
+                    "delivery": draft.delivery,
+                    "commitMessage": commit_message
+                });
+                tx.history().append(NewEvent {
+                    id: event.clone(),
+                    actor: j.actor.clone(),
+                    project_id: Some(j.project.clone()),
+                    root_id: j.root.clone(),
+                    operation_id: Some(op.clone()),
+                    aggregate_kind: "repository_documentation".into(),
+                    aggregate_id: updated.id.as_str().into(),
+                    aggregate_revision: updated.revision,
+                    kind: "RepositoryDocumentationGenerated".into(),
+                    payload: evidence,
+                })?;
+                if message.is_some() {
+                    documentation::request(tx, event, &j)?;
+                }
+            }
+            let mut documentation = None;
+            if let Some(evidence) = published_docs {
+                let (kind, requests_push, qualifies) = match j.action {
+                    Action::Commit { .. } => (
+                        "RepositoryDocumentationCommitted",
+                        evidence["delivery"] == "CommitAndPush"
+                            && j.reviewed_binding.as_ref().is_some_and(|binding| {
+                                binding["artifact"]["reference"] == evidence["commitMessage"]
+                            }),
+                        false,
+                    ),
+                    Action::Push { .. } => (
+                        "RepositoryDocumentationPublished",
+                        false,
+                        evidence["complete"] == true,
+                    ),
+                    _ => return Err(StorageError::ScopeDenied),
+                };
+                let event = EventId(tx.new_id(IdKind::Event));
+                let sequence = tx.history().append(NewEvent {
+                    id: event.clone(),
+                    actor: j.actor.clone(),
+                    project_id: Some(j.project.clone()),
+                    root_id: j.root.clone(),
+                    operation_id: Some(op.clone()),
+                    aggregate_kind: "repository_documentation".into(),
+                    aggregate_id: updated.id.as_str().into(),
+                    aggregate_revision: updated.revision,
+                    kind: kind.into(),
+                    payload: evidence.clone(),
+                })?;
+                if requests_push {
+                    documentation::request(tx, event.clone(), &j)?;
+                }
+                if qualifies {
+                    documentation = Some((event, sequence, evidence));
+                }
+            }
             let mut roots = vec![RootId(updated.work_id.clone())];
             if let Some(feature) = &j.feature_id {
                 roots.push(RootId(feature.clone()));
             }
             for root in roots {
+                if let Some((event, doc_sequence, evidence)) = &documentation {
+                    let link = tx.new_id(IdKind::Link);
+                    let created_at_ms = tx.now_ms();
+                    tx.sessions().insert_link(&StoredLink {
+                        id: link,
+                        project_id: j.project.clone(),
+                        root_id: root.clone(),
+                        kind: "evidence".into(),
+                        target_kind: "repository_documentation".into(),
+                        target_id: op.0.as_str().into(),
+                        parent_id: None,
+                        supersedes_id: None,
+                        actor: j.actor.clone(),
+                        event_id: event.0.clone(),
+                        sequence: *doc_sequence,
+                        repository_id: Some(updated.repository_id.clone()),
+                        revision: evidence["deliveredHead"].as_str().map(str::to_owned),
+                        summary: "Published repository documentation with verified contents".into(),
+                        body: evidence.clone(),
+                        created_at_ms,
+                    })?;
+                }
                 let link = tx.new_id(IdKind::Link);
                 let now = tx.now_ms();
                 tx.sessions().insert_link(&StoredLink {
@@ -1145,6 +1332,15 @@ impl GitService {
             }
             Ok(())
         });
+        if let Some(staged) = staged_message.as_ref() {
+            match &outcome {
+                Ok(()) => self.artifacts.settle_host_bytes(&*self.store, staged, true),
+                Err(StorageError::CommitUnknown) => {}
+                Err(_) => self
+                    .artifacts
+                    .settle_host_bytes(&*self.store, staged, false),
+            }
+        }
         match outcome {
             Ok(()) => EffectOutcome::Completed(checkpoint),
             Err(e) => storage_failure(e),
@@ -1686,7 +1882,7 @@ impl GitService {
         }
         read_snapshot(&*self.store, &ReadOptions::default(), |snapshot| {
             let authorization = crate::ports::Authorization::direct().fenced_by(job.fences.clone());
-            if !crate::authority::authorization_holds(snapshot, &authorization)?
+            if !crate::services::fences::authorization_holds(snapshot, &authorization)?
                 || snapshot
                     .projects()
                     .repository(&job.tree.repository_id)?
@@ -1897,6 +2093,44 @@ impl GitService {
             return changed("physical repository or worktree identity changed");
         }
         let outcome = match &job.action {
+            Action::Documentation(draft) => {
+                let evidence = draft.evidence.clone();
+                let actor = crate::services::git::context::bind_worktree(
+                    &*self.store,
+                    ctx.clone(),
+                    &job.tree.id,
+                );
+                let Ok(actor) = actor else {
+                    return denied("documentation worktree authority changed");
+                };
+                let valid = run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+                    evidence
+                        .validate_in(tx, &actor)
+                        .map_err(Failure::into_storage)
+                });
+                if !matches!(valid, Ok(true)) {
+                    return changed("documentation source authority changed before generation");
+                }
+                let Some(source) = self
+                    .documentation_analysis()
+                    .and_then(|analysis| analysis.documentation_source())
+                else {
+                    return denied("repository documentation source intake is unavailable");
+                };
+                match documentation::apply(&git, source.as_ref(), path, &job, &operation.id, draft)
+                {
+                    Ok(()) => return self.observe_pending(&job, operation),
+                    Err(GitFault::SourceChanged) => {
+                        return changed("documentation source or target changed");
+                    }
+                    Err(_) => {
+                        return EffectOutcome::Unknown(
+                            "repository documentation could not be verified after the Git effect"
+                                .into(),
+                        );
+                    }
+                }
+            }
             Action::Integrate => return self.execute_integrate(&job, operation, &ctx),
             Action::Create => {
                 if let Some(binding) = &job.reviewed_binding {
@@ -2041,7 +2275,17 @@ impl GitService {
                             && o.branch.as_deref() == Some(&job.tree.branch) =>
                     {
                         if !o.dirty {
-                            return self.finish_git(&job, &operation.id, o);
+                            let docs = match documentation::matching_commit(
+                                &*self.store,
+                                &git,
+                                path,
+                                &job,
+                                &o.head,
+                            ) {
+                                Ok(docs) => docs,
+                                Err(error) => return storage_failure(error.into_storage()),
+                            };
+                            return self.finish_git(&job, &operation.id, o, docs);
                         }
                     }
                     _ => return changed("worktree head or branch changed"),
@@ -2111,7 +2355,21 @@ impl GitService {
                         "committed tree or message differs from the reviewed contents".into(),
                     );
                 }
-                self.finish_git(&job, &operation.id, observation)
+                let docs = if matches!(job.action, Action::Commit { .. }) {
+                    match documentation::matching_commit(
+                        &*self.store,
+                        &git,
+                        path,
+                        &job,
+                        &observation.head,
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => return storage_failure(error.into_storage()),
+                    }
+                } else {
+                    None
+                };
+                self.finish_git(&job, &operation.id, observation, docs)
             }
             Err(_) => EffectOutcome::Unknown("Git result could not be observed".into()),
         }
@@ -2121,20 +2379,92 @@ impl GitService {
         let Some(ctx) = job.context(self, &operation.id) else {
             return denied("invalid principal kind");
         };
+        self.observe_transition(job, operation, &ctx, true)
+    }
+
+    /// Explicit restore inspection of an archived local Git effect. The saved payload does
+    /// not authorize a helper, and the active profile must prove the same current physical
+    /// worktree before any readback. Foreign or network-owned effects remain held.
+    pub(crate) fn observe_archived_local(
+        &self,
+        ctx: &InvocationContext,
+        operation: &OperationRecord,
+    ) -> Option<Value> {
+        if ctx.principal_kind() != PrincipalKind::Human
+            || !matches!(operation.capability.as_str(), "git.commit" | "git.worktree")
+        {
+            return None;
+        }
+        let job = self.job(operation).ok()?;
+        match (operation.capability.as_str(), &job.action) {
+            ("git.commit", Action::Commit { expected, .. }) => {
+                crate::protocol::Check::check(expected).ok()?;
+            }
+            ("git.worktree", Action::Create) => {}
+            _ => return None,
+        }
+        let current = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            let tree = read.git().git_worktree(&job.tree.id)?;
+            let repository = read.projects().repository(&job.tree.repository_id)?;
+            Ok(tree.zip(repository))
+        })
+        .ok()
+        .flatten()?;
+        let (tree, repository) = current;
+        if tree.path != job.tree.path
+            || tree.branch != job.tree.branch
+            || tree.repository_id != job.tree.repository_id
+            || tree.location.is_none()
+            || tree.location != job.tree.location
+            || tree.registered_root_id != job.tree.registered_root_id
+        {
+            return None;
+        }
+        let ctx = ctx
+            .clone()
+            .with_lineage(Some(job.project.clone()), None, None);
+        let git = Git {
+            runner: &*self.helpers,
+            ctx: &ctx,
+            program: &self.config.program,
+            deadline: self.config.deadline,
+            stop: &|| false,
+        };
+        let target = Target {
+            repository,
+            worktree: Some(tree),
+        };
+        self.verify_target(&git, &target).ok()?;
+        let EffectOutcome::Completed(evidence) =
+            self.observe_transition(&job, operation, &ctx, false)
+        else {
+            return None;
+        };
+        self.verify_target(&git, &target).ok()?;
+        Some(evidence)
+    }
+
+    fn observe_transition(
+        &self,
+        job: &Job,
+        operation: &OperationRecord,
+        ctx: &InvocationContext,
+        settle: bool,
+    ) -> EffectOutcome {
         let stop = || false; // observation is permitted while the originating work is paused
         let helpers = crate::services::git::helper::RecordedHelpers {
             inner: &*self.helpers,
             operation: &operation.id,
         };
         let git = Git {
-            runner: &helpers,
-            ctx: &ctx,
+            runner: if settle { &helpers } else { &*self.helpers },
+            ctx,
             program: &self.config.program,
             deadline: self.config.deadline,
             stop: &stop,
         };
         let path = Path::new(&job.tree.path);
-        if matches!(job.action, Action::Cleanup) {
+        if settle && matches!(job.action, Action::Cleanup) {
             let repository = read_snapshot(&*self.store, &ReadOptions::default(), |s| {
                 s.projects().repository(&job.tree.repository_id)
             });
@@ -2143,7 +2473,7 @@ impl GitService {
                 _ => EffectOutcome::Unknown("cleanup repository is unavailable".into()),
             };
         }
-        if !matches!(job.action, Action::Create) {
+        if settle && !matches!(job.action, Action::Create) {
             let repository = read_snapshot(&*self.store, &ReadOptions::default(), |s| {
                 s.projects().repository(&job.tree.repository_id)
             });
@@ -2195,7 +2525,17 @@ impl GitService {
             Ok(o) if o.branch.as_deref() == Some(&job.tree.branch) => o,
             _ => return EffectOutcome::Unknown("worktree outcome is not observable".into()),
         };
+        let mut documentation_head = None;
         let verified = match &job.action {
+            Action::Documentation(draft) => {
+                observed.head == job.tree.head.hex
+                    && self
+                        .documentation_analysis()
+                        .and_then(|analysis| analysis.documentation_source())
+                        .is_some_and(|source| {
+                            documentation::observed(&git, source.as_ref(), path, draft)
+                        })
+            }
             Action::Create => {
                 let repository = read_snapshot(&*self.store, &ReadOptions::default(), |s| {
                     s.projects().repository(&job.tree.repository_id)
@@ -2217,8 +2557,9 @@ impl GitService {
             Action::Inspect => true,
             Action::Cleanup => unreachable!("handled above"),
             Action::Commit { message, expected } => {
+                documentation_head = Some(observed.head.clone());
                 if observed.head == expected.hex {
-                    !observed.dirty && job.reviewed_binding.is_none()
+                    settle && !observed.dirty && job.reviewed_binding.is_none()
                 } else {
                     git.commit_parents(path, &observed.head).ok().as_deref()
                         == Some(std::slice::from_ref(&expected.hex))
@@ -2260,22 +2601,36 @@ impl GitService {
                     deadline: git.deadline,
                     stop: git.stop,
                 };
-                observed.head == expected.hex
+                if observed.head == expected.hex
                     && matches!(network.remote_symbolic_target(path, url, target), Ok(None))
-                    && network
+                {
+                    documentation_head = network
                         .remote_head(path, url, target)
                         .ok()
                         .flatten()
-                        .is_some_and(|remote| {
-                            remote == expected.hex
+                        .filter(|remote| {
+                            remote == &expected.hex
                                 || (task_publication.is_some()
-                                    && git.is_ancestor(path, &expected.hex, &remote) == Ok(true))
-                        })
+                                    && git.is_ancestor(path, &expected.hex, remote) == Ok(true))
+                        });
+                }
+                documentation_head.is_some()
             }
             Action::PullRequest { .. } | Action::Integrate => unreachable!("handled above"),
         };
-        if verified {
-            self.finish_git(job, &operation.id, observed)
+        if verified && settle {
+            let docs = if let Some(head) = documentation_head {
+                match documentation::matching_commit(&*self.store, &git, path, job, &head) {
+                    Ok(value) => value,
+                    Err(error) => return storage_failure(error.into_storage()),
+                }
+            } else {
+                None
+            };
+            self.finish_git(job, &operation.id, observed, docs)
+        } else if verified {
+            EffectOutcome::Completed(json!({ "kind":"VerifiedGitWorktree", "head":observed.head,
+                "branch":observed.branch }))
         } else {
             EffectOutcome::Unknown(
                 "Git postcondition has not been established; no write was repeated".into(),
@@ -2333,6 +2688,12 @@ impl CommandHandler for GitService {
         command: &AdmittedCommand,
         env: &Preparation<'_>,
     ) -> Result<Option<Prepared>, StorageError> {
+        if let OperationInput::RepositoryDocs(
+            crate::operations::repository_docs::Input::Generate(input),
+        ) = command.input()
+        {
+            return self.prepare_repository_docs(ctx, input, env, None);
+        }
         if let OperationInput::Git(ops::Input::PullRequest(input)) = command.input() {
             return self.prepare_pull_request(ctx, &input.command, env);
         }

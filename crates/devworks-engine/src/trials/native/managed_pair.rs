@@ -139,7 +139,7 @@ impl NativeTrials {
                 .unavailable
                 .get_or_insert_with(|| "managed trial evidence unavailable".into());
         }
-        self.persist_repetition(ctx, result, observed.run, Some(profile))
+        self.persist_repetition(ctx, result, observed.run, Some(profile), None)
             .await
     }
 }

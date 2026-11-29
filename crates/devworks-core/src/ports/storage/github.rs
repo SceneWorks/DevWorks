@@ -1,7 +1,7 @@
 //! Native GitHub facts and paced intake. Remote payloads are evidence, never authority.
 //! External effect truth remains in OperationJournal; this facet stores exact source bindings.
 use super::{OperationRecord, StorageError};
-use crate::protocol::{ActorId, Id, OperationId, ProjectId, RootId};
+use crate::protocol::{ActorId, Id, OperationId, OperationState, ProjectId, RootId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,8 +144,8 @@ pub struct GithubWorkLink {
     pub work_id: RootId,
     pub project_id: ProjectId,
 }
-/// Immutable accepted-completion binding. Draft/Sealed describe snapshot completeness only;
-/// comment and close outcomes are read from the actual two journal operations.
+/// Accepted-completion proof. Draft/Sealed describe snapshot completeness only; the operation
+/// references point to the current attempt and earlier operations remain in the journal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredGithubResolution {
@@ -158,6 +158,25 @@ pub struct StoredGithubResolution {
     pub summary_digest: String,
     pub comment_operation_id: OperationId,
     pub close_operation_id: OperationId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GithubResolutionRetry {
+    CommentAndClose,
+    Close,
+}
+
+impl GithubResolutionRetry {
+    pub fn after(comment: OperationState, close: OperationState) -> Option<Self> {
+        use OperationState::{CancelledBeforeDispatch, Failed, ObservedComplete};
+        match (comment, close) {
+            (Failed | CancelledBeforeDispatch, Failed | CancelledBeforeDispatch) => {
+                Some(Self::CommentAndClose)
+            }
+            (ObservedComplete, Failed | CancelledBeforeDispatch) => Some(Self::Close),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,6 +453,12 @@ pub trait GithubRepository: GithubRead {
         &mut self,
         row: &StoredGithubResolution,
     ) -> Result<StoredGithubResolution, StorageError>;
+    fn retry_github_resolution(
+        &mut self,
+        previous: &StoredGithubResolution,
+        comment: &OperationId,
+        close: &OperationId,
+    ) -> Result<(), StorageError>;
     fn insert_github_resolution_witness(
         &mut self,
         row: &StoredGithubResolutionWitness,

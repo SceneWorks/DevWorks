@@ -6769,20 +6769,91 @@
       "pattern": "^[a-f0-9]{64}$",
       "type": "string"
     },
-    "DocumentRecord": {
+    "DocumentDetail": {
       "additionalProperties": false,
       "properties": {
         "coverage": {
           "$ref": "#/$defs/Coverage"
         },
         "currentVersion": {
-          "$ref": "#/$defs/ArtifactRef"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deletedCurrentAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deletedCurrentVersionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deletedSelectedAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deletedSelectedVersionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "extractionState": {
           "$ref": "#/$defs/ItemState"
         },
         "id": {
           "$ref": "#/$defs/Id"
+        },
+        "indexActivity": {
+          "$ref": "#/$defs/DocumentIndexActivity",
+          "x-since": 28
+        },
+        "inspection": {
+          "$ref": "#/$defs/DocumentInspection",
+          "x-since": 28
+        },
+        "nextVersionCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "referenceRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "retainedVersionCount": {
+          "$ref": "#/$defs/Counter"
         },
         "retainedVersions": {
           "$ref": "#/$defs/List_ArtifactRef_0_500"
@@ -6796,6 +6867,19 @@
         "scope": {
           "$ref": "#/$defs/DataScope"
         },
+        "scopeRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "selectedVersion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "title": {
           "$ref": "#/$defs/Text1To256"
         }
@@ -6803,13 +6887,304 @@
       "required": [
         "id",
         "revision",
+        "scopeRevision",
+        "referenceRevision",
         "scope",
         "title",
-        "currentVersion",
         "retainedVersions",
+        "retainedVersionCount",
         "retrievalEnabled",
         "extractionState",
         "coverage"
+      ],
+      "type": "object"
+    },
+    "DocumentIndexActivity": {
+      "additionalProperties": false,
+      "properties": {
+        "attempts": {
+          "$ref": "#/$defs/List_DocumentIndexAttempt_0_128"
+        },
+        "chunkCount": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "indexedAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "moreAttempts": {
+          "type": "boolean"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "stage": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "runId",
+        "stage",
+        "attempts",
+        "moreAttempts"
+      ],
+      "type": "object"
+    },
+    "DocumentIndexAttempt": {
+      "additionalProperties": false,
+      "properties": {
+        "attemptId": {
+          "$ref": "#/$defs/Id"
+        },
+        "connectionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "endpointProfile": {
+          "$ref": "#/$defs/Id"
+        },
+        "inputTokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modelId": {
+          "$ref": "#/$defs/Id"
+        },
+        "monetaryComplete": {
+          "type": "boolean"
+        },
+        "outputTokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pricedMicroUsd": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pricingClassification": {
+          "$ref": "#/$defs/Id"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "providerModel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "purpose": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "attemptId",
+        "purpose",
+        "modelId",
+        "connectionId",
+        "endpointProfile",
+        "pricingClassification",
+        "monetaryComplete",
+        "state"
+      ],
+      "type": "object"
+    },
+    "DocumentInspection": {
+      "additionalProperties": false,
+      "properties": {
+        "moreShares": {
+          "type": "boolean"
+        },
+        "moreVisionOccurrences": {
+          "type": "boolean"
+        },
+        "originalName": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "originalSource": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shares": {
+          "$ref": "#/$defs/List_Id_0_128"
+        },
+        "tags": {
+          "$ref": "#/$defs/ArtifactTags"
+        },
+        "visionConnection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visionModel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visionOccurrences": {
+          "$ref": "#/$defs/List_DocumentVisionOccurrence_0_128"
+        },
+        "visionStatus": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "tags",
+        "shares",
+        "moreShares",
+        "visionStatus",
+        "visionOccurrences",
+        "moreVisionOccurrences"
+      ],
+      "type": "object"
+    },
+    "DocumentLibraryPage": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_DocumentDetail_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshotRevision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "items",
+        "hasMore",
+        "snapshotRevision"
+      ],
+      "type": "object"
+    },
+    "DocumentListResult": {
+      "$ref": "#/$defs/DocumentLibraryPage",
+      "x-since": 25
+    },
+    "DocumentResult": {
+      "$ref": "#/$defs/DocumentDetail",
+      "x-since": 25
+    },
+    "DocumentTransferRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "state": {
+          "$ref": "#/$defs/DocumentTransferState"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "state"
+      ],
+      "type": "object"
+    },
+    "DocumentTransferState": {
+      "enum": [
+        "Pending",
+        "Shared",
+        "Moved",
+        "Declined"
+      ],
+      "type": "string"
+    },
+    "DocumentVisionOccurrence": {
+      "additionalProperties": false,
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "status": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "location",
+        "status"
       ],
       "type": "object"
     },
@@ -6930,11 +7305,39 @@
         "batchLimit": {
           "$ref": "#/$defs/Limit"
         },
+        "effort": {
+          "$ref": "#/$defs/EffortName",
+          "x-since": 24
+        },
         "enabled": {
           "type": "boolean"
         },
         "instructions": {
           "$ref": "#/$defs/ArtifactRef"
+        },
+        "maxElapsedMs": {
+          "$ref": "#/$defs/PositiveCounter",
+          "x-since": 24
+        },
+        "maxMicroUsd": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 24
+        },
+        "maxTokens": {
+          "$ref": "#/$defs/PositiveCounter",
+          "x-since": 24
+        },
+        "maxTurns": {
+          "$ref": "#/$defs/PositiveCounter",
+          "x-since": 24
+        },
+        "minimumIntervalMs": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 24
+        },
+        "modelId": {
+          "$ref": "#/$defs/Id",
+          "x-since": 24
         },
         "scheduleId": {
           "anyOf": [
@@ -6954,6 +7357,64 @@
       ],
       "type": "object"
     },
+    "DreamRevertConflict": {
+      "additionalProperties": false,
+      "properties": {
+        "actionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "currentRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "targetId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "actionId",
+        "targetId",
+        "expectedRevision"
+      ],
+      "type": "object"
+    },
+    "DreamRevertOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "applied": {
+          "$ref": "#/$defs/List_Id_0_500"
+        },
+        "conflicts": {
+          "$ref": "#/$defs/List_DreamRevertConflict_0_500"
+        },
+        "remaining": {
+          "$ref": "#/$defs/Counter"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "runId",
+        "applied",
+        "conflicts",
+        "remaining"
+      ],
+      "type": "object"
+    },
+    "DreamRevertResult": {
+      "$ref": "#/$defs/DreamRevertOutcome",
+      "x-since": 24
+    },
     "DreamRun": {
       "additionalProperties": false,
       "properties": {
@@ -6966,6 +7427,10 @@
               "type": "null"
             }
           ]
+        },
+        "detail": {
+          "$ref": "#/$defs/DreamRunDetail",
+          "x-since": 24
         },
         "id": {
           "$ref": "#/$defs/Id"
@@ -7001,6 +7466,171 @@
         "proposalIds"
       ],
       "type": "object"
+    },
+    "DreamRunDetail": {
+      "additionalProperties": false,
+      "properties": {
+        "baseInstructionRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "canContinue": {
+          "type": "boolean"
+        },
+        "connectionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "continuedFrom": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "costMicroUsd": {
+          "$ref": "#/$defs/Counter"
+        },
+        "endedAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "initiator": {
+          "$ref": "#/$defs/Id"
+        },
+        "inputTokens": {
+          "$ref": "#/$defs/Counter"
+        },
+        "journalDigest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modelId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outputTokens": {
+          "$ref": "#/$defs/Counter"
+        },
+        "projectInstructionRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settingsRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "startedAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "status": {
+          "$ref": "#/$defs/DreamRunStatus"
+        },
+        "trigger": {
+          "$ref": "#/$defs/DreamRunTrigger"
+        },
+        "usageUncertain": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "status",
+        "trigger",
+        "initiator",
+        "startedAtMs",
+        "settingsRevision",
+        "inputTokens",
+        "outputTokens",
+        "costMicroUsd",
+        "usageUncertain",
+        "canContinue"
+      ],
+      "type": "object"
+    },
+    "DreamRunStatus": {
+      "enum": [
+        "Queued",
+        "Running",
+        "Disabled",
+        "Busy",
+        "TooSoon",
+        "NoSignal",
+        "Blocked",
+        "BudgetExhausted",
+        "Partial",
+        "Failed",
+        "Cancelled",
+        "OutcomeUnknown",
+        "ScheduledFanout",
+        "Completed"
+      ],
+      "type": "string"
+    },
+    "DreamRunTrigger": {
+      "enum": [
+        "Manual",
+        "Scheduled",
+        "Resume"
+      ],
+      "type": "string"
     },
     "DreamSettingsRecord": {
       "additionalProperties": false,
@@ -7398,34 +8028,6 @@
       },
       "required": [
         "name"
-      ],
-      "type": "object"
-    },
-    "EvalAcceptedException": {
-      "additionalProperties": false,
-      "properties": {
-        "acceptedAtMs": {
-          "$ref": "#/$defs/Counter"
-        },
-        "approver": {
-          "$ref": "#/$defs/Id"
-        },
-        "checkId": {
-          "$ref": "#/$defs/Id"
-        },
-        "matchedInstance": {
-          "$ref": "#/$defs/EvalStepSource"
-        },
-        "reason": {
-          "$ref": "#/$defs/Text0To65536"
-        }
-      },
-      "required": [
-        "checkId",
-        "matchedInstance",
-        "reason",
-        "approver",
-        "acceptedAtMs"
       ],
       "type": "object"
     },
@@ -7880,262 +8482,6 @@
         "sequence",
         "entryId",
         "kind"
-      ],
-      "type": "object"
-    },
-    "EvalSubjectKind": {
-      "oneOf": [
-        {
-          "enum": [
-            "Skill",
-            "Role",
-            "Convention",
-            "LessonRule",
-            "Routing",
-            "Build"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "PackageContribution",
-          "type": "string",
-          "x-since": 34
-        }
-      ]
-    },
-    "EvalSubjectRef": {
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "$ref": "#/$defs/EvalSubjectKind"
-        },
-        "name": {
-          "$ref": "#/$defs/Text1To256"
-        }
-      },
-      "required": [
-        "kind",
-        "name"
-      ],
-      "type": "object"
-    },
-    "EvalSuiteOrigin": {
-      "oneOf": [
-        {
-          "enum": [
-            "Shared",
-            "Harness"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "Package",
-          "type": "string",
-          "x-since": 34
-        }
-      ]
-    },
-    "EvalSuitePackage": {
-      "additionalProperties": false,
-      "properties": {
-        "contributionId": {
-          "$ref": "#/$defs/Text1To256"
-        },
-        "directory": {
-          "$ref": "#/$defs/RelativePath"
-        },
-        "manifestDigest": {
-          "$ref": "#/$defs/Digest"
-        },
-        "packageId": {
-          "$ref": "#/$defs/Id"
-        },
-        "version": {
-          "$ref": "#/$defs/Text1To256"
-        }
-      },
-      "required": [
-        "packageId",
-        "version",
-        "manifestDigest",
-        "contributionId",
-        "directory"
-      ],
-      "type": "object"
-    },
-    "EvalSuitePage": {
-      "additionalProperties": false,
-      "properties": {
-        "items": {
-          "$ref": "#/$defs/List_EvalSuiteRecord_0_500"
-        },
-        "nextCursor": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text1To4096"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "items"
-      ],
-      "type": "object"
-    },
-    "EvalSuitePart": {
-      "enum": [
-        "Case",
-        "Grader",
-        "Rubric",
-        "Fixture",
-        "Document"
-      ],
-      "type": "string"
-    },
-    "EvalSuiteRecord": {
-      "additionalProperties": false,
-      "properties": {
-        "activeRevision": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Revision"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "approvalOutcome": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ApprovalState"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "approved": {
-          "type": "boolean"
-        },
-        "author": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "checks": {
-          "$ref": "#/$defs/List_EvalDeterministicCheck_0_128"
-        },
-        "contentDigest": {
-          "$ref": "#/$defs/Digest"
-        },
-        "description": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text1To4096"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "documentation": {
-          "$ref": "#/$defs/ArtifactRef"
-        },
-        "exceptions": {
-          "$ref": "#/$defs/List_EvalAcceptedException_0_128"
-        },
-        "id": {
-          "$ref": "#/$defs/Id"
-        },
-        "latestRevision": {
-          "$ref": "#/$defs/Revision"
-        },
-        "location": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RegisteredPath"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "measures": {
-          "$ref": "#/$defs/List_EvalSubjectRef_0_128"
-        },
-        "name": {
-          "$ref": "#/$defs/Text1To256"
-        },
-        "origin": {
-          "$ref": "#/$defs/EvalSuiteOrigin"
-        },
-        "packageOrigin": {
-          "$ref": "#/$defs/EvalSuitePackage",
-          "x-since": 34
-        },
-        "rationale": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text0To65536"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "resources": {
-          "$ref": "#/$defs/List_EvalSuiteResource_0_128"
-        },
-        "revision": {
-          "$ref": "#/$defs/Revision"
-        },
-        "state": {
-          "$ref": "#/$defs/InstructionState"
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "origin",
-        "revision",
-        "latestRevision",
-        "state",
-        "approved",
-        "contentDigest",
-        "documentation",
-        "measures",
-        "checks",
-        "resources",
-        "exceptions"
-      ],
-      "type": "object"
-    },
-    "EvalSuiteResource": {
-      "additionalProperties": false,
-      "properties": {
-        "artifact": {
-          "$ref": "#/$defs/ArtifactRef"
-        },
-        "part": {
-          "$ref": "#/$defs/EvalSuitePart"
-        },
-        "path": {
-          "$ref": "#/$defs/RelativePath"
-        }
-      },
-      "required": [
-        "path",
-        "part",
-        "artifact"
       ],
       "type": "object"
     },
@@ -10107,6 +10453,49 @@
       "pattern": "^[A-Za-z0-9_-]+$",
       "type": "string"
     },
+    "ImportConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allProjects": {
+          "type": "boolean",
+          "x-since": 34
+        },
+        "allowScheduledDelta": {
+          "type": "boolean",
+          "x-since": 34
+        },
+        "includeGitLinks": {
+          "type": "boolean"
+        },
+        "includeHistory": {
+          "type": "boolean"
+        },
+        "projectIds": {
+          "$ref": "#/$defs/List_Id_0_128"
+        },
+        "source": {
+          "$ref": "#/$defs/RegisteredPath"
+        },
+        "workIds": {
+          "$ref": "#/$defs/List_Id_0_128"
+        }
+      },
+      "required": [
+        "source",
+        "projectIds",
+        "workIds",
+        "includeHistory",
+        "includeGitLinks"
+      ],
+      "type": "object"
+    },
+    "ImportIntentMode": {
+      "enum": [
+        "Full",
+        "Delta"
+      ],
+      "type": "string"
+    },
     "ImportRun": {
       "additionalProperties": false,
       "properties": {
@@ -10116,17 +10505,41 @@
         "importedIds": {
           "$ref": "#/$defs/List_Id_0_128"
         },
+        "mode": {
+          "$ref": "#/$defs/ImportIntentMode",
+          "x-since": 34
+        },
+        "previewDigest": {
+          "$ref": "#/$defs/Digest",
+          "x-since": 34
+        },
+        "processed": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 34
+        },
         "report": {
           "$ref": "#/$defs/ArtifactRef"
         },
         "revision": {
           "$ref": "#/$defs/Revision"
         },
+        "sourceNamespace": {
+          "$ref": "#/$defs/Id",
+          "x-since": 34
+        },
         "sourceSnapshot": {
           "$ref": "#/$defs/Digest"
         },
         "state": {
           "$ref": "#/$defs/OperationState"
+        },
+        "total": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 34
+        },
+        "updatedSinceMs": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 34
         }
       },
       "required": [
@@ -10136,6 +10549,138 @@
         "state",
         "importedIds",
         "report"
+      ],
+      "type": "object"
+    },
+    "ImportSettingsView": {
+      "additionalProperties": false,
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        },
+        "config": {
+          "$ref": "#/$defs/ImportConfig"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceNamespace": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "sourceNamespace",
+        "approved",
+        "config"
+      ],
+      "type": "object"
+    },
+    "ImportedCodeReference": {
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "path": {
+          "$ref": "#/$defs/RelativePath"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "viewId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "repositoryId",
+        "viewId",
+        "commit",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ImportedWorkEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "currentReference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImportedCodeReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/BoundedUntrustedJson"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "sourceCreatedAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "sourceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceNamespace": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "id",
+        "sourceNamespace",
+        "sourceId",
+        "kind",
+        "sourceCreatedAtMs",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ImportedWorkEvidencePage": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_ImportedWorkEvidence_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "hasMore"
       ],
       "type": "object"
     },
@@ -11085,6 +11630,13 @@
       ],
       "type": "object"
     },
+    "KnowledgeRetrievalMode": {
+      "enum": [
+        "Hybrid",
+        "LexicalOnly"
+      ],
+      "type": "string"
+    },
     "KnowledgeReviewItem": {
       "additionalProperties": false,
       "properties": {
@@ -11242,6 +11794,52 @@
         "lifecycle"
       ],
       "type": "object"
+    },
+    "KnowledgeSearchPage": {
+      "additionalProperties": false,
+      "properties": {
+        "approximateTokens": {
+          "$ref": "#/$defs/Counter",
+          "x-since": 31
+        },
+        "budgetTokens": {
+          "$ref": "#/$defs/TokenBudget",
+          "x-since": 31
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_KnowledgeClaim_0_500"
+        },
+        "mode": {
+          "$ref": "#/$defs/KnowledgeRetrievalMode"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workLimited": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items",
+        "hasMore",
+        "mode",
+        "workLimited"
+      ],
+      "type": "object"
+    },
+    "KnowledgeSearchResult": {
+      "$ref": "#/$defs/KnowledgeSearchPage",
+      "x-since": 30
     },
     "KnowledgeState": {
       "enum": [
@@ -12292,9 +12890,33 @@
       "minItems": 0,
       "type": "array"
     },
-    "List_DocumentRecord_0_500": {
+    "List_DocumentDetail_0_500": {
       "items": {
-        "$ref": "#/$defs/DocumentRecord"
+        "$ref": "#/$defs/DocumentDetail"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_DocumentIndexAttempt_0_128": {
+      "items": {
+        "$ref": "#/$defs/DocumentIndexAttempt"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_DocumentVisionOccurrence_0_128": {
+      "items": {
+        "$ref": "#/$defs/DocumentVisionOccurrence"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_DreamRevertConflict_0_500": {
+      "items": {
+        "$ref": "#/$defs/DreamRevertConflict"
       },
       "maxItems": 500,
       "minItems": 0,
@@ -12327,22 +12949,6 @@
     "List_EnvironmentEntry_0_128": {
       "items": {
         "$ref": "#/$defs/EnvironmentEntry"
-      },
-      "maxItems": 128,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalAcceptedException_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalAcceptedException"
-      },
-      "maxItems": 128,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalDeterministicCheck_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalDeterministicCheck"
       },
       "maxItems": 128,
       "minItems": 0,
@@ -12401,30 +13007,6 @@
         "$ref": "#/$defs/EvalRunResult"
       },
       "maxItems": 500,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalSubjectRef_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalSubjectRef"
-      },
-      "maxItems": 128,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalSuiteRecord_0_500": {
-      "items": {
-        "$ref": "#/$defs/EvalSuiteRecord"
-      },
-      "maxItems": 500,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalSuiteResource_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalSuiteResource"
-      },
-      "maxItems": 128,
       "minItems": 0,
       "type": "array"
     },
@@ -12535,6 +13117,14 @@
     "List_ImportRun_0_500": {
       "items": {
         "$ref": "#/$defs/ImportRun"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_ImportedWorkEvidence_0_500": {
+      "items": {
+        "$ref": "#/$defs/ImportedWorkEvidence"
       },
       "maxItems": 500,
       "minItems": 0,
@@ -12887,6 +13477,14 @@
     "List_ProviderPriceStatus_0_500": {
       "items": {
         "$ref": "#/$defs/ProviderPriceStatus"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_PruneHeldRecord_0_500": {
+      "items": {
+        "$ref": "#/$defs/PruneHeldRecord"
       },
       "maxItems": 500,
       "minItems": 0,
@@ -15724,6 +16322,24 @@
           "additionalProperties": false,
           "properties": {
             "kind": {
+              "const": "sessions.append_screen_context",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/SessionRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 23
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
               "const": "ui.current_screen",
               "type": "string"
             },
@@ -16462,7 +17078,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/Page18"
+              "$ref": "#/$defs/KnowledgeSearchResult"
             }
           },
           "required": [
@@ -16972,7 +17588,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/KnowledgeWriteReceipt"
+              "$ref": "#/$defs/DreamRevertResult"
             }
           },
           "required": [
@@ -17002,11 +17618,65 @@
           "additionalProperties": false,
           "properties": {
             "kind": {
+              "const": "documents.transfer_propose",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/DocumentTransferRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 29
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "documents.transfer_respond",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/DocumentTransferRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 29
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "documents.transfer_status",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/DocumentTransferRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 29
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
               "const": "documents.import",
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/DocumentRecord"
+              "$ref": "#/$defs/DocumentResult"
             }
           },
           "required": [
@@ -17023,7 +17693,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/Page22"
+              "$ref": "#/$defs/DocumentListResult"
             }
           },
           "required": [
@@ -17031,6 +17701,24 @@
             "value"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "documents.resolve_citation",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ResolvedDocumentCitation"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 26
         },
         {
           "additionalProperties": false,
@@ -19815,6 +20503,78 @@
           "additionalProperties": false,
           "properties": {
             "kind": {
+              "const": "imports.settings",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ImportSettingsView"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 34
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "imports.history",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ImportedWorkEvidencePage"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 34
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "imports.cancel",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/MutationSummary"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 34
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "imports.sync",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ImportRun"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 34
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
               "const": "maintenance.prune_diagnostics",
               "type": "string"
             },
@@ -19878,6 +20638,60 @@
             "value"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "maintenance.inspect",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/PruneInspection"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 34
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "maintenance.cancel",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/PruneInspection"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 34
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "maintenance.scheduled_prune",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/PruneInspection"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 34
         },
         {
           "additionalProperties": false,
@@ -20048,132 +20862,6 @@
             "value"
           ],
           "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.suites",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuitePage"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.suite_history",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuitePage"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.draft_suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.propose_suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/ProposalRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.activate_suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.accept_exception",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
         },
         {
           "additionalProperties": false,
@@ -20740,7 +21428,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/DocumentRecord"
+              "$ref": "#/$defs/DocumentResult"
             }
           },
           "required": [
@@ -20757,7 +21445,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/DocumentRecord"
+              "$ref": "#/$defs/DocumentResult"
             }
           },
           "required": [
@@ -20774,7 +21462,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/DocumentRecord"
+              "$ref": "#/$defs/DocumentResult"
             }
           },
           "required": [
@@ -20791,7 +21479,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/DocumentRecord"
+              "$ref": "#/$defs/DocumentResult"
             }
           },
           "required": [
@@ -20842,7 +21530,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/DocumentRecord"
+              "$ref": "#/$defs/DocumentResult"
             }
           },
           "required": [
@@ -22157,32 +22845,6 @@
         },
         "items": {
           "$ref": "#/$defs/List_InstructionRecord_0_500"
-        },
-        "nextCursor": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text1To4096"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "items",
-        "hasMore"
-      ],
-      "type": "object"
-    },
-    "Page22": {
-      "additionalProperties": false,
-      "properties": {
-        "hasMore": {
-          "type": "boolean"
-        },
-        "items": {
-          "$ref": "#/$defs/List_DocumentRecord_0_500"
         },
         "nextCursor": {
           "anyOf": [
@@ -24089,12 +24751,148 @@
       ],
       "type": "object"
     },
+    "PruneHeldRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "reason": {
+          "$ref": "#/$defs/PruneHold"
+        }
+      },
+      "required": [
+        "id",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "PruneHold": {
+      "enum": [
+        "AuthoredHistory",
+        "PublishedEvidence",
+        "LiveOperation",
+        "CurrentWitness",
+        "UnresolvedFailure",
+        "OpenConversation",
+        "PendingDelivery",
+        "HandoverWindow",
+        "ReplayHead",
+        "Referenced",
+        "UnclassifiedReference"
+      ],
+      "type": "string"
+    },
+    "PruneInspection": {
+      "additionalProperties": false,
+      "properties": {
+        "capturedAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "effectiveCutoffMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "held": {
+          "$ref": "#/$defs/List_PruneHeldRecord_0_500"
+        },
+        "maxItems": {
+          "$ref": "#/$defs/Limit"
+        },
+        "moreCandidates": {
+          "type": "boolean"
+        },
+        "moreHeld": {
+          "type": "boolean"
+        },
+        "operationId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PruneOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "phase": {
+          "$ref": "#/$defs/PrunePhase"
+        },
+        "preview": {
+          "$ref": "#/$defs/PrunePreview"
+        },
+        "requestedCutoffMs": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "preview",
+        "requestedCutoffMs",
+        "effectiveCutoffMs",
+        "capturedAtMs",
+        "maxItems",
+        "held",
+        "moreCandidates",
+        "moreHeld",
+        "phase"
+      ],
+      "type": "object"
+    },
     "PruneKind": {
       "enum": [
         "Diagnostics",
         "IndexRuns",
         "Messages",
         "Sessions"
+      ],
+      "type": "string"
+    },
+    "PruneOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "ownedRowsRemoved": {
+          "$ref": "#/$defs/Counter"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recordsRemoved": {
+          "$ref": "#/$defs/Counter"
+        },
+        "settledAtMs": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "recordsRemoved",
+        "ownedRowsRemoved",
+        "settledAtMs"
+      ],
+      "type": "object"
+    },
+    "PrunePhase": {
+      "enum": [
+        "Previewed",
+        "Queued",
+        "Applied",
+        "Cancelled",
+        "Refused"
       ],
       "type": "string"
     },
@@ -25079,6 +25877,22 @@
         "Dropped"
       ],
       "type": "string"
+    },
+    "ResolvedDocumentCitation": {
+      "additionalProperties": false,
+      "properties": {
+        "citation": {
+          "$ref": "#/$defs/Citation"
+        },
+        "text": {
+          "$ref": "#/$defs/Text1To4096"
+        }
+      },
+      "required": [
+        "citation",
+        "text"
+      ],
+      "type": "object"
     },
     "ResolvedViewSet": {
       "additionalProperties": false,
@@ -27344,6 +28158,10 @@
     "SessionRecord": {
       "additionalProperties": false,
       "properties": {
+        "acceptsInput": {
+          "type": "boolean",
+          "x-since": 33
+        },
         "closed": {
           "type": "boolean"
         },
@@ -27360,6 +28178,10 @@
         "lastActivityMs": {
           "$ref": "#/$defs/Counter",
           "x-since": 2
+        },
+        "projectId": {
+          "$ref": "#/$defs/Id",
+          "x-since": 33
         },
         "revision": {
           "$ref": "#/$defs/Revision"
@@ -27799,6 +28621,11 @@
         "Low"
       ],
       "type": "string"
+    },
+    "TokenBudget": {
+      "maximum": 1000000,
+      "minimum": 1,
+      "type": "integer"
     },
     "ToolCallKey": {
       "additionalProperties": false,

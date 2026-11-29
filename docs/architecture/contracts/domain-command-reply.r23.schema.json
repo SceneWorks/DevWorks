@@ -7473,34 +7473,6 @@
       ],
       "type": "object"
     },
-    "EvalAcceptedException": {
-      "additionalProperties": false,
-      "properties": {
-        "acceptedAtMs": {
-          "$ref": "#/$defs/Counter"
-        },
-        "approver": {
-          "$ref": "#/$defs/Id"
-        },
-        "checkId": {
-          "$ref": "#/$defs/Id"
-        },
-        "matchedInstance": {
-          "$ref": "#/$defs/EvalStepSource"
-        },
-        "reason": {
-          "$ref": "#/$defs/Text0To65536"
-        }
-      },
-      "required": [
-        "checkId",
-        "matchedInstance",
-        "reason",
-        "approver",
-        "acceptedAtMs"
-      ],
-      "type": "object"
-    },
     "EvalCoverage": {
       "additionalProperties": false,
       "properties": {
@@ -7952,212 +7924,6 @@
         "sequence",
         "entryId",
         "kind"
-      ],
-      "type": "object"
-    },
-    "EvalSubjectKind": {
-      "enum": [
-        "Skill",
-        "Role",
-        "Convention",
-        "LessonRule",
-        "Routing",
-        "Build"
-      ],
-      "type": "string"
-    },
-    "EvalSubjectRef": {
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "$ref": "#/$defs/EvalSubjectKind"
-        },
-        "name": {
-          "$ref": "#/$defs/Text1To256"
-        }
-      },
-      "required": [
-        "kind",
-        "name"
-      ],
-      "type": "object"
-    },
-    "EvalSuiteOrigin": {
-      "enum": [
-        "Shared",
-        "Harness"
-      ],
-      "type": "string"
-    },
-    "EvalSuitePage": {
-      "additionalProperties": false,
-      "properties": {
-        "items": {
-          "$ref": "#/$defs/List_EvalSuiteRecord_0_500"
-        },
-        "nextCursor": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text1To4096"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "items"
-      ],
-      "type": "object"
-    },
-    "EvalSuitePart": {
-      "enum": [
-        "Case",
-        "Grader",
-        "Rubric",
-        "Fixture",
-        "Document"
-      ],
-      "type": "string"
-    },
-    "EvalSuiteRecord": {
-      "additionalProperties": false,
-      "properties": {
-        "activeRevision": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Revision"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "approvalOutcome": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ApprovalState"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "approved": {
-          "type": "boolean"
-        },
-        "author": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "checks": {
-          "$ref": "#/$defs/List_EvalDeterministicCheck_0_128"
-        },
-        "contentDigest": {
-          "$ref": "#/$defs/Digest"
-        },
-        "description": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text1To4096"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "documentation": {
-          "$ref": "#/$defs/ArtifactRef"
-        },
-        "exceptions": {
-          "$ref": "#/$defs/List_EvalAcceptedException_0_128"
-        },
-        "id": {
-          "$ref": "#/$defs/Id"
-        },
-        "latestRevision": {
-          "$ref": "#/$defs/Revision"
-        },
-        "location": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RegisteredPath"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "measures": {
-          "$ref": "#/$defs/List_EvalSubjectRef_0_128"
-        },
-        "name": {
-          "$ref": "#/$defs/Text1To256"
-        },
-        "origin": {
-          "$ref": "#/$defs/EvalSuiteOrigin"
-        },
-        "rationale": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text0To65536"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "resources": {
-          "$ref": "#/$defs/List_EvalSuiteResource_0_128"
-        },
-        "revision": {
-          "$ref": "#/$defs/Revision"
-        },
-        "state": {
-          "$ref": "#/$defs/InstructionState"
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "origin",
-        "revision",
-        "latestRevision",
-        "state",
-        "approved",
-        "contentDigest",
-        "documentation",
-        "measures",
-        "checks",
-        "resources",
-        "exceptions"
-      ],
-      "type": "object"
-    },
-    "EvalSuiteResource": {
-      "additionalProperties": false,
-      "properties": {
-        "artifact": {
-          "$ref": "#/$defs/ArtifactRef"
-        },
-        "part": {
-          "$ref": "#/$defs/EvalSuitePart"
-        },
-        "path": {
-          "$ref": "#/$defs/RelativePath"
-        }
-      },
-      "required": [
-        "path",
-        "part",
-        "artifact"
       ],
       "type": "object"
     },
@@ -12354,22 +12120,6 @@
       "minItems": 0,
       "type": "array"
     },
-    "List_EvalAcceptedException_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalAcceptedException"
-      },
-      "maxItems": 128,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalDeterministicCheck_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalDeterministicCheck"
-      },
-      "maxItems": 128,
-      "minItems": 0,
-      "type": "array"
-    },
     "List_EvalDeterministicCheck_1_128": {
       "items": {
         "$ref": "#/$defs/EvalDeterministicCheck"
@@ -12423,30 +12173,6 @@
         "$ref": "#/$defs/EvalRunResult"
       },
       "maxItems": 500,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalSubjectRef_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalSubjectRef"
-      },
-      "maxItems": 128,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalSuiteRecord_0_500": {
-      "items": {
-        "$ref": "#/$defs/EvalSuiteRecord"
-      },
-      "maxItems": 500,
-      "minItems": 0,
-      "type": "array"
-    },
-    "List_EvalSuiteResource_0_128": {
-      "items": {
-        "$ref": "#/$defs/EvalSuiteResource"
-      },
-      "maxItems": 128,
       "minItems": 0,
       "type": "array"
     },
@@ -15741,6 +15467,24 @@
             "value"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "sessions.append_screen_context",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/SessionRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 23
         },
         {
           "additionalProperties": false,
@@ -20070,132 +19814,6 @@
             "value"
           ],
           "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.suites",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuitePage"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.suite_history",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuitePage"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.draft_suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.propose_suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/ProposalRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.activate_suite",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "evals.accept_exception",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/EvalSuiteRecord"
-            }
-          },
-          "required": [
-            "kind",
-            "value"
-          ],
-          "type": "object",
-          "x-since": 23
         },
         {
           "additionalProperties": false,

@@ -123,6 +123,10 @@ impl WorkCtl<'_, '_> {
                 Action::InspectClaim(claim) => self.inspect_allocation(&claim),
                 Action::ReleaseClaim(claim) => self.release_allocation(&claim),
                 Action::OpenWork(id) => self.open_work(&id),
+                Action::OpenImportedHistory(id, project) => self
+                    .cx
+                    .effects
+                    .push(Effect::OpenImportedHistory(id, project)),
                 Action::Reload => {
                     self.load_work();
                     self.reinspect_runs();
@@ -263,6 +267,7 @@ impl WorkCtl<'_, '_> {
                 }
                 Action::RefreshGit(root) => self.load_git_links(&root),
                 Action::ReadinessHistory(root, more) => self.load_readiness_history(&root, more),
+                Action::LinkedHistory(root, part) => self.load_linked_history(&root, part),
                 Action::OpenGitSession(session) => {
                     self.cx.effects.push(Effect::OpenGitSession(session));
                 }

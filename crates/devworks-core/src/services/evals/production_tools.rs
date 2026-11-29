@@ -126,8 +126,14 @@ pub fn record(
                 }
                 claims.extend(&value.claims.0);
             }
-            OperationResult::KnowledgeSearch { value }
-            | OperationResult::KnowledgeTaggedLessons { value } => {
+            OperationResult::KnowledgeSearch { value } => {
+                use crate::protocol::records::KnowledgeSearchResult;
+                claims.extend(match value {
+                    KnowledgeSearchResult::Legacy(page) => &page.items.0,
+                    KnowledgeSearchResult::Current(page) => &page.items.0,
+                });
+            }
+            OperationResult::KnowledgeTaggedLessons { value } => {
                 claims.extend(&value.items.0);
             }
             OperationResult::ConventionsRead {

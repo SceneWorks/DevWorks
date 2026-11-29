@@ -2,6 +2,7 @@
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
 pub mod build;
+pub mod measurement;
 pub mod native;
 mod replies;
 mod repository;
@@ -401,17 +402,20 @@ async fn execute(
     channel: Option<Box<dyn build::BuildWorker>>,
 ) -> Result<(usize, usize), &'static str> {
     if channel.is_some() {
-        // Executable trials receive only the public case fixture.
+        // Executable trials receive only the public case fixture; the instruction trial
+        // material belongs to the in-process instruction executor.
         workspace.instruction_resources = Default::default();
         workspace.skills = None;
     }
     let case = snapshot.case.clone();
     let opening = case.clone();
     let stopping = cancel.clone();
-    let mut sandbox =
-        tokio::task::spawn_blocking(move || Sandbox::open(workspace, stopping, &opening))
-            .await
-            .map_err(|_| "trial setup unavailable")??;
+    let namespace = format!("{}/{}", campaign.as_str(), run.repetition);
+    let mut sandbox = tokio::task::spawn_blocking(move || {
+        Sandbox::open(workspace, stopping, &opening, namespace)
+    })
+    .await
+    .map_err(|_| "trial setup unavailable")??;
     run.git_version = Some(sandbox.git_version().to_string());
     let mut public = worker::PublicScenario::from_case(&case);
     public

@@ -1,6 +1,6 @@
 //! Agent coordination domain rules shared by the native UI and tool gateway.
 //! A message is stored with its recipient delivery and project event in one write unit.
-mod active;
+pub(super) mod active;
 pub mod retained;
 mod rows;
 use crate::context::{InvocationContext, PrincipalKind};
@@ -421,6 +421,7 @@ const UNSIGNALLED_RECHECK: Duration = Duration::from_secs(5);
 pub struct AgentService {
     ids: Arc<dyn IdSource>,
     runs: Arc<ControlService>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     /// Waits an `agents.receive` with `waitSeconds` took before deciding (each pause counts).
     receive_waits: std::sync::atomic::AtomicU64,
     /// Signalled after a command commits; a waiting `agents.receive` parks on it.
@@ -431,9 +432,15 @@ impl AgentService {
         Self {
             ids,
             runs,
+            clock: Arc::new(crate::ports::SystemMonotonicClock),
             receive_waits: std::sync::atomic::AtomicU64::new(0),
             delivery_wake: Wake::new(),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn crate::ports::MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The signal a command's commit raises for waiting receives. A writer outside the gateway
@@ -1936,6 +1943,48 @@ pub fn post_assignment(
     Ok(wire(&message, &delivery)?)
 }
 
+/// Notify the receiving assignment about an already authorized document proposal. Only the
+/// Documents service can select the recipient. This message deliberately carries no attachment.
+pub(super) fn notify_document_transfer(
+    tx: &mut dyn WriteTransaction,
+    proposal: &crate::ports::storage::DocumentTransferProposal,
+    transfer: &Id,
+    summary: &str,
+) -> Result<(), StorageError> {
+    let destination = &proposal.destination;
+    let body = format!(
+        "Document transfer {}: {}. Use documents.transfer_respond to say whether your project needs it.",
+        transfer.as_str(),
+        summary,
+    );
+    let message = StoredAgentMessage {
+        root_id: Some(destination.root.clone()),
+        to_assignment_id: Some(destination.assignment.clone()),
+        ..rows::message(
+            tx,
+            rows::NewMessage {
+                project: &destination.project,
+                channel: "Assignment",
+                class: "Status",
+                body: &body,
+                from_actor: &proposal.source.actor,
+            },
+        )
+    };
+    tx.runs().insert_agent_message(&message)?;
+    let target = rows::Target::Assignment(destination.assignment.clone());
+    rows::insert_delivery(tx, &destination.project, &message.id, &target, false)?;
+    rows::append_event(
+        tx,
+        &destination.project,
+        &message.id,
+        "Posted",
+        &proposal.source.actor,
+        &target,
+        message.created_at_ms,
+    )
+}
+
 /// Explicitly marks one assignment delivery read. Inbox observation is pure; only this command
 /// advances delivery state, so a lost read reply can replay the same pending message.
 pub fn acknowledge_assignment(
@@ -2300,7 +2349,8 @@ impl CommandHandler for AgentService {
         if wait == 0 {
             return Ok(None);
         }
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(wait));
+        let deadline =
+            deadline.unwrap_or_else(|| self.clock.monotonic_now() + Duration::from_secs(wait));
         // Register for cancellation first, then read the signal count, then check: a delivery or
         // a cancellation after the count is read ends the wait at once.
         if let Some(token) = env.cancellation {
@@ -2390,7 +2440,7 @@ impl CommandHandler for AgentService {
             ) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if available || Instant::now() >= deadline {
+        if available || self.clock.monotonic_now() >= deadline {
             return Ok(None);
         }
         self.receive_waits
@@ -2400,6 +2450,7 @@ impl CommandHandler for AgentService {
             generation: seen,
             deadline,
             recheck: UNSIGNALLED_RECHECK,
+            clock: self.clock.clone(),
         }))
     }
 

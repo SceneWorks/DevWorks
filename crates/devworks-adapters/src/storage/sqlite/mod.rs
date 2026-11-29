@@ -35,6 +35,8 @@ mod connections;
 mod conventions;
 mod decisions;
 mod diagnostics;
+mod documents;
+mod dreaming;
 mod embedding;
 mod evals;
 mod git;
@@ -46,6 +48,7 @@ mod indexing;
 mod instructions;
 mod jobs;
 mod knowledge;
+mod maintenance;
 pub mod managed_profiles;
 mod migrations;
 mod notification_delivery;
@@ -54,6 +57,7 @@ mod project_purge;
 mod projects;
 mod repos;
 mod resources;
+mod retention_policy;
 mod router;
 mod runs;
 mod schemas;
@@ -61,9 +65,12 @@ mod schemas;
 mod seed;
 mod sessions;
 mod support;
+pub mod update;
 mod usage;
 mod watchers;
 mod work;
+mod work_imports;
+pub mod workspace_archive;
 mod writer;
 
 #[cfg(test)]
@@ -95,7 +102,7 @@ use devworks_core::ports::storage::{
 use devworks_core::ports::{Clock, IdKind, IdSource};
 use devworks_core::protocol::{ActorId, Id, StoreId};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::File;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -107,6 +114,7 @@ pub const DATABASE_FILE: &str = "workspace.sqlite";
 pub const LOCK_FILE: &str = "workspace.lock";
 
 /// Composition-root configuration.
+#[cfg_attr(test, derive(Clone))]
 pub struct SqliteConfig {
     pub data_root: PathBuf,
     pub clock: Arc<dyn Clock>,
@@ -115,6 +123,10 @@ pub struct SqliteConfig {
     pub host_actor: ActorId,
     /// Application build identity recorded with applied migrations.
     pub app_build: String,
+    /// The desktop's native file owners, used only under the stopped-store lock.
+    pub workspace_archives: Option<Arc<crate::fs::workspace_archive::NativeWorkspaceArchives>>,
+    /// Signed update startup must verify the exact stopped-store witness before any writes.
+    pub app_update: Option<devworks_core::ports::update::InstallApproval>,
     /// Executable digest supplied by the trusted desktop composition.
     pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Size of the query-only read connection pool.
@@ -127,6 +139,7 @@ pub struct SqliteConfig {
     pub read_wait: Duration,
     /// Bounded SQLite busy handling per connection.
     pub busy_timeout: Duration,
+    relaxed_durability: bool,
     /// Diagnostics only: counts the SQLite work every connection of this store performs.
     /// Absent in production, where reads keep their coarse cancellation check.
     pub work_probe: Option<Arc<WorkProbe>>,
@@ -219,8 +232,17 @@ impl SqliteConfig {
             bulk_share: 4,
             read_wait: Duration::from_secs(5),
             busy_timeout: Duration::from_secs(5),
+            relaxed_durability: false,
             work_probe: None,
+            workspace_archives: None,
+            app_update: None,
         }
+    }
+
+    /// Use WAL with NORMAL synchronization and no macOS full-fsync on a test store's writer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn relax_durability_for_tests(&mut self) {
+        self.relaxed_durability = true;
     }
 }
 
@@ -325,24 +347,15 @@ impl SqliteStore {
     ) -> Result<Self, StorageError> {
         let io = |e: std::io::Error| StorageError::unavailable(Unavailable::Io, e.to_string());
         std::fs::create_dir_all(&config.data_root).map_err(io)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(config.data_root.join(LOCK_FILE))
-            .map_err(io)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(StorageError::unavailable(
-                    Unavailable::DataRootInUse,
-                    "another DevWorks process owns this data root",
-                ));
-            }
-            Err(TryLockError::Error(e)) => return Err(io(e)),
-        }
+        let lock = update::try_profile_lock(&config.data_root)?;
         let path = config.data_root.join(DATABASE_FILE);
+        if let Some(approved) = &config.app_update {
+            update::check_approved(&config.data_root, approved, migrations, true)?;
+        } else if let Some(archives) = &config.workspace_archives {
+            workspace_archive::recover_restore(&config, archives, &path)?;
+        } else {
+            workspace_archive::require_no_armed_restore(&config.data_root)?;
+        }
         // Gate on a read-only connection first: a foreign file or a store this build may not read
         // is refused before any writer PRAGMA (journal mode, fsync policy) can touch it.
         let gated = if path.exists() {
@@ -361,7 +374,12 @@ impl SqliteStore {
             let runtime = conn::verify_runtime(&probe)?;
             (None, runtime, meta, access, None)
         } else {
-            let writer_conn = conn::open(&path, Role::Writer, config.busy_timeout)?;
+            let writer_conn = conn::open_with_durability(
+                &path,
+                Role::Writer,
+                config.busy_timeout,
+                config.relaxed_durability,
+            )?;
             let runtime = conn::verify_runtime(&writer_conn)?;
             let ids = config.ids.clone();
             let (meta, access) = migrations::prepare(

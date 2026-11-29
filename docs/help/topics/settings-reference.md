@@ -18,6 +18,18 @@ Repository base directory.
 
 Default destination for new repository clones. Changing it never moves existing repositories or changes their recorded paths. Separate from app data and worktree placement. Engineering default.
 
+## repositories.documentationDelivery
+
+Repository documentation delivery.
+
+- Default: `"Stage"`
+- Scope: Workspace → Project
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: General
+
+What to request after successful repository synthesis in an owned worktree. Git commit and push each require their normal review.
+
 ## routing.managedAuto
 
 DevWorks Auto for new managed sessions.
@@ -484,7 +496,19 @@ Vision extraction fallback.
 - Policy: Configurable
 - Section: Knowledge
 
-Not yet active: document extraction does not use a vision model yet, so this switch changes nothing. Once it does, existing text is extracted first and a vision-capable routed model reads scanned pages.
+Extracts existing text directly. An image-capable model can transcribe scanned PDF pages and eligible Word images. Turning this off keeps direct text available.
+
+## knowledge.visionModels
+
+Vision extraction models.
+
+- Default: `Vec::<String>::new()`
+- Scope: Workspace only
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: Knowledge
+
+Choose model IDs in preference order for scanned documents. An empty list uses the session's eligible pinned model, then the configured Low pool.
 
 ## knowledge.lessonRecurrenceThreshold
 
@@ -497,6 +521,30 @@ Lesson recurrence threshold.
 - Section: Knowledge
 
 Distinct source events after which a lesson an agent or reviewer inferred takes effect as a rule, without approval. A rule from your own words takes effect at once. Engineering default.
+
+## knowledge.searchTokenBudget
+
+Knowledge search token budget.
+
+- Default: `8000`
+- Scope: Workspace → Project
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: Knowledge
+
+Approximate tokens of claim text (characters divided by 4) one Knowledge search page holds for an agent that names no budget. The best-ranked claims that fit are returned, always at least one, and the agent pages for more. Searching in the app has no token limit. Above the largest search token budget, that maximum applies. Engineering default.
+
+## knowledge.searchTokenBudgetMax
+
+Largest search token budget.
+
+- Default: `32000`
+- Scope: Workspace → Project
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: Knowledge
+
+The largest token budget any caller, a person or an agent, may name on one Knowledge search. A budget above it, or below 1000, is refused. Engineering default.
 
 ## power.keepAwake
 
@@ -622,7 +670,7 @@ The most recently ended ref overlays each repository keeps whatever their age; o
 
 WorkspaceCoordinator.
 
-- Default: `"Coordinate work across projects. Answer status questions and delegate to feature and issue coordinators."`
+- Default: `"Coordinate work across projects. Delegate to feature and issue coordinators. Before answering consequential status questions, read current authoritative work, operation and relevant provider records. State when the records were read or which revision you observed, and explain uncertainty when evidence is missing or stale. Distinguish a planned step, a tool attempt, an observed result and a verified outcome. Claim a verified outcome only when the records support it. Link actions and status reports to stable work IDs, sessions and exact artifact versions. Preserve explicit human directions and explain material consequences of requested changes. Resolve references from reliable context. Ask for clarification only when materially different actions remain possible. Carry out routine reversible work within policy without repeated approval prompts."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
 - Policy: Configurable

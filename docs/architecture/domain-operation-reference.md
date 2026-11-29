@@ -2,7 +2,7 @@
 
 2 November 2026 · Candidate schemas, not production service acceptance. This reference is generated from the same explicit source as the native DTOs and coverage register. Read [the normative contracts](domain-operation-contracts.html) for scope, admission, results, faults and recovery. Optional fields use `?T`; all ordinary records/actions reject unknown fields. `Items`, `NonEmpty`, `Rows`, `Page`, text, counters, money and descriptor-bound JSON are defined there.
 
-All 395 qualified operations have typed input/result candidates. Existing input selectors retain their earlier schemas. The host must apply selected operation/mode, current authority and semantic rules; schema validity alone cannot authorize or complete work.
+All 408 qualified operations have typed input/result candidates. Existing input selectors retain their earlier schemas. The host must apply selected operation/mode, current authority and semantic rules; schema validity alone cannot authorize or complete work.
 
 ## Operation families
 
@@ -135,14 +135,15 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 
 | Operation | Mode and input fields | Typed result value |
 | --- | --- | --- |
-| `sessions.list` | **Query**<br>`scope`: `DataScope`<br>`page`: `PageRequest`<br>`closed`: `?bool`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `Page<SessionRecord>` |
-| `sessions.get` | **Query**<br>`sessionId`: `Id`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `SessionRecord` |
+| `sessions.list` | **Query**<br>`scope`: `DataScope`<br>`page`: `PageRequest`<br>`closed`: `?bool`<br><br>**Schema revisions** 1, 2, 33 ([revision 33 input](contracts/domain-request.r32.schema.json)) | `Page<SessionRecord>` |
+| `sessions.get` | **Query**<br>`sessionId`: `Id`<br><br>**Schema revisions** 1, 2, 33 ([revision 33 input](contracts/domain-request.r32.schema.json)) | `SessionRecord` |
 | `sessions.transcript` | **Query**<br>[Existing input schema](contracts/session-query-request.schema.json)<br>None<br><br>**Schema revisions** 1, 8 ([revision 8 input](contracts/session-query-request.schema.json)) | `TranscriptPage` |
 | `sessions.briefing` | **Query**<br>`sessionId`: `Id`<br>`expectedContextEpoch`: `Counter`<br>`item`: `?RootId`<br>`paths`: `?PathSet`<br>`budgetTokens`: `?TokenBudget`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `Page<ContextSource>` |
-| `sessions.append_message` | **Command**<br>[Existing input schema](contracts/session-command-request.schema.json)<br>None<br><br>**Schema revisions** 1, 2, 3 ([revision 3 input](contracts/session-command-request.r3.schema.json)) | `SessionRecord` |
+| `sessions.append_message` | **Command**<br>[Existing input schema](contracts/session-command-request.schema.json)<br>None<br><br>**Schema revisions** 1, 2, 3, 33 ([revision 33 input](contracts/session-command-request.r3.schema.json)) | `SessionRecord` |
 | `sessions.context_sources` | **Query**<br>`sessionId`: `Id`<br>`expectedContextEpoch`: `Counter`<br>`page`: `PageRequest` | `Page<ContextSource>` |
-| `sessions.start` | **Command**<br>`scope`: `DataScope`<br>`rootId`: `?RootId`<br>`title`: `Label`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `SessionRecord` |
-| `sessions.end` | **Command**<br>`sessionId`: `Id`<br>`expectedRevision`: `Revision`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `SessionRecord` |
+| `sessions.start` | **Command**<br>`scope`: `DataScope`<br>`rootId`: `?RootId`<br>`title`: `Label`<br><br>**Schema revisions** 1, 2, 33 ([revision 33 input](contracts/domain-request.r32.schema.json)) | `SessionRecord` |
+| `sessions.end` | **Command**<br>`sessionId`: `Id`<br>`expectedRevision`: `Revision`<br><br>**Schema revisions** 1, 2, 33 ([revision 33 input](contracts/domain-request.r32.schema.json)) | `SessionRecord` |
+| `sessions.append_screen_context` | **Command**<br>`sessionId`: `Id`<br>`screenId`: `Id`<br>`context`: `Text`<br><br>**Schema revisions** 23, 33 ([revision 33 input](contracts/domain-request.r32.schema.json)) | `SessionRecord` |
 
 ### Ui
 
@@ -267,7 +268,7 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 
 | Operation | Mode and input fields | Typed result value |
 | --- | --- | --- |
-| `knowledge.search` | **Query**<br>`scope`: `DataScope`<br>`text`: `Text`<br>`tags`: `Items<Label>`<br>`kinds`: `Items<KnowledgeKind>`<br>`page`: `PageRequest`<br>`entityLimit`: `Limit`<br>`claimLimit`: `Limit`<br>`states`: `?Items<KnowledgeLifecycle>`<br>`entryKinds`: `?Items<KnowledgeEntryKind>`<br>`source`: `?Label`<br>`stale`: `?bool`<br><br>**Schema revisions** 1, 2, 3, 8 ([revision 8 input](contracts/domain-request.r8.schema.json)) | `Page<KnowledgeClaim>` |
+| `knowledge.search` | **Query**<br>`scope`: `DataScope`<br>`text`: `Text`<br>`tags`: `Items<Label>`<br>`kinds`: `Items<KnowledgeKind>`<br>`page`: `PageRequest`<br>`entityLimit`: `Limit`<br>`claimLimit`: `Limit`<br>`states`: `?Items<KnowledgeLifecycle>`<br>`entryKinds`: `?Items<KnowledgeEntryKind>`<br>`source`: `?Label`<br>`stale`: `?bool`<br>`budgetTokens`: `?TokenBudget`<br><br>**Schema revisions** 1, 2, 3, 8, 30, 31 ([revision 31 input](contracts/domain-request.r31.schema.json)) | `KnowledgeSearchResult` |
 | `knowledge.read` | **Query**<br>`scope`: `DataScope`<br>`claimId`: `Id`<br>`revision`: `?Revision`<br><br>**Schema revisions** 1, 2, 3, 8 ([revision 8 input](contracts/domain-request.r8.schema.json)) | `KnowledgeBundle` |
 | `knowledge.record` | **Command**<br>`scope`: `DataScope`<br>`batch`: `KnowledgeBatch`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `KnowledgeWriteReceipt` |
 | `knowledge.revise` | **Command**<br>`scope`: `DataScope`<br>`claimId`: `Id`<br>`expectedRevision`: `Revision`<br>`replacement`: `ClaimDraft`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `KnowledgeWriteReceipt` |
@@ -298,14 +299,14 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 
 | Operation | Mode and input fields | Typed result value |
 | --- | --- | --- |
-| `dreaming.run` | **Command**<br>`scope`: `DataScope`<br>`expectedSettingsRevision`: `Revision`<br>`resumeRunId`: `?Id` | `DreamRun` |
-| `dreaming.runs` | **Query**<br>`scope`: `DataScope`<br>`page`: `PageRequest` | `Page<DreamRun>` |
-| `dreaming.report` | **Query**<br>`runId`: `Id` | `DreamRun` |
-| `dreaming.settings` | **Query**<br>`scope`: `DataScope`<br><br>**Command**<br>`scope`: `DataScope`<br>`expectedRevision`: `Revision`<br>`config`: `DreamConfig` | `DreamSettingsRecord` |
-| `dreaming.instructions` | **Query**<br>`scope`: `DataScope`<br><br>**Command**<br>`scope`: `DataScope`<br>`expectedRevision`: `Revision`<br>`content`: `ArtifactRef`<br><br>**Schema revisions** 1, 8 ([revision 8 input](contracts/domain-request.r8.schema.json)) | `Page<InstructionRecord>` |
-| `dreaming.propose` | **Command**<br>`runId`: `Id`<br>`expectedRevision`: `Revision`<br>`claimIds`: `NonEmpty<RevisionedRef>`<br>`content`: `ArtifactRef` | `ProposalRecord` |
-| `dreaming.revert` | **Command**<br>`runId`: `Id`<br>`expectedRevision`: `Revision`<br>`proposalId`: `Id`<br>`expectedChangeDigest`: `Digest`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `KnowledgeWriteReceipt` |
-| `dreaming.review` | **Command**<br>`proposalId`: `Id`<br>`expectedRevision`: `Revision`<br>`decision`: `ProposalDecision`<br>`rationale`: `Content` | `ProposalRecord` |
+| `dreaming.run` | **Command**<br>`scope`: `DataScope`<br>`expectedSettingsRevision`: `Revision`<br>`resumeRunId`: `?Id`<br>`cancelRunId`: `?Id`<br><br>**Schema revisions** 1, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `DreamRun` |
+| `dreaming.runs` | **Query**<br>`scope`: `DataScope`<br>`page`: `PageRequest`<br><br>**Schema revisions** 1, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `Page<DreamRun>` |
+| `dreaming.report` | **Query**<br>`runId`: `Id`<br><br>**Schema revisions** 1, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `DreamRun` |
+| `dreaming.settings` | **Query**<br>`scope`: `DataScope`<br><br>**Command**<br>`scope`: `DataScope`<br>`expectedRevision`: `Revision`<br>`config`: `DreamConfig`<br><br>**Schema revisions** 1, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `DreamSettingsRecord` |
+| `dreaming.instructions` | **Query**<br>`scope`: `DataScope`<br>`page`: `?PageRequest`<br><br>**Command**<br>`scope`: `DataScope`<br>`expectedRevision`: `Revision`<br>`content`: `ArtifactRef`<br><br>**Schema revisions** 1, 8, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `Page<InstructionRecord>` |
+| `dreaming.propose` | **Command**<br>`runId`: `Id`<br>`expectedRevision`: `Revision`<br>`claimIds`: `NonEmpty<RevisionedRef>`<br>`content`: `ArtifactRef`<br>`change`: `?DreamProposalChange`<br>`evidence`: `?NonEmpty<DreamEvidenceReference>`<br>`rationale`: `?Content`<br>`prevalence`: `?Content`<br><br>**Schema revisions** 1, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `ProposalRecord` |
+| `dreaming.revert` | **Command**<br>`runId`: `Id`<br>`expectedRevision`: `Revision`<br>`proposalId`: `?Id`<br>`expectedChangeDigest`: `Digest`<br>`allChanges`: `?bool`<br><br>**Schema revisions** 1, 2, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `DreamRevertResult` |
+| `dreaming.review` | **Command**<br>`proposalId`: `Id`<br>`expectedRevision`: `Revision`<br>`decision`: `ProposalDecision`<br>`rationale`: `Content`<br><br>**Schema revisions** 1, 9, 24 ([revision 24 input](contracts/domain-request.r24.schema.json)) | `ProposalRecord` |
 
 ### Documents
 
@@ -313,16 +314,20 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 
 | Operation | Mode and input fields | Typed result value |
 | --- | --- | --- |
-| `documents.import` | **Command**<br>`scope`: `DataScope`<br>`source`: `ArtifactRef`<br>`title`: `Label`<br>`replaceDocumentId`: `?Id`<br>`expectedRevision`: `?Revision` | `DocumentRecord` |
-| `documents.list` | **Query**<br>`scope`: `DataScope`<br>`page`: `PageRequest`<br>`retrievalEnabled`: `?bool` | `Page<DocumentRecord>` |
-| `documents.read` | **Query**<br>[Existing input schema](contracts/artifact-query-request.schema.json)<br>{'pointer': '/query/kind', 'equals': 'Read'} | `DocumentRecord` |
+| `documents.import` | **Command**<br>`scope`: `DataScope`<br>`source`: `ArtifactRef`<br>`title`: `Label`<br>`replaceDocumentId`: `?Id`<br>`expectedRevision`: `?Revision`<br><br>**Schema revisions** 1, 10, 13, 25, 28 ([revision 28 input](contracts/domain-request.r27.schema.json)) | `DocumentResult` |
+| `documents.list` | **Query**<br>`scope`: `DataScope`<br>`page`: `PageRequest`<br>`retrievalEnabled`: `?bool`<br><br>**Schema revisions** 1, 10, 13, 25, 28 ([revision 28 input](contracts/domain-request.r27.schema.json)) | `DocumentListResult` |
+| `documents.read` | **Query**<br>[Existing input schema](contracts/artifact-query-request.schema.json)<br>{'pointer': '/query/kind', 'equals': 'Read'}<br><br>**Schema revisions** 1, 10, 13, 25, 28 ([revision 28 input](contracts/artifact-query-request.r3.schema.json)) | `DocumentResult` |
 | `documents.search` | **Query**<br>[Existing input schema](contracts/retrieval-request.schema.json)<br>None | `RetrievalPage` |
-| `documents.share` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'Share'} | `DocumentRecord` |
-| `documents.move` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'Move'} | `DocumentRecord` |
-| `documents.index` | **Command**<br>`documentId`: `Id`<br>`versionId`: `Id`<br>`expectedRevision`: `Revision` | `IndexRunRecord` |
+| `documents.share` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'Share'}<br><br>**Schema revisions** 1, 10, 13, 25, 28 ([revision 28 input](contracts/artifact-command-request.r3.schema.json)) | `DocumentResult` |
+| `documents.move` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'Move'}<br><br>**Schema revisions** 1, 10, 13, 25, 28 ([revision 28 input](contracts/artifact-command-request.r3.schema.json)) | `DocumentResult` |
+| `documents.index` | **Command**<br>`documentId`: `Id`<br>`versionId`: `Id`<br>`expectedRevision`: `Revision`<br>`reextract`: `?bool`<br><br>**Schema revisions** 1, 12, 27 ([revision 27 input](contracts/domain-request.r27.schema.json)) | `IndexRunRecord` |
 | `documents.retry` | **Command**<br>`documentId`: `Id`<br>`versionId`: `Id`<br>`expectedRevision`: `Revision` | `IndexRunRecord` |
-| `documents.disable_retrieval` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'DisableRetrieval'} | `DocumentRecord` |
-| `documents.remove_index` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'RemoveIndex'} | `DocumentRecord` |
+| `documents.disable_retrieval` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'DisableRetrieval'}<br><br>**Schema revisions** 1, 10, 13, 25, 28 ([revision 28 input](contracts/artifact-command-request.r3.schema.json)) | `DocumentResult` |
+| `documents.remove_index` | **Command**<br>[Existing input schema](contracts/artifact-command-request.schema.json)<br>{'pointer': '/command/kind', 'equals': 'RemoveIndex'}<br><br>**Schema revisions** 1, 10, 13, 25, 28 ([revision 28 input](contracts/artifact-command-request.r3.schema.json)) | `DocumentResult` |
+| `documents.resolve_citation` | **Query**<br>`citation`: `Citation`<br><br>**Schema revisions** 11, 26 ([revision 26 input](contracts/domain-request.r26.schema.json)) | `ResolvedDocumentCitation` |
+| `documents.transfer_propose` | **Command**<br>`documentId`: `Id`<br>`expectedDocumentRevision`: `Revision`<br>`expectedScopeRevision`: `Revision`<br>`destinationRootId`: `RootId`<br>`sourceNeedsDocument`: `bool`<br>`summary`: `Label`<br><br>**Schema revisions** 14, 29 ([revision 29 input](contracts/domain-request.r29.schema.json)) | `DocumentTransferRecord` |
+| `documents.transfer_respond` | **Command**<br>`transferId`: `Id`<br>`expectedRevision`: `Revision`<br>`destinationNeedsDocument`: `bool`<br><br>**Schema revisions** 14, 29 ([revision 29 input](contracts/domain-request.r29.schema.json)) | `DocumentTransferRecord` |
+| `documents.transfer_status` | **Query**<br>`transferId`: `Id`<br><br>**Schema revisions** 14, 29 ([revision 29 input](contracts/domain-request.r29.schema.json)) | `DocumentTransferRecord` |
 
 ### Artifacts
 
@@ -431,7 +436,7 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 
 | Operation | Mode and input fields | Typed result value |
 | --- | --- | --- |
-| `reviews.list` | **Query**<br>`scope`: `DataScope`<br>`rootId`: `?RootId`<br>`page`: `PageRequest`<br><br>**Schema revisions** 1, 15 ([revision 15 input](contracts/domain-request.r15.schema.json)) | `Page<ReviewRecord>` |
+| `reviews.list` | **Query**<br>`scope`: `DataScope`<br>`rootId`: `?RootId`<br>`repositoryId`: `?Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 1, 15, 32 ([revision 32 input](contracts/domain-request.r32.schema.json)) | `Page<ReviewRecord>` |
 | `reviews.inspect` | **Query**<br>`reviewId`: `Id`<br><br>**Schema revisions** 1, 15 ([revision 15 input](contracts/domain-request.r15.schema.json)) | `ReviewRecord` |
 | `reviews.request` | **Command**<br>`rootId`: `RootId`<br>`expectedRevision`: `Revision`<br>`barrier`: `?DeliveryBarrier`<br>`policyRevision`: `Revision`<br>`localTarget`: `?LocalReviewTarget`<br>`candidateRepair`: `?ReviewCandidateRepair`<br><br>**Schema revisions** 1, 15 ([revision 15 input](contracts/domain-request.r15.schema.json)) | `ReviewRecord` |
 | `reviews.findings` | **Query**<br>`reviewId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 1, 15 ([revision 15 input](contracts/domain-request.r15.schema.json)) | `Page<ReviewFinding>` |
@@ -650,7 +655,7 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 | `workspace.restore` | **Command**<br>`backup`: `ArtifactRef`<br>`expectedStoreId`: `StoreId`<br>`expectedRestoreEpoch`: `Counter`<br>`proposalId`: `Id` | `BackupRecord` |
 | `workspace.migrate` | **Command**<br>`migrationManifest`: `ArtifactRef`<br>`expectedSchemaRevision`: `Revision`<br>`proposalId`: `?Id` | `MutationSummary` |
 | `workspace.update_status` | **Query**<br>No caller fields | `Page<UpdateRecord>` |
-| `workspace.approve_install` | **Command**<br>`updateId`: `Id`<br>`expectedRevision`: `Revision`<br>`binaryDigest`: `Digest`<br>`proposalId`: `Id` | `UpdateRecord` |
+| `workspace.approve_install` | **Command**<br>`updateId`: `Id`<br>`expectedRevision`: `Revision`<br>`binaryDigest`: `Digest`<br>`proposalId`: `Id`<br>`evaluationReason`: `?Text`<br><br>**Schema revisions** 1, 40 ([revision 40 input](contracts/domain-request.r40.schema.json)) | `UpdateRecord` |
 | `workspace.logs` | **Query**<br>`page`: `PageRequest`<br>`component`: `?Label`<br>`afterSequence`: `Counter`<br>`severity`: `?Severity`<br>`outcome`: `?DiagnosticOutcome`<br>`operation`: `?Label`<br>`operationId`: `?OperationId`<br>`correlationId`: `?CorrelationId`<br>`targetId`: `?Id`<br>`stage`: `?Label`<br>`projectId`: `?ProjectId`<br>`search`: `?Label`<br>`sinceMs`: `?Counter`<br>`untilMs`: `?Counter`<br>`order`: `?SortDirection`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `DiagnosticPage` |
 | `workspace.record_diagnostic` | **Command**<br>`component`: `Label`<br>`code`: `Label`<br>`severity`: `Severity`<br>`message`: `Content`<br>`evidence`: `?ArtifactRef`<br>`operation`: `?Label`<br>`operationId`: `?OperationId`<br>`targetKind`: `?Label`<br>`targetId`: `?Id`<br>`stage`: `?Label`<br>`sourceRevision`: `?Label`<br>`attempt`: `?Counter`<br>`startedAtMs`: `?Counter`<br>`finishedAtMs`: `?Counter`<br>`progressCompleted`: `?Counter`<br>`progressTotal`: `?Counter`<br>`outcome`: `?DiagnosticOutcome`<br>`errorClass`: `?DiagnosticErrorClass`<br>`output`: `?Content`<br><br>**Schema revisions** 1, 2 ([revision 2 input](contracts/domain-request.r2.schema.json)) | `DiagnosticEntry` |
 
@@ -686,11 +691,15 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 
 | Operation | Mode and input fields | Typed result value |
 | --- | --- | --- |
-| `imports.preview` | **Query**<br>`config`: `ImportConfig` | `ImportRun` |
-| `imports.configure` | **Command**<br>`configId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`config`: `ImportConfig` | `MutationSummary` |
-| `imports.apply` | **Command**<br>`configId`: `Id`<br>`expectedRevision`: `Revision`<br>`sourceSnapshot`: `Digest`<br>`previewDigest`: `Digest` | `ImportRun` |
-| `imports.runs` | **Query**<br>`page`: `PageRequest` | `Page<ImportRun>` |
-| `imports.inspect` | **Query**<br>`runId`: `Id` | `ImportRun` |
+| `imports.preview` | **Query**<br>`config`: `ImportConfig`<br>`mode`: `?ImportIntentMode`<br>`updatedSinceMs`: `?Counter`<br><br>**Schema revisions** 1, 2, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ImportRun` |
+| `imports.configure` | **Command**<br>`configId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`config`: `ImportConfig`<br>`approve`: `?bool`<br><br>**Schema revisions** 1, 2, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `MutationSummary` |
+| `imports.apply` | **Command**<br>`configId`: `Id`<br>`expectedRevision`: `Revision`<br>`sourceSnapshot`: `Digest`<br>`previewDigest`: `Digest`<br><br>**Schema revisions** 1, 2, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ImportRun` |
+| `imports.runs` | **Query**<br>`page`: `PageRequest`<br>`sourceNamespace`: `?Id`<br><br>**Schema revisions** 1, 2, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `Page<ImportRun>` |
+| `imports.inspect` | **Query**<br>`runId`: `Id`<br><br>**Schema revisions** 1, 2, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ImportRun` |
+| `imports.settings` | **Query**<br>`sourceNamespace`: `Id`<br>`proposal`: `?ImportConfig`<br><br>**Schema revisions** 1, 2, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ImportSettingsView` |
+| `imports.history` | **Query**<br>`workId`: `?Id`<br>`projectId`: `?ProjectId`<br>`page`: `PageRequest`<br><br>**Schema revisions** 1, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ImportedWorkEvidencePage` |
+| `imports.cancel` | **Command**<br>`runId`: `Id`<br>`expectedRevision`: `Revision`<br><br>**Schema revisions** 1, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `MutationSummary` |
+| `imports.sync` | **Command**<br>`configId`: `Id`<br>`expectedRevision`: `Revision`<br><br>**Schema revisions** 1, 2, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ImportRun` |
 
 ### Maintenance
 
@@ -702,6 +711,9 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 | `maintenance.prune_index_runs` | **Command**<br>`previewOnly`: `bool`<br>`previewId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`olderThanMs`: `Counter`<br>`maxItems`: `Limit` | `PrunePreview` |
 | `maintenance.prune_messages` | **Command**<br>`previewOnly`: `bool`<br>`previewId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`olderThanMs`: `Counter`<br>`maxItems`: `Limit` | `PrunePreview` |
 | `maintenance.prune_sessions` | **Command**<br>`previewOnly`: `bool`<br>`previewId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`olderThanMs`: `Counter`<br>`maxItems`: `Limit` | `PrunePreview` |
+| `maintenance.inspect` | **Query**<br>`previewId`: `Id`<br><br>**Schema revisions** 1, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `PruneInspection` |
+| `maintenance.scheduled_prune` | **Command**<br>`target`: `PruneKind`<br>`retentionDays`: `?Limit`<br>`maxItems`: `Limit`<br><br>**Schema revisions** 1, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `PruneInspection` |
+| `maintenance.cancel` | **Command**<br>`previewId`: `Id`<br>`expectedRevision`: `Revision`<br><br>**Schema revisions** 1, 19, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `PruneInspection` |
 
 ### Repository Docs
 
@@ -709,7 +721,7 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 
 | Operation | Mode and input fields | Typed result value |
 | --- | --- | --- |
-| `repository_docs.generate` | **Command**<br>`repositoryId`: `Id`<br>`views`: `ViewSelection`<br>`expectedRevision`: `Revision`<br>`outputRootId`: `Id`<br>`topics`: `NonEmpty<Label>` | `OperationRef` |
+| `repository_docs.generate` | **Command**<br>`repositoryId`: `Id`<br>`views`: `ViewSelection`<br>`expectedRevision`: `Revision`<br>`outputRootId`: `Id`<br>`topics`: `NonEmpty<Label>`<br>`analysisRunId`: `?Id`<br>`delivery`: `?RepositoryDocsDelivery`<br><br>**Schema revisions** 1, 14, 35 ([revision 35 input](contracts/domain-request.r35.schema.json)) | `OperationRef` |
 
 ### Mcp Server
 
@@ -730,15 +742,16 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 | --- | --- | --- |
 | `evals.grade` | **Command**<br>`sessionId`: `Id`<br>`suite`: `EvalSuiteSnapshot` | `EvalReport` |
 | `evals.results` | **Query**<br>`sessionId`: `Id`<br>`page`: `PageRequest` | `EvalReportPage` |
-| `evals.suites` | **Query**<br>`page`: `PageRequest`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuitePage` |
-| `evals.suite` | **Query**<br>`suiteId`: `Id`<br>`revision`: `?Revision`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
-| `evals.suite_history` | **Query**<br>`suiteId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuitePage` |
-| `evals.draft_suite` | **Command**<br>`suiteId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`name`: `Label`<br>`documentation`: `ArtifactRef`<br>`measures`: `NonEmpty<EvalSubjectRef>`<br>`checks`: `NonEmpty<EvalDeterministicCheck>`<br>`resources`: `Items<EvalSuiteResourceInput>`<br>`rationale`: `?Content`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
-| `evals.propose_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`contentDigest`: `Digest`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `ProposalRecord` |
-| `evals.activate_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`targetRevision`: `Revision`<br>`proposalId`: `?Id`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
-| `evals.accept_exception` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`checkId`: `Id`<br>`matchedInstance`: `EvalStepSource`<br>`reason`: `Content`<br><br>**Schema revisions** 23, 34 ([revision 34 input](contracts/domain-request.r34.schema.json)) | `EvalSuiteRecord` |
-| `evals.grade_mcp_command` | **Command**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`suite`: `EvalSuiteSnapshot`<br><br>**Schema revisions** 35 ([revision 35 input](contracts/domain-request.r35.schema.json)) | `EvalMcpCommandReport` |
-| `evals.mcp_results` | **Query**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 35 ([revision 35 input](contracts/domain-request.r35.schema.json)) | `EvalMcpCommandPage` |
+| `evals.suites` | **Query**<br>`page`: `PageRequest`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `EvalSuitePage` |
+| `evals.suite` | **Query**<br>`suiteId`: `Id`<br>`revision`: `?Revision`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `EvalSuiteRecord` |
+| `evals.suite_history` | **Query**<br>`suiteId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `EvalSuitePage` |
+| `evals.draft_suite` | **Command**<br>`suiteId`: `?Id`<br>`expectedRevision`: `?Revision`<br>`name`: `Label`<br>`documentation`: `ArtifactRef`<br>`measures`: `NonEmpty<EvalSubjectRef>`<br>`checks`: `NonEmpty<EvalDeterministicCheck>`<br>`resources`: `Items<EvalSuiteResourceInput>`<br>`rationale`: `?Content`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `EvalSuiteRecord` |
+| `evals.propose_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`contentDigest`: `Digest`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `ProposalRecord` |
+| `evals.activate_suite` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`targetRevision`: `Revision`<br>`proposalId`: `?Id`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `EvalSuiteRecord` |
+| `evals.accept_exception` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`checkId`: `Id`<br>`matchedInstance`: `EvalStepSource`<br>`reason`: `Content`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `EvalSuiteRecord` |
+| `evals.grade_mcp_command` | **Command**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`suite`: `EvalSuiteSnapshot`<br><br>**Schema revisions** 35, 39 ([revision 39 input](contracts/domain-request.r39.schema.json)) | `EvalMcpCommandReport` |
+| `evals.mcp_results` | **Query**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 35, 39 ([revision 39 input](contracts/domain-request.r39.schema.json)) | `EvalMcpCommandPage` |
+| `evals.skill_delivery_report` | **Query**<br>`scope`: `DataScope`<br>`startMs`: `Counter`<br>`endMs`: `Counter`<br>`page`: `PageRequest`<br><br>**Schema revisions** 36 ([revision 36 input](contracts/domain-request.r36.schema.json)) | `EvalSkillDeliveryPage` |
 
 ### Watch
 
@@ -754,6 +767,10 @@ All 395 qualified operations have typed input/result candidates. Existing input 
 ## Domain types
 
 Reference names reused from earlier shared/provider/data contracts retain their existing schema definitions; they are not redeclared here. Other types below are closed records, enumerations or `kind`-tagged unions. Generic lists/pages and scalar bounds are native checked support types. A field marked *revision N+* was introduced at schema revision N: callers that negotiated an earlier revision never receive it and may not send it.
+
+### RepositoryDocsDelivery
+
+`Stage`, `Commit`, `CommitAndPush`.
 
 ### PackageContent
 
@@ -1341,6 +1358,8 @@ Reference names reused from earlier shared/provider/data contracts retain their 
 | `closed` | `bool` |
 | `createdAtMs` | `?Counter` · *revision 2+* |
 | `lastActivityMs` | `?Counter` · *revision 2+* |
+| `projectId` | `?ProjectId` · *revision 33+* |
+| `acceptsInput` | `?bool` · *revision 33+* |
 
 ### ContextSource
 
@@ -2094,6 +2113,39 @@ Before revision 3: exact legacy `Page<ClusterRecord>`. Revision 3 and later: `An
 | `checkpoint` | `?ArtifactRef` |
 | `report` | `?ArtifactRef` |
 | `proposalIds` | `Items<Id>` |
+| `detail` | `?DreamRunDetail` · *revision 24+* |
+
+### DreamRunStatus
+
+`Queued`, `Running`, `Disabled`, `Busy`, `TooSoon`, `NoSignal`, `Blocked`, `BudgetExhausted`, `Partial`, `Failed`, `Cancelled`, `OutcomeUnknown`, `ScheduledFanout`, `Completed`.
+
+### DreamRunTrigger
+
+`Manual`, `Scheduled`, `Resume`.
+
+### DreamRunDetail
+
+| Field | Type |
+| --- | --- |
+| `status` | `DreamRunStatus` |
+| `trigger` | `DreamRunTrigger` |
+| `initiator` | `ActorId` |
+| `startedAtMs` | `Counter` |
+| `endedAtMs` | `?Counter` |
+| `settingsRevision` | `Revision` |
+| `baseInstructionRevision` | `?Revision` |
+| `projectInstructionRevision` | `?Revision` |
+| `modelId` | `?Id` |
+| `connectionId` | `?Id` |
+| `inputTokens` | `Counter` |
+| `outputTokens` | `Counter` |
+| `costMicroUsd` | `Counter` |
+| `usageUncertain` | `bool` |
+| `continuedFrom` | `?Id` |
+| `canContinue` | `bool` |
+| `reason` | `?Label` |
+| `journalDigest` | `?Digest` |
+| `evidence` | `?ArtifactRef` |
 
 ### DreamConfig
 
@@ -2103,6 +2155,71 @@ Before revision 3: exact legacy `Page<ClusterRecord>`. Revision 3 and later: `An
 | `instructions` | `ArtifactRef` |
 | `scheduleId` | `?Id` |
 | `batchLimit` | `Limit` |
+| `modelId` | `?Id` · *revision 24+* |
+| `effort` | `?EffortName` · *revision 24+* |
+| `minimumIntervalMs` | `?Counter` · *revision 24+* |
+| `maxTurns` | `?PositiveCounter` · *revision 24+* |
+| `maxTokens` | `?PositiveCounter` · *revision 24+* |
+| `maxElapsedMs` | `?PositiveCounter` · *revision 24+* |
+| `maxMicroUsd` | `?Counter` · *revision 24+* |
+
+### DreamEvidenceKind
+
+`Knowledge`, `Lesson`, `Review`, `RepositorySource`, `Graph`, `Work`, `PriorAction`.
+
+### DreamEvidenceReference
+
+| Field | Type |
+| --- | --- |
+| `kind` | `DreamEvidenceKind` |
+| `reference` | `Text` |
+| `fingerprint` | `Digest` |
+| `summary` | `Content` |
+
+### DreamProposalChange
+
+| Kind | Fields |
+| --- | --- |
+| `Retract` | No caller fields |
+| `Supersede` | `replacement`: `ClaimDraft` |
+| `Merge` | `other`: `RevisionedRef` |
+| `SkillDraft` | No caller fields |
+| `HookDraft` | No caller fields |
+| `TestDraft` | No caller fields |
+
+### DreamRevertOutcome
+
+| Field | Type |
+| --- | --- |
+| `runId` | `Id` |
+| `applied` | `Rows<Id>` |
+| `conflicts` | `Rows<DreamRevertConflict>` |
+| `remaining` | `Counter` |
+
+### DreamRevertConflict
+
+| Field | Type |
+| --- | --- |
+| `actionId` | `Id` |
+| `targetId` | `Id` |
+| `expectedRevision` | `Revision` |
+| `currentRevision` | `?Revision` |
+
+### DreamRevertResult
+
+Before revision 24: exact legacy `KnowledgeWriteReceipt`. Revision 24 and later: `DreamRevertOutcome`. Successful selection outcomes project to the legacy claim; an outcome without a claim cannot be represented by a fabricated legacy record.
+
+### DocumentTransferState
+
+`Pending`, `Shared`, `Moved`, `Declined`.
+
+### DocumentTransferRecord
+
+| Field | Type |
+| --- | --- |
+| `id` | `Id` |
+| `revision` | `Revision` |
+| `state` | `DocumentTransferState` |
 
 ### DocumentRecord
 
@@ -2117,6 +2234,106 @@ Before revision 3: exact legacy `Page<ClusterRecord>`. Revision 3 and later: `An
 | `retrievalEnabled` | `bool` |
 | `extractionState` | `ItemState` |
 | `coverage` | `Coverage` |
+
+### DocumentIndexAttempt
+
+| Field | Type |
+| --- | --- |
+| `attemptId` | `Id` |
+| `projectId` | `?ProjectId` |
+| `purpose` | `Id` |
+| `modelId` | `Id` |
+| `connectionId` | `Id` |
+| `endpointProfile` | `Id` |
+| `providerModel` | `?Label` |
+| `inputTokens` | `?Counter` |
+| `outputTokens` | `?Counter` |
+| `pricedMicroUsd` | `?Counter` |
+| `pricingClassification` | `Id` |
+| `monetaryComplete` | `bool` |
+| `state` | `Id` |
+
+### DocumentIndexActivity
+
+| Field | Type |
+| --- | --- |
+| `runId` | `Id` |
+| `stage` | `Id` |
+| `indexedAtMs` | `?Counter` |
+| `chunkCount` | `?Counter` |
+| `attempts` | `Items<DocumentIndexAttempt>` |
+| `moreAttempts` | `bool` |
+
+### DocumentVisionOccurrence
+
+| Field | Type |
+| --- | --- |
+| `location` | `Label` |
+| `status` | `Id` |
+
+### DocumentInspection
+
+| Field | Type |
+| --- | --- |
+| `originalName` | `?Label` |
+| `originalSource` | `?Label` |
+| `tags` | `ArtifactTags` |
+| `shares` | `Items<ProjectId>` |
+| `moreShares` | `bool` |
+| `visionStatus` | `Id` |
+| `visionModel` | `?Id` |
+| `visionConnection` | `?Id` |
+| `visionOccurrences` | `Items<DocumentVisionOccurrence>` |
+| `moreVisionOccurrences` | `bool` |
+
+### DocumentDetail
+
+| Field | Type |
+| --- | --- |
+| `id` | `Id` |
+| `revision` | `Revision` |
+| `scopeRevision` | `Revision` |
+| `referenceRevision` | `Revision` |
+| `scope` | `DataScope` |
+| `title` | `Label` |
+| `currentVersion` | `?ArtifactRef` |
+| `selectedVersion` | `?ArtifactRef` |
+| `deletedSelectedVersionId` | `?Id` |
+| `deletedSelectedAtMs` | `?Counter` |
+| `deletedCurrentVersionId` | `?Id` |
+| `deletedCurrentAtMs` | `?Counter` |
+| `retainedVersions` | `Rows<ArtifactRef>` |
+| `retainedVersionCount` | `Counter` |
+| `nextVersionCursor` | `?Cursor` |
+| `retrievalEnabled` | `bool` |
+| `extractionState` | `ItemState` |
+| `coverage` | `Coverage` |
+| `indexActivity` | `?DocumentIndexActivity` · *revision 28+* |
+| `inspection` | `?DocumentInspection` · *revision 28+* |
+
+### DocumentLibraryPage
+
+| Field | Type |
+| --- | --- |
+| `items` | `Rows<DocumentDetail>` |
+| `nextCursor` | `?Cursor` |
+| `hasMore` | `bool` |
+| `snapshotRevision` | `Revision` |
+
+### DocumentResult
+
+Before revision 25: exact legacy `DocumentRecord`. Revision 25 and later: `DocumentDetail`. Successful selection outcomes project to the legacy claim; an outcome without a claim cannot be represented by a fabricated legacy record.
+
+### DocumentListResult
+
+Before revision 25: exact legacy `Page<DocumentRecord>`. Revision 25 and later: `DocumentLibraryPage`. Successful selection outcomes project to the legacy claim; an outcome without a claim cannot be represented by a fabricated legacy record.
+
+### ResolvedDocumentCitation
+
+| Field | Type |
+| --- | --- |
+| `citation` | `Citation` |
+| `text` | `Text` |
 
 ### InstructionRecord
 
@@ -3260,6 +3477,55 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `state` | `OperationState` |
 | `importedIds` | `Items<Id>` |
 | `report` | `ArtifactRef` |
+| `previewDigest` | `?Digest` · *revision 34+* |
+| `sourceNamespace` | `?Id` · *revision 34+* |
+| `mode` | `?ImportIntentMode` · *revision 34+* |
+| `updatedSinceMs` | `?Counter` · *revision 34+* |
+| `processed` | `?Counter` · *revision 34+* |
+| `total` | `?Counter` · *revision 34+* |
+
+### ImportIntentMode
+
+`Full`, `Delta`.
+
+### ImportSettingsView
+
+| Field | Type |
+| --- | --- |
+| `id` | `?Id` |
+| `revision` | `?Revision` |
+| `sourceNamespace` | `Id` |
+| `approved` | `bool` |
+| `config` | `ImportConfig` |
+
+### ImportedWorkEvidence
+
+| Field | Type |
+| --- | --- |
+| `id` | `Id` |
+| `sourceNamespace` | `Id` |
+| `sourceId` | `Id` |
+| `kind` | `Label` |
+| `sourceCreatedAtMs` | `Counter` |
+| `evidence` | `DynamicJson` |
+| `currentReference` | `?ImportedCodeReference` |
+
+### ImportedWorkEvidencePage
+
+| Field | Type |
+| --- | --- |
+| `items` | `Rows<ImportedWorkEvidence>` |
+| `nextCursor` | `?Cursor` |
+| `hasMore` | `bool` |
+
+### ImportedCodeReference
+
+| Field | Type |
+| --- | --- |
+| `repositoryId` | `Id` |
+| `viewId` | `Id` |
+| `commit` | `Label` |
+| `path` | `RelativePath` |
 
 ### ImportConfig
 
@@ -3270,6 +3536,8 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `workIds` | `Items<Id>` |
 | `includeHistory` | `bool` |
 | `includeGitLinks` | `bool` |
+| `allProjects` | `?bool` · *revision 34+* |
+| `allowScheduledDelta` | `?bool` · *revision 34+* |
 
 ### PrunePreview
 
@@ -3281,6 +3549,46 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `candidateIds` | `Rows<RevisionedRef>` |
 | `heldIds` | `Rows<Id>` |
 | `expiresAtMs` | `Counter` |
+
+### PrunePhase
+
+`Previewed`, `Queued`, `Applied`, `Cancelled`, `Refused`.
+
+### PruneHold
+
+`AuthoredHistory`, `PublishedEvidence`, `LiveOperation`, `CurrentWitness`, `UnresolvedFailure`, `OpenConversation`, `PendingDelivery`, `HandoverWindow`, `ReplayHead`, `Referenced`, `UnclassifiedReference`.
+
+### PruneHeldRecord
+
+| Field | Type |
+| --- | --- |
+| `id` | `Id` |
+| `reason` | `PruneHold` |
+
+### PruneOutcome
+
+| Field | Type |
+| --- | --- |
+| `recordsRemoved` | `Counter` |
+| `ownedRowsRemoved` | `Counter` |
+| `settledAtMs` | `Counter` |
+| `reason` | `?Label` |
+
+### PruneInspection
+
+| Field | Type |
+| --- | --- |
+| `preview` | `PrunePreview` |
+| `requestedCutoffMs` | `Counter` |
+| `effectiveCutoffMs` | `Counter` |
+| `capturedAtMs` | `Counter` |
+| `maxItems` | `Limit` |
+| `held` | `Rows<PruneHeldRecord>` |
+| `moreCandidates` | `bool` |
+| `moreHeld` | `bool` |
+| `phase` | `PrunePhase` |
+| `operationId` | `?OperationId` |
+| `outcome` | `?PruneOutcome` |
 
 ### TaskPlanEntry
 
@@ -4422,6 +4730,37 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `nextCursor` | `?Cursor` |
 | `hasMore` | `bool` |
 
+### EvalSkillDeliveryCoverage
+
+| Field | Type |
+| --- | --- |
+| `nativeSessions` | `Counter` |
+| `eligibilityEvidenceUnavailable` | `Counter` |
+| `externalMcpRecordsEvidenceUnavailable` | `Counter` |
+| `deliveryEvidenceUnavailable` | `Counter` |
+| `openingEvidenceUnavailable` | `Counter` |
+| `alwaysOnEvidenceUnavailable` | `Counter` |
+
+### EvalSkillDeliveryRow
+
+| Kind | Fields |
+| --- | --- |
+| `Skill` | `instructionId`: `Id`<br>`revision`: `Revision`<br>`eligibleSessions`: `Counter`<br>`deliveryObservedSessions`: `Counter`<br>`deliveredSessions`: `Counter`<br>`openingObservedSessions`: `Counter`<br>`openedSessions`: `Counter`<br>`unreachable`: `bool`<br>`unused`: `bool` |
+| `AlwaysOn` | `role`: `Id`<br>`roleRevision`: `?Label`<br>`mixed`: `bool`<br>`sessionCount`: `Counter`<br>`medianTokensTimesTwo`: `Counter`<br>`minTokens`: `Counter`<br>`maxTokens`: `Counter` |
+
+### EvalSkillDeliveryPage
+
+| Field | Type |
+| --- | --- |
+| `scope` | `DataScope` |
+| `startMs` | `Counter` |
+| `endMs` | `Counter` |
+| `sourceWatermark` | `Counter` |
+| `coverage` | `EvalSkillDeliveryCoverage` |
+| `items` | `Rows<EvalSkillDeliveryRow>` |
+| `nextCursor` | `?Cursor` |
+| `hasMore` | `bool` |
+
 ### EvalMcpCommandSource
 
 | Field | Type |
@@ -4540,7 +4879,7 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `author` | `?ActorId` |
 | `rationale` | `?Content` |
 | `approvalOutcome` | `?ApprovalState` |
-| `packageOrigin` | `?EvalSuitePackage` · *revision 34+* |
+| `packageOrigin` | `?EvalSuitePackage` · *revision 38+* |
 
 ### EvalSuitePage
 
@@ -4731,6 +5070,26 @@ Before revision 3: exact legacy `ClaimRecord`. Revision 3 and later: `Allocation
 | `items` | `Rows<KnowledgeReviewItem>` |
 | `nextCursor` | `?Cursor` |
 | `hasMore` | `bool` |
+
+### KnowledgeRetrievalMode
+
+`Hybrid`, `LexicalOnly`.
+
+### KnowledgeSearchPage
+
+| Field | Type |
+| --- | --- |
+| `items` | `Rows<KnowledgeClaim>` |
+| `nextCursor` | `?Cursor` |
+| `hasMore` | `bool` |
+| `mode` | `KnowledgeRetrievalMode` |
+| `workLimited` | `bool` |
+| `approximateTokens` | `?Counter` · *revision 31+* |
+| `budgetTokens` | `?TokenBudget` · *revision 31+* |
+
+### KnowledgeSearchResult
+
+Before revision 30: exact legacy `Page<KnowledgeClaim>`. Revision 30 and later: `KnowledgeSearchPage`. The page projects to the legacy page with the same items, order and continuation, without the members revision 30 adds.
 
 ### NotificationLink
 

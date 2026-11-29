@@ -653,6 +653,12 @@ pub trait RunRead {
     /// Current task inheritance, including requirements of its same-feature prerequisites.
     /// Even a completed prerequisite can be affected by a change to the approved contract.
     fn work_inherited_requirements(&self, work: &RootId) -> Result<Vec<Id>, StorageError>;
+    /// Whether any assignment for this session is live, or `None` for an unassigned session.
+    fn session_assignment_live(
+        &self,
+        root: &RootId,
+        session: &Id,
+    ) -> Result<Option<bool>, StorageError>;
     /// The root's assignments in ID order after `after` (only live ones when `live_only`).
     fn assignments(
         &self,

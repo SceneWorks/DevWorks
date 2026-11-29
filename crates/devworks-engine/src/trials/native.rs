@@ -1,5 +1,6 @@
 //! The explicitly invoked, accounted live trial owner. Sealed snapshots and transcripts
 //! use private immutable evaluation evidence; agent tools have no read/write path to it.
+mod dreaming;
 #[path = "native/managed.rs"]
 pub(super) mod managed;
 #[path = "managed_assignment.rs"]
@@ -33,6 +34,7 @@ use devworks_core::{
         usage::accounting,
     },
 };
+pub use dreaming::DreamingComparison;
 
 pub use devworks_core::services::evals::trial::TrialSubjectField as SubjectField;
 
@@ -61,9 +63,11 @@ struct Manifest {
     repetitions: u16,
     chunks: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction: Option<InstructionBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     build: Option<BuildEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    instruction: Option<InstructionBinding>,
+    build_preparation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tier: Option<TierBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +106,8 @@ enum OwnerInput {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct InstructionBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dreaming: Option<dreaming::Witness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<SettingsRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,12 +171,12 @@ impl Repetitions {
 
 #[derive(Clone)]
 pub struct NativeTrials {
+    instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     builds: Option<build::BuildTrials>,
     managed_assignments: Option<managed_assignment::ManagedAssignments>,
     parent_runtime: Option<std::sync::Weak<crate::Runtime>>,
     #[cfg(feature = "test-support")]
     managed_interruptions: Arc<managed_effect::scripted::Interruptions>,
-    instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     providers: Arc<NativeProviders>,
@@ -323,12 +329,12 @@ impl NativeTrials {
         processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
     ) -> Self {
         Self {
+            instructions: None,
             builds: None,
             managed_assignments: None,
             parent_runtime: None,
             #[cfg(feature = "test-support")]
             managed_interruptions: Default::default(),
-            instructions: None,
             store,
             artifacts,
             providers,
@@ -615,6 +621,7 @@ impl NativeTrials {
             case,
             repetitions,
             Some(OwnerInput::Instruction(Box::new(InstructionBinding {
+                dreaming: None,
                 settings: None,
                 preparation,
                 item,
@@ -675,6 +682,7 @@ impl NativeTrials {
             case,
             repetitions,
             Some(OwnerInput::Instruction(Box::new(InstructionBinding {
+                dreaming: None,
                 settings: Some(settings),
                 preparation: Some(preparation),
                 item,
@@ -873,21 +881,15 @@ impl NativeTrials {
         case: &FrozenTrial,
         repetitions: u16,
     ) -> Result<[Id; 2], StorageError> {
-        if controls.subject_field != SubjectField::Build || controls.measurement_binding.is_none() {
-            return Err(invalid(
-                "build trials require build controls and a frozen suite measurement",
-            ));
+        if controls.subject_field != SubjectField::Build {
+            return Err(invalid("build trials require build controls"));
         }
         let host = self
             .builds
             .as_ref()
             .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
         let project = project(ctx, self.store.as_ref())?;
-        if !host.authority.permits_public_case(&case.case_identity()) {
-            return Err(invalid(
-                "the frozen input is not authorized for build workers",
-            ));
-        }
+        self.authorize_build_case(host, &controls, case).await?;
         let roles = [BuildArm::Baseline, BuildArm::Candidate];
         let ids = roles.map(|role| opaque("build-arm", &(&controls.id, role)));
         let mut arms = Vec::new();
@@ -917,6 +919,39 @@ impl NativeTrials {
         }
         self.begin_arms(ctx, arms, case, repetitions, None).await?;
         Ok(ids)
+    }
+    async fn authorize_build_case(
+        &self,
+        host: &build::BuildTrials,
+        arm: &TrialArm,
+        case: &FrozenTrial,
+    ) -> Result<(), StorageError> {
+        let Some((change, prepared)) = host.authority.proposal().cloned() else {
+            return host
+                .authority
+                .permits_public_case(&case.case_identity())
+                .then_some(())
+                .ok_or_else(|| invalid("the frozen input is not authorized for build workers"));
+        };
+        if arm.measurement_binding.is_none()
+            && case.case_identity() != build::public_case().map_err(invalid)?.case_identity()
+        {
+            return Err(invalid(
+                "a suite-free build trial requires the built-in public fixture",
+            ));
+        }
+        let arm = arm.clone();
+        let case = case.clone();
+        store::read(&self.store, move |read| {
+            let scope = devworks_core::ports::storage::ConfigScope::Workspace;
+            if devworks_core::services::evals::adoption::preparation(read, &scope, &change)?
+                != prepared
+            {
+                return Err(StorageError::ViewUnavailable);
+            }
+            authorize_case(read, &scope, &change.subject, &arm, &case)
+        })
+        .await
     }
     pub fn with_builds(mut self, builds: build::BuildTrials) -> Self {
         self.builds = Some(builds);
@@ -965,6 +1000,13 @@ impl NativeTrials {
                         owner: ctx.principal().clone(),
                         project: project.clone(),
                         arm,
+                        build_preparation: build.as_ref().and_then(|_| {
+                            self.builds
+                                .as_ref()?
+                                .authority
+                                .proposal()
+                                .map(|(_, prepared)| prepared.clone())
+                        }),
                         build,
                         managed,
                         managed_trial,
@@ -1071,13 +1113,14 @@ impl NativeTrials {
         cancel: Cancellation,
     ) -> Result<TrialReceipt, StorageError> {
         let (m, case) = self.inputs(ctx, arm).await?;
-        self.execute_repetition(ctx, &m, &case, repetition, cancel)
+        self.execute_repetition(ctx, ctx, &m, &case, repetition, cancel)
             .await
     }
 
     async fn execute_repetition(
         &self,
         ctx: &InvocationContext,
+        source_ctx: &InvocationContext,
         m: &Manifest,
         case: &FrozenTrial,
         repetition: u16,
@@ -1110,11 +1153,7 @@ impl NativeTrials {
                 .builds
                 .as_ref()
                 .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
-            if !host.authority.permits_public_case(&case.case_identity()) {
-                return Err(invalid(
-                    "the frozen input is not authorized for build workers",
-                ));
-            }
+            self.authorize_build_case(host, &m.arm, case).await?;
             host.current(&m.project, &m.arm.subject, evidence)
                 .map_err(invalid)?;
         }
@@ -1131,7 +1170,23 @@ impl NativeTrials {
                 .await;
         }
         let mut workspace = self.workspace.clone();
+        let mut reviewed_material = None;
         if let Some(bound) = &m.instruction
+            && let Some(w) = &bound.dreaming
+        {
+            let (verified, material) = self
+                .dreaming_material(source_ctx, &w.proposal, &m.arm.subject, w.candidate)
+                .await?;
+            if &verified != w
+                || verified.content != bound.content
+                || Some(&verified.preparation) != bound.preparation.as_ref()
+                || verified.subject_revision != m.arm.revision
+                || m.arm.subject_field != SubjectField::ProposalMaterial
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            reviewed_material = Some(material);
+        } else if let Some(bound) = &m.instruction
             && let Some(settings) = &bound.settings
         {
             let (scope, change, text) = self.settings_role(ctx, settings).await?;
@@ -1229,6 +1284,13 @@ impl NativeTrials {
                 .map(Some)
             }
             (None, SubjectField::Instructions | SubjectField::Model) => Ok(None),
+            (None, SubjectField::ProposalMaterial)
+                if m.instruction
+                    .as_ref()
+                    .is_some_and(|binding| binding.dreaming.is_some()) =>
+            {
+                Ok(None)
+            }
             _ => return Err(invalid("missing or incompatible build arm authorization")),
         };
         let enforced = opening
@@ -1263,6 +1325,7 @@ impl NativeTrials {
                     grant,
                     arm: &execution.arm,
                     route: selected.clone(),
+                    reviewed_material,
                     skill_catalog: workspace
                         .skills
                         .as_ref()
@@ -1314,7 +1377,13 @@ impl NativeTrials {
                 && enforced.is_some()
                 && run.git_version.is_some()
                 && run.unavailable.is_none();
-            if !receipt.isolation_verified {
+            if receipt.isolation_verified {
+                receipt.verified_subject = Some(devworks_core::protocol::records::EvalSubjectRef {
+                    kind: devworks_core::protocol::records::EvalSubjectKind::Build,
+                    name: devworks_core::protocol::support::BoundedText("DevWorks".into()),
+                });
+                receipt.proposal_preparation = m.build_preparation.clone();
+            } else {
                 receipt.passed = None;
                 receipt.score = None;
                 if receipt.unavailable.is_none() {
@@ -1322,7 +1391,9 @@ impl NativeTrials {
                 }
             }
         }
-        self.persist_repetition(ctx, receipt, run, None).await
+        let dreaming_witness = execution.instruction.and_then(|binding| binding.dreaming);
+        self.persist_repetition(ctx, receipt, run, None, dreaming_witness)
+            .await
     }
 
     async fn persist_repetition(
@@ -1331,6 +1402,7 @@ impl NativeTrials {
         receipt: TrialReceipt,
         run: TrialRun,
         managed: Option<Arc<managed_assignment::ManagedProfile>>,
+        dreaming_witness: Option<dreaming::Witness>,
     ) -> Result<TrialReceipt, StorageError> {
         let project = receipt.project.clone();
         let ctx = ctx.clone();
@@ -1409,6 +1481,15 @@ impl NativeTrials {
                     json!(entry),
                 )?;
             }
+            if let Some(witness) = &dreaming_witness {
+                put(
+                    tx,
+                    &project,
+                    &receipt.id,
+                    "trial/dreaming-source".into(),
+                    json!(witness),
+                )?;
+            }
             put(
                 tx,
                 &project,
@@ -1432,7 +1513,7 @@ impl NativeTrials {
         let mut receipts = Vec::new();
         for n in 1..=m.repetitions {
             let receipt = self
-                .execute_repetition(ctx, &m, &case, n, cancel.clone())
+                .execute_repetition(ctx, ctx, &m, &case, n, cancel.clone())
                 .await?;
             runs.push(TrialRun {
                 repetition: n,
@@ -1480,6 +1561,7 @@ struct Agent<'a> {
     arm: &'a TrialArm,
     skill_catalog: Option<String>,
     route: Option<devworks_core::services::router::AuxiliaryRoute>,
+    reviewed_material: Option<Value>,
 }
 impl TrialInference for Agent<'_> {
     async fn generate(
@@ -1501,7 +1583,12 @@ impl TrialInference for Agent<'_> {
             ordinal: turn.turn,
             messages: vec![SamplingMessage {
                 assistant: false,
-                text: turn.prompt,
+                text: match &self.reviewed_material {
+                    Some(material) => {
+                        json!({"trial":turn.prompt,"reviewMaterial":material}).to_string()
+                    }
+                    None => turn.prompt,
+                },
             }],
             system_prompt: Some(match &self.skill_catalog {
                 Some(catalog) if self.arm.instructions.is_empty() => catalog.clone(),
@@ -1637,7 +1724,11 @@ fn receipt(
         );
     }
     let field_model = arm.subject_field == SubjectField::Model;
-    let subject_content = if let Some(build) = &m.build {
+    let subject_content = if let Some(bound) = &m.tier {
+        bound.content.clone()
+    } else if let Some(bound) = &m.instruction {
+        bound.content.clone()
+    } else if let Some(build) = &m.build {
         build.artifact.sha256.clone()
     } else if let Some(bound) = &m.tier {
         bound.content.clone()
@@ -1667,6 +1758,7 @@ fn receipt(
         other: digest(&(
             arm.temperature,
             if field_model
+                || arm.subject_field == SubjectField::ProposalMaterial
                 || m.build.is_some()
                 || m.instruction
                     .as_ref()
@@ -1699,8 +1791,6 @@ fn receipt(
         repetition: run.repetition,
         subject: arm.subject.clone(),
         subject_field: arm.subject_field,
-        build: m.build.clone(),
-        managed: None,
         verified_subject: m
             .instruction
             .as_ref()
@@ -1718,6 +1808,8 @@ fn receipt(
             .as_ref()
             .and_then(|binding| binding.preparation.clone())
             .or_else(|| m.tier.as_ref().map(|b| b.preparation.clone())),
+        build: m.build.clone(),
+        managed: None,
         skill_evidence,
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),

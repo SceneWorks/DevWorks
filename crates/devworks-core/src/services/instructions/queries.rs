@@ -91,6 +91,7 @@ pub(crate) fn skill_items_considering(
         && let Some(item) = all.iter_mut().find(|item| &item.id == id)
     {
         item.active_revision = Some(revision);
+        // Enabling an approved managed revision materializes a newly created draft.
         if item.origin == InstructionOrigin::Harness {
             item.present = true;
         }

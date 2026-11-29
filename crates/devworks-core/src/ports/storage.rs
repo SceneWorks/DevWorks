@@ -89,6 +89,8 @@ mod configuration;
 mod conventions;
 mod decisions;
 mod diagnostics;
+mod documents;
+mod dreaming;
 mod embedding;
 mod evals;
 mod git;
@@ -99,6 +101,7 @@ mod indexing;
 mod instructions;
 mod jobs;
 mod knowledge;
+mod maintenance;
 mod packages;
 mod projects;
 mod record_kinds;
@@ -110,6 +113,8 @@ mod sessions;
 mod usage;
 mod watchers;
 mod work;
+mod work_imports;
+mod workspace_archive;
 pub use agents::*;
 pub use analysis::*;
 pub use artifacts::*;
@@ -119,6 +124,8 @@ pub use configuration::*;
 pub use conventions::*;
 pub use decisions::*;
 pub use diagnostics::*;
+pub use documents::*;
+pub use dreaming::*;
 pub use embedding::*;
 pub use evals::*;
 pub use git::*;
@@ -129,6 +136,7 @@ pub use indexing::*;
 pub use instructions::*;
 pub use jobs::*;
 pub use knowledge::*;
+pub use maintenance::*;
 pub use packages::*;
 pub use projects::*;
 pub use record_kinds::ProjectRecordKind;
@@ -140,6 +148,8 @@ pub use sessions::*;
 pub use usage::*;
 pub use watchers::*;
 pub use work::*;
+pub use work_imports::*;
+pub use workspace_archive::*;
 
 // ---------------------------------------------------------------------------------------------
 // Errors
@@ -797,10 +807,31 @@ pub trait WriteTransaction {
     /// The artifact repository. Inside a use case (the gateway's handler view) backup pins,
     /// physical-removal claims and receipt reply records are refused.
     fn artifacts(&mut self) -> &mut dyn ArtifactRepository;
+    /// Narrow delegation from the artifact owner for transactionally admitted archive pins.
+    fn archive_pin(
+        &mut self,
+        _authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+        digest: &str,
+    ) -> Result<(), StorageError> {
+        self.artifacts().pin(holder, digest)
+    }
+    fn archive_release_pins(
+        &mut self,
+        _authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+    ) -> Result<i64, StorageError> {
+        self.artifacts().release_pins(holder)
+    }
+
     fn sessions(&mut self) -> &mut dyn SessionRepository;
     fn resources(&mut self) -> &mut dyn ResourceRepository;
     fn runs(&mut self) -> &mut dyn RunRepository;
     fn diagnostics(&mut self) -> &mut dyn DiagnosticRepository;
+    fn documents(&mut self) -> &mut dyn DocumentRepository;
+    fn dreaming(&mut self) -> Result<&mut dyn DreamingRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
     fn browser(&mut self) -> &mut dyn BrowserRepository;
     fn evals(&mut self) -> &mut dyn EvalRepository;
     fn watchers(&mut self) -> &mut dyn WatcherRepository;
@@ -819,6 +850,19 @@ pub trait WriteTransaction {
     fn knowledge(&mut self) -> &mut dyn KnowledgeRepository;
     fn jobs(&mut self) -> &mut dyn JobRepository;
     fn work(&mut self) -> &mut dyn WorkRepository;
+    fn retention(&mut self) -> Result<&mut dyn RetentionRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn updates(&mut self) -> Result<&mut dyn super::update::UpdateRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn workspace_archives(&mut self) -> Result<&mut dyn WorkspaceArchiveRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn work_imports(&mut self) -> Result<&mut dyn WorkImportRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+
     fn usage(&mut self) -> &mut dyn UsageRepository;
 }
 
@@ -868,6 +912,10 @@ pub trait ReadSnapshot {
     fn resources(&self) -> &dyn ResourceRead;
     fn runs(&self) -> &dyn RunRead;
     fn diagnostics(&self) -> &dyn DiagnosticRead;
+    fn documents(&self) -> &dyn DocumentRead;
+    fn dreaming(&self) -> Result<&dyn DreamingRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
     fn browser(&self) -> &dyn BrowserRead;
     fn evals(&self) -> &dyn EvalRead;
     fn watchers(&self) -> &dyn WatcherRead;
@@ -886,6 +934,19 @@ pub trait ReadSnapshot {
     fn knowledge(&self) -> &dyn KnowledgeRead;
     fn jobs(&self) -> &dyn JobRead;
     fn work(&self) -> &dyn WorkRead;
+    fn retention(&self) -> Result<&dyn RetentionRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn updates(&self) -> Result<&dyn super::update::UpdateRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn workspace_archives(&self) -> Result<&dyn WorkspaceArchiveRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn work_imports(&self) -> Result<&dyn WorkImportRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+
     fn usage(&self) -> &dyn UsageRead;
 }
 

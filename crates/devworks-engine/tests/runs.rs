@@ -8768,10 +8768,16 @@ mod keep_working;
 
 #[path = "runs/auto_routing.rs"]
 mod auto_routing;
+#[path = "runs/managed_chat.rs"]
+mod managed_chat;
+#[path = "runs/scheduled_inference.rs"]
+mod scheduled_inference;
 #[path = "runs/systemone_tools.rs"]
 mod systemone_tools;
 #[path = "runs/workspace_reply.rs"]
 mod workspace_reply;
+#[path = "runs/workspace_status.rs"]
+mod workspace_status;
 
 #[test]
 fn boot_binds_configured_workspace_coordinator_before_opening_the_human_chat() {
@@ -8847,6 +8853,8 @@ mod mcp_agent_tool;
 
 #[path = "runs/approval_wait.rs"]
 mod approval_wait;
+#[path = "runs/document_tools.rs"]
+mod document_tools;
 
 #[path = "runs/compaction.rs"]
 mod compaction;
@@ -8855,6 +8863,10 @@ mod compaction;
 mod epoch_request;
 #[path = "runs/failure_notifications.rs"]
 mod failure_notifications;
+#[path = "runs/lesson_delivery.rs"]
+mod lesson_delivery;
+#[path = "runs/turn_runtime.rs"]
+mod turn_runtime;
 
 #[path = "runs/code_review.rs"]
 mod code_review_tests;
@@ -8863,6 +8875,8 @@ mod plan_review_tests;
 #[path = "runs/review_capacity.rs"]
 mod review_capacity_tests;
 
+#[path = "runs/dreaming.rs"]
+mod dreaming;
 #[cfg(unix)]
 #[path = "runs/feature_delivery.rs"]
 mod feature_delivery_tests;

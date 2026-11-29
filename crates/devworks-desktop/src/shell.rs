@@ -40,9 +40,11 @@ mod project_purge;
 pub mod projects;
 mod settings;
 mod settings_secrets;
+pub(crate) mod updates;
 pub mod usage;
 mod watchers;
 pub mod work;
+pub(crate) mod work_imports;
 
 /// Native file and folder choosers (rfd); replaced by scripted choices in tests.
 pub trait Dialogs {
@@ -51,12 +53,20 @@ pub trait Dialogs {
     fn save_file(&mut self, _name: &str) -> Option<PathBuf> {
         None
     }
+    /// One source selected for the managed Documents library.
+    fn pick_document(&mut self) -> Option<PathBuf> {
+        self.pick_files().into_iter().next()
+    }
     /// Where to export an artifact named `name`.
     fn save_artifact(&mut self, name: &str) -> Option<PathBuf> {
         self.save_file(name)
     }
     /// One portable convention manifest selected by a human.
     fn pick_convention(&mut self) -> Option<PathBuf> {
+        self.pick_files().into_iter().next()
+    }
+    /// A sealed work export chosen from the registered import folder.
+    fn pick_work_import(&mut self, _root: &std::path::Path) -> Option<PathBuf> {
         self.pick_files().into_iter().next()
     }
     /// A package bundle to install (the first picked file by default).
@@ -70,7 +80,7 @@ pub struct NativeDialogs;
 impl Dialogs for NativeDialogs {
     fn save_file(&mut self, name: &str) -> Option<PathBuf> {
         rfd::FileDialog::new()
-            .set_title("Save convention source")
+            .set_title("Save source")
             .set_file_name(name)
             .save_file()
     }
@@ -86,10 +96,25 @@ impl Dialogs for NativeDialogs {
             .pick_files()
             .unwrap_or_default()
     }
+    fn pick_document(&mut self) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Import a document")
+            .add_filter(
+                "Documents",
+                &["md", "markdown", "txt", "log", "pdf", "docx"],
+            )
+            .pick_file()
+    }
     fn pick_convention(&mut self) -> Option<PathBuf> {
         rfd::FileDialog::new()
             .set_title("Import a convention manifest")
             .add_filter("Convention manifest", &["json"])
+            .pick_file()
+    }
+    fn pick_work_import(&mut self, root: &std::path::Path) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Choose a CodeGraph work snapshot")
+            .set_directory(root)
             .pick_file()
     }
     fn pick_package(&mut self) -> Option<PathBuf> {
@@ -109,6 +134,13 @@ impl Dialogs for NativeDialogs {
 
 /// The engine's bounded shutdown, driven by the close lifecycle.
 pub trait HostControl {
+    fn can_cancel_update(&self) -> bool {
+        false
+    }
+    fn cancel_update(&mut self) -> bool {
+        false
+    }
+
     /// The Quiescing seam (AD 20 step 1): asked once when the close starts, while the shell
     /// stops admitting new requests. The engine starts its shutdown here, whose run-control
     /// step holds every active work root for manual Continue before anything is persisted.
@@ -180,6 +212,7 @@ pub struct Shell {
     pub settings: SettingsScreen,
     pub help: crate::help_screen::HelpScreen,
     pub knowledge: KnowledgeScreen,
+    pub dreaming: crate::dreaming_screen::DreamingScreen,
     pub conventions: crate::conventions_screen::ConventionsScreen,
     pub artifacts: crate::artifacts_screen::ArtifactsScreen,
     pub resources: crate::artifacts_screen::ResourcesScreen,
@@ -194,6 +227,7 @@ pub struct Shell {
     pub jobs: jobs::JobsUi,
     /// Features, the board, Issues and Overview of the selected project (DW-12).
     pub work: work::WorkUi,
+    work_imports: work_imports::ImportsUi,
     pub usage: crate::usage_screen::UsageScreen,
     pub graph: crate::graph_screen::GraphScreen,
     pub databases: crate::databases_screen::DatabasesScreen,
@@ -218,7 +252,7 @@ pub struct Shell {
     last_poll: Instant,
     /// The window's context, from the first frame on (screens make textures through it).
     egui: Option<egui::Context>,
-    updates_open: bool,
+    updates: updates::Panel,
     shutdown_summary: Option<String>,
     /// The text scale the native minimum window size was last set for.
     applied_scale: f32,
@@ -392,6 +426,7 @@ screens!(
     Usage => usage,
     Graph => graph,
     Databases => databases,
+    Imports => work_imports,
     Conventions => conventions,
     Artifacts => artifacts,
     Resources => resources,
@@ -401,6 +436,7 @@ screens!(
     Watchers => watchers,
     AddOns => addons,
     Knowledge => knowledge,
+    Dreaming => dreaming,
     Purge => purge,
     Placeholder => placeholder,
     ;
@@ -440,6 +476,7 @@ impl Shell {
             settings,
             help: Default::default(),
             knowledge: KnowledgeScreen::new(),
+            dreaming: Default::default(),
             conventions: crate::conventions_screen::ConventionsScreen::default(),
             artifacts: Default::default(),
             resources: Default::default(),
@@ -454,6 +491,7 @@ impl Shell {
             placeholder: Default::default(),
             jobs: jobs::JobsUi::default(),
             work: work::WorkUi::default(),
+            work_imports: Default::default(),
             usage: crate::usage_screen::UsageScreen::default(),
             graph: crate::graph_screen::GraphScreen::default(),
             databases: Default::default(),
@@ -472,7 +510,7 @@ impl Shell {
             last_save: Instant::now(),
             last_poll: Instant::now(),
             egui: None,
-            updates_open: false,
+            updates: updates::Panel::default(),
             shutdown_summary: None,
             applied_scale: 0.0,
             control: init.control,
@@ -658,11 +696,28 @@ impl Shell {
                     });
                 }
                 Effect::OpenNotifications => self.decisions.notifications_open = true,
+                Effect::OpenImportedHistory(id, project) => {
+                    self.with_typed(|screen: &mut work_imports::ImportsUi, cx| {
+                        screen.open_history(cx, &id, project)
+                    });
+                }
+                Effect::OpenImports => {
+                    let root = self
+                        .memory_path
+                        .as_deref()
+                        .and_then(std::path::Path::parent)
+                        .map(|base| base.join("work-imports"));
+                    self.with_typed(|screen: &mut work_imports::ImportsUi, cx| {
+                        screen.open(cx, root)
+                    });
+                }
                 Effect::InvalidateRouting => self.invalidate_routing(),
                 Effect::ProjectList(result) => self.projects_listed(result),
                 Effect::RepositoryList(result) => self.repositories_listed(result),
                 Effect::ProjectMembers(project, result) => self.members_listed(project, result),
                 Effect::ConfirmPurge => self.confirm_purge(),
+                Effect::OpenUpdates => self.updates.open = true,
+                Effect::CloseForWorkspaceRestore => self.request_close(),
             }
         }
     }
@@ -1028,6 +1083,9 @@ impl Shell {
         if self.route == Route::Browser {
             self.with_screen(ScreenId::Browser, |s, cx| s.load(cx, Route::Browser));
         }
+        if self.route == Route::Dreaming {
+            self.with_screen(ScreenId::Dreaming, |s, cx| s.load(cx, Route::Dreaming));
+        }
         // The Project tab follows the selection at once, never showing another project's files.
         if self.route == Route::Artifacts {
             self.with_screen(ScreenId::Artifacts, |s, cx| s.load(cx, Route::Artifacts));
@@ -1133,6 +1191,12 @@ impl Shell {
     }
 
     fn apply(&mut self, slot: Slot, reply: Reply) {
+        if let Slot::Updates(slot) = slot {
+            if self.updates.apply(slot, reply) {
+                self.request_close();
+            }
+            return;
+        }
         let owner = slot.screen();
         self.with_screen(owner, |s, cx| s.apply(cx, slot, reply));
     }
@@ -1320,7 +1384,7 @@ impl Shell {
                 label: u.label.clone(),
                 operation: u.operation().to_owned(),
                 frame: u.frame().to_vec(),
-                dispatch: u.dispatch,
+                dispatch: u.dispatch.clone(),
             })
             .collect();
         let mut screens: BTreeMap<String, serde_json::Value> = self
@@ -1345,6 +1409,13 @@ impl Shell {
             .remove(ScreenId::Work.key())
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
+        let knowledge_import = screens
+            .get(ScreenId::Knowledge.key())
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        if knowledge_import.is_some() {
+            screens.remove(ScreenId::Knowledge.key());
+        }
         PendingMemory {
             conventions: screens
                 .remove(ScreenId::Conventions.key())
@@ -1356,9 +1427,7 @@ impl Shell {
             submitted: chat.submitted,
             removed_while_sending: chat.removed_while_sending,
             removed: chat.removed,
-            knowledge_import: screens
-                .remove(ScreenId::Knowledge.key())
-                .and_then(|v| serde_json::from_value(v).ok()),
+            knowledge_import,
             plans: work.plans,
             commands,
             screens,
@@ -1574,7 +1643,11 @@ impl Shell {
                 .collect()
         });
         if !dropped.is_empty() {
-            if conversation_visible {
+            if self.route == Route::Knowledge
+                && self.route_memory(Route::Knowledge).tab == crate::documents_screen::TAB
+            {
+                self.with_typed(|k: &mut KnowledgeScreen, cx| k.import_documents(cx, dropped));
+            } else if conversation_visible {
                 self.attach(dropped);
             } else if self.route == Route::Knowledge && self.route_memory(Route::Knowledge).tab == 2
             {
@@ -1879,18 +1952,16 @@ impl Shell {
                 });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     // The left-aligned footer: installed version and the update message.
-                    let r = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Updates: not checked")
-                                    .small()
-                                    .color(theme::ACCENT),
-                            )
-                            .frame(false),
+                    let r = ui.add(
+                        egui::Button::new(
+                            RichText::new(self.updates.caption())
+                                .small()
+                                .color(theme::ACCENT),
                         )
-                        .on_hover_text("Update discovery arrives with DW-58");
+                        .frame(false),
+                    );
                     if r.clicked() {
-                        self.updates_open = !self.updates_open;
+                        self.updates.open = !self.updates.open;
                     }
                     ui.horizontal(|ui| {
                         let (dot, _) =
@@ -1929,27 +2000,11 @@ impl Shell {
             self.announce(text);
         }
         self.with_typed(|d: &mut decisions::DecisionsUi, cx| d.notification_center(cx, ctx));
-        if self.updates_open {
-            let mut open = true;
-            egui::Window::new("Updates")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(
-                    egui::Align2::LEFT_BOTTOM,
-                    egui::vec2(theme::NAV + 8.0, -36.0),
-                )
-                .show(ctx, |ui| {
-                    ui.label(format!("Installed: DevWorks {}", self.version));
-                    widgets::state_block(
-                        ui,
-                        &ViewState::Unavailable {
-                            what: "update discovery, approval and installation".into(),
-                            owner: "DW-58".into(),
-                        },
-                    );
-                });
-            self.updates_open = open;
+        self.with_typed(|screen: &mut work_imports::ImportsUi, cx| screen.window(cx, ctx));
+        if matches!(self.lifecycle, Lifecycle::Open) {
+            self.updates
+                .window(self.client.as_mut(), ctx, &self.version);
+            self.updates.tick(self.client.as_mut(), ctx);
         }
         if !matches!(self.lifecycle, Lifecycle::Open | Lifecycle::Closed) {
             let progress = self.control.as_ref().and_then(|c| c.progress());
@@ -1967,6 +2022,17 @@ impl Shell {
             egui::Modal::new(egui::Id::unique("closing")).show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.heading("Closing DevWorks");
+                if let Some(control) = &mut self.control
+                    && control.can_cancel_update()
+                    && ui.button("Cancel update and close").clicked()
+                    && control.cancel_update()
+                {
+                    self.status = Some(
+                        "The update was cancelled. DevWorks will close with the current version."
+                            .into(),
+                    );
+                }
+
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
                     ui.label(step);

@@ -337,6 +337,21 @@ fn member(c: &Connection, project: &str, repo: &Id) -> Result<(), StorageError> 
 fn resolution(c: &Connection, id: &Id) -> Result<Option<StoredGithubResolution>, StorageError> {
     record(c, "GithubResolution", id.as_str())
 }
+
+fn active_resolution(c: &Connection, key: &GithubIssueKey) -> Result<bool, StorageError> {
+    db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_records r LEFT JOIN operations comment \
+        ON comment.id=json_extract(r.body_json,'$.comment_operation_id') LEFT JOIN operations close \
+        ON close.id=json_extract(r.body_json,'$.close_operation_id') WHERE \
+        r.kind='GithubResolution' AND json_extract(r.body_json,'$.key.repository_id')=?1 AND \
+        json_extract(r.body_json,'$.key.number')=?2 AND (comment.state IS NULL OR \
+        close.state IS NULL OR comment.state NOT IN('ObservedComplete','Failed',\
+        'CancelledBeforeDispatch') OR close.state NOT IN('ObservedComplete','Failed',\
+        'CancelledBeforeDispatch')))",
+        params![key.repository_id.as_str(), key.number],
+        |row| row.get(0),
+    ))
+}
 fn observation_key(r: &StoredGithubObservation) -> Result<String, StorageError> {
     hash(&(
         &r.repository_id,
@@ -1642,20 +1657,7 @@ impl GithubRepository for Unit<'_> {
             }
             return Ok(old);
         }
-        let active: bool = db(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM integration_records r JOIN operations \
-            comment ON comment.id=json_extract(r.body_json,\
-            '$.comment_operation_id') JOIN operations close ON \
-            close.id=json_extract(r.body_json,'$.close_operation_id') WHERE \
-            r.kind='GithubResolution' AND json_extract(r.body_json,\
-            '$.key.repository_id')=?1 AND json_extract(r.body_json,\
-            '$.key.number')=?2 AND (comment.state NOT IN('ObservedComplete',\
-            'Failed','CancelledBeforeDispatch') OR close.state NOT \
-            IN('ObservedComplete','Failed','CancelledBeforeDispatch')))",
-            params![r.key.repository_id.as_str(), r.key.number],
-            |r| r.get(0),
-        ))?;
-        if active {
+        if active_resolution(self.conn, &r.key)? {
             return Err(StorageError::Busy);
         }
         let current = issue(self.conn, &r.key)?.ok_or_else(|| invalid("GitHub source missing"))?;
@@ -1691,6 +1693,71 @@ impl GithubRepository for Unit<'_> {
             r,
         )?;
         Ok(r.clone())
+    }
+
+    fn retry_github_resolution(
+        &mut self,
+        previous: &StoredGithubResolution,
+        comment: &OperationId,
+        close: &OperationId,
+    ) -> Result<(), StorageError> {
+        let mut row = resolution(self.conn, &previous.id)?
+            .filter(|row| row == previous && row.state == "Sealed")
+            .ok_or_else(|| invalid("GitHub resolution proof or active attempt changed"))?;
+        if active_resolution(self.conn, &row.key)? {
+            return Err(StorageError::Busy);
+        }
+        if row.obligation_revision != obligation_revision(self.conn, &row.key)? {
+            return Err(invalid("GitHub resolution obligations changed"));
+        }
+        let old_comment = self
+            .operation(&row.comment_operation_id)?
+            .ok_or_else(|| invalid("GitHub resolution comment missing"))?;
+        let old_close = self
+            .operation(&row.close_operation_id)?
+            .ok_or_else(|| invalid("GitHub resolution close missing"))?;
+        let retry = GithubResolutionRetry::after(old_comment.state, old_close.state)
+            .ok_or_else(|| invalid("GitHub resolution effect is not safe to retry"))?;
+        if retry == GithubResolutionRetry::Close && comment != &old_comment.id {
+            return Err(invalid(
+                "GitHub resolution must retain its verified comment",
+            ));
+        }
+        for (id, capability) in [
+            (comment, "github.resolution.comment"),
+            (close, "github.resolution.close"),
+        ] {
+            if capability == "github.resolution.comment" && retry == GithubResolutionRetry::Close {
+                continue;
+            }
+            let operation = self
+                .operation(id)?
+                .ok_or_else(|| invalid("GitHub resolution retry operation missing"))?;
+            let payload = &operation.payload;
+            if operation.capability != capability
+                || operation.state != OperationState::IntentRecorded
+                || payload["resolutionId"].as_str() != Some(row.id.as_str())
+                || payload["repositoryId"].as_str() != Some(row.key.repository_id.as_str())
+                || payload["issueNumber"].as_i64() != Some(row.key.number)
+                || payload["completionDigest"] != row.completion_digest
+                || payload["remoteUserId"] != old_comment.payload["remoteUserId"]
+                || payload["original"] != old_comment.payload["original"]
+                || payload["marker"] != old_comment.payload["marker"]
+                || payload["body"] != old_comment.payload["body"]
+            {
+                return Err(invalid(
+                    "GitHub resolution retry operation binding mismatch",
+                ));
+            }
+        }
+        row.comment_operation_id = comment.clone();
+        row.close_operation_id = close.clone();
+        db(self.conn.execute(
+            "UPDATE integration_records SET revision=revision+1,body_json=?2 \
+             WHERE id=?1 AND kind='GithubResolution'",
+            params![row.id.as_str(), encode(&row)?],
+        ))?;
+        Ok(())
     }
     fn insert_github_resolution_witness(
         &mut self,
