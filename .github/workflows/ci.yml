@@ -26,13 +26,14 @@ jobs:
       macos: ${{ steps.pick.outputs.macos }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      # Idle self-hosted Macs labelled devworks-mac take macOS jobs; the rest use macos-latest.
+      # Idle self-hosted Macs with a capped local dev-host volume take macOS CI jobs.
       - id: pick
         env:
           GH_TOKEN: ${{ secrets.MAC_RUNNER_QUERY_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          MAC_RUNNER_LABEL: devworks-mac-devhost
         run: bash tools/ci/pick-mac-runners.sh
 
   # Pull requests run only the test partitions their changed crates can affect
@@ -296,16 +297,10 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
-          case "$RUNNER_NAME" in
-            ''|*[!a-zA-Z0-9_-]*)
-              echo "::error::macOS build cache requires a safe runner name"
-              exit 1
-              ;;
-          esac
-          dir="$HOME/.cache/devworks-ci/$RUNNER_NAME/target-macos" # dev-host: allow-path devworks-mac runners build DevWorks only and keep their own build folder (DW-282 decision)
+          dir="$(python3 -I tools/ci/mac-build-cache.py target)"
           python3 -I tools/ci/mac-build-cache.py prepare "$dir" "$MACOS_CACHE_MAX_KIB" "$MACOS_CACHE_MIN_FREE_KIB"
           echo "target=$dir" >> "$GITHUB_OUTPUT"
-          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV" # dev-host: allow-path devworks-mac runners build DevWorks only and keep their own build folder (DW-282 decision)
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV" # dev-host: allow-path helper resolves the runner cache under DEV_HOST_ROOT
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH" # dev-host: allow-path rustup tool folder, not machine state
       - name: Install toolchain from rust-toolchain.toml
         shell: bash
