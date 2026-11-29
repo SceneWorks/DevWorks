@@ -157,7 +157,8 @@ impl InstructionService {
                     &revision,
                     schema,
                 )?;
-                let token = visible_latest(read.instructions(), ctx, &item)?;
+                let token =
+                    approval::expected_revision(read.instructions(), ctx, &item, &revision)?;
                 let shadows = approval::shadowed_workspace_skill(read.instructions(), &item)?;
                 Ok(Some((item, revision, token, shadows)))
             })())
@@ -837,7 +838,7 @@ impl InstructionService {
                 Some(&item.id),
             ));
         }
-        let expected_token = visible_latest(tx.instructions(), ctx, &item)?;
+        let expected_token = approval::expected_revision(tx.instructions(), ctx, &item, &revision)?;
         let prepared = command.prepared::<PreparedProposal>();
         let proposal_id = match prepared {
             Some(p) => p.proposal_id.clone(),
@@ -931,9 +932,12 @@ impl InstructionService {
     ) -> Result<DomainDecision, Failure> {
         let mut item = visible_item(tx.instructions(), ctx, a.id, kind)?;
         super::package_suites::require_schema(&item, command.schema_revision().0)?;
-        let current = visible_latest(tx.instructions(), ctx, &item)?;
-        if current != a.expected {
-            return Err(stale(&item, a.expected, current));
+        let scoped_proposal = item.origin == InstructionOrigin::Package && a.proposal.is_some();
+        if !scoped_proposal {
+            let current = visible_latest(tx.instructions(), ctx, &item)?;
+            if current != a.expected {
+                return Err(stale(&item, a.expected, current));
+            }
         }
         let target = visible_revision(tx.instructions(), ctx, &item, a.target)?;
         super::package_suites::require_current(
@@ -943,6 +947,12 @@ impl InstructionService {
             &target,
             command.schema_revision().0,
         )?;
+        if scoped_proposal {
+            let current = approval::expected_revision(tx.instructions(), ctx, &item, &target)?;
+            if current != a.expected {
+                return Err(stale(&item, a.expected, current));
+            }
+        }
         let mut confirmed = false;
         let approval_id = match a.proposal {
             // Activation of reviewed agent content: only the exact approved proposal.

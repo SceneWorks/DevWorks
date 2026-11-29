@@ -150,6 +150,19 @@ fn current(
     let target = super::visible_revision(read, ctx, &item, r.target)?;
     Ok((item, target))
 }
+pub(super) fn expected_revision(
+    read: &dyn InstructionRead,
+    ctx: &InvocationContext,
+    item: &StoredInstructionItem,
+    target: &StoredInstructionRevision,
+) -> Result<i64, Failure> {
+    if item.origin == InstructionOrigin::Package {
+        super::package_suites::latest_for_review(read, item, target)
+    } else {
+        super::visible_latest(read, ctx, item)
+    }
+}
+
 fn changed(id: &Id) -> Failure {
     Refusal::new(
         DomainErrorCode::SourceChanged,
@@ -179,7 +192,7 @@ impl InstructionService {
                     &target,
                     decoded.revision.0,
                 )?;
-                let latest = super::visible_latest(read.instructions(), ctx, &item)?;
+                let latest = expected_revision(read.instructions(), ctx, &item, &target)?;
                 let shadows = shadowed_workspace_skill(read.instructions(), &item)?;
                 Ok::<_, Failure>((item, target, latest, shadows))
             })())
@@ -217,7 +230,7 @@ impl InstructionService {
             &target,
             decoded.revision.0,
         )?;
-        if super::visible_latest(tx.instructions(), ctx, &item)? != r.expected
+        if expected_revision(tx.instructions(), ctx, &item, &target)? != r.expected
             || preview(&item, &target, r.proposal, r.expected, None).binding != reviewed.binding
         {
             return Err(changed(&item.id));

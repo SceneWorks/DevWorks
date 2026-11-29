@@ -196,6 +196,19 @@ fn configured(a: &App, projects: &[&str]) {
     ));
 }
 
+fn rollback(a: &App, digest: &str) {
+    package(a.lifecycle(
+        &a.user,
+        "addons.rollback",
+        json!({
+            "kind":"Rollback", "packageId":"suite-pack",
+            "targetManifestDigest":digest,
+            "expectedRegistryRevision":a.registry().to_string(),
+            "expectedStateGeneration":a.record("suite-pack").state_generation.unwrap(),
+        }),
+    ));
+}
+
 #[test]
 fn installed_signed_bundle_discloses_only_verified_owned_suites() {
     let _serial = serial();
@@ -203,6 +216,21 @@ fn installed_signed_bundle_discloses_only_verified_owned_suites() {
     boot_suites(&mut a);
     package(a.install(&a.user, &Spec::new("foreign-pack", "1.0.0")));
     let mut pack = spec();
+    pack.contributions.push("role");
+    let mut coupled = declaration(
+        "coupled",
+        "evals/coupled",
+        json!([
+            {"kind":"PackageContribution","name":"suite-pack/echo"},
+            {"kind":"PackageContribution","name":"suite-pack/role"},
+        ]),
+    );
+    coupled.files.push((
+        "role.md",
+        b"Reusable package content.
+"
+        .to_vec(),
+    ));
     pack.eval_suites.extend([
         declaration(
             "foreign",
@@ -229,12 +257,21 @@ fn installed_signed_bundle_discloses_only_verified_owned_suites() {
         owned("tampered", "evals/tampered"),
         owned("linked", "evals/linked"),
     ]);
+    let mut unbound = owned("unbound", "evals/unbound");
+    let definition = &mut unbound.files[1].1;
+    let mut altered: Value = serde_json::from_slice(definition).unwrap();
+    altered["checks"][0]["predicate"] = json!({
+        "kind":"RecordFieldEquals","source":"WorkState","pointer":"/status","expected":"complete",
+    });
+    *definition = serde_json::to_vec(&altered).unwrap();
+    pack.eval_suites.push(unbound);
     let mut foreign_check = owned("foreign-check", "evals/foreign-check");
     let definition = &mut foreign_check.files[1].1;
     let mut altered: Value = serde_json::from_slice(definition).unwrap();
     altered["checks"][0]["predicate"]["operation"] = json!("foreign-pack/echo");
     *definition = serde_json::to_vec(&altered).unwrap();
-    pack.eval_suites.push(foreign_check);
+    pack.eval_suites
+        .extend([foreign_check, coupled, owned("schemas", "schemas")]);
     pack.eval_suites[5]
         .files
         .push(("exceptions.json", b"[]".to_vec()));
@@ -445,16 +482,7 @@ fn package_suite_approval_versions_history_and_project_enablement() {
     assert!(list(&a, &a.user, R).is_empty());
     package(a.simple(&a.user, "addons.enable", "Enable", "suite-pack"));
     assert_eq!(get(&a, &id)["activeRevision"], "3");
-    package(a.lifecycle(
-        &a.user,
-        "addons.rollback",
-        json!({
-            "kind":"Rollback", "packageId":"suite-pack",
-            "targetManifestDigest":digest_of(&installed),
-            "expectedRegistryRevision":a.registry().to_string(),
-            "expectedStateGeneration":a.record("suite-pack").state_generation.unwrap(),
-        }),
-    ));
+    rollback(&a, &digest_of(&installed));
     let rolled = get(&a, &id);
     assert_eq!(rolled["packageOrigin"]["version"], "1.0.0");
     assert!(rolled["activeRevision"].is_null());
@@ -467,6 +495,9 @@ fn package_suite_approval_versions_history_and_project_enablement() {
     ));
     assert_eq!(restored["activeRevision"], "2");
     a.shutdown();
+    // The old store holds the exclusive data-root lease until its last handle drops.
+    let parking = Harness::new();
+    drop(std::mem::replace(&mut a.store, parking.open()));
     a.store = a.h.open();
     boot_suites(&mut a);
     assert_eq!(get(&a, &id)["activeRevision"], "2");
@@ -493,7 +524,7 @@ fn pending_suite_approval_cannot_follow_a_package_update_with_the_same_contribut
     let mut a = App::unbooted(Harness::new(), None, None);
     boot_suites(&mut a);
     let mut pack = spec();
-    package(a.install(&a.user, &pack));
+    let first = package(a.install(&a.user, &pack));
     let draft = list(&a, &a.user, R).remove(0);
     let pending = proposed(&a, &a.agent, &draft);
     pack.version = "1.1.0".into();
@@ -506,6 +537,18 @@ fn pending_suite_approval_cannot_follow_a_package_update_with_the_same_contribut
     assert_eq!(next["measures"], draft["measures"]);
     assert_eq!(next["packageOrigin"]["manifestDigest"], digest_of(&new));
     assert!(next["activeRevision"].is_null());
+
+    rollback(&a, &digest_of(&first));
+    let original = get(&a, &draft["id"]);
+    assert_eq!(original["state"], "Proposed");
+    assert!(original["activeRevision"].is_null());
+    approve(&a, &pending);
+    let restored = get(&a, &draft["id"]);
+    assert_eq!(restored["activeRevision"], "1");
+    assert_eq!(
+        restored["packageOrigin"]["manifestDigest"],
+        digest_of(&first)
+    );
 }
 
 #[test]
@@ -561,8 +604,90 @@ fn disabling_the_package_for_one_project_fences_an_exception_already_prepared_th
 
     assert_eq!(refused(outcome).0, DomainErrorCode::NotFound);
     assert!(list(&a, &project, R).is_empty());
+    assert_eq!(
+        query(
+            &a,
+            &project,
+            "evals.suite",
+            R,
+            json!({"suiteId":active["id"]})
+        ),
+        Err(DomainErrorCode::NotFound)
+    );
+    // Immutable, previously visible evidence keeps its normal workspace artifact visibility.
+    let reference = serde_json::from_value(active["documentation"].clone()).unwrap();
+    let (archived, _) = a
+        .app()
+        .artifacts()
+        .read_exact(&*a.store, &project, &reference, 1 << 20)
+        .unwrap();
+    assert_eq!(archived, DOC.as_bytes());
     let current = get(&a, &active["id"]);
     assert_eq!(current["activeRevision"], "1");
     assert_eq!(current["latestRevision"], "1");
     assert!(current["exceptions"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_package_suite_staging_failure_preserves_folder_suites_and_retries_once_available() {
+    use devworks_core::ports::files::FileFault;
+    use std::sync::atomic::AtomicBool;
+
+    let _serial = serial();
+    let mut a = App::unbooted(Harness::new(), None, None);
+    let folder = a.h.root.join("managed-evals/local");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("SUITE.md"), DOC.replace("# Echo", "# Local")).unwrap();
+    std::fs::write(
+        folder.join("suite.json"),
+        json!({
+            "measures":[{"kind":"Skill", "name":"local"}],"checks":[check()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let files = FaultFiles::over(Arc::new(NativeArtifactFiles::new(
+        a.h.root.clone(),
+        a.h.root.with_extension("cache"),
+    )));
+    let unavailable = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let fail = unavailable.clone();
+    let count = attempts.clone();
+    let target = sha256_hex(b"recorded response");
+    files.before(FileOp::Publish, move |call| {
+        if call.digest == target {
+            count.fetch_add(1, Ordering::SeqCst);
+            if fail.load(Ordering::SeqCst) {
+                return Err(FileFault::Unsupported(
+                    "fixture temporarily unavailable".into(),
+                ));
+            }
+        }
+        Ok(())
+    });
+    a.artifact_files = Some(files);
+    boot_suites(&mut a);
+    package(a.install(&a.user, &spec()));
+
+    assert_eq!(list(&a, &a.user, R)[0]["name"], "local");
+    assert_eq!(list(&a, &a.user, LEGACY).len(), 1);
+    assert_eq!(list(&a, &a.user, R).len(), 1);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "no retry during the cooldown"
+    );
+
+    unavailable.store(false, Ordering::SeqCst);
+    a.h.advance(5_001);
+    let listed = list(&a, &a.user, R);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(
+        listed
+            .iter()
+            .any(|suite| suite["name"] == "suite-pack/quality")
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }

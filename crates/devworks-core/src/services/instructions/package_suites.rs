@@ -16,12 +16,43 @@ use crate::protocol::records::{EvalPredicate, EvalSubjectKind, EvalSuitePackage}
 use crate::protocol::support::Check;
 use crate::protocol::{DomainErrorCode, Id};
 use crate::services::kernel::{Failure, not_found};
-use crate::services::packages::{PackageService, policy};
+use crate::services::packages::{PackageService, policy, subject_files};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) const REVISION: u32 = 34;
 const ORIGIN: &str = "PackageSuite";
+const RETRY_MS: i64 = 5_000;
+
+/// Caches work on immutable manifests and bounds retries while an installed file or the
+/// artifact store is temporarily unavailable. The cache holds only the current manifests.
+#[derive(Default)]
+pub(crate) struct PackageSync {
+    head: Option<i64>,
+    retry_after_ms: Option<i64>,
+    refused: BTreeSet<(String, String)>,
+}
+
+enum CaptureFailure {
+    Invalid(String),
+    Unavailable(String),
+}
+impl From<String> for CaptureFailure {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+impl From<&str> for CaptureFailure {
+    fn from(reason: &str) -> Self {
+        Self::Invalid(reason.to_owned())
+    }
+}
+impl From<StorageError> for CaptureFailure {
+    fn from(error: StorageError) -> Self {
+        Self::Unavailable(error.to_string())
+    }
+}
 
 pub(super) fn origin(
     revision: &StoredInstructionRevision,
@@ -115,6 +146,19 @@ fn revision_for(
     }
 }
 
+/// Reviews fence the newest revision of their package version. An unrelated package
+/// upgrade cannot strand a pending review when the exact version is installed again.
+pub(super) fn latest_for_review(
+    read: &dyn InstructionRead,
+    item: &StoredInstructionItem,
+    target: &StoredInstructionRevision,
+) -> Result<i64, Failure> {
+    let source = origin(target)?;
+    revision_for(read, item, source.manifest_digest.as_str())?
+        .map(|latest| latest.revision)
+        .ok_or_else(|| not_found("eval_suite", &item.id).into())
+}
+
 /// Resolve the package's current suite for the caller. The stored active pointer retains
 /// history across opt-outs and rollback; callers only see it as active for its exact digest.
 pub(super) fn view(
@@ -153,7 +197,8 @@ fn capture(
     packages: &PackageService,
     inspection: &Inspection,
     contribution: &InspectedContribution,
-) -> Result<(EvalSuitePackage, Capture, suite::Parsed), String> {
+    subjects: &BTreeSet<&str>,
+) -> Result<(EvalSuitePackage, Capture, suite::Parsed), CaptureFailure> {
     let directory = contribution
         .verified_descriptor()
         .and_then(|declaration| declaration["directory"].as_str())
@@ -185,6 +230,11 @@ fn capture(
         {
             return Err("package suite carries an executable, exception or skill".into());
         }
+        if subjects.contains(file.path.as_str()) {
+            return Err(
+                "a package suite shares a file with package content, Help or schemas".into(),
+            );
+        }
         let doc = path == suite::SUITE_FILE;
         let limit = if doc {
             scan::MAX_INSTRUCTION_BYTES
@@ -192,12 +242,15 @@ fn capture(
             scan::MAX_RESOURCE_BYTES
         };
         total += file.byte_length;
-        if total > scan::MAX_SKILL_TOTAL_BYTES || (!doc && resources.len() >= suite::MAX_ENTRIES) {
+        if file.byte_length > limit
+            || total > scan::MAX_SKILL_TOTAL_BYTES
+            || (!doc && resources.len() >= suite::MAX_ENTRIES)
+        {
             return Err("package suite exceeds the file or byte limit".into());
         }
         let bytes = packages
             .read_suite_file(inspection, file, limit)
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| CaptureFailure::Unavailable(error.to_string()))?;
         let scanned = ScannedFile::new(path.to_owned(), bytes);
         if doc {
             instruction = Some(scanned);
@@ -222,17 +275,13 @@ fn capture(
     }) {
         return Err("a package can measure only its own declared contributions".into());
     }
-    for check in &parsed.checks {
-        if let EvalPredicate::ToolSucceeded { operation } = &check.predicate
-            && !parsed
-                .measures
-                .iter()
-                .any(|subject| subject.name.0 == operation.0)
-        {
-            return Err(
-                "a package suite's tool check must name one of its declared subjects".into(),
-            );
-        }
+    // The exact capability ID is the current evaluator's evidence of which contribution
+    // ran. Free-form transcript text and session/work records carry no such binding.
+    if !parsed.checks.iter().all(|check| {
+        matches!(&check.predicate, EvalPredicate::ToolSucceeded { operation }
+            if parsed.measures.iter().any(|subject| subject.name.0 == operation.0))
+    }) {
+        return Err("a package suite check must bind to one of its declared contributions".into());
     }
     let capture = scan::ScannedSkill::from_files(contribution.id.clone(), instruction, resources);
     Ok((source, Capture::from(capture), parsed))
@@ -242,12 +291,13 @@ impl InstructionService {
     pub(super) fn sync_package_suites(
         &self,
         packages: &PackageService,
-        last_synced: &mut Option<i64>,
+        state: &mut PackageSync,
         report: &mut SyncReport,
     ) -> Result<(), StorageError> {
+        let now = self.clock.now_ms().get();
         let snapshot = read_snapshot(&*self.store, &Default::default(), |read| {
             let head = read.packages().registry_revision()?;
-            if *last_synced == Some(head) {
+            if state.head == Some(head) && state.retry_after_ms.is_none_or(|retry| now < retry) {
                 return Ok(None);
             }
             Ok(Some((head, packages.suite_manifests(read.packages())?)))
@@ -255,47 +305,67 @@ impl InstructionService {
         let Some((head, inspections)) = snapshot else {
             return Ok(());
         };
-        let mut skipped = false;
+        let active: BTreeSet<_> = inspections
+            .iter()
+            .map(|i| i.manifest_digest.as_str())
+            .collect();
+        state
+            .refused
+            .retain(|(digest, _)| active.contains(digest.as_str()));
+        let mut needs_retry = false;
         for inspection in inspections {
+            let subjects = subject_files(&inspection);
             for declaration in inspection
                 .contributions
                 .iter()
                 .filter(|c| c.kind == "EvalSuite")
             {
-                let id = Id::new(format!(
-                    "eval-package-{}",
-                    sha256_hex(declaration.id.as_bytes())
-                ))
-                .expect("stable package suite identity");
-                let exists = read_snapshot(&*self.store, &Default::default(), |read| {
-                    let Some(item) = read.instructions().instruction_item(&id)? else {
-                        return Ok(false);
-                    };
-                    Ok(
-                        revision_for(read.instructions(), &item, &inspection.manifest_digest)?
-                            .is_some(),
-                    )
-                })?;
-                if exists {
+                let key = (inspection.manifest_digest.clone(), declaration.id.clone());
+                if state.refused.contains(&key) {
                     continue;
                 }
-                let (source, capture, parsed) = match capture(packages, &inspection, declaration) {
-                    Ok(captured) => captured,
-                    Err(error) => {
-                        report.skipped.push((declaration.id.clone(), error));
-                        skipped = true;
-                        continue;
+                match self.sync_declaration(packages, &inspection, declaration, &subjects) {
+                    Ok(true) => report.observed += 1,
+                    Ok(false) => {}
+                    Err(CaptureFailure::Invalid(reason)) => {
+                        state.refused.insert(key);
+                        report.skipped.push((declaration.id.clone(), reason));
                     }
-                };
-                if self.observe_package_suite(id, source, capture, parsed)? {
-                    report.observed += 1;
+                    Err(CaptureFailure::Unavailable(reason)) => {
+                        needs_retry = true;
+                        report.skipped.push((declaration.id.clone(), reason));
+                    }
                 }
             }
         }
-        if !skipped {
-            *last_synced = Some(head);
-        }
+        state.head = Some(head);
+        state.retry_after_ms = needs_retry.then(|| now.saturating_add(RETRY_MS));
         Ok(())
+    }
+
+    fn sync_declaration(
+        &self,
+        packages: &PackageService,
+        inspection: &Inspection,
+        declaration: &InspectedContribution,
+        subjects: &BTreeSet<&str>,
+    ) -> Result<bool, CaptureFailure> {
+        let id = Id::new(format!(
+            "eval-package-{}",
+            sha256_hex(declaration.id.as_bytes())
+        ))
+        .expect("stable package suite identity");
+        let exists = read_snapshot(&*self.store, &Default::default(), |read| {
+            let Some(item) = read.instructions().instruction_item(&id)? else {
+                return Ok(false);
+            };
+            Ok(revision_for(read.instructions(), &item, &inspection.manifest_digest)?.is_some())
+        })?;
+        if exists {
+            return Ok(false);
+        }
+        let (source, capture, parsed) = capture(packages, inspection, declaration, subjects)?;
+        Ok(self.observe_package_suite(id, source, capture, parsed)?)
     }
 
     fn observe_package_suite(

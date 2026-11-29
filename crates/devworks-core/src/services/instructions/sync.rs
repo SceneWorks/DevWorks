@@ -201,8 +201,10 @@ impl InstructionService {
         }
         if kind.is_none_or(|k| k == InstructionKind::Suite)
             && let Some(packages) = &self.packages
+            && let Err(error) =
+                self.sync_package_suites(packages, &mut package_registry, &mut report)
         {
-            self.sync_package_suites(packages, &mut package_registry, &mut report)?;
+            report.failures.push(format!("package suites: {error}"));
         }
         Ok(report)
     }

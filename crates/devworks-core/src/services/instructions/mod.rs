@@ -174,8 +174,7 @@ pub struct InstructionService {
     pub(crate) clock: Arc<dyn crate::ports::Clock>,
     /// One host sync at a time (observation is idempotent, but serializing avoids racing
     /// duplicate captures of one change).
-    /// Its value is the last successfully observed package registry revision for eval suites.
-    pub(crate) sync_lock: Mutex<Option<i64>>,
+    pub(crate) sync_lock: Mutex<package_suites::PackageSync>,
 }
 
 /// The host's skill directories and their file access.
@@ -208,7 +207,7 @@ impl InstructionService {
             ids,
             roles,
             clock,
-            sync_lock: Mutex::new(None),
+            sync_lock: Mutex::default(),
         }
     }
     /// The skill files of a scope: the workspace folder, or a project's own store (`None`

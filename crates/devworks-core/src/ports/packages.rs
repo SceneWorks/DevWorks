@@ -73,7 +73,7 @@ pub struct InspectedRuntime {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedContribution {
     pub id: String,
-    /// `Semantic`, `Tool`, `Workflow`, `EventHandler`, `ContextHook`, `Content`, `Provider` or
+    /// `Semantic`, `Tool`, `Workflow`, `EventHandler`, `ContextHook`, `Content`, `EvalSuite`, `Provider` or
     /// `NativeUi`.
     pub kind: String,
     pub required: bool,
