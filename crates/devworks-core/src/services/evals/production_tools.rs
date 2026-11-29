@@ -197,6 +197,51 @@ pub fn record(
     if loaded.len() > 64 {
         return Ok(());
     }
+    if call.ordinal != key.ordinal.get() {
+        return Ok(());
+    }
+    seal(tx, session, &call, bytes, &loaded)
+}
+
+/// Only the host's state-only update of a registered native command has empty
+/// instruction provenance. Embedded remote output and held-command replies need their
+/// own content evidence and deliberately receive no receipt here.
+pub fn record_operation_status(
+    tx: &mut dyn WriteTransaction,
+    session: &Id,
+    call: &StoredToolCall,
+    operation: &OperationRecord,
+    rendered: &str,
+) -> Result<(), StorageError> {
+    let Some(name) = call.capability_id.strip_prefix("devworks-command/") else {
+        return Ok(());
+    };
+    if &call.session_id != session
+        || call.operation_id.as_ref() != Some(&operation.id)
+        || !crate::registry::find(name).is_some_and(|d| d.completion)
+        || !known_without_instruction_sources(name, "")
+    {
+        return Ok(());
+    }
+    let expected = json!({"operationId":operation.id,"revision":operation.revision,"state":operation.state,"untrustedRemoteContent":null});
+    if rendered
+        .strip_prefix("Tool operation update: ")
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .as_ref()
+        != Some(&expected)
+    {
+        return Ok(());
+    }
+    seal(tx, session, call, rendered.as_bytes(), &[])
+}
+
+fn seal(
+    tx: &mut dyn WriteTransaction,
+    session: &Id,
+    call: &StoredToolCall,
+    bytes: &[u8],
+    loaded: &[LoadedRevision],
+) -> Result<(), StorageError> {
     let Some(entry) = tx
         .sessions()
         .entries(session, call.call_sequence - 1, 1)?
@@ -211,14 +256,14 @@ pub fn record(
     else {
         return Ok(());
     };
-    if tool_call.call.attempt_id != key.attempt_id
-        || tool_call.call.ordinal != key.ordinal
-        || tool_call.call.native_call_id != key.native_call_id
+    if tool_call.call.attempt_id.0 != call.attempt_id
+        || tool_call.call.ordinal.get() != call.ordinal
+        || tool_call.call.native_call_id != call.native_call_id
         || tool_call.capability_id.as_str() != call.capability_id
     {
         return Ok(());
     }
-    let binding = call_binding(&key.native_call_id, &tool_call.arguments);
+    let binding = call_binding(&call.native_call_id, &tool_call.arguments);
     let id = event_id(session, &binding, &sha256_hex(bytes));
     if tx.history().event(&id)?.is_some() {
         return Ok(());
@@ -238,7 +283,7 @@ pub fn record(
         aggregate_id: session.as_str().into(),
         aggregate_revision: call.call_sequence,
         kind: "EvaluationToolMaterialDelivered".into(),
-        payload: json!({"sources":loaded,"call":key}),
+        payload: json!({"sources":loaded,"call":tool_call.call}),
     })?;
     Ok(())
 }

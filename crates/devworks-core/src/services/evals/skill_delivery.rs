@@ -168,14 +168,35 @@ impl RecordedProviderContext {
                     }
                 }
                 ContentBlock::ToolResult {
-                    call_id, content, ..
-                } => match (calls.remove(call_id), content.as_slice()) {
-                    (Some(args), [ResultBlock::Text { text }]) => tool_results.push((
-                        super::production_tools::call_binding(call_id, args),
-                        crate::fingerprint::sha256_hex(text.as_bytes()),
-                    )),
-                    _ => complete = false,
-                },
+                    call_id,
+                    operation_id,
+                    content,
+                    ..
+                } => {
+                    let Some(args) = calls.remove(call_id) else {
+                        complete = false;
+                        continue;
+                    };
+                    let binding = super::production_tools::call_binding(call_id, args);
+                    if content.is_empty() {
+                        complete = false;
+                    }
+                    for (index, block) in content.iter().enumerate() {
+                        match block {
+                            ResultBlock::Text { text }
+                                if index == 0
+                                    || (operation_id.is_some()
+                                        && text.starts_with("Tool operation update: ")) =>
+                            {
+                                tool_results.push((
+                                    binding.clone(),
+                                    crate::fingerprint::sha256_hex(text.as_bytes()),
+                                ))
+                            }
+                            _ => complete = false,
+                        }
+                    }
+                }
                 _ => {}
             }
         }

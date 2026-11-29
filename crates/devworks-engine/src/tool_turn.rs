@@ -1260,9 +1260,13 @@ fn operation_update_text(
     if payload["operationId"] != operation_id.0.as_str() || payload["revision"] != revision.get() {
         return Err(StorageError::ScopeDenied);
     }
+    operation_update_rendered(&bytes)
+}
+
+fn operation_update_rendered(bytes: &[u8]) -> Result<String, StorageError> {
     Ok(format!(
         "Tool operation update: {}",
-        String::from_utf8(bytes).map_err(invalid)?
+        std::str::from_utf8(bytes).map_err(invalid)?
     ))
 }
 
@@ -2588,6 +2592,22 @@ fn record_observed_operation_update(
             },
         )?;
         let reference = version_ref(&version);
+        if update["untrustedRemoteContent"].is_null() && update.get("approval").is_none() {
+            let mut owners = linked
+                .iter()
+                .filter(|call| call.operation_id.as_ref() == Some(&operation_for_write));
+            if let Some(call) = owners.next()
+                && owners.next().is_none()
+            {
+                devworks_core::services::evals::production_tools::record_operation_status(
+                    tx,
+                    &session_for_write,
+                    call,
+                    &operation,
+                    &operation_update_rendered(&bytes)?,
+                )?;
+            }
+        }
         let batch = turn::batch_of(
             &session_for_write,
             tx.new_id(IdKind::TranscriptBatch),

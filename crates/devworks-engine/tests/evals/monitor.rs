@@ -653,6 +653,27 @@ fn official_native_tool_outcomes_bind_empty_provenance_to_the_exact_call() {
             let binding=canonical_digest(&json!(["native-tool-call-arguments",native,argument])).unwrap();
             let actual=tx.history().event(&production_tools::event_id(&session.id,&binding,&sha256_hex(&bytes)))?;
             assert_eq!(actual.as_ref().map(|e|e.payload["sources"].clone()),(index<3).then(||json!([])),"{capability}");
+            let mut blocks=vec![json!({"kind":"Text","text":std::str::from_utf8(&bytes).unwrap()})];
+            let op=devworks_core::protocol::OperationId(id("operation"));
+            if failure {
+                let mut linked=tx.sessions().tool_call(&session.id,&call.call.attempt_id.0,&native)?.unwrap();
+                linked.operation_id=Some(op.clone());
+                let record=OperationRecord{id:op.clone(),root_id:None,assignment_id:None,capability:operation.into(),schema_version:1,args_digest:String::new(),payload:json!({}),state:devworks_core::protocol::OperationState::ObservedComplete,revision:2,created_at_ms:T0,attempts:vec![]};
+                for remote in [json!(null),json!("opaque remote output")] {
+                    let rendered=format!("Tool operation update: {}",json!({"operationId":op,"revision":2,"state":record.state,"untrustedRemoteContent":remote}));
+                    production_tools::record_operation_status(tx,&session.id,&linked,&record,&rendered)?;
+                    assert_eq!(tx.history().event(&production_tools::event_id(&session.id,&binding,&sha256_hex(rendered.as_bytes())))?.is_some(),remote.is_null());
+                    if remote.is_null(){blocks.push(json!({"kind":"Text","text":rendered}));}
+                }
+            }
+            let context=serde_json::from_value(json!({"version":1,"instructions":[],"messages":[{"role":"Assistant","content":[{"kind":"ToolCall","callId":native,"wireName":operation,"arguments":argument}]},{"role":"User","content":[{"kind":"ToolResult","callId":native,"operationId":if failure{Some(&op)}else{None},"isError":failure,"content":blocks}]}],"parameters":{}})).unwrap();
+            let projection=devworks_core::services::evals::skill_delivery::RecordedProviderContext::from_material(&context);
+            assert!(projection.instruction_sources_complete);
+            assert_eq!(projection.tool_results.len(),blocks.len());
+            for (call,digest) in projection.tool_results {
+                assert_eq!(call,binding);
+                assert_eq!(tx.history().event(&production_tools::event_id(&session.id,&call,&digest))?.is_some(),index < 3);
+            }
         }
         Ok(())
     }).unwrap();
