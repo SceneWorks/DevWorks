@@ -1,6 +1,7 @@
 //! Upgrade profiles from installers that assigned different versions to the same SQL.
 use super::{
-    MIGRATIONS, Meta, Migration, ledger, matches_catalogue, read_meta, user_version, verify_after,
+    MIGRATIONS, Meta, Migration, ledger, matches_catalogue, read_meta, user_version,
+    verify_reconciled_schema,
 };
 use crate::storage::sqlite::conn::db;
 use devworks_core::ports::storage::{AppliedMigration, StorageError};
@@ -184,7 +185,7 @@ pub(super) fn reconcile(
         if !matches_catalogue(&ledger(&tx)?, target) {
             return Err(lineage_changed());
         }
-        verify_after(&tx)?;
+        verify_reconciled_schema(&tx, target)?;
         db(tx.commit())?;
         Ok(latest.version)
     })();

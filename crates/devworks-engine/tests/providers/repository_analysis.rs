@@ -680,29 +680,112 @@ async fn check_repository_documentation(
         "expectedRevision":evidence.payload["analysisRevision"], "outputRootId":root,
         "topics":["all"], "analysisRunId":evidence.payload["analysisRunId"],
     });
-    let manual = accepted(submit(
-        app,
-        &bound,
-        "repository_docs.generate",
-        "manual-docs",
-        input.clone(),
-    ));
+    // Recreate a signed-installation delivery whose r14 command committed before queue ack.
+    // Its event, input and owned-worktree namespace must form the original request identity.
+    let db = rusqlite::Connection::open_with_flags(
+        f.h.root
+            .join(devworks_adapters::storage::sqlite::DATABASE_FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count_operations = || {
+        db.query_row(
+            "SELECT COUNT(*) FROM operations WHERE capability='repository_docs.generate'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let before_signed = count_operations();
+    let event = devworks_core::protocol::EventId(id("signed-document-generation"));
+    let signed_event = event.clone();
+    let summary_op = summary.clone();
+    let mode = write(f.store.as_ref(), move |tx| {
+        use devworks_core::services::graph::repository_analysis::DOCS_CONSUMER;
+        let source = tx
+            .history()
+            .page(&analysis_events, 0, 100)?
+            .events
+            .into_iter()
+            .find(|e| {
+                e.kind == "RepositoryAnalysisSynthesized"
+                    && e.operation_id.as_ref() == Some(&summary_op)
+            })
+            .unwrap();
+        let delivery = tx.queue().delivery(DOCS_CONSUMER, &source.id)?.unwrap();
+        tx.history().append(NewEvent {
+            id: signed_event.clone(),
+            actor: source.actor,
+            project_id: source.project_id,
+            root_id: source.root_id,
+            operation_id: source.operation_id,
+            aggregate_kind: source.aggregate_kind,
+            aggregate_id: source.aggregate_id,
+            aggregate_revision: source.aggregate_revision,
+            kind: source.kind,
+            payload: source.payload,
+        })?;
+        let ready_at_ms = tx.now_ms() + 1_000;
+        let queue_id = tx.new_id(IdKind::QueueEntry);
+        let mode = delivery.payload["delivery"].clone();
+        tx.queue().enqueue(NewQueueEntry {
+            id: queue_id,
+            event_id: signed_event,
+            consumer: DOCS_CONSUMER.into(),
+            root_id: delivery.root_id,
+            operation_id: None,
+            partition: None,
+            priority: 0,
+            ready_at_ms,
+            payload: delivery.payload,
+        })?;
+        Ok(mode)
+    })
+    .unwrap();
+    let key = devworks_core::fingerprint::sha256_hex(
+        format!("repository-docs:{}", event.0.as_str()).as_bytes(),
+    );
+    let mut body = input.clone();
+    body["kind"] = json!("repository_docs.generate");
+    body["delivery"] = mode;
+    let signed = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":14,"requestKey":key,"body":body}).to_string();
+    let manual = accepted(
+        app.command(&bound, "repository_docs.generate", signed.as_bytes())
+            .unwrap(),
+    );
     let completed = terminal(f.store.as_ref(), &manual).await;
     assert_eq!(
         completed.state,
         OperationState::ObservedComplete,
         "{completed:?}"
     );
-    assert_eq!(
-        manual,
-        accepted(submit(
-            app,
-            &bound,
-            "repository_docs.generate",
-            "manual-docs",
-            input.clone()
-        ))
-    );
+    f.h.clock.advance(1_000);
+    within("acknowledge the signed documentation command", async {
+        loop {
+            let delivery = read(f.store.as_ref(), |r| {
+                r.queue().delivery(
+                    devworks_core::services::graph::repository_analysis::DOCS_CONSUMER,
+                    &event,
+                )
+            })
+            .unwrap();
+            if delivery.state == QueueState::Completed {
+                break;
+            }
+            assert!(delivery.last_error.is_none(), "{delivery:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let replay = app
+        .command(&bound, "repository_docs.generate", signed.as_bytes())
+        .unwrap();
+    assert!(matches!(
+        &replay,
+        CommandReply::Recorded { replayed: true, .. }
+    ));
+    assert_eq!(accepted(replay), manual);
+    assert_eq!(count_operations(), before_signed + 1);
     let mut wrong = input.clone();
     wrong["outputRootId"] = json!("another-output-root");
     assert!(rejected(

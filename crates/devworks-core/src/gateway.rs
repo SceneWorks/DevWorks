@@ -155,6 +155,16 @@ impl AdmittedCommand {
     pub fn shape_revision(&self) -> SchemaRevision {
         self.descriptor.shape_revision(self.revision)
     }
+    /// Previous main builds moved F8's stored wire revision up by 15 while retaining the
+    /// original revision-bound fingerprint. A matching original request can recover that
+    /// receipt. A genuine request at the newer revision always has a different fingerprint.
+    fn matches_receipt(&self, stored_revision: SchemaRevision, fingerprint: &Fingerprint) -> bool {
+        self.fingerprint == *fingerprint
+            && (self.revision == stored_revision
+                || ((9..=14).contains(&self.revision.0)
+                    && stored_revision.0 == self.revision.0 + 15
+                    && self.shape_revision() == stored_revision))
+    }
     /// Effective effect class (action-dependent bindings already classified).
     pub fn effect(&self) -> EffectClass {
         self.effect
@@ -1231,8 +1241,7 @@ fn unit_of_work(
     // operation is a different intent. The stored contract and schema revision are checked before
     // the fingerprint because the fingerprint embeds the schema revision: a receipt under a
     // revision the operation no longer registers would otherwise be misreported as a changed
-    // intent instead of an incompatible record. A receipt under another *registered* revision is
-    // a different intent of the same key (its fingerprint differs), never a replay.
+    // intent instead of an incompatible record. The fingerprint always binds the original wire revision.
     match tx.receipts().lookup(&command.identity)? {
         Some(LedgerEntry::Purged(stored)) => {
             if stored.operation != command.descriptor.name {
@@ -1242,9 +1251,7 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             return Ok(if command.revision.0 >= 6 {
@@ -1261,15 +1268,13 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             // Replayed under the projection of the revision it was recorded under (the
             // negotiated one): an older receipt is never widened, a newer one never narrowed.
             let mut receipt = stored.receipt;
-            if let Err(error) = project_decision(&mut receipt.decision, stored.schema_revision) {
+            if let Err(error) = project_decision(&mut receipt.decision, command.revision) {
                 return Ok(Unit::Contract(error));
             }
             return Ok(Unit::Replayed(receipt));

@@ -1533,12 +1533,9 @@ fn feature_document_prefix_converges(
     }
 }
 
-/// F8 builds recorded F8 operations at revisions 9–14, which main now owns. Reconciliation moves
-/// only the F8 operations' stored revisions; main's operations at the same numbers keep theirs.
-/// Published reply schema references are covered with a real reply in
-/// `artifacts::renumbered_f8_receipt_replies_stay_purgeable`.
+/// The registrar admits historical operations at their original negotiated revision.
 #[test]
-fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
+fn feature_ledger_reconciliation_retains_operation_receipt_event_and_job_revisions() {
     for base in [63, 66] {
         let h = Harness::new();
         drop(SqliteStore::open_with(h.config(), &feature_document_migrations(base, 2)).unwrap());
@@ -1586,14 +1583,11 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
             ],
         )
         .unwrap();
-        // The nightly Dreaming job an F8 build installed names its old argument schema revision.
-        let current = devworks_core::services::jobs::argument_schema(
+        let schema = devworks_core::services::jobs::argument_schema(
             "dreaming.run",
-            devworks_core::registry::SchemaRevision(24),
+            devworks_core::registry::SchemaRevision(9),
         )
         .unwrap();
-        let mut schema = serde_json::to_value(&current).unwrap();
-        schema["revision"] = json!("9");
         let saved = json!({"kind": "Native", "capabilityId": "dreaming-run",
             "arguments": {"schema": schema, "value": {"scope": {"kind": "Workspace"}}}});
         conn.execute(
@@ -1614,7 +1608,7 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(purged, 24, "{base}");
+        assert_eq!(purged, 9, "{base}");
         let job: String = conn
             .query_row(
                 "SELECT definition_json FROM schedules WHERE id='nightly'",
@@ -1625,9 +1619,9 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
         let job: serde_json::Value = serde_json::from_str(&job).unwrap();
         assert_eq!(
             job["arguments"]["schema"],
-            serde_json::to_value(&current).unwrap()
+            serde_json::to_value(&schema).unwrap()
         );
-        for (id, expected) in [("op-dream", 24), ("op-document", 28), ("op-database", 9)] {
+        for (id, expected) in [("op-dream", 9), ("op-document", 13), ("op-database", 9)] {
             let stored: (Option<i64>, Option<i64>, Option<i64>) = conn
                 .query_row(
                     "SELECT (SELECT schema_version FROM operations WHERE id=?1),\
@@ -1645,6 +1639,112 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
                 "{base} {id}"
             );
         }
+    }
+}
+
+#[test]
+fn original_f8_dream_command_replays_after_migration_with_the_same_request_key() {
+    use devworks_core::services::{UseCases, dreaming::DreamingService};
+    let h = Harness::new();
+    let original = SqliteStore::open_with(h.config(), &feature_document_migrations(66, 6)).unwrap();
+    seed(&original);
+    let authority = Granting(Mutex::new(Authorization::direct()));
+    let cases = UseCases::new().with_dreaming(Arc::new(DreamingService::new(h.ids.clone())));
+    let submit = |store: &SqliteStore, revision: u32, key: &str| {
+        let gateway = Gateway {
+            authority: &authority,
+            store,
+            ids: h.ids.as_ref(),
+        };
+        let frame = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":revision,
+            "requestKey":key,"body":{"kind":"dreaming.run",
+            "scope":{"kind":"Workspace"},"expectedSettingsRevision":"1"}});
+        cases
+            .command_with(
+                &gateway,
+                &ctx(store),
+                "dreaming.run",
+                frame.to_string().as_bytes(),
+                WriteOptions::fixture(),
+            )
+            .unwrap()
+    };
+    let CommandReply::Recorded {
+        receipt,
+        replayed: false,
+        ..
+    } = submit(&original, 9, "original-f8-run")
+    else {
+        panic!("the original installer command was not recorded")
+    };
+    assert!(
+        !matches!(receipt.decision, DomainDecision::Refused { .. }),
+        "{receipt:?}"
+    );
+    drop(original);
+    let upgraded = h.store();
+    let replay = submit(&upgraded, 9, "original-f8-run");
+    assert!(
+        matches!(replay, CommandReply::Recorded { receipt: saved, replayed:true, .. } if serde_json::to_value(&saved).unwrap() == serde_json::to_value(&receipt).unwrap())
+    );
+    assert!(matches!(
+        submit(&upgraded, 24, "original-f8-run"),
+        CommandReply::Rejected {
+            code: Rejection::IdempotencyConflict,
+            ..
+        }
+    ));
+
+    // Older main binaries already rewrote this metadata on F8 upgrade. Its original
+    // fingerprint still proves which wire envelope committed the receipt.
+    h.raw().execute("UPDATE command_receipts SET result_json=json_set(result_json,'$.schemaRevision',24) WHERE idempotency_key='original-f8-run'", []).unwrap();
+    assert!(matches!(
+        submit(&upgraded, 9, "original-f8-run"),
+        CommandReply::Recorded { replayed: true, .. }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 24, "original-f8-run"),
+        CommandReply::Rejected {
+            code: Rejection::IdempotencyConflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 24, "original-main-run"),
+        CommandReply::Recorded {
+            replayed: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 9, "original-main-run"),
+        CommandReply::Rejected {
+            code: Rejection::IdempotencyConflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 24, "original-main-run"),
+        CommandReply::Recorded { replayed: true, .. }
+    ));
+}
+
+#[test]
+fn both_f8_ledgers_refuse_a_missing_declared_document_index_without_writes() {
+    for base in [63, 66] {
+        let h = Harness::new();
+        drop(SqliteStore::open_with(h.config(), &feature_document_migrations(base, 5)).unwrap());
+        h.raw()
+            .execute_batch(
+                "DROP INDEX document_embedding_preparation_source;
+            INSERT INTO actors VALUES('f8-witness','human','Original owner')",
+            )
+            .unwrap();
+        let before = file_digest(&h);
+        assert!(
+            matches!(SqliteStore::open(h.config()), Err(StorageError::IncompatibleSchema(message)) if message.contains("shipped schema"))
+        );
+        assert_eq!(file_digest(&h), before);
     }
 }
 
@@ -2153,6 +2253,59 @@ fn the_f12_profile_preserves_transfers_and_application_provenance() {
         "update",
     );
     assert!(upgraded.integrity_check().unwrap().problems.is_empty());
+}
+
+#[test]
+fn installer_ledger_with_a_missing_unique_restore_index_keeps_its_source_profile() {
+    for source in [
+        combined_test_migrations(),
+        dw62_test_migrations(),
+        f12_test_migrations(),
+    ] {
+        let h = Harness::new();
+        drop(SqliteStore::open_with(h.config(), &source).unwrap());
+        let conn = h.raw();
+        conn.execute_batch(
+            "INSERT INTO app_update_state VALUES(1,'{\"owner\":\"original\"}');
+            DROP INDEX workspace_archive_one_awaiting_restore",
+        )
+        .unwrap();
+        let before = migrations::ledger(&conn).unwrap();
+        let meta = migrations::read_meta(&conn).unwrap().unwrap();
+        let physical = schema_definitions(&conn);
+        drop(conn);
+        let unchanged = file_digest(&h);
+        assert!(
+            matches!(SqliteStore::open(h.config()), Err(StorageError::IncompatibleSchema(message)) if message.contains("shipped schema"))
+        );
+        assert_eq!(file_digest(&h), unchanged);
+        let conn = h.raw();
+        assert_eq!(migrations::ledger(&conn).unwrap(), before);
+        assert_eq!(schema_definitions(&conn), physical);
+        let retained = migrations::read_meta(&conn).unwrap().unwrap();
+        assert_eq!(
+            (
+                retained.store_id,
+                retained.schema_version,
+                retained.minimum_reader,
+                retained.minimum_writer
+            ),
+            (
+                meta.store_id,
+                meta.schema_version,
+                meta.minimum_reader,
+                meta.minimum_writer
+            )
+        );
+        let owner: String = conn
+            .query_row(
+                "SELECT json_extract(record_json,'$.owner') FROM app_update_state",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "original");
+    }
 }
 
 #[test]

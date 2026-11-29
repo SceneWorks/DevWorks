@@ -103,8 +103,8 @@ use crate::protocol::{
 };
 use crate::registry::{OperationDescriptor, SchemaRevision};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Media type of every reply artifact.
 pub const REPLY_MEDIA_TYPE: &str = "application/json";
@@ -224,6 +224,42 @@ pub fn reply_schema(
         revision: Revision::new(i64::from(revision.0)).ok()?,
         sha256: Digest(sha256_hex(canonical.as_bytes())),
     })
+}
+
+/// A published reply keeps the schema digest computed by the binary that wrote it.
+/// The archived fingerprints include the historical aggregate command-reply envelope.
+pub fn matches_published_reply_schema(
+    descriptor: &OperationDescriptor,
+    revision: SchemaRevision,
+    published: &SchemaRef,
+) -> bool {
+    static ARCHIVE: LazyLock<HashSet<(&str, u32, &str)>> = LazyLock::new(|| {
+        include_str!("receipt_reply_schema_archive.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let mut fields = line.split('\t');
+                let operation = fields.next().expect("archived operation");
+                let revision = fields
+                    .next()
+                    .expect("archived revision")
+                    .parse()
+                    .expect("numeric revision");
+                let digest = fields.next().expect("archived schema digest");
+                (operation, revision, digest)
+            })
+            .collect()
+    });
+    if published.revision.get() != i64::from(revision.0)
+        || published.schema_id.as_str().split_once('/')
+            != Some((REPLY_SCHEMA_NAMESPACE, descriptor.name))
+        || !descriptor.supports(revision)
+    {
+        return false;
+    }
+    ARCHIVE.contains(&(descriptor.name, revision.0, published.sha256.as_str()))
+        || reply_schema(descriptor, revision)
+            .is_some_and(|expected| expected.sha256 == published.sha256)
 }
 
 /// The canonical reply bytes of a stored receipt: the `Recorded` reply it was returned as, at its

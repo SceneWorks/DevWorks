@@ -8,4 +8,6 @@ Select **Review update** to see the release, source revision, target, signed man
 
 DevWorks can restore a compatible previous app after failed startup. It keeps the workspace data and displays recovery instructions if compatibility is uncertain. After an interrupted installation that requires recovery, launch the verified compatible installed app with `--resume-update-recovery` to open the exact preserved workspace. DevWorks checks the workspace and build before enabling it. Backups and data restores are user actions. A merged DevWorks change takes effect in the installed app only after a signed release containing the change is approved and applied.
 
+The earlier signed test builds check that a release manifest starts with their exact SQLite migration history. They can refuse an in-app update when the new release includes the same migrations under different numbers. Use the signed installer for the new version to upgrade one of these test profiles. On startup, DevWorks checks the profile’s recorded migration history and reconciles recognized versions while preserving workspace data.
+
 The scoped update status tool reports the current verified stage and last recorded outcome. Approval requires direct desktop confirmation. A recorded approval tracks the install and restart through the operation journal. It does not give agents permission to install or restart.

@@ -64,7 +64,7 @@ pub(super) fn schema_digest(conn: &Connection) -> Result<String, StorageError> {
     Ok(devworks_core::fingerprint::sha256_hex(&encoded))
 }
 
-fn expected_digest(catalogue: &[migrations::Migration]) -> Result<String, StorageError> {
+pub(super) fn expected_digest(catalogue: &[migrations::Migration]) -> Result<String, StorageError> {
     let expected = conn::db(Connection::open_in_memory())?;
     conn::db(expected.pragma_update(None, "foreign_keys", true))?;
     conn::register_vec(&expected)?;
