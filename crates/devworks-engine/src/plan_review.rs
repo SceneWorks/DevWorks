@@ -325,6 +325,7 @@ pub(crate) async fn settle(
                 reason: reason.clone(),
             },
             reason,
+            None,
         )?;
         Ok(())
     })
@@ -337,6 +338,27 @@ fn publish_report(
     host: &InvocationContext,
     report: Report,
 ) -> Result<(), StorageError> {
+    publish_report_in(
+        engine.store().as_ref(),
+        engine.artifacts(),
+        ctx,
+        host,
+        report,
+        None,
+    )
+}
+
+pub(crate) fn publish_report_in(
+    store: &dyn ApplicationStore,
+    artifacts: &devworks_core::services::artifacts::ArtifactService,
+    ctx: &InvocationContext,
+    host: &InvocationContext,
+    report: Report,
+    sources: Option<plan_review::ProjectedPlanSources>,
+) -> Result<(), StorageError> {
+    if report.needs_source {
+        return Err(StorageError::ScopeDenied);
+    }
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     let redactor = devworks_core::authority::redact::Redactor::new();
     let findings: Vec<_> = report
@@ -355,8 +377,8 @@ fn publish_report(
     let bytes = json!({"findings": findings}).to_string().into_bytes();
     let count = findings.len();
     let (report_ctx, report_host) = (ctx.clone(), host.clone());
-    engine.artifacts().publish_evidence(
-        engine.store().as_ref(),
+    artifacts.publish_evidence(
+        store,
         Evidence {
             scope: ArtifactScope::Project(
                 ctx.project_id().ok_or(StorageError::ScopeDenied)?.clone(),
@@ -379,7 +401,7 @@ fn publish_report(
             );
             record(tx, &report_ctx, &report_host, ReviewOutcome::Complete {
                 report: reference.clone(), findings: count,
-            }, notice)?
+            }, notice, sources.as_ref())?
                 .then_some(())
                 .ok_or(StorageError::ScopeDenied)
         },
@@ -394,8 +416,14 @@ fn record(
     host: &InvocationContext,
     outcome: ReviewOutcome,
     notice: String,
+    sources: Option<&plan_review::ProjectedPlanSources>,
 ) -> Result<bool, StorageError> {
-    if !plan_review::settle(tx, ctx, outcome)? {
+    let settled = if let Some(sources) = sources {
+        plan_review::settle_projected(tx, ctx, outcome, sources)?
+    } else {
+        plan_review::settle(tx, ctx, outcome)?
+    };
+    if !settled {
         return Ok(false);
     }
     if let Some(assignment) = ctx.assignment_id()

@@ -1050,6 +1050,51 @@ fn publish_agent_continuation(
     }
 }
 
+/// Recover the actual SessionWriter continuation, including settled native provider items,
+/// initial tool responses and any later host input. Shared with source-phase trial turns.
+pub(crate) fn recover_generation_context(
+    store: &dyn ApplicationStore,
+    artifacts: &Arc<devworks_core::services::artifacts::ArtifactService>,
+    ctx: &InvocationContext,
+) -> Result<(ArtifactRef, NativeBinding, i64), StorageError> {
+    use crate::tool_turn;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let (mut head, binding, sequence) =
+        tool_turn::recover_context_head(store, artifacts, ctx, session)?
+            .ok_or(StorageError::ScopeDenied)?;
+    if let Some(turn) = unpublished_turn(store, ctx, session, sequence)? {
+        let UnpublishedTurn::Settled { attempt_id, has_tools } = turn else {
+            return Err(StorageError::ScopeDenied);
+        };
+        let material = tool_turn::continuation_context(
+            store,
+            artifacts,
+            ctx,
+            tool_turn::TurnSource {
+                session_id: session,
+                attempt_id: &attempt_id,
+                after_sequence: sequence,
+                has_tools,
+            },
+            &binding,
+            &head,
+        )?;
+        head = tool_turn::publish_continuation(
+            store, artifacts, ctx, session, &attempt_id, &binding, material,
+        )?;
+    }
+    let head = tool_turn::append_operation_updates(store, artifacts, ctx, session, &head)?;
+    let (current, actual_binding, observed) =
+        tool_turn::recover_context_head(store, artifacts, ctx, session)?
+            .ok_or(StorageError::ScopeDenied)?;
+    if current != head || actual_binding != binding
+        || observed != transcript_position(store, session)?
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok((current, actual_binding, observed))
+}
+
 fn transcript_position(store: &dyn ApplicationStore, session: &Id) -> Result<i64, StorageError> {
     read_snapshot(store, &ReadOptions::default(), |snapshot| {
         snapshot
@@ -1476,7 +1521,7 @@ fn binding_for_route(
 const DEFAULT_OUTPUT_HEADROOM: i64 = 8_192;
 const MAX_ALIASES_PER_TURN: usize = 256;
 
-fn tool_window<T>(all: &[T], index: usize) -> Result<&[T], StorageError> {
+pub(crate) fn tool_window<T>(all: &[T], index: usize) -> Result<&[T], StorageError> {
     let start = index
         .checked_mul(MAX_ALIASES_PER_TURN)
         .ok_or(StorageError::ScopeDenied)?;
@@ -2088,7 +2133,7 @@ fn route_observed_head(
     .ok_or(TurnError::RouteChanged)
 }
 
-fn context_has_images(context: &ProviderContext) -> bool {
+pub(crate) fn context_has_images(context: &ProviderContext) -> bool {
     context
         .messages
         .iter()
@@ -2756,15 +2801,7 @@ fn publish_first_context_until(
         .schemas()
         .selected_agent_tools(ctx)?
         .len();
-    if tool_window_count(selected_count) > 1 {
-        prompt.instructions.push(TextBlock {
-            text: TOOL_WINDOW_NOTICE.into(),
-            cache: None,
-        });
-    }
-    if binding.endpoint_profile != EndpointProfile::CodexSubscriptionResponses {
-        prompt.parameters.max_output_tokens = Some(headroom as u32);
-    }
+    prepare_first_generation(&mut prompt, &binding.endpoint_profile, headroom, selected_count);
     let code_review = if agent.role_id.as_str() == AgentRole::CodeReviewer.as_str() {
         crate::code_review::bound(engine, ctx)?
     } else {
@@ -2821,6 +2858,24 @@ fn publish_first_context_until(
     }
     let head = engine.publish_initial_native_context(ctx, session_id, &binding, &bound)?;
     Ok((head, binding))
+}
+
+/// Apply the native renderer's first-turn output boundary and selected tool-window notice.
+pub(crate) fn prepare_first_generation(
+    prompt: &mut ProviderContext,
+    endpoint_profile: &EndpointProfile,
+    headroom: i64,
+    selected_count: usize,
+) {
+    if tool_window_count(selected_count) > 1 {
+        prompt.instructions.push(TextBlock {
+            text: TOOL_WINDOW_NOTICE.into(),
+            cache: None,
+        });
+    }
+    if *endpoint_profile != EndpointProfile::CodexSubscriptionResponses {
+        prompt.parameters.max_output_tokens = Some(headroom as u32);
+    }
 }
 
 /// Validate the first durable pin and derive the native binding shared by new conversations.

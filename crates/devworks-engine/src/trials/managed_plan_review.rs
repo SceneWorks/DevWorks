@@ -104,6 +104,54 @@ impl ManagedProfile {
         self.revalidate().await
     }
 
+    /// Settle the native Work review from the child's own final SessionWriter report.
+    /// The original Work and published views stay live in their owner transaction while
+    /// the disposable store records its independent result.
+    pub async fn settle_plan_review(self: &Arc<Self>) -> Result<(), StorageError> {
+        use devworks_core::services::work::plan_review;
+        self.revalidate().await?;
+        let child = self.actor.clone();
+        let reader = child.clone();
+        let (report, has_source) = store::read(self.store(), move |s| {
+            Ok((
+                plan_review::report_in(s.sessions(), &reader)?,
+                crate::plan_review::source_enabled(s.work(), &reader)?,
+            ))
+        })
+        .await?;
+        if report.needs_source {
+            return Err(StorageError::ScopeDenied);
+        }
+        let source = if has_source {
+            Some(self.plan_source_authority().await?.0)
+        } else {
+            None
+        };
+        let profile = self.clone();
+        store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
+            profile.authorize_parent(tx)?;
+            let host = crate::plan_review::review_host(&**profile.store(), &child);
+            let publish = |sources| {
+                crate::plan_review::publish_report_in(
+                    &**profile.store(),
+                    profile.artifacts(),
+                    &child,
+                    &host,
+                    report,
+                    sources,
+                )
+            };
+            if let Some(source) = source {
+                plan_review::with_projected_sources(tx, &source, &child, |sources| {
+                    publish(Some(sources))
+                })
+            } else {
+                publish(None)
+            }
+        })
+        .await
+    }
+
     /// Material used by the parent bridge for the actual current stage of this assignment.
     pub async fn current_task_context(
         self: &Arc<Self>,
@@ -154,7 +202,11 @@ impl ManagedProfile {
         } else if let Some(record) = tx.evals().eval_evidence(
             &self.key.project,
             &self.key.campaign,
-            &format!("managed/source-redirect/{}", id.as_str()),
+            &format!(
+                "managed/source-redirect/{}/{}",
+                id.as_str(),
+                expected.as_str()
+            ),
         )? && record["task"] == json!(expected)
         {
             return Ok(());
@@ -164,57 +216,82 @@ impl ManagedProfile {
     /// Render the first source-enabled turn from the same session's native assistant
     /// report and host redirect. Callers retain its existing managed Auto decision and pin.
     pub async fn plan_source_context(self: &Arc<Self>) -> Result<ProviderContext, StorageError> {
-        use devworks_core::{
-            protocol::provider::{TranscriptBody, UserContent},
-            providers::context::{ContentBlock, Message, MessageRole},
-        };
+        use devworks_core::protocol::provider::{TranscriptBody, UserContent};
         self.revalidate().await?;
         let (_, views) = self.plan_source_authority().await?;
         let expected = devworks_core::services::work::plan_review::source_redirect(&views);
         let ctx = self.actor.clone();
         let host = self.store().info().host_actor;
-        let transcript=store::read(self.store(),move|s|{
-            if !crate::plan_review::source_enabled(s.work(),&ctx)?{return Err(StorageError::ScopeDenied);}
-            let session=s.sessions().session(ctx.session_id().ok_or(StorageError::ScopeDenied)?)?.ok_or(StorageError::ScopeDenied)?;
-            let mut last=None;
-            let mut result=None;
-            let mut after=0;
-            loop{
-                let rows=s.sessions().entries(&session.id,after,100)?;
-                let more=rows.len()==100;
-                for row in rows{
-                    after=row.sequence;
-                    if row.context_epoch!=session.context_epoch{continue;}
-                    let body:TranscriptBody=serde_json::from_value(row.body).map_err(|_|StorageError::ScopeDenied)?;
+        let (report, redirect, redirect_sequence) = store::read(self.store(), move |s| {
+            if !crate::plan_review::source_enabled(s.work(), &ctx)? {
+                return Err(StorageError::ScopeDenied);
+            }
+            let session = s.sessions()
+                .session(ctx.session_id().ok_or(StorageError::ScopeDenied)?)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let mut report = None;
+            let mut after = 0;
+            while after < session.last_durable_sequence() {
+                if after >= 10_000 {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let rows = s.sessions().entries(&session.id, after, 100)?;
+                if rows.is_empty() {
+                    return Err(StorageError::ScopeDenied);
+                }
+                for row in rows {
+                    after = row.sequence;
+                    if row.context_epoch != session.context_epoch {
+                        continue;
+                    }
+                    let body: TranscriptBody = serde_json::from_value(row.body)
+                        .map_err(|_| StorageError::ScopeDenied)?;
                     match body {
-                        TranscriptBody::AssistantAttempt{visible_text,interrupted:false,..} if row.actor==*ctx.principal() && result.is_none()=>{last=Some((row.entry_id,visible_text));},
-                        TranscriptBody::UserMessage{ref content} if row.actor==host && matches!(content.as_slice(),[UserContent::Text{text}] if *text==expected) && result.is_none()=>{
-                            let (id,text)=last.take().ok_or(StorageError::ScopeDenied)?;
-                            result=Some((id,text,row.entry_id,body));
+                        TranscriptBody::AssistantAttempt { interrupted: false, visible_text, .. }
+                            if row.actor == *ctx.principal() =>
+                        {
+                            report = serde_json::from_str::<
+                                devworks_core::services::work::plan_review::Report
+                            >(&visible_text)
+                            .ok()
+                            .filter(|report| report.needs_source)
+                            .map(|_| row.entry_id);
                         }
-                        TranscriptBody::NativeItem{..}=>{},
-                        _=>return Err(StorageError::ScopeDenied),
+                        TranscriptBody::UserMessage { content }
+                            if row.actor == host
+                                && matches!(content.as_slice(), [UserContent::Text { text }] if *text == expected) =>
+                        {
+                            return Ok((
+                                report.ok_or(StorageError::ScopeDenied)?,
+                                row.entry_id,
+                                row.sequence,
+                            ));
+                        }
+                        _ => {}
                     }
                 }
-                if !more{break;}
             }
-            result.ok_or(StorageError::ScopeDenied)
-        }).await?;
-        let mut context = self.agent_context().await?;
-        let (report, text, redirect, body) = transcript;
-        context.messages.push(Message {
-            role: MessageRole::Assistant,
-            content: vec![ContentBlock::Text { text, cache: None }],
-        });
-        crate::tool_turn::append_context_fact(
-            &mut context,
-            &**self.store(),
-            self.artifacts(),
-            self.actor(),
-            self.actor().session_id().ok_or(StorageError::ScopeDenied)?,
-            body,
-        )?;
-        context.validate().map_err(|_| StorageError::ScopeDenied)?;
+            Err(StorageError::ScopeDenied)
+        })
+        .await?;
+        let child = self.store().clone();
+        let artifacts = self.artifacts().clone();
+        let actor = self.actor.clone();
+        let (context, head, native, sequence) = tokio::task::spawn_blocking(move || {
+            let (head, binding, sequence) =
+                crate::agent_turns::recover_generation_context(&*child, &artifacts, &actor)?;
+            if sequence < redirect_sequence {
+                return Err(StorageError::ScopeDenied);
+            }
+            let (bytes, _) = artifacts
+                .read_exact(&*child, &actor, &head, 8 * 1024 * 1024)
+                .map_err(|_| StorageError::ScopeDenied)?;
+            let context: ProviderContext =
+                serde_json::from_slice(&bytes).map_err(|_| StorageError::ScopeDenied)?;
+            Ok((context, head, binding, sequence))
+        })
+        .await
+        .map_err(|_| StorageError::ViewUnavailable)??;
         let profile = self.clone();
         let retained = context.clone();
         store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
@@ -227,9 +304,14 @@ impl ManagedProfile {
             if current.source_redirect.is_none() {
                 return Err(StorageError::ScopeDenied);
             }
-            let key = format!("managed/source-redirect/{}", profile.key.digest()?.as_str());
+            let key = format!(
+                "managed/source-redirect/{}/{}",
+                profile.key.digest()?.as_str(),
+                digest(&retained).as_str(),
+            );
             let record=json!({"source":current.digest()?,"sourceRedirect":current.source_redirect,"views":views,
-                "reportEntry":report,"redirectEntry":redirect,"task":digest(&retained),"classifier":profile.classifier_input(),"initialTask":profile.agent_input()});
+                "reportEntry":report,"redirectEntry":redirect,"head":head,"native":native,"sequence":sequence,
+                "task":digest(&retained),"classifier":profile.classifier_input(),"initialTask":profile.agent_input()});
             seal_render(tx, &profile.key.project, &profile.key.campaign, &retained)?;
             match tx
                 .evals()

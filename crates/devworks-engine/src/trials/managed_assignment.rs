@@ -3,6 +3,9 @@
 mod managed_plan_review;
 #[path = "managed_plan_source.rs"]
 mod managed_plan_source;
+#[path = "managed_render.rs"]
+mod managed_render;
+pub use managed_render::ManagedOutbound;
 use super::*;
 use crate::agent_supervisor::AgentLauncher;
 use devworks_core::protocol::provider::ArtifactRef;
@@ -54,6 +57,7 @@ impl NativeTrials {
 #[derive(Clone)]
 struct Rendered {
     classifier: ProviderContext,
+    classifier_rendered: ProviderContext,
     task: ProviderContext,
     base: ProviderContext,
 }
@@ -520,6 +524,7 @@ impl ManagedAssignments {
         let display = display_mapping(&opened, &local, &input.assignment, &rendered).await?;
         let (classifier_material, actor_material) =
             (digest(&rendered.classifier), digest(&rendered.task));
+        let classifier_rendered = digest(&rendered.classifier_rendered);
         let originals = input.original.clone();
         let receipt_key = format!("managed/inputs/{}", key.digest()?.as_str());
         let campaign = r.campaign.clone();
@@ -537,17 +542,21 @@ impl ManagedAssignments {
             key.preparation,
             producer,
             classifier_material,
+            classifier_rendered,
             actor_material,
             r.case.measurement_digest(&r.check),
             digest(&originals.classifier),
+            digest(&originals.classifier_rendered),
             digest(&originals.task),
             display
         ]);
         store::write(&self.parent, WriteOptions::host_state(), move |tx| {
             for context in [
                 originals.classifier,
+                originals.classifier_rendered,
                 originals.task,
                 rendered.classifier,
+                rendered.classifier_rendered,
                 rendered.task,
             ] {
                 seal_render(tx, &p, &campaign, &context)?;
@@ -563,6 +572,7 @@ impl ManagedAssignments {
             original_assignment: input.assignment,
             case_material: input.case_material,
             classifier_material,
+            classifier_rendered,
             actor_material,
             owner: self.clone(),
             request: r,
@@ -583,6 +593,7 @@ pub struct ManagedProfile {
     original_assignment: FrozenAssignment,
     case_material: Digest,
     classifier_material: Digest,
+    classifier_rendered: Digest,
     actor_material: Digest,
     owner: ManagedAssignments,
     request: Request,
@@ -668,6 +679,24 @@ impl ManagedProfile {
         }
         Ok(actual.classifier)
     }
+    /// Exact native outward classifier material. The assignment precursor is sealed independently.
+    pub async fn classifier_rendered_context(&self) -> Result<ProviderContext, StorageError> {
+        let precursor = self.classifier_context().await?;
+        let rendered = crate::auto_routing::classifier_material(
+            self.store().as_ref(),
+            self.actor(),
+            precursor,
+        )?;
+        if digest(&rendered) != self.classifier_rendered {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(rendered)
+    }
+
+    pub fn classifier_rendered_input(&self) -> &Digest {
+        &self.classifier_rendered
+    }
+
     pub async fn agent_context(&self) -> Result<ProviderContext, StorageError> {
         let actual = render_native(
             self.opened.store.clone(),
@@ -775,8 +804,12 @@ impl ManagedProfile {
         })
         .await?;
         local_authority(&self.opened, &self.local).await?;
-        let (classifier, agent) = material(&self.opened, &self.actor, &self.local.agent).await?;
-        if classifier != self.classifier_material || agent != self.actor_material {
+        let (classifier, classifier_rendered, agent) =
+            material(&self.opened, &self.actor, &self.local.agent).await?;
+        if classifier != self.classifier_material
+            || classifier_rendered != self.classifier_rendered
+            || agent != self.actor_material
+        {
             return Err(StorageError::ScopeDenied);
         }
         Ok(())
@@ -831,11 +864,10 @@ async fn render_native(
         } else {
             base.clone()
         };
-        Ok(Rendered {
-            classifier: crate::agent_turns::classifier_assignment_context(&*store, &actor, &agent)?,
-            base,
-            task,
-        })
+        let classifier = crate::agent_turns::classifier_assignment_context(&*store, &actor, &agent)?;
+        let classifier_rendered =
+            crate::auto_routing::classifier_material(&*store, &actor, classifier.clone())?;
+        Ok(Rendered { classifier, classifier_rendered, base, task })
     })
     .await
     .map_err(|_| StorageError::ViewUnavailable)?
@@ -845,7 +877,7 @@ async fn material(
     opened: &OpenedProfile,
     actor: &InvocationContext,
     agent: &AgentRecord,
-) -> Result<(Digest, Digest), StorageError> {
+) -> Result<(Digest, Digest, Digest), StorageError> {
     let rendered = render_native(
         opened.store.clone(),
         opened.artifacts.clone(),
@@ -853,7 +885,11 @@ async fn material(
         agent.clone(),
     )
     .await?;
-    Ok((digest(&rendered.classifier), digest(&rendered.task)))
+    Ok((
+        digest(&rendered.classifier),
+        digest(&rendered.classifier_rendered),
+        digest(&rendered.task),
+    ))
 }
 
 /// All rewrites apply only to IDs delivered to the native renderer by the assignment and
@@ -942,7 +978,16 @@ async fn display_mapping(
                 redirects,
             )
         };
-        if digest(&render(vec![])?) != digest(&expected.classifier)
+        let classifier = render(vec![])?;
+        let rendered_classifier = crate::auto_routing::render_classifier_prompt(
+            format!(
+                "Assigned role: {:?}\nProject: {}\nWork: {}",
+                source.role, source.project_name, source.root.title,
+            ),
+            classifier.clone(),
+        )?;
+        if digest(&classifier) != digest(&expected.classifier)
+            || digest(&rendered_classifier) != digest(&expected.classifier_rendered)
             || digest(&render(redirects)?) != digest(&expected.base)
         {
             return Err(StorageError::ScopeDenied);

@@ -301,7 +301,7 @@ fn failure(detail: String, retry: RetryAdvice) -> TurnError {
 pub(crate) fn classifier_material(
     store: &dyn ApplicationStore,
     ctx: &InvocationContext,
-    mut material: ProviderContext,
+    material: ProviderContext,
 ) -> Result<ProviderContext, StorageError> {
     let owner_context = read_snapshot(store, &ReadOptions::default(), |read| {
         use devworks_core::context::PrincipalKind;
@@ -352,6 +352,13 @@ pub(crate) fn classifier_material(
         }
         Ok(context)
     })?;
+    render_classifier_prompt(owner_context, material)
+}
+
+pub(crate) fn render_classifier_prompt(
+    owner_context: String,
+    mut material: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
     let saved_role = std::mem::take(&mut material.instructions)
         .into_iter()
         .map(|block| block.text)
