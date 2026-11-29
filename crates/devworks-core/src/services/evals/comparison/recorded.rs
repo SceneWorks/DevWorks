@@ -1,0 +1,589 @@
+//! Adapt durable session and external MCP reports to the same cohort statistics.
+use super::*;
+use crate::ports::storage::{EvalRead, ReadSnapshot};
+use crate::protocol::records::{
+    EvalInstanceResult, EvalMcpCommandReport, EvalRevisionContext, EvalSuiteSnapshot,
+};
+use crate::protocol::support::BoundedText;
+
+type RevisionKey = (String, String);
+type Revisions = BTreeMap<RevisionKey, HashSet<i64>>;
+type GroupKey = (Option<String>, bool, Vec<(String, String, i64, String)>);
+
+struct Group {
+    measurement: Option<Digest>,
+    sources: Vec<EvalRevisionSource>,
+    mixed: bool,
+    runs: usize,
+    counts: Counts,
+}
+
+#[derive(Default)]
+pub(super) struct MetricArm {
+    counts: Counts,
+    groups: BTreeMap<GroupKey, Group>,
+    pub scores: Vec<Option<f64>>,
+}
+
+impl MetricArm {
+    pub(super) fn summary(&self) -> ArmMetric {
+        let usable_runs = self.scores.iter().flatten().count();
+        ArmMetric {
+            runs: self.scores.len(),
+            usable_runs,
+            coverage: self.counts.coverage(),
+            revision_groups: self
+                .groups
+                .values()
+                .map(|group| RevisionGroup {
+                    measurement: group.measurement.clone(),
+                    sources: group.sources.clone(),
+                    mixed: group.mixed,
+                    runs: group.runs,
+                    coverage: group.counts.coverage(),
+                })
+                .collect(),
+            mean_run_pass_rate: (usable_runs > 0)
+                .then(|| self.scores.iter().flatten().sum::<f64>() / usable_runs as f64),
+        }
+    }
+}
+
+pub(super) struct Arm {
+    pub evidence: CohortEvidence,
+    pub metrics: std::collections::HashMap<Id, MetricArm>,
+    pub non_comparable: bool,
+    revisions: Revisions,
+}
+
+impl Arm {
+    fn new(definition: &ComparisonDefinition) -> Self {
+        Self {
+            evidence: CohortEvidence {
+                reports: vec![],
+                strata: vec![],
+                period: None,
+            },
+            metrics: definition
+                .metrics
+                .iter()
+                .map(|metric| (metric.check_id.clone(), MetricArm::default()))
+                .collect(),
+            non_comparable: false,
+            revisions: BTreeMap::new(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        source: WorkSource,
+        report: Option<Report>,
+        prior: Option<Report>,
+        definition: &ComparisonDefinition,
+        measurement: &Digest,
+        subject_revision: &SubjectRevision,
+        eligible: bool,
+        production: bool,
+    ) -> Result<(), StorageError> {
+        let comparable = report
+            .as_ref()
+            .is_none_or(|report| report.measured_under(definition, measurement));
+        self.non_comparable |= !comparable;
+        self.evidence.reports.push(ReportProvenance {
+            source,
+            report: report.as_ref().map(|report| report.id.clone()),
+            evidence: report.as_ref().map(|report| report.evidence.clone()),
+            measurement: report.as_ref().map(|report| report.measurement.clone()),
+            measurement_binding: report.as_ref().map(|report| report.binding.clone()),
+            prior_report: prior.as_ref().map(|prior| prior.id.clone()),
+            prior_measurement: prior.as_ref().map(|prior| prior.measurement.clone()),
+            prior_measurement_binding: prior.map(|prior| prior.binding),
+        });
+
+        let measurement = report.as_ref().map(|report| &report.measurement);
+        let mut by_check = std::collections::HashMap::<&Id, Vec<&EvalInstanceResult>>::new();
+        if let Some(report) = &report {
+            for instance in &report.instances {
+                by_check
+                    .entry(&instance.check_id)
+                    .or_default()
+                    .push(instance);
+            }
+        }
+        let exact = !production
+            || report.as_ref().is_some_and(|report| {
+                production_attribution(
+                    report,
+                    &definition.subject,
+                    subject_revision,
+                    &mut self.revisions,
+                )
+            });
+
+        for (check, arm) in &mut self.metrics {
+            let mut run = Counts::default();
+            let mut seen = HashSet::new();
+            if let Some(instances) = by_check.get(check) {
+                for instance in instances {
+                    // The total upper bound protects aggregation even from a corrupt imported
+                    // repository containing internally consistent but impossible counts.
+                    let maximum = i64::MAX / (MAX_RUNS_PER_ARM as i64 * 500);
+                    if instance.coverage.eligible.get() > maximum {
+                        return Err(invalid("eval instance count exceeds the comparison bound"));
+                    }
+                    let native_counts = Counts::from_coverage(&instance.coverage);
+                    let (sources, mixed) = match &instance.revision {
+                        EvalRevisionContext::Exact { sources, .. } => (sources.0.as_slice(), false),
+                        EvalRevisionContext::Mixed { sources, .. } => (sources.0.as_slice(), true),
+                    };
+                    add_group(
+                        arm,
+                        measurement,
+                        sources,
+                        mixed || !exact,
+                        &native_counts,
+                        &mut seen,
+                    );
+                    run.add(&native_counts);
+                }
+            }
+            if run.total() == 0 {
+                run = Counts::single(EvalOutcome::EvidenceUnavailable, 1);
+                add_group(arm, measurement, &[], true, &run, &mut seen);
+            } else if !(comparable && eligible && exact) {
+                let graded = run.passed + run.failed;
+                run.passed = 0;
+                run.failed = 0;
+                run.add_outcome(EvalOutcome::EvidenceUnavailable, graded);
+            }
+            arm.scores.push(run.score());
+            arm.counts.add(&run);
+        }
+        Ok(())
+    }
+}
+
+fn add_group(
+    arm: &mut MetricArm,
+    measurement: Option<&Digest>,
+    sources: &[EvalRevisionSource],
+    mixed: bool,
+    counts: &Counts,
+    seen: &mut HashSet<GroupKey>,
+) {
+    let mut identities: Vec<_> = sources
+        .iter()
+        .map(|source| {
+            (
+                source.kind.0.clone(),
+                source.source_id.as_str().into(),
+                source.revision.get(),
+                source.disposition.0.clone(),
+            )
+        })
+        .collect();
+    identities.sort_unstable();
+    let key = (
+        measurement.map(|digest| digest.as_str().to_owned()),
+        mixed,
+        identities,
+    );
+    let new_run = seen.insert(key.clone());
+    let group = arm.groups.entry(key).or_insert_with(|| Group {
+        measurement: measurement.cloned(),
+        sources: sources.to_vec(),
+        mixed,
+        runs: 0,
+        counts: Counts::default(),
+    });
+    group.runs += usize::from(new_run);
+    group.counts.add(counts);
+}
+
+fn production_attribution(
+    report: &Report,
+    subject: &SubjectComparison,
+    revision: &SubjectRevision,
+    observed: &mut Revisions,
+) -> bool {
+    let mut found = false;
+    let mut matched = true;
+    for instance in &report.instances {
+        if instance.source.is_none() {
+            continue;
+        }
+        let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
+            matched = false;
+            continue;
+        };
+        found = true;
+        matched &= sources.0.iter().any(|source| {
+            subject.is_recorded_kind(&source.kind.0)
+                && source.source_id == subject.source_id
+                && source.revision == revision.revision
+                && source.disposition.0 == "Included"
+        });
+        for source in &sources.0 {
+            if source.disposition.0 == "Included" {
+                observed
+                    .entry((source.kind.0.clone(), source.source_id.as_str().into()))
+                    .or_default()
+                    .insert(source.revision.get());
+            }
+        }
+    }
+    found && matched
+}
+
+pub(super) fn revision_changes(
+    subject: &SubjectComparison,
+    baseline: &Arm,
+    candidate: &Arm,
+) -> Vec<RecordedRevisionChange> {
+    baseline
+        .revisions
+        .iter()
+        .filter_map(|((kind, source), baseline)| {
+            if subject.is_recorded_kind(kind) && source == subject.source_id.as_str() {
+                return None;
+            }
+            let candidate = candidate.revisions.get(&(kind.clone(), source.clone()))?;
+            let revisions = |versions: &HashSet<i64>| {
+                let mut versions: Vec<_> = versions.iter().copied().collect();
+                versions.sort_unstable();
+                versions
+                    .into_iter()
+                    .map(|version| Revision::new(version).expect("recorded revision"))
+                    .collect()
+            };
+            baseline
+                .is_disjoint(candidate)
+                .then(|| RecordedRevisionChange {
+                    kind: BoundedText(kind.clone()),
+                    source_id: Id::new(source).expect("recorded id"),
+                    baseline: revisions(baseline),
+                    candidate: revisions(candidate),
+                })
+        })
+        .collect()
+}
+
+pub(super) struct Trials {
+    pub baseline: Arm,
+    pub candidate: Arm,
+    pub case_ids: Vec<Id>,
+    pub mismatch: bool,
+}
+
+pub(super) fn collect_trial(
+    read: &dyn ReadSnapshot,
+    definition: &ComparisonDefinition,
+    measurement: &Digest,
+    settings: &TrialSettings,
+    cases: &[FrozenCase],
+    pairs: &[TrialPair],
+) -> Result<Trials, StorageError> {
+    if pairs.len() > MAX_RUNS_PER_ARM {
+        return Err(invalid("too many trial runs"));
+    }
+    let mut trials = Trials {
+        baseline: Arm::new(definition),
+        candidate: Arm::new(definition),
+        case_ids: vec![],
+        mismatch: false,
+    };
+    let mut seen = HashSet::new();
+    let cases: std::collections::HashMap<_, _> =
+        cases.iter().map(|case| (&case.id, case)).collect();
+    for pair in pairs {
+        let case = cases
+            .get(&pair.case_id)
+            .ok_or_else(|| invalid("trial case was not frozen"))?;
+        trials.case_ids.push(pair.case_id.clone());
+        for (candidate, arm, run, report) in [
+            (
+                false,
+                &mut trials.baseline,
+                &pair.baseline,
+                &pair.baseline_report,
+            ),
+            (
+                true,
+                &mut trials.candidate,
+                &pair.candidate,
+                &pair.candidate_report,
+            ),
+        ] {
+            if !seen.insert(&run.transcript.session_id) {
+                return Err(invalid("a trial session appears more than once"));
+            }
+            let source = WorkSource::Session {
+                session_id: run.transcript.session_id.clone(),
+            };
+            let report = report
+                .as_ref()
+                .map(|id| load(read.evals(), &source, id))
+                .transpose()?;
+            let measured_boundary = report.as_ref().is_none_or(|report| {
+                report.boundary
+                    == Boundary::Session(
+                        run.transcript.revision.get(),
+                        run.transcript.sequence.get(),
+                    )
+            });
+            let matched = measured_boundary
+                && run.matches(
+                    &definition.subject,
+                    candidate,
+                    &case.snapshot,
+                    Some(&case.fixture),
+                    settings,
+                )
+                && run.recorded_at_boundary(read)?;
+            trials.mismatch |= !matched;
+            let revision = if candidate {
+                &definition.subject.candidate
+            } else {
+                &definition.subject.baseline
+            };
+            arm.add(
+                source,
+                report,
+                None,
+                definition,
+                measurement,
+                revision,
+                matched,
+                false,
+            )?;
+        }
+    }
+    Ok(trials)
+}
+
+pub(super) fn collect_production(
+    read: &dyn ReadSnapshot,
+    definition: &ComparisonDefinition,
+    measurement: &Digest,
+    cohort: &ProductionCohort,
+    candidate: bool,
+    seen: &mut HashSet<WorkSource>,
+) -> Result<Arm, StorageError> {
+    if cohort.runs.len() > MAX_RUNS_PER_ARM || cohort.from_ms.get() >= cohort.until_ms.get() {
+        return Err(invalid("invalid production cohort bounds"));
+    }
+    let mut arm = Arm::new(definition);
+    arm.evidence.period = Some((cohort.from_ms.clone(), cohort.until_ms.clone()));
+    let mut strata = BTreeMap::new();
+    for run in &cohort.runs {
+        if !seen.insert(run.source.clone()) {
+            return Err(invalid("production cohorts reuse a source"));
+        }
+        let (project, at_ms) = source_details(read, &run.source)?;
+        if !(cohort.from_ms.get()..cohort.until_ms.get()).contains(&at_ms) {
+            return Err(invalid(
+                "production source falls outside the declared cohort period",
+            ));
+        }
+        let stratum = &run.stratum;
+        for label in [
+            &stratum.task_kind,
+            &stratum.task_size,
+            &stratum.model,
+            &stratum.routing,
+        ] {
+            label.check().map_err(StorageError::InvalidRecord)?;
+        }
+        let key = (
+            project
+                .as_ref()
+                .map(|project| project.0.as_str().to_owned()),
+            stratum.task_kind.0.clone(),
+            stratum.task_size.0.clone(),
+            stratum.model.0.clone(),
+            stratum.routing.0.clone(),
+        );
+        let count = strata.entry(key).or_insert_with(|| CohortStratumCount {
+            project,
+            stratum: stratum.clone(),
+            runs: 0,
+        });
+        count.runs += 1;
+        let load_report = |report: &Option<RecordedGrade>| {
+            report
+                .as_ref()
+                .map(|id| load(read.evals(), &run.source, id))
+                .transpose()
+        };
+        let report = load_report(&run.report)?;
+        let prior = load_report(&run.prior_report)?;
+        if let Some(prior) = &prior {
+            if !report.as_ref().is_some_and(|new| {
+                new.id != prior.id
+                    && new.boundary == prior.boundary
+                    && new.evidence == prior.evidence
+            }) {
+                return Err(invalid(
+                    "regrade must use the same retained source boundary and evidence",
+                ));
+            }
+        }
+        let eligible = report.as_ref().is_none_or(|report| report.finalized);
+        let revision = if candidate {
+            &definition.subject.candidate
+        } else {
+            &definition.subject.baseline
+        };
+        arm.add(
+            run.source.clone(),
+            report,
+            prior,
+            definition,
+            measurement,
+            revision,
+            eligible,
+            true,
+        )?;
+    }
+    arm.evidence.strata = strata.into_values().collect();
+    Ok(arm)
+}
+
+fn source_details(
+    read: &dyn ReadSnapshot,
+    source: &WorkSource,
+) -> Result<(Option<ProjectId>, i64), StorageError> {
+    match source {
+        WorkSource::Session { session_id } => read
+            .sessions()
+            .session(session_id)?
+            .map(|session| (session.project_id, session.created_at_ms)),
+        WorkSource::McpCommand {
+            project_id,
+            command_id,
+        } => read
+            .evals()
+            .mcp_command_event(project_id, command_id)?
+            .map(|event| (Some(project_id.clone()), event.created_at_ms)),
+    }
+    .ok_or_else(|| invalid("unknown production evidence source"))
+}
+
+#[derive(PartialEq, Eq)]
+enum Boundary {
+    Session(i64, i64),
+    McpCommand(i64),
+}
+
+struct Report {
+    id: Id,
+    binding: Digest,
+    evidence: Digest,
+    measurement: Digest,
+    suite: EvalSuiteSnapshot,
+    instances: Vec<EvalInstanceResult>,
+    boundary: Boundary,
+    finalized: bool,
+}
+
+impl Report {
+    fn measured_under(&self, definition: &ComparisonDefinition, binding: &Digest) -> bool {
+        let measurement = &definition.measurement;
+        let expected = match self.boundary {
+            Boundary::Session(..) => Some(&measurement.session_evaluator),
+            Boundary::McpCommand(..) => measurement.mcp_evaluator.as_ref(),
+        };
+        &self.binding == binding
+            && expected == Some(&self.measurement)
+            && measurement.suite_id == self.suite.id
+            && measurement.suite_revision == self.suite.revision
+            && definition.metrics.len() == self.suite.checks.0.len()
+            && definition.metrics.iter().all(|metric| {
+                self.suite
+                    .checks
+                    .0
+                    .iter()
+                    .any(|check| check.id == metric.check_id)
+            })
+    }
+}
+
+fn load(
+    read: &dyn EvalRead,
+    source: &WorkSource,
+    grade: &RecordedGrade,
+) -> Result<Report, StorageError> {
+    let id = &grade.report_id;
+    match source {
+        WorkSource::Session { session_id } => {
+            let row = read
+                .eval_run(id)?
+                .ok_or_else(|| invalid("unknown recorded eval report"))?;
+            let report = super::super::stored_report(row.report)?;
+            if &report.id != id
+                || row.session_id != *session_id
+                || report.session_id != *session_id
+                || row.suite_id != report.suite.id
+                || row.suite_revision != report.suite.revision.get()
+                || row.session_revision != report.session_revision.get()
+                || row.session_sequence != report.session_sequence.get()
+                || row.measurement_digest != report.measurement_digest.as_str()
+                || report.runs.0.len() != 1
+                || report.runs.0[0].session_id != *session_id
+            {
+                return Err(invalid(
+                    "recorded eval report does not attest the selected session",
+                ));
+            }
+            Ok(Report {
+                id: report.id,
+                binding: grade.measurement_binding.clone(),
+                evidence: report.evidence_digest,
+                measurement: report.measurement_digest,
+                suite: report.suite,
+                instances: report
+                    .runs
+                    .0
+                    .into_iter()
+                    .flat_map(|run| run.instances.0)
+                    .collect(),
+                boundary: Boundary::Session(row.session_revision, row.session_sequence),
+                finalized: true,
+            })
+        }
+        WorkSource::McpCommand {
+            project_id,
+            command_id,
+        } => {
+            let row = read
+                .mcp_eval_run(id)?
+                .ok_or_else(|| invalid("unknown recorded MCP eval report"))?;
+            let report: EvalMcpCommandReport = serde_json::from_value(row.report)
+                .map_err(|_| invalid("stored MCP eval report"))?;
+            report.check().map_err(StorageError::InvalidRecord)?;
+            if &report.id != id
+                || row.project_id != *project_id
+                || row.command_id != *command_id
+                || report.source.project_id != *project_id
+                || report.source.command_id != *command_id
+                || row.source_sequence != report.source.sequence.get()
+                || row.measurement_digest != report.measurement_digest.as_str()
+                || row.evidence_digest != report.evidence_digest.as_str()
+            {
+                return Err(invalid(
+                    "recorded MCP eval report does not attest the selected command",
+                ));
+            }
+            Ok(Report {
+                id: report.id,
+                binding: grade.measurement_binding.clone(),
+                evidence: report.evidence_digest,
+                measurement: report.measurement_digest,
+                suite: report.suite,
+                instances: report.run.instances.0,
+                boundary: Boundary::McpCommand(row.source_sequence),
+                finalized: row.source_final,
+            })
+        }
+    }
+}

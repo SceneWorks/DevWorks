@@ -14,6 +14,10 @@ use devworks_core::services::evals::{
     EvalService,
     skill_delivery::{SkillDeliveryPeriod, SkillDeliveryReport, SkillDeliveryScope},
 };
+use devworks_core::services::evals::comparison::{
+    self, ComparisonCohorts, ComparisonDefinition, ComparisonEvidence, ContrastClaim,
+    PairedContrast, PairedContrastDefinition, TrialRun,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -81,6 +85,33 @@ impl EvalSupervisor {
                 "skill delivery report task failed",
             )
         })?
+    }
+
+    /// Read recorded cohorts through the same coherent store used for grading.
+    /// Cohort membership and trial receipts are supplied by trusted runtime callers.
+    pub async fn compare_recorded(
+        &self,
+        definition: ComparisonDefinition,
+        cohorts: ComparisonCohorts,
+    ) -> Result<ComparisonEvidence, StorageError> {
+        store::read(&self.store, move |snapshot| {
+            comparison::compare_recorded(snapshot, definition, &cohorts)
+        })
+        .await
+    }
+
+    /// Resolve both arms' claim links against the exact frozen trial transcript boundaries.
+    pub async fn paired_contrast(
+        &self,
+        definition: PairedContrastDefinition,
+        baseline: Vec<TrialRun>,
+        candidate: Vec<TrialRun>,
+        claims: Vec<ContrastClaim>,
+    ) -> Result<PairedContrast, StorageError> {
+        store::read(&self.store, move |snapshot| {
+            comparison::paired_contrast(snapshot, definition, &baseline, &candidate, &claims)
+        })
+        .await
     }
 
     pub fn watch(&self) -> watch::Receiver<Option<EvalPass>> {
