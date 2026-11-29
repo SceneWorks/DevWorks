@@ -62,6 +62,7 @@ pub fn prepared_sources(
         return Ok(None);
     }
     let mut out = Vec::new();
+    let mut delivered = std::collections::BTreeMap::new();
     for entry in &delivery.sources {
         if !matches!(entry.disposition, SkillDisposition::Included)
             || !qualified.revisions.contains(&entry.skill)
@@ -81,11 +82,28 @@ pub fn prepared_sources(
             entry.skill.revision.get(),
             &row.content_digest,
         );
+        delivered.insert(
+            entry.skill.instruction_id.as_str(),
+            (entry.skill.revision.get(), row.content_digest),
+        );
     }
     // A disabled item may expose a lower-precedence definition of the same name. Record
     // what the native selection actually delivered for this logical source.
     use crate::services::instructions::{Standing, skill_items_considering};
     let catalog = skill_items_considering(read.instructions(), attempt.project_id.as_ref(), None)?;
+    let mut effective = std::collections::BTreeMap::new();
+    let mut conflicts = std::collections::BTreeSet::new();
+    for (item, standing) in &catalog {
+        match standing {
+            Standing::Effective => {
+                effective.insert(item.name.to_ascii_lowercase(), &item.id);
+            }
+            Standing::Conflict => {
+                conflicts.insert(item.name.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
     for (item, status) in &catalog {
         if *status != Standing::Inactive
             || item.enabled
@@ -94,34 +112,15 @@ pub fn prepared_sources(
         {
             continue;
         }
-        let same_name = || {
-            catalog
-                .iter()
-                .filter(|(other, _)| other.name.eq_ignore_ascii_case(&item.name))
-        };
-        if same_name().any(|(_, status)| *status == Standing::Conflict) {
+        let name = item.name.to_ascii_lowercase();
+        if conflicts.contains(&name) {
             return Ok(None);
         }
-        if let Some((effective, _)) = same_name().find(|(_, status)| *status == Standing::Effective)
-        {
-            let Some(selected) = delivery
-                .sources
-                .iter()
-                .find(|s| s.skill.instruction_id == effective.id)
-            else {
+        if let Some(effective_id) = effective.get(&name) {
+            let Some((n, digest)) = delivered.get(effective_id.as_str()) else {
                 return Ok(None);
             };
-            let n = selected.skill.revision.get();
-            let Some(actual) = read.instructions().instruction_revision(&effective.id, n)? else {
-                return Ok(None);
-            };
-            add(
-                &mut out,
-                "eval.skill",
-                item.id.clone(),
-                n,
-                &actual.content_digest,
-            );
+            add(&mut out, "eval.skill", item.id.clone(), *n, digest);
         } else {
             let digest = canonical_digest(&serde_json::json!({"enabled":false,"item":item.id}))
                 .map_err(|_| super::invalid("disabled skill"))?;

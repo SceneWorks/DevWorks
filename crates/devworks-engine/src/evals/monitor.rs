@@ -75,7 +75,7 @@ impl EvalSupervisor {
                     }
                     service.grade_monitored(&*store, &session, &suite, &stopped)?;
                 }
-                let Some((evidence, sequence)) =
+                let Some((evidence, observation, sequence)) =
                     read_snapshot(&*store, &Default::default(), |read| {
                         let active = monitor::applicable_suites(
                             read,
@@ -91,19 +91,20 @@ impl EvalSupervisor {
                         let Some(cohorts) = monitor::cohorts(read, &adoption, &suite)? else {
                             return Ok(None);
                         };
+                        let observation = monitor::comparison_id(&adoption, &cohorts)?;
+                        if read.history().event(&observation)?.is_some() {
+                            return Ok(None);
+                        }
                         let evidence = comparison::compare_recorded(
                             read,
                             cohorts.definition,
                             &cohorts.cohorts,
                         )?;
-                        if read
-                            .history()
-                            .event(&monitor::comparison_id(&adoption, &evidence)?)?
-                            .is_some()
-                        {
-                            return Ok(None);
-                        }
-                        Ok(Some((evidence, read.stamp().committed_sequence)))
+                        Ok(Some((
+                            evidence,
+                            observation,
+                            read.stamp().committed_sequence,
+                        )))
                     })?
                 else {
                     return Ok(());
@@ -117,7 +118,7 @@ impl EvalSupervisor {
                     if tx.committed_sequence()? != sequence {
                         return Ok(());
                     }
-                    monitor::publish(tx, &adoption, &suite, &evidence)
+                    monitor::publish(tx, &adoption, &suite, &evidence, observation)
                 })
             })
             .await

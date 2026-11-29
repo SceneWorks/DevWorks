@@ -251,6 +251,16 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         let app=boot(composition(&h,store.clone(),vec![])).await.unwrap();
         app.evals().tick().await.unwrap();
         let project=ProjectId(id("project"));
+        let binding = read(&*store, |read| {
+            let suites = devworks_core::services::evals::monitor::applicable_suites(read, &ConfigScope::Project(project.clone()), &subject().subject)?;
+            suites[0].measurement.binding()
+        });
+        let group = devworks_core::fingerprint::canonical_digest(&json!(["recurring-eval-failure",project,binding,"check"])).unwrap();
+        let detail = app.eval_regression(&ctx, &id(&group)).unwrap();
+        let inspected = detail["inspected"].as_array().unwrap();
+        assert_eq!(inspected.len(), 2);
+        assert_ne!(inspected[0]["fingerprint"], inspected[1]["fingerprint"]);
+        assert!(inspected.iter().all(|sample| sample["source"].is_object() && sample["selection"]["step"]["entryId"].is_string()));
         let mut reviews=Vec::new();
         for name in ["after-0","after-1","after-2"] {
             let report=reports(&*store,name).into_iter().next().unwrap();
@@ -314,6 +324,93 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         let stored=read(&*store,|r|r.knowledge().knowledge_history_at(&id(claim),1)).unwrap();
         assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["status"],"validated_on_other_project");
         assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["projects"],json!(["held-out-origin"]));
+        let current_project=project.clone();
+        let binding=write(&*store,move|tx|{
+            let mut item=tx.instructions().instruction_item(&id("validation"))?.unwrap();
+            let mut revision=tx.instructions().instruction_revision(&item.id,2)?.unwrap();
+            revision.revision=3;
+            revision.content_digest=digest("motivating project case").as_str().to_owned();
+            revision.origin["suite"]["comparison"]["caseProjects"]["cases/held-out.json"]["project"]=json!(current_project);
+            tx.instructions().insert_instruction_revision(&revision)?;
+            item.version+=1;item.active_revision=Some(3);item.latest_revision=3;
+            tx.instructions().update_instruction_item(&item)?;
+            devworks_core::services::evals::measurement::resolve(&item,&revision)?.unwrap().measurement.binding()
+        }).unwrap();
+        let mut stale_validation=make_validated();
+        stale_validation.general_validation.push((project.clone(),pairs[0].candidate_run.clone()));
+        assert!(app.draft_eval_improvements(&ctx,stale_validation).is_err());
+        assert!(app.draft_eval_improvements(&ctx,make_validated()).is_err());
+        let fresh=super::native_sources::bound_native_receipts(&*store,&project,&cases,binding,Some("new native preparation".into()),[true,true]);
+        let mut local_only=make_validated();
+        local_only.general_validation.push((project.clone(),fresh[0].candidate_run.clone()));
+        let local_result=app.draft_eval_improvements(&ctx,local_only).unwrap();
+        let record=json!(local_result.into_iter().next().unwrap().unwrap());
+        let local_claim=record["receipt"]["decision"]["result"]["value"]["claimIds"][0].as_str().unwrap();
+        let stored=read(&*store,|r|r.knowledge().knowledge_history_at(&id(local_claim),1)).unwrap();
+        assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["status"],"validated_only_on_motivating_project");
+        assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["projects"],json!([project]));
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn monitor_confirmed_role_rollback_preserves_later_settings_through_the_native_owner() {
+    use devworks_core::{
+        services::{
+            approvals::requests,
+            notifications::{self, NotificationDraft},
+        },
+        settings::{
+            catalog::{AgentRole, descriptor},
+            model,
+        },
+    };
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store=h.open();
+        seed_work(&*store);
+        let ctx=principal(&*store,"comparison-owner",PrincipalKind::Human);
+        let mut ports=composition(&h,store.clone(),vec![]);
+        ports.application.settings=Some(devworks_engine::SettingsPorts{roles:Arc::new(devworks_core::authority::HostRoles{store:store.clone()}),paths:Arc::new(devworks_adapters::paths::FsPathProbe)});
+        let app=boot(ports).await.unwrap();
+        let owned=ConfigScope::Workspace;
+        let before=read(&*store,|r|Ok(model::effective_values(&model::current_chain(r.configuration(),&owned)?)));
+        let save=|role:AgentRole,text:&str,request:&str|{
+            let revision=read(&*store,|r|Ok(model::current_chain(r.configuration(),&owned)?[0].revision));
+            let key=role.instructions_key();
+            let args=json!({"scope":{"kind":"Workspace"},"expectedRevision":revision.to_string(),"entries":[{"key":key,"value":{"schema":descriptor(key).unwrap().schema_ref(),"value":text}}]});
+            let binding=devworks_core::registry::find("settings.save_revision").unwrap().revisions.iter().max().unwrap().0;
+            let frame=requests::frame("settings.save_revision",binding,&args,request).unwrap();
+            let reply=app.command(&ctx,"settings.save_revision",frame.to_string().as_bytes()).unwrap();
+            assert!(matches!(&reply,devworks_core::protocol::CommandReply::Recorded{receipt,..} if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
+        };
+        save(AgentRole::Worker,"Adopt the candidate worker instructions.","worker");
+        save(AgentRole::CodeReviewer,"Keep this independently edited review policy.","reviewer");
+        let stage=|key:&str|{
+            let event=EventId(id(key));let copy=event.clone();
+            write(&*store,move|tx|{
+                let scope=ConfigScope::Workspace;
+                let source=devworks_core::services::instructions::role_item_id(AgentRole::Worker,&scope);
+                let change=Adoption::from_event(tx.evals().current_eval_adoption(&source,&scope)?.unwrap())?.unwrap();
+                let rollback=rollback_proposal(tx,&change)?;
+                assert!(matches!(&rollback,RollbackProposal::Review{operation,arguments} if operation=="settings.save_revision" && arguments["entries"].as_array().unwrap().len()==1),"{rollback:?}");
+                let actor=tx.store().host_actor.clone();
+                tx.history().append(NewEvent{id:copy.clone(),actor,project_id:None,root_id:None,operation_id:None,aggregate_kind:"eval_regression".into(),aggregate_id:source.as_str().into(),aggregate_revision:change.subject.candidate.revision.get(),kind:"EvalRegressionObserved".into(),payload:json!({"adoption":change.event.id,"rollback":rollback})})?;
+                tx.decisions().bind_notification_user(&ActorId(id("comparison-owner")))?;
+                notifications::publish(tx,&NotificationDraft{source:format!("eval-regression-{}",copy.0.as_str()),category:notifications::FAILURE.into(),decision_id:None,project_id:None,root_id:None,title:"Review measured role rollback".into(),body:"Fixture regression".into(),links:vec![],requires_input:true,priority:1})
+            }).unwrap();
+            event
+        };
+        let recommendation=stage("reviewed-worker-regression");
+        let reply=app.confirm_eval_rollback(&ctx,&recommendation.0).unwrap().unwrap();
+        assert!(matches!(&reply,devworks_core::protocol::CommandReply::Recorded{receipt,..} if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
+        let after=read(&*store,|r|Ok(model::effective_values(&model::current_chain(r.configuration(),&owned)?)));
+        assert_eq!(after[AgentRole::Worker.instructions_key()],before[AgentRole::Worker.instructions_key()]);
+        assert_eq!(after[AgentRole::CodeReviewer.instructions_key()],json!("Keep this independently edited review policy."));
+        save(AgentRole::Worker,"Second adopted worker policy.","worker-second");
+        let stale=stage("stale-reviewed-worker");
+        save(AgentRole::Worker,"Keep this later worker edit.","worker-later");
+        assert!(app.confirm_eval_rollback(&ctx,&stale.0).is_err());
         app.shutdown().await;
     });
 }

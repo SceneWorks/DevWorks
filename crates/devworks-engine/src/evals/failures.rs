@@ -224,11 +224,17 @@ impl Runtime {
                             &receipt.subject,
                             receipt.subject_revision.revision.get(),
                         )?;
+                        let role_setting = matches!(draft.subject.kind, EvalSubjectKind::Role)
+                            && devworks_core::settings::catalog::AgentRole::parse(
+                                &draft.subject.name.0,
+                            )
+                            .is_some()
+                            && canonical_digest(&json!(draft.edit)).ok().as_deref()
+                                == Some(receipt.subject_revision.content.as_str());
                         if !instruction.is_some_and(|r| {
                             r.content_digest == receipt.subject_revision.content.as_str()
                                 && r.content["sha256"] == raw
-                        }) && canonical_digest(&json!(draft.edit)).ok().as_deref()
-                            != Some(receipt.subject_revision.content.as_str())
+                        }) && !role_setting
                         {
                             return Err(bad(
                                 "Validated general instruction bytes differ from the proposed edit",
@@ -271,6 +277,14 @@ impl Runtime {
                 {
                     return Err(bad(
                         "This general proposal requires a successful case from another project in its current applicable suites",
+                    ));
+                }
+                if general
+                    && (validation.status == "requires_motivating_project_validation"
+                        || !validation.failed_receipts.is_empty())
+                {
+                    return Err(bad(
+                        "The candidate requires a successful current validation before this general proposal can be drafted",
                     ));
                 }
                 let args = failure_review::proposal_input(

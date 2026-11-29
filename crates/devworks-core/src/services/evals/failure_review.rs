@@ -368,6 +368,10 @@ pub fn case_validation(
         .iter()
         .flat_map(|s| s.case_projects.values())
         .any(|c| &c.project != motivating);
+    let motivating_cases = suites
+        .iter()
+        .flat_map(|s| s.case_projects.values())
+        .any(|c| &c.project == motivating);
     let unknown = unbound_cases
         + suites
             .iter()
@@ -428,6 +432,8 @@ pub fn case_validation(
         "validated_on_other_project"
     } else if other {
         "requires_other_project_validation"
+    } else if projects.is_empty() && motivating_cases {
+        "requires_motivating_project_validation"
     } else if projects.is_empty() {
         "unvalidated"
     } else if unknown > 0 {

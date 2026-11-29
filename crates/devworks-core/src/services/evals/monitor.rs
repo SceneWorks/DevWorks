@@ -839,18 +839,24 @@ pub fn cohorts(
 
 /// Persist the first observed period for each distinct set of source reports, comparison
 /// strata and measurement outcomes. Merely moving the wall clock does not create history.
-pub fn comparison_id(a: &Adoption, e: &ComparisonEvidence) -> Result<EventId, StorageError> {
+pub fn comparison_id(a: &Adoption, cohorts: &MonitorCohorts) -> Result<EventId, StorageError> {
+    let ComparisonCohorts::Production {
+        baseline,
+        candidate,
+        overlapping_changes,
+    } = &cohorts.cohorts
+    else {
+        return Err(invalid("expected production cohorts"));
+    };
+    // Reports and transcript batches are immutable. Their identities plus the full
+    // assignment of runs to strata are enough to avoid reloading unchanged transcripts.
     let key = canonical_digest(&json!([
         "production-comparison",
         a.event.id,
-        e.definition().binding()?,
-        e.baseline().reports,
-        e.candidate().reports,
-        e.baseline().strata,
-        e.candidate().strata,
-        e.metrics(),
-        e.overlapping_changes(),
-        e.recorded_revision_changes()
+        cohorts.definition.binding()?,
+        baseline.runs,
+        candidate.runs,
+        overlapping_changes
     ]))
     .map_err(|_| invalid("production comparison identity"))?;
     Ok(EventId(Id::new(key).map_err(invalid)?))
@@ -861,8 +867,8 @@ pub fn publish(
     a: &Adoption,
     suite: &ResolvedSuite,
     evidence: &ComparisonEvidence,
+    observed: EventId,
 ) -> Result<(), StorageError> {
-    let observed = comparison_id(a, evidence)?;
     if tx.history().event(&observed)?.is_some() {
         return Ok(());
     }
