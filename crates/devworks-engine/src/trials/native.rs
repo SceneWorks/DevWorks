@@ -38,6 +38,9 @@ pub struct TrialArm {
     pub max_tokens: u32,
     pub temperature: Option<f64>,
     pub check_id: Id,
+    /// Full suite measurement resolved by the owner before sealing this arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_binding: Option<Digest>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Manifest {
@@ -699,6 +702,8 @@ fn receipt(
             && run.unavailable.as_deref() != Some("contaminated"),
         check_id: arm.check_id.clone(),
         measurement: case.measurement_digest(&arm.check_id),
+        measurement_binding: arm.measurement_binding.clone(),
+        case_identity: Some(case.case_identity()),
         score: run.score,
         passed: run.passed,
         unavailable: run.unavailable.clone(),

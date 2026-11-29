@@ -123,6 +123,15 @@ pub fn revision_context(
     session: &StoredSession,
     step: &StoredEntry,
 ) -> Result<EvalRevisionContext, StorageError> {
+    revision_evidence(read, session, step).map(|(context, _)| context)
+}
+
+/// The complete host-recorded manifest and the material it attested at this step.
+pub(super) fn revision_evidence(
+    read: &dyn SessionRead,
+    session: &StoredSession,
+    step: &StoredEntry,
+) -> Result<(EvalRevisionContext, Vec<ContextSourceInput>), StorageError> {
     if step.session_id != session.id
         || step.sequence < 1
         || step.sequence > session.last_durable_sequence()
@@ -153,18 +162,18 @@ pub fn revision_context(
                 .take(128)
                 .map(input)
                 .collect::<Result<_, _>>()?;
-            return Ok(EvalRevisionContext::Mixed {
+            return Ok((EvalRevisionContext::Mixed {
                 context_epoch: Counter::new(step.context_epoch).map_err(invalid)?,
                 sources: BoundedList(inputs.iter().map(wire).collect::<Result<_, _>>()?),
                 reason: BoundedText("historical evaluation revision evidence exceeds the 4096-record attribution read bound".into()),
-            });
+            }, vec![]));
         }
         after = next;
         if !more {
             break;
         }
     }
-    evaluate(&rows, step.context_epoch)
+    evaluate_with_material(&rows, step.context_epoch)
 }
 
 /// Reuse the verified boundary's manifest identity without including recording positions.
@@ -179,6 +188,13 @@ pub(super) fn evaluate(
     rows: &[StoredContextSource],
     epoch: i64,
 ) -> Result<EvalRevisionContext, StorageError> {
+    evaluate_with_material(rows, epoch).map(|(context, _)| context)
+}
+
+fn evaluate_with_material(
+    rows: &[StoredContextSource],
+    epoch: i64,
+) -> Result<(EvalRevisionContext, Vec<ContextSourceInput>), StorageError> {
     let context_epoch = Counter::new(epoch).map_err(invalid)?;
     let marker = rows.iter().rev().find(|s| s.kind == MANIFEST_KIND);
     let mut reason = "missing complete historical evaluation revision manifest";
@@ -210,10 +226,13 @@ pub(super) fn evaluate(
             && m.token_estimate == 0
             && m.source_id.as_str() == digest(&inputs)?
         {
-            return Ok(EvalRevisionContext::Exact {
-                context_epoch,
-                sources: BoundedList(inputs.iter().map(wire).collect::<Result<_, _>>()?),
-            });
+            return Ok((
+                EvalRevisionContext::Exact {
+                    context_epoch,
+                    sources: BoundedList(inputs.iter().map(wire).collect::<Result<_, _>>()?),
+                },
+                inputs,
+            ));
         }
         reason = "historical evaluation revisions are incomplete, truncated, changed without a manifest, or have a mismatched manifest";
     }
@@ -221,17 +240,20 @@ pub(super) fn evaluate(
     if inputs.len() > 128 {
         reason = "historical evaluation revision evidence exceeds the 128-source result bound";
     }
-    Ok(EvalRevisionContext::Mixed {
-        context_epoch,
-        sources: BoundedList(
-            inputs
-                .iter()
-                .take(128)
-                .map(wire)
-                .collect::<Result<_, _>>()?,
-        ),
-        reason: BoundedText(reason.into()),
-    })
+    Ok((
+        EvalRevisionContext::Mixed {
+            context_epoch,
+            sources: BoundedList(
+                inputs
+                    .iter()
+                    .take(128)
+                    .map(wire)
+                    .collect::<Result<_, _>>()?,
+            ),
+            reason: BoundedText(reason.into()),
+        },
+        vec![],
+    ))
 }
 
 #[cfg(test)]

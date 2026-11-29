@@ -136,6 +136,11 @@ impl FrozenTrial {
             c.review_approved,
         ))
     }
+    /// Substantive case identity. Recapturing the same task and fixture retains this identity.
+    pub fn case_identity(&self) -> Digest {
+        digest(&("trial-case-v1", &self.case.task, self.fixture_digest()))
+    }
+
     /// Identity of the private deterministic grader and every accepted answer for this check.
     pub fn measurement_digest(&self, check: &Id) -> Digest {
         digest(&("trial-grade-v1", check, &self.case.grade))

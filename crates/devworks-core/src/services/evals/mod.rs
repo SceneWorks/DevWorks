@@ -3,6 +3,7 @@
 //! Supplied suite snapshots are measurements for this run, not activated or gating suites.
 pub mod attribution;
 pub mod automatic;
+pub mod comparison;
 mod mcp;
 pub mod records;
 pub mod rubric;
@@ -86,6 +87,66 @@ impl EvalService {
         suite: &EvalSuiteSnapshot,
         stopped: &dyn Fn() -> bool,
     ) -> Result<EvalReport, StorageError> {
+        self.grade_terminal(store, session_id, suite, None, None, None, stopped)?
+            .ok_or_else(|| invalid("eval session is no longer terminal"))
+    }
+
+    /// Host grading owner issues a new immutable report for the exact resolved measurement.
+    pub fn grade_for_comparison(
+        &self,
+        store: &dyn ApplicationStore,
+        session_id: &Id,
+        suite: &EvalSuiteSnapshot,
+        measurement: &comparison::MeasurementRevision,
+    ) -> Result<EvalReport, StorageError> {
+        let binding = measurement.validate_recorded(suite, &session_measurement(suite)?, false)?;
+        self.grade_terminal(
+            store,
+            session_id,
+            suite,
+            Some(&binding),
+            None,
+            None,
+            &|| false,
+        )?
+        .ok_or_else(|| invalid("eval session is no longer terminal"))
+    }
+
+    /// Regrade only when the original report's exact terminal source remains available.
+    pub fn regrade_for_comparison(
+        &self,
+        store: &dyn ApplicationStore,
+        session_id: &Id,
+        suite: &EvalSuiteSnapshot,
+        measurement: &comparison::MeasurementRevision,
+        prior: &Id,
+        owner: &InvocationContext,
+    ) -> Result<Option<EvalReport>, StorageError> {
+        let binding = measurement.validate_recorded(suite, &session_measurement(suite)?, false)?;
+        match self.grade_terminal(
+            store,
+            session_id,
+            suite,
+            Some(&binding),
+            Some(prior),
+            Some(owner),
+            &|| false,
+        ) {
+            Err(StorageError::RevisionConflict(_)) => Ok(None),
+            result => result,
+        }
+    }
+
+    fn grade_terminal(
+        &self,
+        store: &dyn ApplicationStore,
+        session_id: &Id,
+        suite: &EvalSuiteSnapshot,
+        binding: Option<&Digest>,
+        prior: Option<&Id>,
+        owner: Option<&InvocationContext>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<EvalReport>, StorageError> {
         suite.check().map_err(StorageError::InvalidRecord)?;
         let report = read_snapshot(store, &ReadOptions::default(), |snapshot| {
             let session = snapshot
@@ -93,29 +154,118 @@ impl EvalService {
                 .session(session_id)?
                 .ok_or_else(|| StorageError::InvalidRecord("unknown eval session".into()))?;
             if !automatic::automatically_eligible(snapshot.runs(), &session)? {
-                return Err(invalid("eval session is no longer terminal"));
+                return Ok(None);
             }
-            build_report(
+            let prior = prior
+                .map(|id| {
+                    let row = snapshot
+                        .evals()
+                        .eval_run(id)?
+                        .ok_or_else(|| invalid("unknown prior eval report"))?;
+                    if row.session_id != *session_id {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    stored_report(row.report)
+                })
+                .transpose()?;
+            if prior.as_ref().is_some_and(|prior| {
+                prior.session_revision.get() != session.revision
+                    || prior.session_sequence.get() != session.last_durable_sequence()
+            }) {
+                return Ok(None);
+            }
+            let report = build_report(
                 snapshot,
                 &session,
                 suite,
                 self.clock.now_ms().get(),
                 stopped,
                 true,
-            )
+                binding,
+            )?;
+            Ok(prior
+                .as_ref()
+                .is_none_or(|prior| prior.evidence_digest == report.evidence_digest)
+                .then_some(report))
         })?;
+        let Some(report) = report else {
+            return Ok(None);
+        };
         // Interrupted automatic work remains retryable after restart. Persisting a cancelled
         // report under this source identity would prevent catch-up from ever grading it.
         if stopped() {
             return Err(invalid("automatic grading stopped"));
         }
+        let binding = binding.cloned();
+        let owner = owner.cloned();
         run_write(store, WriteOptions::observed(), move |tx| {
-            persist(tx, &report, true)
+            if let Some(owner) = &owner {
+                authorize_regrade(tx, owner, report.project_id.as_ref())?;
+            }
+            persist(tx, &report, true, binding.as_ref()).map(Some)
         })
     }
 }
 
-fn stored_report(value: serde_json::Value) -> Result<EvalReport, StorageError> {
+fn authorize_regrade(
+    tx: &mut dyn WriteTransaction,
+    owner: &InvocationContext,
+    project: Option<&crate::protocol::ProjectId>,
+) -> Result<(), StorageError> {
+    use crate::context::PrincipalKind;
+    if owner.principal_kind() != PrincipalKind::Human
+        || owner.store_id() != &tx.store().store_id
+        || owner.restore_epoch().get() != tx.store().restore_epoch
+        || tx.actors().actor_kind(owner.principal())? != Some(PrincipalKind::Human)
+        || owner
+            .project_id()
+            .is_some_and(|scope| Some(scope) != project)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    if let Some(project) = project {
+        if !tx
+            .projects()
+            .project(project)?
+            .is_some_and(|project| project.lifecycle == crate::ports::storage::ACTIVE)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+    }
+    let policy = crate::authority::policy::resolve_policy(tx.configuration(), project)?;
+    if policy.profile.is_none()
+        || policy
+            .profile_source
+            .is_some_and(|source| source.revision > owner.policy_revision().get())
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
+}
+
+const GRADING_RECEIPT: &str = "nativeGradingReceipt";
+
+fn encode_report(
+    report: &impl serde::Serialize,
+    binding: Option<&Digest>,
+) -> Result<serde_json::Value, StorageError> {
+    let mut body = serde_json::to_value(report).map_err(|_| invalid("eval report"))?;
+    if let Some(binding) = binding {
+        body[GRADING_RECEIPT] =
+            serde_json::to_value(binding).map_err(|_| invalid("grading receipt"))?;
+    }
+    Ok(body)
+}
+
+fn take_grading_receipt(body: &mut serde_json::Value) -> Result<Option<Digest>, StorageError> {
+    body.as_object_mut()
+        .and_then(|object| object.remove(GRADING_RECEIPT))
+        .map(|value| serde_json::from_value(value).map_err(|_| invalid("stored grading receipt")))
+        .transpose()
+}
+
+fn stored_report(mut value: serde_json::Value) -> Result<EvalReport, StorageError> {
+    take_grading_receipt(&mut value)?;
     let report: EvalReport =
         serde_json::from_value(value).map_err(|_| invalid("stored eval report"))?;
     report.check().map_err(StorageError::InvalidRecord)?;
@@ -447,6 +597,13 @@ fn transaction_evidence_digest(
         .collect())
 }
 
+fn session_measurement(suite: &EvalSuiteSnapshot) -> Result<String, StorageError> {
+    crate::fingerprint::canonical_digest(
+        &serde_json::json!({"evaluator":"recorded-eval-v1","suite":suite}),
+    )
+    .map_err(|_| invalid("suite canonicalization"))
+}
+
 /// The evaluator holds only coherent read interfaces and never replays the observed work.
 fn build_report(
     snapshot: &dyn ReadSnapshot,
@@ -455,24 +612,24 @@ fn build_report(
     created_at_ms: i64,
     stopped: impl Fn() -> bool,
     abort_on_cancel: bool,
+    binding: Option<&Digest>,
 ) -> Result<EvalReport, StorageError> {
-    let measurement = crate::fingerprint::canonical_digest(
-        &serde_json::json!({"evaluator":"recorded-eval-v1","suite":suite}),
-    )
-    .map_err(|_| invalid("suite canonicalization"))?;
+    let measurement = session_measurement(suite)?;
     let evidence = snapshot_evidence_digest(snapshot, session, suite, &stopped)?;
-    let identity = sha256_hex(
-        format!(
-            "recorded-eval-v1|{}|{}|{}|{}|{}|{}",
-            snapshot.stamp().store_id.0.as_str(),
-            session.id.as_str(),
-            session.revision,
-            session.last_durable_sequence(),
-            measurement,
-            evidence
-        )
-        .as_bytes(),
+    let mut identity = format!(
+        "recorded-eval-v1|{}|{}|{}|{}|{}|{}",
+        snapshot.stamp().store_id.0.as_str(),
+        session.id.as_str(),
+        session.revision,
+        session.last_durable_sequence(),
+        measurement,
+        evidence
     );
+    if let Some(binding) = binding {
+        identity.push('|');
+        identity.push_str(binding.as_str());
+    }
+    let identity = sha256_hex(identity.as_bytes());
     if let Some(existing) = snapshot
         .evals()
         .eval_run(&Id::new(identity.clone()).map_err(|_| invalid("eval id"))?)?
@@ -706,6 +863,7 @@ fn persist(
     tx: &mut dyn WriteTransaction,
     report: &EvalReport,
     automatic: bool,
+    binding: Option<&Digest>,
 ) -> Result<EvalReport, StorageError> {
     let session = tx
         .sessions()
@@ -750,7 +908,7 @@ fn persist(
         measurement_digest: report.measurement_digest.as_str().into(),
         created_at_ms,
         source_watermark: report.source_watermark.get(),
-        report: serde_json::to_value(report).map_err(|_| invalid("report"))?,
+        report: encode_report(report, binding)?,
     })?;
     Ok(report.clone())
 }
@@ -788,6 +946,7 @@ impl CommandHandler for EvalService {
                 self.clock.now_ms().get(),
                 || env.stopped(self.clock.now_ms().get()),
                 true,
+                None,
             )
             .map(Ok)
         })?;
@@ -817,7 +976,7 @@ impl CommandHandler for EvalService {
                     .clone()?;
                 return Ok(DomainDecision::Applied {
                     result: OperationResult::EvalsGradeMcpCommand {
-                        value: mcp::persist(tx, &report, &event, false)?,
+                        value: mcp::persist(tx, &report, &event, false, None)?,
                     },
                 });
             }
@@ -831,7 +990,7 @@ impl CommandHandler for EvalService {
                 .prepared::<Result<EvalReport, Refusal>>()
                 .ok_or_else(|| invalid("missing prepared eval"))?;
             let report = prepared.clone().map_err(Failure::from)?;
-            let persisted = persist(tx, &report, false)?;
+            let persisted = persist(tx, &report, false, None)?;
             Ok(DomainDecision::Applied {
                 result: OperationResult::EvalsGrade { value: persisted },
             })

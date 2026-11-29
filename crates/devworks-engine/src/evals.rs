@@ -2,14 +2,21 @@
 //! activation state is the queue: boot and periodic keyset sweeps repair lost wakeups. No
 //! provider or inference port is available here. Suite selection/activation belongs to DW-72.
 pub mod rubric;
+mod scope;
 use crate::store;
 use crate::workers::Ticker;
+use devworks_core::context::InvocationContext;
 use devworks_core::locks::RwLockExt;
 use devworks_core::ports::storage::{
     ApplicationStore, SessionPosition, SessionScope, StorageError,
 };
 use devworks_core::protocol::records::EvalSuiteSnapshot;
 use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::services::evals::comparison::{
+    self, ComparisonCohorts, ComparisonDefinition, ComparisonEvidence, ContrastClaim,
+    NativeTrialRunRef, NativeTrialStepRef, PairedContrast, PairedContrastDefinition, RecordedGrade,
+    RubricSelection, TrialRun, WorkSource,
+};
 use devworks_core::services::evals::{
     EvalService,
     skill_delivery::{SkillDeliveryPeriod, SkillDeliveryReport, SkillDeliveryScope},
@@ -81,6 +88,168 @@ impl EvalSupervisor {
                 "skill delivery report task failed",
             )
         })?
+    }
+
+    /// Read recorded cohorts through the same coherent store used for grading.
+    /// Cohort membership and trial receipts are supplied by trusted runtime callers.
+    pub async fn compare_recorded(
+        &self,
+        ctx: &InvocationContext,
+        definition: ComparisonDefinition,
+        cohorts: ComparisonCohorts,
+    ) -> Result<ComparisonEvidence, StorageError> {
+        self.compare_with_rubrics(ctx, definition, cohorts, vec![])
+            .await
+    }
+
+    /// Compare recorded cohorts with calibrated model verdicts that belong to the exact run.
+    pub async fn compare_with_rubrics(
+        &self,
+        ctx: &InvocationContext,
+        definition: ComparisonDefinition,
+        cohorts: ComparisonCohorts,
+        rubrics: Vec<RubricSelection>,
+    ) -> Result<ComparisonEvidence, StorageError> {
+        let ctx = ctx.clone();
+        store::read(&self.store, move |snapshot| {
+            scope::cohorts(snapshot, &ctx, &cohorts, &rubrics)?;
+            comparison::compare_with_rubrics(snapshot, definition, &cohorts, &rubrics)
+        })
+        .await
+    }
+
+    /// Explicitly regrade retained production sources using the selected suite, then compare
+    /// in a fresh scoped snapshot. The ordinary comparison queries are read-only.
+    pub async fn regrade_and_compare(
+        &self,
+        ctx: &InvocationContext,
+        definition: ComparisonDefinition,
+        mut cohorts: ComparisonCohorts,
+        suite: EvalSuiteSnapshot,
+    ) -> Result<ComparisonEvidence, StorageError> {
+        if !matches!(definition.design, comparison::ComparisonDesign::Production) {
+            return Err(StorageError::InvalidRecord(
+                "common regrading requires a production design".into(),
+            ));
+        }
+        self.compare_recorded(ctx, definition.clone(), cohorts.clone())
+            .await?;
+        let ComparisonCohorts::Production {
+            baseline,
+            candidate,
+            ..
+        } = &mut cohorts
+        else {
+            return Err(StorageError::InvalidRecord(
+                "common regrading requires production cohorts".into(),
+            ));
+        };
+        let service = self.service.clone();
+        let store = self.store.clone();
+        let measurement = definition.measurement.clone();
+        let owner = ctx.clone();
+        let arms = [baseline.runs.clone(), candidate.runs.clone()];
+        let regraded = tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+            let mut regraded = Vec::new();
+            for mut arm in arms {
+                for run in &mut arm {
+                    let Some(prior) = &run.report else {
+                        continue;
+                    };
+                    devworks_core::ports::storage::read_snapshot(
+                        &*store,
+                        &Default::default(),
+                        |read| scope::authorize(read, &owner),
+                    )?;
+                    let id = match &run.source {
+                        WorkSource::Session { session_id } => service
+                            .regrade_for_comparison(
+                                &*store,
+                                session_id,
+                                &suite,
+                                &measurement,
+                                &prior.report_id,
+                                &owner,
+                            )?
+                            .map(|report| report.id),
+                        WorkSource::McpCommand {
+                            project_id,
+                            command_id,
+                        } => service
+                            .regrade_mcp_for_comparison(
+                                &*store,
+                                project_id,
+                                command_id,
+                                &suite,
+                                &measurement,
+                                &prior.report_id,
+                                &owner,
+                            )?
+                            .map(|report| report.id),
+                        WorkSource::NativeTrial { .. } => return Err(StorageError::ScopeDenied),
+                    };
+                    if let Some(report_id) = id.filter(|id| id != &prior.report_id) {
+                        run.prior_report = run.report.replace(RecordedGrade { report_id });
+                    }
+                }
+                regraded.push(arm);
+            }
+            Ok(regraded)
+        })
+        .await
+        .map_err(|_| StorageError::InvalidRecord("common regrading task failed".into()))??;
+        let mut regraded = regraded.into_iter();
+        baseline.runs = regraded.next().expect("baseline regrade");
+        candidate.runs = regraded.next().expect("candidate regrade");
+        self.compare_recorded(ctx, definition, cohorts).await
+    }
+
+    /// Read claim links and receipts directly from the native trial runner's durable evidence.
+    pub async fn paired_trial_contrast(
+        &self,
+        ctx: &InvocationContext,
+        project: ProjectId,
+        definition: PairedContrastDefinition,
+        baseline: Vec<Id>,
+        candidate: Vec<Id>,
+        claims: Vec<ContrastClaim<NativeTrialStepRef>>,
+    ) -> Result<PairedContrast<NativeTrialStepRef, NativeTrialRunRef>, StorageError> {
+        let ctx = ctx.clone();
+        store::read(&self.store, move |snapshot| {
+            scope::authorize(snapshot, &ctx)?;
+            scope::project(snapshot, &ctx, &project)?;
+            comparison::paired_trial_contrast(
+                snapshot, &project, definition, &baseline, &candidate, &claims,
+            )
+        })
+        .await
+    }
+
+    /// Resolve both arms' claim links against the exact frozen trial transcript boundaries.
+    pub async fn paired_contrast(
+        &self,
+        ctx: &InvocationContext,
+        definition: PairedContrastDefinition,
+        baseline: Vec<TrialRun>,
+        candidate: Vec<TrialRun>,
+        claims: Vec<ContrastClaim>,
+    ) -> Result<PairedContrast, StorageError> {
+        let ctx = ctx.clone();
+        store::read(&self.store, move |snapshot| {
+            scope::authorize(snapshot, &ctx)?;
+            for run in baseline.iter().chain(&candidate) {
+                scope::session(snapshot, &ctx, &run.transcript.session_id)?;
+            }
+            for link in claims
+                .iter()
+                .flat_map(|claim| [&claim.baseline, &claim.candidate])
+                .flatten()
+            {
+                scope::session(snapshot, &ctx, &link.session_id)?;
+            }
+            comparison::paired_contrast(snapshot, definition, &baseline, &candidate, &claims)
+        })
+        .await
     }
 
     pub fn watch(&self) -> watch::Receiver<Option<EvalPass>> {
