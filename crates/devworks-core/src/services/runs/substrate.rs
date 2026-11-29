@@ -1247,6 +1247,30 @@ impl ControlService {
         Ok(Ok(acked))
     }
 
+    /// The native coordinator binds all received redirects before its next turn.
+    /// Delegated assignments retain the redirect scope granted by their coordinator.
+    pub fn acknowledge_assignment_instructions(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        assignment: &AssignmentId,
+        execution: &Id,
+        epoch: i64,
+    ) -> Gate<()> {
+        let row = tx
+            .runs()
+            .assignment(assignment)?
+            .ok_or(StorageError::ScopeDenied)?;
+        if row.parent_id.is_some() {
+            return Ok(Ok(()));
+        }
+        if row.execution_id.as_ref() != Some(execution) {
+            return Err(StorageError::ScopeDenied);
+        }
+        let revision = control_of(tx.runs(), &row.root_id)?.instruction_revision;
+        self.acknowledge_instructions(tx, execution, epoch, revision)
+            .map(|result| result.map(|_| ()))
+    }
+
     /// The incorporated stage: records the coordinator's disposition of an acknowledged
     /// instruction and supersedes exactly the incompatible assignments it names.
     #[cfg(any(test, feature = "test-support"))]
@@ -1348,12 +1372,7 @@ impl ControlService {
                 )));
             }
         }
-        let eligibility = self.evaluate(
-            tx.runs(),
-            &root,
-            &Target::Assignment(assignment.clone()),
-            ActivationPurpose::Planning,
-        )?;
+        let eligibility = self.turn_eligibility(tx.runs(), &root, assignment)?;
         if !eligibility.eligible {
             return Ok(Err(Fenced::Blocked(Box::new(eligibility))));
         }
@@ -1395,6 +1414,20 @@ impl ControlService {
             ))),
             Err(e) => Err(e),
         }
+    }
+
+    pub fn turn_eligibility(
+        &self,
+        runs: &dyn RunRead,
+        root: &WorkRoot,
+        assignment: &AssignmentId,
+    ) -> Result<Eligibility, StorageError> {
+        self.evaluate(
+            runs,
+            root,
+            &Target::Assignment(assignment.clone()),
+            ActivationPurpose::Planning,
+        )
     }
 
     /// Ends the session's turn `turn` (a stale turn identity is refused). A `completed` turn
