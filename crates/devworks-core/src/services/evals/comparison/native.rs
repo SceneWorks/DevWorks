@@ -19,6 +19,8 @@ pub struct NativeTrialPair {
 pub struct NativeTrialSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_preparation: Option<String>,
     pub check_id: Id,
     pub score: Option<f64>,
     pub passed: Option<bool>,
@@ -38,6 +40,8 @@ pub struct NativeTrialStepRef {
 pub struct NativeTrialRunRef {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<crate::protocol::records::EvalSubjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_preparation: Option<String>,
     pub project_id: ProjectId,
     pub run_id: Id,
     pub receipt: Digest,
@@ -118,6 +122,7 @@ pub fn paired_trial_contrast(
                 let evidence = digest("eval-native-trial-receipt-v1", &receipt)?;
                 Ok(NativeTrialRunRef {
                     verified_subject: receipt.verified_subject,
+                    proposal_preparation: receipt.proposal_preparation,
                     run_id: receipt.id,
                     project_id: receipt.project,
                     receipt: evidence,
@@ -286,6 +291,7 @@ fn observe_trial(
         transcript: None,
         native_trial: Some(NativeTrialSummary {
             verified_subject: receipt.verified_subject,
+            proposal_preparation: receipt.proposal_preparation,
             check_id: receipt.check_id,
             score: receipt.score,
             passed: receipt.passed,

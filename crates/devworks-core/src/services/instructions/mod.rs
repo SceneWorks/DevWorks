@@ -60,7 +60,7 @@
 pub mod adoption;
 mod approval;
 mod commands;
-mod package_suites;
+pub(crate) mod package_suites;
 mod queries;
 pub mod scan;
 pub mod suite;

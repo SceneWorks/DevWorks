@@ -55,9 +55,28 @@ struct Manifest {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct InstructionBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<SettingsRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation: Option<String>,
     item: Id,
     content: Digest,
     subject: devworks_core::protocol::records::EvalSubjectRef,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SettingsRole {
+    proposal: Id,
+    role: String,
+    candidate: bool,
+}
+/// The exact pending subject and arm the host is about to evaluate. Admission resolves the
+/// actual immutable input and captures the active measurement independently of this request.
+#[derive(Clone)]
+pub struct ProposalTrial {
+    pub scope: devworks_core::ports::storage::ConfigScope,
+    pub change: devworks_core::services::evals::adoption::Change,
+    pub candidate: bool,
 }
 
 /// A store has one writable boot. All executor handles for it share this process-local
@@ -182,6 +201,13 @@ impl NativeTrials {
             },
         }
     }
+    pub fn with_instructions(
+        mut self,
+        instructions: Arc<devworks_core::services::instructions::InstructionService>,
+    ) -> Self {
+        self.instructions = Some(instructions);
+        self
+    }
     /// Commit the exact case, subject, model settings, and configured repetition count before spending.
     pub async fn begin(
         &self,
@@ -202,6 +228,7 @@ impl NativeTrials {
         item: Id,
         case: &FrozenTrial,
         repetitions: u16,
+        proposal: Option<ProposalTrial>,
     ) -> Result<(), StorageError> {
         if arm.subject_field != SubjectField::Instructions {
             return Err(invalid(
@@ -209,6 +236,37 @@ impl NativeTrials {
             ));
         }
         let source = self.instruction(ctx, &arm, &item).await?;
+        let preparation = if let Some(proposal) = proposal {
+            let expected = if proposal.candidate {
+                Some(&proposal.change.candidate)
+            } else {
+                proposal.change.baseline.as_ref()
+            };
+            if proposal
+                .scope
+                .project_id()
+                .is_some_and(|p| Some(p) != ctx.project_id())
+                || arm.subject != proposal.change.source_id
+                || json!(source.subject) != json!(proposal.change.subject)
+                || expected.is_none_or(|r| r.revision != arm.revision || r.content != source.digest)
+            {
+                return Err(invalid(
+                    "proposal arm does not match the selected owner revision",
+                ));
+            }
+            Some(
+                store::read(&self.store, move |read| {
+                    devworks_core::services::evals::adoption::preparation(
+                        read,
+                        &proposal.scope,
+                        &proposal.change,
+                    )
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         arm.instructions = source.text;
         self.begin_bound(
             ctx,
@@ -216,11 +274,94 @@ impl NativeTrials {
             case,
             repetitions,
             Some(InstructionBinding {
+                settings: None,
+                preparation,
                 item,
                 content: source.digest,
                 subject: source.subject,
             }),
         )
+        .await
+    }
+    /// Evaluate a role change entered through settings, including inherited prompts. Both
+    /// arms use the same settings owner that will apply the authenticated decision.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_settings_role(
+        &self,
+        ctx: &InvocationContext,
+        mut arm: TrialArm,
+        proposal: Id,
+        role: devworks_core::settings::catalog::AgentRole,
+        candidate: bool,
+        case: &FrozenTrial,
+        repetitions: u16,
+    ) -> Result<(), StorageError> {
+        if arm.subject_field != SubjectField::Instructions {
+            return Err(invalid("a role trial requires instructions"));
+        }
+        let settings = SettingsRole {
+            proposal,
+            role: role.as_str().into(),
+            candidate,
+        };
+        let (scope, change, text) = self.settings_role(ctx, &settings).await?;
+        let expected = if candidate {
+            Some(&change.candidate)
+        } else {
+            change.baseline.as_ref()
+        }
+        .ok_or(StorageError::ViewUnavailable)?;
+        if arm.revision != expected.revision || arm.subject != change.source_id {
+            return Err(StorageError::ScopeDenied);
+        }
+        arm.instructions = text;
+        let content = expected.content.clone();
+        let subject = change.subject.clone();
+        let preparation = store::read(&self.store, move |read| {
+            devworks_core::services::evals::adoption::preparation(read, &scope, &change)
+        })
+        .await?;
+        let item = arm.subject.clone();
+        self.begin_bound(
+            ctx,
+            arm,
+            case,
+            repetitions,
+            Some(InstructionBinding {
+                settings: Some(settings),
+                preparation: Some(preparation),
+                item,
+                content,
+                subject,
+            }),
+        )
+        .await
+    }
+    async fn settings_role(
+        &self,
+        ctx: &InvocationContext,
+        settings: &SettingsRole,
+    ) -> Result<
+        (
+            devworks_core::ports::storage::ConfigScope,
+            devworks_core::services::evals::adoption::Change,
+            String,
+        ),
+        StorageError,
+    > {
+        let ctx = ctx.clone();
+        let settings = settings.clone();
+        store::read(&self.store, move |snapshot| {
+            let role = devworks_core::settings::catalog::AgentRole::parse(&settings.role)
+                .ok_or(StorageError::ViewUnavailable)?;
+            devworks_core::services::evals::adoption::settings::trial_role(
+                snapshot,
+                &ctx,
+                &settings.proposal,
+                role,
+                settings.candidate,
+            )
+        })
         .await
     }
     async fn instruction(
@@ -410,7 +551,31 @@ impl NativeTrials {
             return Ok(old);
         }
         let mut workspace = self.workspace.clone();
-        if let Some(bound) = &m.instruction {
+        if let Some(bound) = &m.instruction
+            && let Some(settings) = &bound.settings
+        {
+            let (scope, change, text) = self.settings_role(ctx, settings).await?;
+            let expected = if settings.candidate {
+                Some(&change.candidate)
+            } else {
+                change.baseline.as_ref()
+            }
+            .ok_or(StorageError::ViewUnavailable)?;
+            if text != m.arm.instructions
+                || m.arm.subject != change.source_id
+                || expected.content != bound.content
+                || expected.revision != m.arm.revision
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let current = store::read(&self.store, move |read| {
+                devworks_core::services::evals::adoption::preparation(read, &scope, &change)
+            })
+            .await?;
+            if bound.preparation.as_ref() != Some(&current) {
+                return Err(StorageError::ScopeDenied);
+            }
+        } else if let Some(bound) = &m.instruction {
             let material = self.instruction(ctx, &m.arm, &bound.item).await?;
             if material.digest != bound.content || material.text != m.arm.instructions {
                 return Err(invalid("instruction revision changed"));
@@ -766,6 +931,10 @@ fn receipt(
             .instruction
             .as_ref()
             .map(|binding| binding.subject.clone()),
+        proposal_preparation: m
+            .instruction
+            .as_ref()
+            .and_then(|binding| binding.preparation.clone()),
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),
             content: subject_content,

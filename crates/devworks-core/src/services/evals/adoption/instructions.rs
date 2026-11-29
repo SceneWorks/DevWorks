@@ -3,6 +3,60 @@ use crate::protocol::records::{ApprovalViewRecord, EvalSubjectKind};
 use crate::protocol::support::{BoundedText, DynamicJson};
 use crate::services::instructions::adoption::effective_skills_in;
 
+pub(crate) fn effective_skill(
+    read: &dyn InstructionRead,
+    item: &StoredInstructionItem,
+) -> Result<Option<(Id, SubjectRevision)>, StorageError> {
+    effective_skills_in(read, item.scope.project_id())?
+        .skills
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(&item.name))
+        .map(|s| Ok((s.instruction_id, revision(s.revision, &s.content_digest)?)))
+        .transpose()
+}
+
+pub(crate) fn enabled(
+    tx: &mut dyn WriteTransaction,
+    actor: &ActorId,
+    item: &StoredInstructionItem,
+    before: Option<(Id, SubjectRevision)>,
+) -> Result<(), StorageError> {
+    let after = effective_skill(tx.instructions(), item)?;
+    if before == after {
+        return Ok(());
+    }
+    let candidate = match &after {
+        Some((_, revision)) => revision.clone(),
+        None => revision(
+            item.version,
+            &digest(&json!({"enabled":false,"item":item.id})),
+        )?,
+    };
+    let change = Change {
+        subject: EvalSubjectRef {
+            kind: EvalSubjectKind::Skill,
+            name: BoundedText(item.name.clone()),
+        },
+        source_id: item.id.clone(),
+        baseline: before.as_ref().map(|(_, r)| r.clone()),
+        candidate,
+    };
+    let mut evidence = evaluate(&mut Reader::Write(tx), &item.scope, &change)?;
+    evidence["previousInstruction"] = json!(before.as_ref().map(|(id, _)| id));
+    evidence["activeInstruction"] = json!(after.as_ref().map(|(id, _)| id));
+    adopted(
+        tx,
+        actor,
+        &item.scope,
+        &change,
+        evidence,
+        if item.enabled {
+            "InstructionEnabled"
+        } else {
+            "InstructionDisabled"
+        },
+    )
+}
 pub(crate) fn change(
     read: &dyn InstructionRead,
     item: &StoredInstructionItem,

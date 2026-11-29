@@ -1072,6 +1072,37 @@ fn agent_skill_changes_take_effect_only_through_exact_human_approval() {
 }
 
 #[test]
+fn deferred_approval_is_rechecked_against_the_current_measurement_before_activation() {
+    let fx = Fx::new();
+    runtime().block_on(async {
+        let (user,agent,_)=fx.principals();
+        let app=boot(fx.composition()).await.unwrap();
+        let draft=applied(fx.command(&app,&agent,"skills.draft",json!({"scope":{"kind":"Workspace"},"name":"deferred","content":fx.upload(&agent,"Use the selected role.")})));
+        let propose=||applied(fx.command(&app,&agent,"skills.propose",json!({"instructionId":draft["id"],"expectedRevision":draft["revision"],"contentDigest":digest_of(&draft)})));
+        let approve=|proposal:&Value,why:&str|{
+            let frame=json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,"requestKey":fx.h.ids.next_id(IdKind::Link),
+                "body":{"kind":"approvals.record_human_decision","proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],"decision":"Approve","rationale":why}});
+            app.record_human_decision(&user,&serde_json::to_vec(&frame).unwrap()).unwrap()
+        };
+        let first=propose();
+        let reason=review_reason(&fx,&app,&user,&first,"Confirm this candidate under these measurement inputs");
+        applied(approve(&first,&reason));
+        applied(fx.command(&app,&user,"roles.draft",json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"1","name":"worker","content":fx.upload(&user,"Changed worker instructions.")})));
+        app.approval_resumes().tick().await.unwrap();
+        assert!(app.effective_skills().unwrap().skills.is_empty());
+        let updated=propose();
+        assert_ne!(first["id"],updated["id"]);
+        assert_eq!(refused(approve(&updated,&reason)),"PermissionDenied");
+        let next=review_reason(&fx,&app,&user,&updated,"Confirm the updated comparison");
+        assert_ne!(reason.split_once('\n').unwrap().0,next.split_once('\n').unwrap().0);
+        applied(approve(&updated,&next));
+        app.approval_resumes().tick().await.unwrap();
+        assert_eq!(app.effective_skills().unwrap().skills[0].name,"deferred");
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn an_on_disk_skill_change_stays_pending_until_a_person_confirms_it() {
     let fx = Fx::new();
     write_skill(&fx.shared, "alpha", &[("SKILL.md", "Do alpha.")]);

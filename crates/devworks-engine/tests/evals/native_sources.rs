@@ -25,6 +25,16 @@ fn native_receipts(
     cases: &[FrozenCase],
     binding: Digest,
 ) -> Vec<NativeTrialPair> {
+    bound_native_receipts(store, project, cases, binding, None)
+}
+
+fn bound_native_receipts(
+    store: &dyn ApplicationStore,
+    project: &ProjectId,
+    cases: &[FrozenCase],
+    binding: Digest,
+    prepared: Option<String>,
+) -> Vec<NativeTrialPair> {
     let project = project.clone();
     let cases = cases.to_vec();
     write(store, move |tx| {
@@ -49,7 +59,8 @@ fn native_receipts(
                     repetition: 1,
                     subject: subject().source_id,
                     subject_field: TrialSubjectField::Instructions,
-                    verified_subject: None,
+                    verified_subject: prepared.as_ref().map(|_| subject().subject),
+                    proposal_preparation: prepared.clone(),
                     subject_revision: if candidate {
                         subject().candidate
                     } else {
@@ -691,5 +702,176 @@ fn rubric_cannot_qualify_user_input_even_when_the_text_and_revision_match() {
         );
         assert_eq!(evidence.metrics()[1].baseline.coverage.graded.get(), 0);
         assert_eq!(evidence.metrics()[1].candidate.coverage.graded.get(), 0);
+    });
+}
+
+#[test]
+fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
+    use devworks_core::services::evals::{adoption, measurement};
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        seed_work(&*store);
+        let ctx = comparison_context(&*store);
+        let project = ProjectId(id("project"));
+        let scope = ConfigScope::Project(project.clone());
+        let cases = cases(16);
+        let mut definition = definition(
+            &suite(),
+            ComparisonDesign::MatchedTrials {
+                cases: cases.clone(),
+                settings: settings(),
+            },
+        );
+        let measure_scope = scope.clone();
+        let metrics = definition.metrics.clone();
+        let declared_cases = cases.clone();
+        let (item, revision) = write(&*store, move |tx| {
+            let mut item = StoredInstructionItem {
+                id: suite().id,
+                kind: InstructionKind::Suite,
+                name: "Recorded proxy".into(),
+                scope: measure_scope,
+                origin: InstructionOrigin::Harness,
+                root_path: Some("evals".into()),
+                source_path: Some("evals/recorded".into()),
+                latest_revision: 0,
+                active_revision: None,
+                enabled: true,
+                materialized_digest: None,
+                observed_digest: None,
+                present: true,
+                version: 1,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                confined_project: None,
+            };
+            tx.instructions().insert_instruction_item(&item)?;
+            let mut projects = std::collections::BTreeMap::new();
+            let mut resources = Vec::new();
+            for case in declared_cases {
+                let path = format!("cases/{}.jsonl", case.id.as_str());
+                projects.insert(
+                    path.clone(),
+                    measurement::SuiteCaseProject {
+                        project: ProjectId(id("held-out-origin")),
+                        case_identity: case.case_identity.unwrap(),
+                        snapshot: Some(case.snapshot.clone()),
+                        fixture: Some(case.fixture),
+                    },
+                );
+                resources.push(json!({"path":path,"sha256":case.snapshot}));
+            }
+            let parsed = devworks_core::services::instructions::suite::Parsed {
+                description: None,
+                comparison: Some(measurement::SuiteCriteria {
+                    target_metric: id("check"),
+                    metrics,
+                    case_projects: projects,
+                }),
+                measures: vec![subject().subject],
+                checks: suite().checks.0,
+                exceptions: vec![],
+            };
+            let revision = StoredInstructionRevision {
+                instruction_id: item.id.clone(),
+                revision: 1,
+                content: json!({}),
+                content_digest: digest("approved-suite").as_str().into(),
+                state: InstructionRevisionState::Approved,
+                author: tx.store().host_actor.clone(),
+                origin: json!({"suite":parsed}),
+                resources: json!(resources),
+                applicability: vec![],
+                approval_id: None,
+                created_at_ms: 0,
+                decided_at_ms: Some(0),
+                confined_project: None,
+            };
+            tx.instructions().insert_instruction_revision(&revision)?;
+            item.active_revision = Some(1);
+            item.latest_revision = 1;
+            item.version = 2;
+            tx.instructions().update_instruction_item(&item)?;
+            Ok((item, revision))
+        })
+        .unwrap();
+        definition.measurement = measurement::resolve(&item, &revision)
+            .unwrap()
+            .unwrap()
+            .measurement;
+        let change: adoption::Change = serde_json::from_value(json!(definition.subject)).unwrap();
+        let service = supervisor(&h, store.clone());
+        let prepared = service
+            .proposal_preparation(&ctx, scope.clone(), change.clone())
+            .await
+            .unwrap();
+        let pairs = bound_native_receipts(
+            &*store,
+            &project,
+            &cases,
+            definition.measurement.binding().unwrap(),
+            Some(prepared.clone()),
+        );
+        let show = || read(&*store, |s| adoption::evidence(s, &scope, &change));
+        assert_eq!(show()["label"], "unvalidated");
+        service
+            .record_proposal_comparison(
+                &ctx,
+                scope.clone(),
+                change.clone(),
+                prepared.clone(),
+                project.clone(),
+                definition.clone(),
+                pairs.clone(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let exact = show();
+        assert_eq!(exact["label"], "improved", "{exact}");
+        assert_eq!(
+            exact["suites"][0]["comparison"]["metrics"][0]["baselineRuns"],
+            16
+        );
+        let mut other = definition.clone();
+        if let ComparisonDesign::MatchedTrials { cases, .. } = &mut other.design {
+            cases[0].snapshot = digest("changed only frozen input");
+        }
+        service
+            .record_proposal_comparison(
+                &ctx,
+                scope.clone(),
+                change.clone(),
+                prepared.clone(),
+                project.clone(),
+                other,
+                pairs.clone(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(show()["label"], "unvalidated");
+        let mut alternative = change.clone();
+        alternative.candidate.content = digest("different bytes");
+        assert_eq!(
+            read(&*store, |s| adoption::evidence(s, &scope, &alternative))["label"],
+            "unvalidated"
+        );
+        assert!(
+            service
+                .record_proposal_comparison(
+                    &ctx,
+                    scope.clone(),
+                    alternative,
+                    prepared,
+                    project,
+                    definition,
+                    pairs,
+                    vec![]
+                )
+                .await
+                .is_err()
+        );
     });
 }
