@@ -936,6 +936,8 @@ async fn run_case(
             result.response,
             ManagedResponse::Uncertain | ManagedResponse::Disqualified
         ));
+        let balance = read(&*f.store, |s| s.usage().attempt_balance(&result.attempt)).unwrap();
+        assert!(balance.local_quiescent && balance.unknown_tail);
         assert!(gate.closed.load(Ordering::SeqCst));
         assert_eq!(wire.requests.lock().unwrap().len(), 1);
         assert!(
