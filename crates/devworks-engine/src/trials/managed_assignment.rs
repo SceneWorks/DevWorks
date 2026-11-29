@@ -174,7 +174,7 @@ impl ManagedAssignments {
         {
             return Err(StorageError::ScopeDenied);
         }
-        let reviewer_files = match &assignment.independent_review {
+        let mut reviewer_files = match &assignment.independent_review {
             Some(IndependentReview::Plan { draft, .. }) => {
                 let reference = draft.content.clone();
                 if [&reference.artifact_id, &reference.version_id]
@@ -232,6 +232,48 @@ impl ManagedAssignments {
             }
             None => vec![],
         };
+        for checkpoint in assignment
+            .ancestors
+            .iter()
+            .filter_map(|p| p.checkpoint.as_ref())
+        {
+            let reference = checkpoint.record.content.clone();
+            if [&reference.artifact_id, &reference.version_id]
+                .iter()
+                .any(|id| {
+                    r.case
+                        .private_snapshot()
+                        .grade
+                        .private_resources
+                        .contains(&Resource::Artifact(id.as_str().to_owned()))
+                })
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let (store, files, viewer, person) = (
+                self.parent.clone(),
+                self.artifacts.clone(),
+                ctx.clone(),
+                r.person.clone(),
+            );
+            let (reference, bytes, provenance) = tokio::task::spawn_blocking(move || {
+                let (bytes, provenance) = files
+                    .read_exact(&*store, &viewer, &reference, 4 * 1024 * 1024)
+                    .map_err(|_| StorageError::ScopeDenied)?;
+                let other = files
+                    .read_exact(&*store, &person, &reference, 4 * 1024 * 1024)
+                    .map_err(|_| StorageError::ScopeDenied)?;
+                if other.0 != bytes || other.1 != provenance {
+                    return Err(StorageError::ScopeDenied);
+                }
+                Ok::<_, StorageError>((reference, bytes, provenance))
+            })
+            .await
+            .map_err(|_| StorageError::ViewUnavailable)??;
+            if !reviewer_files.iter().any(|(r, _, _)| r == &reference) {
+                reviewer_files.push((reference, bytes, provenance));
+            }
+        }
         let (store, files, person, case, redirects) = (
             self.parent.clone(),
             self.artifacts.clone(),
@@ -952,8 +994,25 @@ async fn provision(
             files.stage_host_bytes(&*store, &bytes, json!({"kind":"ManagedReviewInput"}))
         })
         .await
-        .map_err(|_| StorageError::ViewUnavailable)??
-        .map_err(|_| StorageError::ViewUnavailable)?;
+        .map_err(|_| StorageError::ViewUnavailable)
+        .and_then(|r| r)
+        .and_then(|r| r.map_err(|_| StorageError::ViewUnavailable));
+        let stage = match stage {
+            Ok(stage) => stage,
+            Err(error) => {
+                for (stage, _, _) in &review_stages {
+                    opened
+                        .artifacts
+                        .settle_host_bytes(&*opened.store, stage, false);
+                }
+                for (stage, _, _) in staged.iter().flatten() {
+                    opened
+                        .artifacts
+                        .settle_host_bytes(&*opened.store, stage, false);
+                }
+                return Err(error);
+            }
+        };
         review_stages.push((stage, reference.clone(), provenance.clone()));
     }
     let review_stages = Arc::new(review_stages);
@@ -980,7 +1039,7 @@ async fn provision(
             let agents = AgentService::new(ids.clone(), runs.clone());
             let publish = |tx: &mut dyn WriteTransaction, project: &ProjectId| {
                 for (stage,reference,provenance) in review_records.iter(){
-                    let owner=matches!(source.independent_review,Some(IndependentReview::Code(_))).then(||host.principal().clone());
+                    let owner=matches!(&source.independent_review,Some(IndependentReview::Code(code)) if code.input.source_artifacts.iter().any(|a|a.reference==*reference)).then(||host.principal().clone());
                     artifacts.commit_frozen_review_input(tx,stage,&key,project,reference,owner,provenance["derived"].clone())?;
                 }
                 let mut groups = Vec::with_capacity(records.len());

@@ -500,8 +500,8 @@ pub(super) async fn prove_projection(
                     parent.principal(),
                     principal.revision,
                 )
-                .map(|_| ())
-                .map_err(devworks_core::services::kernel::Failure::into_storage)
+                .unwrap();
+                Ok(())
             }
         });
         for profile in profiles {

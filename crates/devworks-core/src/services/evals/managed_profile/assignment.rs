@@ -1,4 +1,6 @@
 //! Freeze the actual native work assignment and reconstruct its local project and work.
+#[path = "ancestry.rs"]
+mod ancestry;
 use super::*;
 use crate::{
     context::{InvocationContext, PrincipalKind},
@@ -18,6 +20,7 @@ use crate::{
     },
     settings::catalog::AgentRole,
 };
+pub use ancestry::{FrozenAncestor, FrozenCheckpoint};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize)]
@@ -75,6 +78,7 @@ pub struct FrozenAssignment {
     pub activation: Id,
     pub activation_epoch: i64,
     pub parent_assignment: Option<AssignmentId>,
+    pub ancestors: Vec<FrozenAncestor>,
     pub checkpoint: Option<Id>,
     pub independent_review: Option<IndependentReview>,
     pub reviewer_artifacts: Vec<(Id, i64, i64)>,
@@ -149,6 +153,12 @@ impl SourceRead<'_> {
         match self {
             Self::Snapshot(s) => s.operations(),
             Self::Transaction(tx) => tx.operations(),
+        }
+    }
+    fn github(&mut self) -> &dyn GithubRead {
+        match self {
+            Self::Snapshot(s) => s.github(),
+            Self::Transaction(tx) => tx.github(),
         }
     }
     fn git(&mut self) -> &dyn GitRead {
@@ -387,6 +397,7 @@ impl FrozenAssignment {
                 review.authenticate_artifacts(s.artifacts())?;
                 review.authenticate_git_targets(s.git())?;
                 review.authenticate_repositories(s.projects())?;
+                review.authenticate_pull_targets(s.github())?;
                 review.authenticate_views(s.indexing())?;
                 Ok::<_, StorageError>(IndependentReview::Code(review))
             })
@@ -526,6 +537,13 @@ impl FrozenAssignment {
                 }
             }
         }
+        let ancestors = ancestry::capture(
+            s,
+            &a,
+            &project.id,
+            &root,
+            source.source_checkpoint_id.clone(),
+        )?;
         Ok(Self {
             redirects,
             project: project.id,
@@ -540,6 +558,7 @@ impl FrozenAssignment {
             assignment_generation: a.generation,
             assignment_revision: a.revision,
             parent_assignment: a.parent_id,
+            ancestors,
             checkpoint: source.source_checkpoint_id,
             independent_review,
             reviewer_artifacts,
@@ -657,11 +676,7 @@ pub fn start_local(
     ids: Arc<dyn IdSource>,
     runs: Arc<ControlService>,
     agents: &agents::AgentService,
-    coordinator_context: impl FnOnce(
-        StoredSession,
-        &AgentRecord,
-        &StoredActivation,
-    ) -> InvocationContext,
+    coordinator_context: impl Fn(StoredSession, &AgentRecord, &StoredActivation) -> InvocationContext,
     attachments: impl FnOnce(
         &mut dyn WriteTransaction,
         &ProjectId,
@@ -696,20 +711,29 @@ pub fn start_local(
         return Err(invalid());
     };
     let project = value.id;
-    if !source.role_instructions.is_empty() || source.role != AgentRole::PlanReviewer {
-        crate::settings::service::mirror_role_instructions(
-            tx,
-            host,
-            &ConfigScope::Project(project.clone()),
-            source.role,
-            &source.role_instructions,
-            serde_json::json!({"kind":"RoleInstruction","source":"FrozenManagedAssignment"}),
-        )
-        .map_err(|e| match e {
-            crate::settings::service::Failure::Storage(e) => e,
-            crate::settings::service::Failure::Refused(_) => StorageError::ScopeDenied,
-        })?;
-    }
+    let set_role =
+        |tx: &mut dyn WriteTransaction, role: AgentRole, text: &str| -> Result<(), StorageError> {
+            if role != AgentRole::PlanReviewer {
+                crate::settings::service::mirror_role_instructions(
+                tx,
+                host,
+                &ConfigScope::Project(project.clone()),
+                role,
+                text,
+                serde_json::json!({"kind":"RoleInstruction","source":"FrozenManagedAssignment"}),
+            )
+            .map_err(|e| match e {
+                crate::settings::service::Failure::Storage(e) => e,
+                _ => StorageError::ScopeDenied,
+            })?;
+            }
+            Ok(())
+        };
+    let (primary_role, primary_instructions, primary_brief) = source.ancestors.first().map_or(
+        (source.role, &source.role_instructions, &source.brief),
+        |p| (p.role, &p.role_instructions, &p.brief),
+    );
+    set_role(tx, primary_role, primary_instructions)?;
     let owner = WorkService::new(ids, runs.clone());
     let card = |tx: &mut dyn WriteTransaction, base: &FrozenWork, feature: Option<&Id>| {
         owner
@@ -753,17 +777,30 @@ pub fn start_local(
     } else {
         card(tx, &source.root, None)?
     };
-    let tasks = source
-        .tasks
+    let mut task_map = std::collections::HashMap::new();
+    task_map.insert(source.root.source.clone(), root.id.clone());
+    for task in source
+        .ancestors
         .iter()
-        .map(|t| {
-            if t.source == source.root.source {
-                Ok(root.id.clone())
-            } else {
-                Ok(card(tx, t, Some(&root.id))?.id)
-            }
-        })
-        .collect::<Result<Vec<_>, StorageError>>()?;
+        .flat_map(|p| &p.tasks)
+        .chain(&source.tasks)
+    {
+        if !task_map.contains_key(&task.source) {
+            task_map.insert(task.source.clone(), card(tx, task, Some(&root.id))?.id);
+        }
+    }
+    let map_tasks = |tasks: &[FrozenWork]| -> Result<Vec<Id>, StorageError> {
+        tasks
+            .iter()
+            .map(|t| {
+                task_map
+                    .get(&t.source)
+                    .cloned()
+                    .ok_or(StorageError::ScopeDenied)
+            })
+            .collect()
+    };
+    let tasks = map_tasks(&source.tasks)?;
     let root_id = RootId(root.id);
     if !runs.start_verified_issue(tx, host, &root_id, root.revision, 1)? {
         return Err(StorageError::ViewUnavailable);
@@ -813,19 +850,61 @@ pub fn start_local(
             host,
             &started.id,
             started.owner_epoch,
-            (!source.delegated).then_some(source.brief.as_str()),
+            Some(primary_brief.as_str()),
         )
         .map_err(mapped)?;
     let agent = if source.delegated {
-        let saved = tx
-            .runs()
-            .assignment(&coordinator.assignment_id)?
-            .ok_or(StorageError::ScopeDenied)?;
-        let coordinator_session = tx
-            .sessions()
-            .session(&saved.session_id)?
-            .ok_or(StorageError::ScopeDenied)?;
-        let coordinator_ctx = coordinator_context(coordinator_session, &coordinator, &started);
+        let mut local_parent = coordinator;
+        let mut source_checkpoint = None;
+        let mut coordinator_ctx = None;
+        for (index, line) in source.ancestors.iter().enumerate() {
+            if index != 0 {
+                set_role(tx, line.role, &line.role_instructions)?;
+                let control = crate::services::runs::control_of(tx.runs(), &root_id)?;
+                let delegated = agents
+                    .delegate(
+                        tx,
+                        coordinator_ctx.as_ref().ok_or(StorageError::ScopeDenied)?,
+                        &crate::operations::agents::DelegateInput {
+                            root_id: root_id.clone(),
+                            expected_control_revision: Revision::new(control.revision)
+                                .map_err(|_| invalid())?,
+                            task_ids: BoundedList(map_tasks(&line.tasks)?),
+                            role_id: Id::new(line.role.as_str()).map_err(|_| invalid())?,
+                            instruction: BoundedText(line.brief.clone()),
+                            source_checkpoint_id: source_checkpoint.take(),
+                        },
+                    )
+                    .map_err(mapped)?;
+                local_parent = agents
+                    .activate_child(
+                        tx,
+                        host,
+                        &delegated.assignment_id,
+                        &started.id,
+                        started.owner_epoch,
+                    )
+                    .map_err(mapped)?
+                    .map_err(|_| StorageError::ScopeDenied)?;
+            }
+            let saved = tx
+                .runs()
+                .assignment(&local_parent.assignment_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let session = tx
+                .sessions()
+                .session(&saved.session_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let ctx = coordinator_context(session, &local_parent, &started);
+            source_checkpoint = line
+                .checkpoint
+                .as_ref()
+                .map(|c| ancestry::checkpoint(tx, &ctx, c))
+                .transpose()?;
+            coordinator_ctx = Some(ctx);
+        }
+        let coordinator_ctx = coordinator_ctx.ok_or(StorageError::ScopeDenied)?;
+        set_role(tx, source.role, &source.role_instructions)?;
         let control = crate::services::runs::control_of(tx.runs(), &root_id)?;
         let child = match &source.independent_review {
             Some(IndependentReview::Plan {
@@ -896,7 +975,7 @@ pub fn start_local(
                         task_ids: BoundedList(tasks.clone()),
                         role_id: Id::new(source.role.as_str()).map_err(|_| invalid())?,
                         instruction: BoundedText(source.brief.clone()),
-                        source_checkpoint_id: None,
+                        source_checkpoint_id: source_checkpoint,
                     },
                 )
                 .map_err(mapped)?,

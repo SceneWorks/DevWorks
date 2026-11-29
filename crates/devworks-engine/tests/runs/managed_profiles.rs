@@ -146,6 +146,7 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
     let child = f.tx({
         let agents = agents.clone();
         let host = host.clone();
+        let activation = activation.clone();
         move |_, tx| {
             let control = devworks_core::services::runs::control_of(tx.runs(), &rid("root-i"))?;
             let child = agents
@@ -174,9 +175,69 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
                 .unwrap())
         }
     });
+    let nested = f.tx({
+        let host = host.clone();
+        let agents = agents.clone();
+        let store = f.store.clone();
+        let parent = child.assignment_id.clone();
+        let reference = original.clone();
+        move |_, tx| {
+            let row = tx.runs().assignment(&parent)?.unwrap();
+            let session = tx.sessions().session(&row.session_id)?.unwrap();
+            let ctx = devworks_core::context::HostIngress::new(&*store)
+                .context(
+                    session.agent_id,
+                    PrincipalKind::Agent,
+                    id("nested-source"),
+                    id("agent-turn"),
+                    Counter::new(store.info().restore_epoch).unwrap(),
+                    Revision::new(1).unwrap(),
+                )
+                .with_session(session.id)
+                .with_lineage(
+                    Some(ProjectId(id("project-a"))),
+                    Some(rid("root-i")),
+                    Some(parent.clone()),
+                )
+                .with_activation(activation.id.clone(), activation.owner_epoch);
+            let checkpoint = devworks_core::services::agents::checkpoint_assignment(
+                tx,
+                &ctx,
+                &devworks_core::operations::agents::CheckpointInput {
+                    assignment_id: parent,
+                    expected_revision: Revision::new(row.revision).unwrap(),
+                    transcript_sequence: Counter::new(0).unwrap(),
+                    content: reference,
+                },
+            )
+            .unwrap();
+            let control = devworks_core::services::runs::control_of(tx.runs(), &rid("root-i"))?;
+            let mut input = devworks_core::operations::agents::DelegateInput {
+                root_id: rid("root-i"),
+                expected_control_revision: Revision::new(control.revision).unwrap(),
+                task_ids: BoundedList(vec![id("root-f")]),
+                role_id: id("worker"),
+                instruction: BoundedText("Verify the retained invoice checkpoint.".into()),
+                source_checkpoint_id: Some(checkpoint.id),
+            };
+            assert!(agents.delegate(tx, &ctx, &input).is_err());
+            input.task_ids = BoundedList(vec![id("root-i")]);
+            let agent = agents.delegate(tx, &ctx, &input).unwrap();
+            Ok(agents
+                .activate_child(
+                    tx,
+                    &host,
+                    &agent.assignment_id,
+                    &activation.id,
+                    activation.owner_epoch,
+                )
+                .unwrap()
+                .unwrap())
+        }
+    });
     let owner = profile_owner(&f, &files);
     let run = runtime();
-    for (i, agent) in [primary, child].into_iter().enumerate() {
+    for (i, agent) in [primary, child, nested].into_iter().enumerate() {
         let source = read(&*f.store, |s| {
             s.runs().agent_assignment_context(&agent.assignment_id)
         })
@@ -253,7 +314,35 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
                     .0,
                 b
             );
-            if i == 1 && arm == Arm::Candidate {
+            if i == 2 {
+                let check = read(&**profile.store(), |s| {
+                    let leaf = s
+                        .runs()
+                        .assignment(&profile.agent().assignment_id)?
+                        .unwrap();
+                    let p = s.runs().assignment(&leaf.parent_id.unwrap())?.unwrap();
+                    let root = s.runs().assignment(&p.parent_id.unwrap())?.unwrap();
+                    assert!(root.parent_id.is_none());
+                    let record: devworks_core::protocol::records::CheckpointRecord =
+                        serde_json::from_value(p.checkpoint.unwrap()).unwrap();
+                    let child = s
+                        .runs()
+                        .agent_assignment_context(&profile.agent().assignment_id)?
+                        .unwrap();
+                    assert_eq!(child.source_checkpoint_id, Some(record.id));
+                    Ok(record.content)
+                });
+                assert_eq!(check, original);
+                assert_eq!(
+                    profile
+                        .artifacts()
+                        .read_exact(&**profile.store(), profile.actor(), &check, 4096)
+                        .unwrap()
+                        .0,
+                    b
+                );
+            }
+            if i == 2 && arm == Arm::Candidate {
                 let artifact = original.artifact_id.clone();
                 f.tx(move |_, tx| {
                     let mut v = tx.artifacts().artifact(&artifact)?.unwrap();
