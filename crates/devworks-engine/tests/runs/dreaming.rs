@@ -1262,8 +1262,11 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 let executor=app.trial_executor(git.canonical,Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles)).unwrap();
                 let prepared=read(&*fx.store,|r|devworks_core::services::dreaming::evaluation_candidate(r,&fx.user,id)).preparation;
                 let request=devworks_engine::trials::native::DreamingComparison{
-                    project:ProjectId(super::id("project-a")),proposal:id.clone(),subject:claim.clone(),suite,model:super::id("watch-model"),repetitions:1,max_tokens:64,max_pairs:1,expected_preparation:prepared
+                    project:ProjectId(super::id("project-a")),proposal:id.clone(),subject:claim.clone(),suite,model:super::id("watch-model"),repetitions:1,max_tokens:64,max_pairs:2,expected_preparation:prepared
                 };
+                let mut over_budget=request.clone();
+                over_budget.max_pairs=1;
+                assert!(executor.compare_dreaming(app.clone(),&fx.user,over_budget,Default::default()).await.is_err());
                 let mut stale_request=request.clone();
                 stale_request.expected_preparation=candidate.preparation.clone();
                 assert!(executor.compare_dreaming(app.clone(),&fx.user,stale_request,Default::default()).await.is_err());
@@ -1293,7 +1296,7 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                     assert_eq!(witness["materialDigest"].as_str().unwrap().len(),64);
                 }
                 let material=wire.materials.lock().unwrap();
-                assert_eq!(material.len(),2,"{material:?}");
+                assert_eq!(material.len(),4,"{material:?}");
                 assert_eq!(material[0]["effectiveRules"][0]["value"],"Review the release notes.");
                 assert_eq!(material[1]["effectiveRules"],material[0]["effectiveRules"]);
                 assert!(material[0]["proposedChange"].is_null());
@@ -1301,8 +1304,8 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 drop(material);
                 assert_eq!(comparison["label"],"inconclusive","{measured}");
                 let metric=&comparison["metrics"][0];
-                assert_eq!(metric["baselineRuns"],1,"{metric}");
-                assert_eq!(metric["candidateRuns"],1);
+                assert_eq!(metric["baselineRuns"],2,"{metric}");
+                assert_eq!(metric["candidateRuns"],2);
                 assert_eq!(metric["baselineRate"],1.0);
                 assert_eq!(metric["candidateRate"],1.0);
                 assert_eq!(read(&*fx.store,|s|s.decisions().approval(id)).unwrap().state,"Pending");
@@ -1371,17 +1374,25 @@ fn seed_authoring_suite(
     use devworks_core::services::artifacts::{host::HostArtifactPublication, version_ref};
     use devworks_engine::trials::{FrozenTrial, TrialCase};
     let project = ProjectId(id("project-a"));
-    let case:TrialCase=serde_json::from_value(json!({"source":"release run","capturedAtMs":10,"task":"Review the release notes for this frozen task.","files":{},"readOnly":true,"checksPass":true,"reviewApproved":true,"grade":{"expectedAnswer":"release reviewed"}})).unwrap();
-    let bytes = serde_json::to_vec(&case).unwrap();
-    let frozen = FrozenTrial::freeze(case).unwrap();
     let artifacts = app.artifacts().clone();
-    let staged = artifacts
-        .stage_host_bytes(&*fx.store, &bytes, json!({"kind":"frozen-suite-case"}))
-        .unwrap()
-        .unwrap();
+    let mut cases=Vec::new();
+    for (path, task) in [("cases/release.json","Review the release notes for this frozen task."),("cases/rollout.json","Review the rollout checklist for this release.")] {
+        let case:TrialCase=serde_json::from_value(json!({"source":"release run","capturedAtMs":10,"task":task,"files":{},"readOnly":true,"checksPass":true,"reviewApproved":true,"grade":{"expectedAnswer":"release reviewed"}})).unwrap();
+        let staged=artifacts.stage_host_bytes(&*fx.store,&serde_json::to_vec(&case).unwrap(),json!({"kind":"frozen-suite-case"})).unwrap().unwrap();
+        cases.push((path,FrozenTrial::freeze(case).unwrap(),staged));
+    }
     fx.tx(move|_,tx|{
         let owner=tx.store().host_actor.clone();
-        let file=version_ref(&artifacts.commit_host_bytes_in_scope(tx,&staged,HostArtifactPublication{title:"Frozen release task",media_type:"application/json",provenance:json!({"kind":devworks_core::services::artifacts::derivation::DerivedKind::Instruction.as_str(),"instructionId":"release-authoring","path":"cases/release.json"}),scope:ArtifactScope::Workspace,owner:owner.clone()})?);
+        let mut projects=serde_json::Map::new();
+        let mut resources=Vec::new();
+        for (path,frozen,staged) in cases {
+            let file=version_ref(&artifacts.commit_host_bytes_in_scope(tx,&staged,HostArtifactPublication{
+                title:"Frozen release task",media_type:"application/json",
+                provenance:json!({"kind":devworks_core::services::artifacts::derivation::DerivedKind::Instruction.as_str(),"instructionId":"release-authoring","path":path}),
+                scope:ArtifactScope::Workspace,owner:owner.clone()})?);
+            projects.insert(path.into(),json!({"project":project,"caseIdentity":frozen.case_identity(),"snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),"checkId":"completion","scorerDigest":frozen.measurement_digest(&id("completion"))}));
+            resources.push(json!({"path":path,"sha256":file.sha256,"artifact":file}));
+        }
         let mut item=StoredInstructionItem{
             id:id("release-authoring"),kind:InstructionKind::Suite,name:"Release authoring".into(),scope:ConfigScope::Workspace,
             origin:InstructionOrigin::Harness,root_path:Some("evals".into()),source_path:Some("evals/release".into()),latest_revision:0,active_revision:None,enabled:true,
@@ -1389,10 +1400,10 @@ fn seed_authoring_suite(
         tx.instructions().insert_instruction_item(&item)?;
         let parsed=json!({"description":null,"comparison":{"targetMetric":"completion","metrics":[{"checkId":"completion","direction":"higher_is_better",
             "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.1,"minimumSample":2,"minimumCoverage":1.0,"provisional":false}],
-            "caseProjects":{"cases/release.json":{"project":project,"caseIdentity":frozen.case_identity(),"snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),"checkId":"completion","scorerDigest":frozen.measurement_digest(&id("completion"))}}},
+            "caseProjects":projects},
             "measures":[subject],"checks":[{"id":"completion","ruleRef":"release task","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"release"}}],"exceptions":[]});
         let revision=StoredInstructionRevision{instruction_id:item.id.clone(),revision:1,content:json!({}),content_digest:devworks_core::fingerprint::canonical_digest(&parsed).unwrap(),
-            state:InstructionRevisionState::Approved,author:owner,origin:json!({"suite":parsed}),resources:json!([{"path":"cases/release.json","sha256":file.sha256,"artifact":file}]),
+            state:InstructionRevisionState::Approved,author:owner,origin:json!({"suite":parsed}),resources:json!(resources),
             applicability:vec![],approval_id:None,created_at_ms:0,decided_at_ms:Some(0),confined_project:None};
         tx.instructions().insert_instruction_revision(&revision)?;
         item.active_revision=Some(1);item.latest_revision=1;item.version=2;
