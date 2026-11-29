@@ -116,6 +116,43 @@ fn wire(source: &ContextSourceInput) -> Result<EvalRevisionSource, StorageError>
     })
 }
 
+/// Read the image recorded by the writer of this exact batch. A replay returns the
+/// original batch event. Another step, boot, or semantic version cannot fill a gap.
+pub fn running_image(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    step: &StoredEntry,
+) -> Result<Option<crate::protocol::provider::Digest>, StorageError> {
+    let Some(batch) = read.sessions().batch(&step.session_id, &step.batch_id)? else {
+        return Ok(None);
+    };
+    let Some(event) = read
+        .history()
+        .event(&crate::protocol::EventId(batch.event_id))?
+    else {
+        return Ok(None);
+    };
+    if step.sequence < batch.first_sequence
+        || step.sequence > batch.last_sequence
+        || batch.context_epoch != step.context_epoch
+        || event.sequence != batch.committed_sequence
+        || event.aggregate_id != step.session_id.as_str()
+        || event.kind != crate::services::sessions::transcript::BATCH_APPENDED
+        || event.aggregate_kind != crate::services::sessions::transcript::SESSION_AGGREGATE
+        || event
+            .payload
+            .get("batchId")
+            .and_then(serde_json::Value::as_str)
+            != Some(step.batch_id.as_str())
+    {
+        return Ok(None);
+    }
+    Ok(event
+        .payload
+        .get("runningImageSha256")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.to_owned().try_into().ok()))
+}
+
 /// Attribute one recorded step. Reading all epochs or present configuration would create false
 /// evidence: use only this step's epoch and source records effective at/before its sequence.
 pub fn revision_context(

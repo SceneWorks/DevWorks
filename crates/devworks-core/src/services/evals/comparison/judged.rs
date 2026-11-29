@@ -373,6 +373,19 @@ fn verify_output(
             }
             let (context, material) =
                 attribution::revision_evidence(read.sessions(), &session, &entry)?;
+            if production && matches!(subject.subject.kind, EvalSubjectKind::Build) {
+                let image = attribution::running_image(read, &entry)?;
+                let scopes = match context {
+                    EvalRevisionContext::Exact { sources, .. } => sources.0,
+                    EvalRevisionContext::Mixed { sources, .. } => sources.0,
+                };
+                return Ok(super::recorded::matches_running_build(
+                    subject,
+                    revision,
+                    image.as_ref(),
+                )
+                .then_some(scopes));
+            }
             let EvalRevisionContext::Exact { sources, .. } = context else {
                 return Ok((!production).then(Vec::new));
             };

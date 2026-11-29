@@ -104,6 +104,8 @@ pub struct DesktopConfig {
     pub user_name: String,
     /// The application build recorded with applied migrations.
     pub app_build: String,
+    /// Exact executable measured by the native desktop entry point.
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Shared bound of the owned-process stop at shutdown (AD20 default 30 s).
     pub shutdown_bound: Duration,
     /// An explicitly configured Chromium-family browser executable (`DEVWORKS_BROWSER`), offered
@@ -167,6 +169,7 @@ impl DesktopConfig {
         Self {
             data_root: data_root.into(),
             user_name: user_display_name(),
+            running_image: None,
             app_build: concat!("devworks-desktop/", env!("CARGO_PKG_VERSION")).to_owned(),
             shutdown_bound: Duration::from_secs(30),
             browser_path: std::env::var_os("DEVWORKS_BROWSER")
@@ -844,6 +847,7 @@ impl Engine {
                         ActorId(Id::new(HOST_ACTOR).expect("valid actor")),
                     );
                     sqlite.app_build = config.app_build.clone();
+                    sqlite.running_image = config.running_image.clone();
                     let opened = tokio::task::spawn_blocking(move || SqliteStore::open(sqlite))
                         .await
                         .map_err(|e| StartError::Thread(e.to_string()))

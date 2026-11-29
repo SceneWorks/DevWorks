@@ -381,6 +381,7 @@ impl ReadSnapshot for Snapshot<'_> {
 
 /// The writer's open `BEGIN IMMEDIATE` transaction with transaction-scoped repositories.
 pub(crate) struct Unit<'c> {
+    pub running_image: Option<&'c devworks_core::protocol::provider::Digest>,
     pub conn: &'c Connection,
     pub now: i64,
     pub ids: &'c dyn IdSource,
@@ -410,6 +411,9 @@ impl Unit<'_> {
 }
 
 impl WriteTransaction for Unit<'_> {
+    fn running_image(&self) -> Option<devworks_core::protocol::provider::Digest> {
+        self.running_image.cloned()
+    }
     fn now_ms(&self) -> i64 {
         self.now
     }
