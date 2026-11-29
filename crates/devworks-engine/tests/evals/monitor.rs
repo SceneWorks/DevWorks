@@ -367,6 +367,7 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
             revision.revision=3;
             revision.content_digest=digest("motivating project case").as_str().to_owned();
             revision.origin["suite"]["comparison"]["caseProjects"]["cases/held-out.json"]["project"]=json!(current_project);
+            revision.origin["suite"]["measures"]=json!([subject().subject,{"kind":"LessonRule","name":"rule"}]);
             tx.instructions().insert_instruction_revision(&revision)?;
             item.version+=1;item.active_revision=Some(3);item.latest_revision=3;
             tx.instructions().update_instruction_item(&item)?;
@@ -385,6 +386,31 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         let stored=read(&*store,|r|r.knowledge().knowledge_history_at(&id(local_claim),1)).unwrap();
         assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["status"],"validated_only_on_motivating_project");
         assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["projects"],json!([project]));
+        let mut receipt=read(&*store,|read|devworks_core::services::evals::trial::load_receipt(read.evals(),&project,&fresh[0].candidate_run)).unwrap();
+        let rule=json!({"id":"rule","scope":{"kind":"Project","projectId":project},"value":"Use the project test target.","lesson":{"ruleState":"Effective"},"lifecycle":"Active"});
+        let rule_revision=SubjectRevision{revision:revision(1),content:Digest::try_from(devworks_core::services::evals::adoption::knowledge::rule_content(&rule)).unwrap()};
+        receipt.id=id("validated-local-rule");
+        receipt.subject=id("rule");
+        receipt.subject_revision=rule_revision;
+        receipt.verified_subject=Some(EvalSubjectRef{kind:EvalSubjectKind::LessonRule,name:BoundedText("rule".into())});
+        receipt.skill_evidence=None;
+        let local_project=project.clone();
+        let local_run=receipt.id.clone();
+        write(&*store,move|tx|{
+            tx.knowledge().put_knowledge_history(&StoredHistory{target_id:id("rule"),revision:1,target_kind:"Claim".into(),change:"Recorded".into(),author:ActorId(id("host")),at_ms:T0,write_id:id("rule-write"),lifecycle:"Active".into(),snapshot:rule})?;
+            tx.evals().insert_eval_evidence(&EvalEvidence{run_id:receipt.id.clone(),project_id:local_project,key:"trial/receipt".into(),body:json!(receipt),calibration:None})
+        }).unwrap();
+        let request_local=|edit:&str|{
+            let mut request=make_validated();
+            request.general_validation.push((project.clone(),fresh[0].candidate_run.clone()));
+            request.local=CandidateDraft{subject:EvalSubjectRef{kind:EvalSubjectKind::LessonRule,name:BoundedText("rule".into())},source_id:None,candidate:None,edit:edit.into(),rationale:"The project selects its own test target.".into()};
+            request.local_validation.push((project.clone(),local_run.clone()));
+            request
+        };
+        let mismatch=app.draft_eval_improvements(&ctx,request_local("A substituted project instruction.")).err().unwrap();
+        assert!(mismatch.to_string().contains("Validated project instruction bytes differ"),"{mismatch}");
+        let accepted=app.draft_eval_improvements(&ctx,request_local("Use the project test target.")).unwrap();
+        assert_eq!(json!(accepted[1].as_ref().unwrap())["receipt"]["decision"]["kind"],"Applied");
         app.shutdown().await;
     });
 }
