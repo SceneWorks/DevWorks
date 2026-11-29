@@ -2,6 +2,52 @@
 use super::*;
 
 impl Effect {
+    pub(super) fn private_delivery(
+        &self,
+        operation: &OperationId,
+        now: Option<i64>,
+    ) -> Result<Digest, StorageError> {
+        snapshot(
+            self.profile.store().as_ref(),
+            &ReadOptions::default(),
+            |s| {
+                let op = s
+                    .operations()
+                    .operation(operation)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let intent: DecisionIntent = decoded(op.payload.clone())?;
+                let a = op.latest_attempt().ok_or(StorageError::ScopeDenied)?;
+                let q = s
+                    .queue()
+                    .entry(&intent.delivery_id)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                if op.capability != devworks_core::services::router::decisions::OPERATION
+                    || op.state != devworks_core::protocol::OperationState::Dispatching
+                    || a.state != op.state
+                    || s.stamp().boot_id.as_ref() != Some(&a.boot_id)
+                    || q.operation_id.as_ref() != Some(operation)
+                    || q.state != devworks_core::ports::storage::QueueState::Claimed
+                    || q.owner.is_none()
+                    || q.cancel_requested
+                    || q.consumer != devworks_core::services::router::decisions::CONSUMER
+                    || a.binding.owner_generation != Some(q.generation)
+                    || now.is_some_and(|now| q.lease_until_ms.is_none_or(|until| until <= now))
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                Ok(digest(&(
+                    operation,
+                    &a.id,
+                    a.attempt_no,
+                    &a.boot_id,
+                    &q.id,
+                    &q.owner,
+                    q.generation,
+                    q.cancellation_epoch,
+                )))
+            },
+        )
+    }
     fn authorize(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
         if let Some(phase) = &self.task_phase {
             self.profile.authorize_outbound_task(tx, phase)?;
@@ -9,6 +55,14 @@ impl Effect {
         } else {
             self.profile.authorize_dispatch(tx)?;
             self.profile.authorize_measurement(tx)?;
+        }
+        if let ManagedEffectRef::SystemOne {
+            local_operation, ..
+        } = &self.effect
+            && self.decision_delivery.as_ref()
+                != Some(&self.private_delivery(local_operation, Some(tx.now_ms()))?)
+        {
+            return Err(StorageError::ScopeDenied);
         }
         let k = self.profile.key();
         let previous = match self.stage {
@@ -54,7 +108,7 @@ impl Effect {
         Ok(
             json!({"profile":self.profile.key(),"attempt":a.attempt_id,"request":a.request_id,"effect":self.effect,
             "child": self.profile.store().info().store_id,"source":self.profile.source_digest(),
-            "input":self.input,"producer":self.profile.assignment_producer(),"routing":self.profile.routing_digest(),
+            "transcript":self.transcript,"session":self.profile.actor().session_id(),"assignment":self.profile.actor().assignment_id(),"delivery":self.decision_delivery,"input":self.input,"producer":self.profile.assignment_producer(),"routing":self.profile.routing_digest(),
             "model":a.catalog_model_id,"connection":a.connection_id,"snapshot":s}),
         )
     }
@@ -81,82 +135,24 @@ impl Effect {
         {
             return Err(StorageError::ScopeDenied);
         }
-        let balance = tx
-            .usage()
-            .attempt_balance(&id)?
-            .ok_or(StorageError::ViewUnavailable)?;
-        let response = match attempt.state {
-            AttemptState::UnknownTail => ManagedResponse::Uncertain,
-            AttemptState::Dispatched
-                if matches!(response, ManagedResponse::Uncertain)
-                    && tx.store().boot_id.as_ref()
-                        != Some(&accounting::snapshot(&attempt)?.admitted_boot_id) =>
-            {
-                ManagedResponse::Uncertain
-            }
-            AttemptState::Settled if balance.local_quiescent && !balance.unknown_tail => {
-                match self.profile.authorize_effect(tx) {
-                    Ok(()) => response,
-                    Err(StorageError::ScopeDenied) => ManagedResponse::Disqualified,
-                    Err(error) => return Err(error),
-                }
-            }
-            _ => return Err(StorageError::Busy),
+        let native = if matches!(self.effect, ManagedEffectRef::SystemOne { .. }) {
+            None
+        } else {
+            Some(crate::providers::driver::NativeProviders::attempt_result(
+                tx.history(),
+                &attempt,
+            )?)
         };
-        let account = self
-            .profile
-            .selection()
-            .connection_generation(&self.connection)
-            .ok_or(StorageError::ScopeDenied)?;
-        let result = ManagedResult {
-            profile: self.profile.key().clone(),
-            effect: self.effect.clone(),
-            input: self.input.clone(),
-            producer: self.profile.assignment_producer().clone(),
-            source: self.profile.source_digest().clone(),
-            routing: self.profile.routing_digest().clone(),
-            endpoint_profile: attempt.endpoint_profile.clone(),
-            upstream: accounting::snapshot(&attempt)?.quoted_provider_model_id,
-            reported_upstream: attempt.provider_model_id.clone(),
-            child: self.profile.store().info().store_id,
-            session: self
-                .profile
-                .actor()
-                .session_id()
-                .ok_or(StorageError::ScopeDenied)?
-                .clone(),
-            assignment: self
-                .profile
-                .actor()
-                .assignment_id()
-                .ok_or(StorageError::ScopeDenied)?
-                .clone(),
-            model_revision: match &self.effect {
-                ManagedEffectRef::SystemOne {
-                    candidate_revision, ..
-                }
-                | ManagedEffectRef::Low {
-                    candidate_revision, ..
-                } => candidate_revision.get(),
-                ManagedEffectRef::Conversation { .. } => self
-                    .profile
-                    .selection()
-                    .model_revision(&self.model)
-                    .ok_or(StorageError::ScopeDenied)?,
-            },
-            credential_revision: account.credential,
-            account_revision: account.account,
-            request: self.request.clone(),
-            attempt: id,
-            model: self.model.clone(),
-            connection: self.connection.clone(),
-            response,
-            priced_micro_usd: balance.priced_micro_usd,
-            reserved_micro_usd: balance.reserved_micro_usd,
-            monetary_complete: balance.monetary_complete,
-        };
-        self.put(tx, "result", json!(result))?;
-        Ok(result)
+        super::settlement::publish(
+            &self.profile,
+            tx,
+            &self.request,
+            &self.effect,
+            &claim,
+            &attempt,
+            Some(response),
+            native,
+        )
     }
 }
 

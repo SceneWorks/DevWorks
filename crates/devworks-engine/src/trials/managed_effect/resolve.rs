@@ -121,7 +121,17 @@ impl NativeTrials {
                 return Err(StorageError::ScopeDenied);
             }
             let material = outbound.context;
-            let effect = Arc::new(Effect::new(
+            let before = snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+                let h = s
+                    .sessions()
+                    .provider_context_head(session)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                if h.artifact != json!(outbound.head) || h.binding != json!(outbound.binding) {
+                    return Err(StorageError::ScopeDenied);
+                }
+                Ok(h.observed_sequence)
+            })?;
+            let mut effect = Effect::new(
                 profile,
                 stage,
                 reference,
@@ -131,7 +141,12 @@ impl NativeTrials {
                 Some(phase),
                 #[cfg(feature = "test-support")]
                 self.managed_interruptions.clone(),
-            ));
+            );
+            effect.transcript = Some(ManagedTranscript {
+                after_sequence: before,
+                binding: outbound.binding.clone(),
+            });
+            let effect = Arc::new(effect);
             let route = AuxiliaryRoute {
                 model_id: pin.model_id,
                 connection_id: pin.connection_id,
@@ -288,7 +303,7 @@ impl NativeTrials {
             _ => unreachable!(),
         };
         let stage = Stage::Classifier(index.try_into().map_err(|_| StorageError::ScopeDenied)?);
-        let effect = Arc::new(Effect::new(
+        let mut effect = Effect::new(
             profile,
             stage,
             reference,
@@ -298,7 +313,11 @@ impl NativeTrials {
             None,
             #[cfg(feature = "test-support")]
             self.managed_interruptions.clone(),
-        ));
+        );
+        if let Path::SystemOne { operation, .. } = &path {
+            effect.decision_delivery = Some(effect.private_delivery(&operation.id, None)?);
+        }
+        let effect = Arc::new(effect);
         Ok(Resolved {
             effect,
             material,

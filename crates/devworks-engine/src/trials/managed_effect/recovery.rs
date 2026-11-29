@@ -129,6 +129,55 @@ fn latest(
     }
 }
 
+pub(super) fn published(
+    profile: &ManagedProfile,
+    tx: &mut dyn WriteTransaction,
+    request: &Id,
+    reference: &ManagedEffectRef,
+) -> Result<Option<ManagedResult>, StorageError> {
+    let prior = latest(profile, tx, request)?;
+    let Some(a) = prior.attempt else {
+        return Ok(None);
+    };
+    if prior.reference.as_ref() != Some(reference) {
+        return Err(StorageError::ScopeDenied);
+    }
+    if a.state != AttemptState::Settled || matches!(reference, ManagedEffectRef::SystemOne { .. }) {
+        return Ok(None);
+    }
+    let k = profile.key();
+    let prefix = format!("managed/effect/{}", request.as_str());
+    if tx
+        .evals()
+        .eval_evidence(&k.project, &k.campaign, &format!("{prefix}/dispatch"))?
+        != Some(json!(a.attempt_id))
+    {
+        return Ok(None);
+    }
+    let native = crate::providers::driver::NativeProviders::attempt_result(tx.history(), &a)?;
+    if native.outcome.is_none() {
+        return Ok(None);
+    }
+    let claim = tx
+        .evals()
+        .eval_evidence(
+            &k.project,
+            &k.campaign,
+            &format!("{prefix}/{}", claim_part(prior.number)),
+        )?
+        .ok_or(StorageError::ScopeDenied)?;
+    settlement::publish(
+        profile,
+        tx,
+        request,
+        reference,
+        &claim,
+        &a,
+        None,
+        Some(native),
+    )
+    .map(Some)
+}
 pub(super) fn current_reservation(
     effect: &Effect,
     tx: &mut dyn WriteTransaction,
@@ -307,6 +356,10 @@ impl ManagedProfile {
                     &key.campaign,
                     &format!("{prefix}/result"),
                 )?;
+                let receipt = match receipt {
+                    Some(row) => Some(row),
+                    None => published(self, tx, &request, &reference)?.map(|r| json!(r)),
+                };
                 let dispatched = tx.evals().eval_evidence(
                     &key.project,
                     &key.campaign,

@@ -77,6 +77,7 @@ pub struct ProviderSink {
     prepared: PreparedRequest,
     detached: Detached,
     managed: Option<super::managed_turn::ManagedFrames>,
+    private_route_health: bool,
     assembler: TurnAssembler,
     /// Private content slots use provider item/sub-block positions, independently of when
     /// completion evidence becomes releasable. No placeholder enters the transcript.
@@ -126,6 +127,7 @@ impl ProviderSink {
             prepared,
             detached: Detached::No,
             managed: None,
+            private_route_health: false,
             assembler: TurnAssembler::positioned(),
             content: BTreeMap::new(),
             content_bytes: 0,
@@ -156,6 +158,10 @@ impl ProviderSink {
         self
     }
     /// Text for an MCP sampling request: an artifact only, with no transcript or live preview.
+    pub(crate) fn with_private_route_health(mut self, managed: bool) -> Self {
+        self.private_route_health = managed;
+        self
+    }
     pub(crate) fn with_managed_turn(mut self) -> Self {
         self.detached = Detached::SampledText;
         self.managed = Some(Default::default());
@@ -970,7 +976,8 @@ impl ProviderSink {
         fence: &WriteFence,
     ) -> Result<(), StorageError> {
         if let Some(access) = self.access.as_ref().filter(|a| {
-            !self.entitlement_refused
+            !self.private_route_health
+                && !self.entitlement_refused
                 && matches!(self.http_status, 401 | 403)
                 && !(self.http_status == 401 && a.oauth)
         }) {
@@ -996,22 +1003,24 @@ impl ProviderSink {
         {
             let reset = self.limit.reset_at_ms.or(self.retry_at);
             if let Some(until_ms) = reset {
-                let store = self.store.clone();
-                let current = attempt.clone();
-                let context = self.context.clone();
-                fence.write(store.as_ref(), move |tx| {
-                    validate(tx, &context, &current)?;
-                    if until_ms > tx.now_ms() {
-                        let now = tx.now_ms();
-                        tx.router().record_cooldown(&StoredCooldown {
-                            model_id: current.catalog_model_id,
-                            until_ms,
-                            reason: "RateLimited".into(),
-                            observed_at_ms: now,
-                        })?;
-                    }
-                    Ok(())
-                })?;
+                if !self.private_route_health {
+                    let store = self.store.clone();
+                    let current = attempt.clone();
+                    let context = self.context.clone();
+                    fence.write(store.as_ref(), move |tx| {
+                        validate(tx, &context, &current)?;
+                        if until_ms > tx.now_ms() {
+                            let now = tx.now_ms();
+                            tx.router().record_cooldown(&StoredCooldown {
+                                model_id: current.catalog_model_id,
+                                until_ms,
+                                reason: "RateLimited".into(),
+                                observed_at_ms: now,
+                            })?;
+                        }
+                        Ok(())
+                    })?;
+                }
                 self.result.locked().retry_at_ms = Some(until_ms);
             }
         }

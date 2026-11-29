@@ -821,6 +821,7 @@ impl NativeProviders {
             result: result.clone(),
             turn_start_sequence,
             managed_tools,
+            private_route_health: custody.is_some(),
             detached,
             inner: None,
         };
@@ -927,50 +928,56 @@ impl NativeProviders {
                 {
                     continue;
                 }
-                let page = s.history().page(
-                    &EventFilter::Aggregate {
-                        kind: "provider_result".into(),
-                        id: attempt.attempt_id.as_str().into(),
-                    },
-                    0,
-                    1,
-                )?;
-                if let Some(event) = page.events.first() {
-                    let body = &event.payload;
-                    let outcome = match body["outcome"].as_str() {
-                        Some("Completed") => Some(AttemptEnd::Completed),
-                        Some("ToolCallsReady") => Some(AttemptEnd::ToolCallsReady),
-                        Some("Incomplete") => Some(AttemptEnd::Incomplete),
-                        Some("Failed") => Some(AttemptEnd::Failed),
-                        Some("Cancelled") => Some(AttemptEnd::Cancelled),
-                        Some("UnknownTail") => Some(AttemptEnd::UnknownTail),
-                        _ => None,
-                    };
-                    return Ok(ProviderResult {
-                        attempt_id: serde_json::from_value(body["attemptId"].clone())
-                            .map_err(|_| invalid("stored provider attempt identity"))?,
-                        binding: serde_json::from_value(body["binding"].clone())
-                            .map_err(|_| invalid("stored provider binding"))?,
-                        turn_start_sequence: body["turnStartSequence"].as_i64(),
-                        source_context: serde_json::from_value(body["sourceContext"].clone())
-                            .map_err(|_| invalid("stored provider source context"))?,
-                        instruction_targets: serde_json::from_value(
-                            body["instructionTargets"].clone(),
-                        )
-                        .map_err(|_| invalid("stored provider instruction targets"))?,
-                        vector_artifacts: serde_json::from_value(body["vectorArtifacts"].clone())
-                            .map_err(|_| invalid("stored provider vectors"))?,
-                        result_artifact: serde_json::from_value(body["resultArtifact"].clone())
-                            .map_err(|_| invalid("stored provider result"))?,
-                        outcome,
-                        faults: serde_json::from_value(body["faults"].clone())
-                            .map_err(|_| invalid("stored provider fault"))?,
-                        retry_at_ms: body["retryAtMs"].as_i64(),
-                    });
-                }
+                return Self::attempt_result(s.history(), &attempt);
             }
             Ok(ProviderResult::default())
         })
+    }
+    pub(crate) fn attempt_result(
+        history: &dyn devworks_core::ports::storage::HistoryRead,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<ProviderResult, StorageError> {
+        let page = history.page(
+            &EventFilter::Aggregate {
+                kind: "provider_result".into(),
+                id: attempt.attempt_id.as_str().into(),
+            },
+            0,
+            1,
+        )?;
+        if let Some(event) = page.events.first() {
+            let body = &event.payload;
+            let outcome = match body["outcome"].as_str() {
+                Some("Completed") => Some(AttemptEnd::Completed),
+                Some("ToolCallsReady") => Some(AttemptEnd::ToolCallsReady),
+                Some("Incomplete") => Some(AttemptEnd::Incomplete),
+                Some("Failed") => Some(AttemptEnd::Failed),
+                Some("Cancelled") => Some(AttemptEnd::Cancelled),
+                Some("UnknownTail") => Some(AttemptEnd::UnknownTail),
+                _ => None,
+            };
+            return Ok(ProviderResult {
+                attempt_id: serde_json::from_value(body["attemptId"].clone())
+                    .map_err(|_| invalid("stored provider attempt identity"))?,
+                binding: serde_json::from_value(body["binding"].clone())
+                    .map_err(|_| invalid("stored provider binding"))?,
+                turn_start_sequence: body["turnStartSequence"].as_i64(),
+                source_context: serde_json::from_value(body["sourceContext"].clone())
+                    .map_err(|_| invalid("stored provider source context"))?,
+                instruction_targets: serde_json::from_value(body["instructionTargets"].clone())
+                    .map_err(|_| invalid("stored provider instruction targets"))?,
+                vector_artifacts: serde_json::from_value(body["vectorArtifacts"].clone())
+                    .map_err(|_| invalid("stored provider vectors"))?,
+                result_artifact: serde_json::from_value(body["resultArtifact"].clone())
+                    .map_err(|_| invalid("stored provider result"))?,
+                outcome,
+                faults: serde_json::from_value(body["faults"].clone())
+                    .map_err(|_| invalid("stored provider fault"))?,
+                retry_at_ms: body["retryAtMs"].as_i64(),
+            });
+        }
+
+        Ok(ProviderResult::default())
     }
     /// Only closed core metadata can scope an ephemeral producer registration. The actual
     /// connection/access/current-route/accounting gates still run for every native attempt.
@@ -1599,6 +1606,7 @@ struct LazySink {
     turn_start_sequence: Option<i64>,
     detached: bool,
     managed_tools: bool,
+    private_route_health: bool,
     inner: Option<ProviderSink>,
 }
 impl LazySink {
@@ -1638,6 +1646,7 @@ impl LazySink {
                 embedding,
                 self.result.clone(),
             )
+            .with_private_route_health(self.private_route_health)
             .with_turn_start_sequence(self.turn_start_sequence);
             self.inner = Some(
                 if matches!(self.request.purpose, InferencePurpose::Compaction) {

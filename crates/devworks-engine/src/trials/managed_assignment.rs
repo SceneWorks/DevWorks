@@ -1357,6 +1357,9 @@ impl ManagedProfile {
             .for_managed_assignment(self.opened.ids.clone(), self.routing.clone())
     }
 
+    pub(super) fn parent_artifacts(&self) -> &ArtifactService {
+        &self.owner.artifacts
+    }
     pub(super) fn parent_store(&self) -> &Arc<dyn ApplicationStore> {
         &self.owner.parent
     }

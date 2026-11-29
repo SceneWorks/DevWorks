@@ -41,6 +41,12 @@ pub struct UsageDrain {
     pub pending_preparations: usize,
 }
 
+type Custody = Arc<dyn devworks_core::services::usage::host::AttemptCustody>;
+#[derive(Clone)]
+struct ActiveAttempt {
+    cancel: Cancellation,
+    custody: Option<Custody>,
+}
 struct Production {
     custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     context: devworks_core::context::InvocationContext,
@@ -62,7 +68,7 @@ pub struct UsageRuntime {
     store: Arc<dyn ApplicationStore>,
     control: Arc<ControlService>,
     host: Option<Arc<AttemptHost>>,
-    active: Mutex<HashMap<Id, Cancellation>>,
+    active: Mutex<HashMap<Id, ActiveAttempt>>,
     uncertain: Mutex<HashSet<Id>>,
     fence: Arc<WriteFence>,
     process_host: Option<Arc<dyn ProcessHost>>,
@@ -158,7 +164,10 @@ impl UsageRuntime {
             match active.entry(attempt_id.clone()) {
                 std::collections::hash_map::Entry::Occupied(_) => return Err(StorageError::Busy),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(cancellation.clone());
+                    entry.insert(ActiveAttempt {
+                        cancel: cancellation.clone(),
+                        custody: None,
+                    });
                 }
             }
         }
@@ -384,7 +393,10 @@ impl UsageRuntime {
                         if runtime.ticker.is_stopped() {
                             cancellation.cancel();
                         }
-                        entry.insert(cancellation.clone());
+                        entry.insert(ActiveAttempt {
+                            cancel: cancellation.clone(),
+                            custody: custody.clone(),
+                        });
                     }
                 }
             }
@@ -482,8 +494,8 @@ impl UsageRuntime {
     pub fn stop(&self) {
         let active = self.active.locked();
         self.ticker.stop();
-        for cancellation in active.values() {
-            cancellation.cancel();
+        for active in active.values() {
+            active.cancel.cancel();
         }
     }
     pub async fn drain(&self) {
@@ -511,10 +523,11 @@ impl UsageRuntime {
         let host = self.host.clone();
         let cancelled = tokio::task::spawn_blocking(move || {
             let mut cancelled = 0;
-            for (id, cancellation) in active {
+            for (id, active) in active {
+                let cancellation = active.cancel;
                 match host
                     .as_ref()
-                    .map(|h| h.cancellation_required(&id))
+                    .map(|h| h.cancellation_with_custody(&id, active.custody))
                     .transpose()
                 {
                     Ok(Some(false)) => {}

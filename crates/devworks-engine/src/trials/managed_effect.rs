@@ -16,6 +16,10 @@ mod evidence;
 use evidence::{read_evidence, write_evidence};
 #[path = "managed_effect/recovery.rs"]
 mod recovery;
+#[path = "managed_effect/settlement.rs"]
+mod settlement;
+#[path = "managed_effect/transcript.rs"]
+mod transcript;
 use super::{managed_assignment::ManagedProfile, *};
 use devworks_core::{
     ports::storage::{AttemptState, ReadOptions, StoredInferenceAttempt, read_snapshot},
@@ -43,6 +47,8 @@ pub(super) struct Effect {
     connection: Id,
     input: Digest,
     task_phase: Option<Digest>,
+    decision_delivery: Option<Digest>,
+    transcript: Option<ManagedTranscript>,
     #[cfg(feature = "test-support")]
     interruption: Arc<scripted::Interruptions>,
 }
@@ -69,7 +75,14 @@ pub enum ManagedResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedTranscript {
+    pub after_sequence: i64,
+    pub binding: devworks_core::protocol::provider::NativeBinding,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedResult {
+    pub transcript: Option<ManagedTranscript>,
     pub profile: devworks_core::services::evals::managed_profile::ProfileKey,
     pub effect: ManagedEffectRef,
     pub input: Digest,
@@ -118,6 +131,8 @@ impl Effect {
             connection,
             input,
             task_phase,
+            decision_delivery: None,
+            transcript: None,
             #[cfg(feature = "test-support")]
             interruption,
         }
@@ -204,16 +219,18 @@ impl NativeTrials {
                 return Ok(None);
             };
             let request: Id = decoded(request)?;
-            let Some(row) = read_evidence(
+            let mut result: ManagedResult = match read_evidence(
                 tx.evals(),
                 &k.project,
                 &k.campaign,
                 &format!("managed/effect/{}/result", request.as_str()),
-            )?
-            else {
-                return Ok(None);
+            )? {
+                Some(row) => decoded(row)?,
+                None => match recovery::published(&profile, tx, &request, &reference)? {
+                    Some(value) => value,
+                    None => return Ok(None),
+                },
             };
-            let mut result: ManagedResult = decoded(row)?;
             if result.effect != reference
                 || result.request != request
                 || result.profile != *k
@@ -341,9 +358,8 @@ impl NativeTrials {
             }
             path => {
                 let classifier = matches!(path, Path::Low { .. });
-                let result = if dispatched {
-                    self.providers
-                        .recorded_result(&effect.native_request, &effect.native_request)?
+                let cancelled_result = if dispatched {
+                    false
                 } else {
                     let mut material = resolved.material;
                     let images = self.transfer_context(&effect, &grant.context, &mut material)?;
@@ -498,54 +514,26 @@ impl NativeTrials {
                     ) {
                         return Err(StorageError::ScopeDenied);
                     }
-                    invocation.result
+                    caller_cancel.is_cancelled()
+                        && !matches!(
+                            invocation.result.outcome,
+                            None | Some(
+                                devworks_core::services::usage::accounting::AttemptEnd::UnknownTail
+                            )
+                        )
                 };
-                use devworks_core::services::usage::accounting::AttemptEnd;
-                match (result.outcome, result.result_artifact) {
-                    (Some(AttemptEnd::Completed | AttemptEnd::ToolCallsReady), Some(output)) => {
-                        let binding = result.binding.ok_or(StorageError::ScopeDenied)?;
-                        if binding.model_id != effect.model
-                            || binding.connection_id != effect.connection
-                        {
-                            return Err(StorageError::ScopeDenied);
-                        }
-                        if output.media_type == crate::providers::managed_turn::MEDIA_TYPE
-                            && !classifier
-                        {
-                            let (bytes, _) = self
-                                .artifacts
-                                .read_exact(
-                                    self.store.as_ref(),
-                                    &grant.context,
-                                    &output,
-                                    crate::providers::managed_turn::MAX_BYTES as u64,
-                                )
-                                .map_err(|_| StorageError::ScopeDenied)?;
-                            let turn = serde_json::from_slice(&bytes)
-                                .map_err(|_| invalid("managed provider turn"))?;
-                            ManagedResponse::Turn { turn }
-                        } else {
-                            let limit = if classifier { 1024 } else { 1024 * 1024 };
-                            match self.artifacts.read_exact(self.store.as_ref(),&grant.context,&output,limit){
-                            Ok((bytes,_))=>match String::from_utf8(bytes) {
-                                Ok(text) if classifier=>devworks_core::services::router::auto_routing::parse_tier(text.trim()).map_or(
-                                    ManagedResponse::Unusable{retry_at_ms:None}, |tier|ManagedResponse::Tier{tier}),
-                                Ok(text)=>ManagedResponse::Text{text},
-                                Err(_)=>ManagedResponse::Unusable{retry_at_ms:None}
-                            },
-                            Err(devworks_core::services::artifacts::lifecycle::ExactReadRefusal::TooLarge{..})=>ManagedResponse::Unusable{retry_at_ms:None},
-                            Err(_)=>return Err(StorageError::ViewUnavailable),
-                        }
-                        }
-                    }
-                    (None | Some(AttemptEnd::UnknownTail), _) => ManagedResponse::Uncertain,
-                    (Some(AttemptEnd::Cancelled), _) => ManagedResponse::Cancelled,
-                    _ => ManagedResponse::Unusable {
-                        retry_at_ms: result.retry_at_ms,
-                    },
+                // Publication consumes the definitive native record from the settled parent ledger.
+                if cancelled_result {
+                    ManagedResponse::Cancelled
+                } else {
+                    ManagedResponse::Uncertain
                 }
             }
         };
+        #[cfg(feature = "test-support")]
+        if dispatched {
+            self.observe_dispatched_replay(&effect).await?;
+        }
         #[cfg(feature = "test-support")]
         self.managed_interruptions
             .check(ManagedInterruption::BeforeResult)?;

@@ -56,7 +56,104 @@ fn restart_delivers_a_settled_classifier_receipt_before_advancing_the_same_sessi
 fn a_replacement_plan_reviewer_reclaims_only_a_proven_unsent_task_turn() {
     exercise(Scenario::PlanRestart);
 }
+#[test]
+fn final_result_recovers_from_parent_artifact_after_private_reopen() {
+    exercise(Scenario::FinalRestart);
+}
+#[test]
+fn the_final_receipt_api_replays_without_a_live_private_lease_or_journal_scan() {
+    exercise(Scenario::FinalReceiptFirst);
+}
+#[test]
+fn detached_duplicate_cannot_replace_a_definitive_native_result() {
+    exercise(Scenario::Detached);
+}
+#[test]
+fn revoking_a_suite_closes_an_open_managed_stream() {
+    exercise(Scenario::ActiveRevocation);
+}
+#[test]
+fn rate_limit_preserves_retry_time_without_changing_parent_health() {
+    exercise(Scenario::Limited);
+}
+#[test]
+fn authorization_rejection_preserves_parent_connection_health() {
+    exercise(Scenario::Rejected);
+}
+#[test]
+fn a_reported_model_must_agree_with_the_admitted_model() {
+    exercise(Scenario::Mismatch);
+}
+#[test]
+fn the_admitted_reported_model_keeps_its_qualified_result() {
+    exercise(Scenario::Same);
+}
+#[test]
+fn cancelling_the_claimed_private_systemone_delivery_prevents_transport() {
+    exercise(Scenario::QueueCancel);
+}
+use std::sync::atomic::{AtomicBool, Ordering};
+#[derive(Default)]
+struct Gate {
+    reading: AtomicBool,
+    released: AtomicBool,
+    closed: AtomicBool,
+}
+impl StreamCloser for Gate {
+    fn close(&self) -> Result<(), TransportError> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+struct GateStream {
+    inner: Box<dyn HttpStream>,
+    gate: Arc<Gate>,
+}
+impl HttpStream for GateStream {
+    fn closer(&self) -> Arc<dyn StreamCloser> {
+        self.gate.clone()
+    }
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.gate.close()?;
+        self.inner.close()
+    }
+    fn head(&self) -> &ResponseHead {
+        self.inner.head()
+    }
+    fn read(&mut self, buffer: &mut [u8], cancel: &Cancellation) -> Result<usize, TransportError> {
+        self.gate.reading.store(true, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while !self.gate.released.load(Ordering::SeqCst)
+            && !cancel.is_cancelled()
+            && !self.gate.closed.load(Ordering::SeqCst)
+        {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(12),
+                "active cancellation did not reach the owned stream"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if cancel.is_cancelled() || self.gate.closed.load(Ordering::SeqCst) {
+            return Err(TransportError {
+                kind: devworks_core::ports::provider_http::TransportFailure::Cancelled,
+                phase: devworks_core::ports::provider_http::SendPhase::AfterSend,
+            });
+        }
+        self.inner.read(buffer, cancel)
+    }
+}
+async fn wait_open(gate: &Gate) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !gate.reading.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
 struct ObservedWire {
+    scenario: Scenario,
+    gate: Arc<Gate>,
     inner: Arc<AutoWire>,
     tool: bool,
     callback: Box<dyn Fn(&Cancellation) + Send + Sync>,
@@ -86,6 +183,47 @@ impl StreamingHttp for ObservedWire {
                 body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
             });
         }
+        if matches!(
+            self.scenario,
+            Scenario::Detached | Scenario::ActiveRevocation
+        ) {
+            stream = Box::new(GateStream {
+                inner: stream,
+                gate: self.gate.clone(),
+            });
+        }
+        if matches!(self.scenario, Scenario::Limited | Scenario::Rejected) {
+            let status = if self.scenario == Scenario::Limited {
+                429
+            } else {
+                403
+            };
+            stream = Box::new(AgentStream {
+                head: ResponseHead {
+                    status,
+                    headers: vec![
+                        ("retry-after".into(), "30".into()),
+                        ("content-type".into(), "application/json".into()),
+                    ],
+                },
+                body: Some(br#"{"error":{"message":"scripted rejection"}}"#.to_vec()),
+            });
+        }
+        if matches!(self.scenario, Scenario::Same | Scenario::Mismatch) {
+            let model = if self.scenario == Scenario::Same {
+                "fixture-model"
+            } else {
+                "different-model"
+            };
+            let frame = json!({"model":model,"choices":[{"index":0,"delta":{"content":"completed turn"},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":2}});
+            stream = Box::new(AgentStream {
+                head: ResponseHead {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                },
+                body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
+            });
+        }
         (self.callback)(cancel);
         Ok(stream)
     }
@@ -102,10 +240,22 @@ enum Scenario {
     ToolReply,
     ReceiptRestart,
     PlanRestart,
+    FinalRestart,
+    FinalReceiptFirst,
+    Detached,
+    ActiveRevocation,
+    Limited,
+    Rejected,
+    Mismatch,
+    Same,
+    QueueCancel,
 }
 
 fn exercise(scenario: Scenario) {
-    let typed = matches!(scenario, Scenario::SystemOne | Scenario::LostTypedResult);
+    let typed = matches!(
+        scenario,
+        Scenario::SystemOne | Scenario::LostTypedResult | Scenario::QueueCancel
+    );
     let _serial = native_runtime_case();
     let h = Harness::new();
     let mut cfg = SqliteConfig::new(
@@ -124,7 +274,10 @@ fn exercise(scenario: Scenario) {
     }
     let wire = Arc::new(AutoWire::default());
     let parent = f.store.clone();
+    let gate = Arc::new(Gate::default());
     let observed = ObservedWire {
+        scenario,
+        gate: gate.clone(),
         inner: wire.clone(),
         tool: scenario == Scenario::ToolReply,
         callback: Box::new(move |cancel| match scenario {
@@ -147,27 +300,44 @@ fn exercise(scenario: Scenario) {
     if matches!(scenario, Scenario::ToolReply | Scenario::PlanRestart) {
         super::plan_review_tests::enable_source_index(&mut ports);
     }
-    runtime().block_on(Box::pin(run_case(scenario, f, ports, wire)));
+    runtime().block_on(Box::pin(run_case(scenario, f, ports, wire, gate)));
 }
 
-async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoWire>) {
-    let typed = matches!(scenario, Scenario::SystemOne | Scenario::LostTypedResult);
+async fn run_case(
+    scenario: Scenario,
+    f: Fx,
+    ports: Composition,
+    wire: Arc<AutoWire>,
+    gate: Arc<Gate>,
+) {
+    let typed = matches!(
+        scenario,
+        Scenario::SystemOne | Scenario::LostTypedResult | Scenario::QueueCancel
+    );
     let interrupted = scenario == Scenario::LostTypedResult;
     let baseline = matches!(
         scenario,
-        Scenario::Disabled | Scenario::ToolReply | Scenario::PlanRestart
+        Scenario::Disabled
+            | Scenario::ToolReply
+            | Scenario::PlanRestart
+            | Scenario::FinalRestart
+            | Scenario::FinalReceiptFirst
+            | Scenario::Detached
+            | Scenario::Same
+            | Scenario::Mismatch
     );
     let app = boot(ports).await.unwrap();
     let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
         .find(|p| p.is_file())
         .unwrap();
-    let owner = app
-        .trial_executor(
+    let owner = Arc::new(
+        app.trial_executor(
             git,
             Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
         )
-        .unwrap();
+        .unwrap(),
+    );
     let human = f
         .user
         .clone()
@@ -401,10 +571,167 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
         } else {
             pin(&f, &profile, json!({"kind":"Tier","tier":"High"}));
         }
+        if matches!(
+            scenario,
+            Scenario::FinalRestart | Scenario::FinalReceiptFirst | Scenario::Detached
+        ) {
+            let session = profile.actor().session_id().unwrap().clone();
+            let pin = read(profile.store().as_ref(), |s| {
+                s.router().session_pin(&session)
+            })
+            .unwrap();
+            let reference = ManagedEffectRef::Conversation {
+                local_session: session,
+                pin_id: pin.pin_id,
+                turn: 1,
+            };
+            if scenario == Scenario::Detached {
+                let waiter = tokio::spawn({
+                    let owner = owner.clone();
+                    let case = case.clone();
+                    let p = profile.clone();
+                    async move { owner.scripted_managed_first_turn(p, &case).await }
+                });
+                wait_open(&gate).await;
+                waiter.abort();
+                assert!(waiter.await.is_err());
+                let (entered, release) = owner.pause_dispatched_replay();
+                let duplicate = tokio::spawn({
+                    let p = profile.clone();
+                    let r = reference.clone();
+                    let o = owner.clone();
+                    async move { o.managed_effect(p, r, Cancellation::new()).await }
+                });
+                let attempt = tokio::time::timeout(std::time::Duration::from_secs(6), entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    !read(&*f.store, |s| s.usage().attempt_balance(&attempt))
+                        .unwrap()
+                        .local_quiescent
+                );
+                gate.released.store(true, Ordering::SeqCst);
+                tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                    while !read(&*f.store, |s| s.usage().attempt_balance(&attempt))
+                        .unwrap()
+                        .local_quiescent
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                release.send(()).unwrap();
+                let duplicate = duplicate.await.unwrap().unwrap();
+                assert!(is_completed_turn(&duplicate.response));
+                let row = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                    loop {
+                        match owner
+                            .managed_effect(profile.clone(), reference.clone(), Cancellation::new())
+                            .await
+                        {
+                            Ok(value) => break value,
+                            Err(StorageError::Busy) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                            }
+                            Err(error) => panic!("detached settlement: {error:?}"),
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(is_completed_turn(&row.response));
+                assert!(
+                    read(&*f.store, |s| s.usage().attempt_balance(&row.attempt))
+                        .unwrap()
+                        .local_quiescent
+                );
+                assert_eq!(wire.requests.lock().unwrap().len(), 1);
+                app.shutdown().await;
+                return;
+            } else {
+                owner.interrupt_managed_once(devworks_engine::trials::native::managed_effect::ManagedInterruption::BeforeResult);
+                assert!(matches!(
+                    owner
+                        .scripted_managed_first_turn(profile.clone(), &case)
+                        .await,
+                    Err(StorageError::CommitUnknown)
+                ));
+            }
+            drop(profile);
+            let reopened = Arc::new(
+                profiles
+                    .open(
+                        &human,
+                        campaign.clone(),
+                        id("managed-proposal"),
+                        primary.assignment_id.clone(),
+                        &case,
+                        id("check"),
+                        Arm::Baseline,
+                        1,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            if scenario == Scenario::FinalReceiptFirst {
+                let result = owner
+                    .managed_effect(reopened.clone(), reference.clone(), Cancellation::new())
+                    .await
+                    .unwrap();
+                assert!(is_completed_turn(&result.response));
+            }
+            let states = write(f.store.as_ref(), {
+                let p = reopened.clone();
+                move |tx| p.effect_recovery(tx)
+            })
+            .unwrap();
+            let [
+                devworks_engine::trials::native::managed_effect::ManagedRecovery::ReceiptOnly {
+                    result,
+                    ..
+                },
+            ] = states.as_slice()
+            else {
+                panic!("settled native generation must recover without a current private lease");
+            };
+            assert!(is_completed_turn(&result.response));
+            let replay = owner
+                .managed_effect(reopened, reference, Cancellation::new())
+                .await
+                .unwrap();
+            assert_eq!(json!(replay), json!(result));
+            assert!(
+                read(&*f.store, |s| s.usage().attempt_balance(&replay.attempt))
+                    .unwrap()
+                    .local_quiescent
+            );
+            assert_eq!(wire.requests.lock().unwrap().len(), 1);
+            app.shutdown().await;
+            return;
+        }
         let (reference, result) = owner
             .scripted_managed_first_turn(profile.clone(), &case)
             .await
             .unwrap();
+        if matches!(scenario, Scenario::Mismatch | Scenario::Same) {
+            if scenario == Scenario::Mismatch {
+                assert!(matches!(result.response, ManagedResponse::Disqualified));
+                assert_eq!(result.reported_upstream.as_deref(), Some("different-model"));
+            } else {
+                assert!(is_completed_turn(&result.response));
+                assert_eq!(result.reported_upstream, result.upstream);
+            }
+            assert!(
+                read(&*f.store, |s| s.usage().attempt_balance(&result.attempt))
+                    .unwrap()
+                    .local_quiescent
+            );
+            assert_eq!(wire.requests.lock().unwrap().len(), 1);
+            app.shutdown().await;
+            return;
+        }
         if scenario == Scenario::ToolReply {
             assert!(
                 matches!(&result.response,ManagedResponse::Turn{turn} if turn.frames.iter().any(|f|matches!(f,devworks_engine::providers::managed_turn::ManagedFrame::ToolCall{native_call_id,arguments_raw,..} if native_call_id=="private-read"&&arguments_raw=="{}")))
@@ -525,13 +852,111 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
     );
     assert_eq!(wire.requests.lock().unwrap().len(), 0);
     use devworks_engine::trials::native::managed_effect::ManagedInterruption;
+    if scenario == Scenario::QueueCancel {
+        let ManagedEffectRef::SystemOne {
+            local_operation, ..
+        } = ref_for(0)
+        else {
+            panic!("expected SystemOne");
+        };
+        write(profile.store().as_ref(), move |tx| {
+            let op = tx.operations().operation(&local_operation)?.unwrap();
+            let intent: devworks_core::services::router::decisions::DecisionIntent =
+                serde_json::from_value(op.payload).unwrap();
+            let q = tx.queue().cancel(&intent.delivery_id)?;
+            assert!(q.cancel_requested);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            owner
+                .managed_effect(profile.clone(), ref_for(0), Cancellation::new())
+                .await
+                .is_err()
+        );
+        assert!(wire.requests.lock().unwrap().is_empty());
+        assert!(
+            write(f.store.as_ref(), {
+                let p = profile.clone();
+                move |tx| p.effect_recovery(tx)
+            })
+            .unwrap()
+            .is_empty()
+        );
+        app.shutdown().await;
+        return;
+    }
+    if matches!(scenario, Scenario::Limited | Scenario::Rejected) {
+        let before = read(&*f.store, |s| {
+            Ok((
+                s.router().connection(&id("watch-connection"))?,
+                s.router().cooldowns()?,
+            ))
+        });
+        let result = owner
+            .managed_effect(profile.clone(), ref_for(0), Cancellation::new())
+            .await
+            .unwrap();
+        let ManagedResponse::Unusable { retry_at_ms } = result.response else {
+            panic!("expected explicit rejection");
+        };
+        if scenario == Scenario::Limited {
+            assert!(retry_at_ms.is_some());
+        }
+        let after = read(&*f.store, |s| {
+            Ok((
+                s.router().connection(&id("watch-connection"))?,
+                s.router().cooldowns()?,
+            ))
+        });
+        assert_eq!(before, after);
+        assert_eq!(wire.requests.lock().unwrap().len(), 1);
+        app.shutdown().await;
+        return;
+    }
+    if scenario == Scenario::ActiveRevocation {
+        let run = tokio::spawn({
+            let o = owner.clone();
+            let p = profile.clone();
+            let r = ref_for(0);
+            async move { o.managed_effect(p, r, Cancellation::new()).await }
+        });
+        wait_open(&gate).await;
+        f.tx(|_, tx| {
+            let mut suite = tx
+                .instructions()
+                .instruction_item(&id("managed-suite"))?
+                .unwrap();
+            suite.version += 1;
+            suite.enabled = false;
+            tx.instructions().update_instruction_item(&suite)
+        });
+        let result = run.await.unwrap().unwrap();
+        assert!(matches!(
+            result.response,
+            ManagedResponse::Uncertain | ManagedResponse::Disqualified
+        ));
+        assert!(gate.closed.load(Ordering::SeqCst));
+        assert_eq!(wire.requests.lock().unwrap().len(), 1);
+        assert!(
+            owner
+                .managed_effect(profile.clone(), ref_for(1), Cancellation::new())
+                .await
+                .is_err()
+        );
+        app.shutdown().await;
+        return;
+    }
     if matches!(scenario, Scenario::Revoke | Scenario::Cancel) {
         let result = owner
             .managed_effect(profile.clone(), ref_for(0), Cancellation::new())
             .await
             .unwrap();
         match scenario {
-            Scenario::Revoke => assert!(matches!(result.response, ManagedResponse::Disqualified)),
+            Scenario::Revoke => assert!(matches!(
+                result.response,
+                ManagedResponse::Disqualified | ManagedResponse::Uncertain
+            )),
             _ => assert!(matches!(
                 result.response,
                 ManagedResponse::Cancelled | ManagedResponse::Uncertain

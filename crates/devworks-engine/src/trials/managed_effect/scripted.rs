@@ -71,11 +71,18 @@ pub enum ManagedInterruption {
     BeforeAcknowledgement,
 }
 
+type ReplayPause = (
+    tokio::sync::oneshot::Sender<Id>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 #[derive(Default)]
-pub(in crate::trials::native) struct Interruptions(std::sync::Mutex<Option<ManagedInterruption>>);
+pub(in crate::trials::native) struct Interruptions {
+    next: std::sync::Mutex<Option<ManagedInterruption>>,
+    replay: std::sync::Mutex<Option<ReplayPause>>,
+}
 impl Interruptions {
     pub(super) fn check(&self, at: ManagedInterruption) -> Result<(), StorageError> {
-        let mut next = self.0.locked();
+        let mut next = self.next.locked();
         if *next != Some(at) {
             return Ok(());
         }
@@ -89,6 +96,38 @@ impl Interruptions {
 }
 impl NativeTrials {
     pub fn interrupt_managed_once(&self, at: ManagedInterruption) {
-        *self.managed_interruptions.0.locked() = Some(at);
+        *self.managed_interruptions.next.locked() = Some(at);
+    }
+}
+
+impl NativeTrials {
+    pub fn pause_dispatched_replay(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<Id>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (notify, entered) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        *self.managed_interruptions.replay.locked() = Some((notify, wait));
+        (entered, release)
+    }
+    pub(super) async fn observe_dispatched_replay(
+        &self,
+        effect: &Effect,
+    ) -> Result<(), StorageError> {
+        let latch = self.managed_interruptions.replay.locked().take();
+        if let Some((notify, wait)) = latch {
+            let attempt: Id = snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
+                decoded(
+                    effect
+                        .row(s.evals(), "dispatch")?
+                        .ok_or(StorageError::ScopeDenied)?,
+                )
+            })?;
+            notify.send(attempt).map_err(|_| StorageError::Cancelled)?;
+            wait.await.map_err(|_| StorageError::Cancelled)?;
+        }
+        Ok(())
     }
 }

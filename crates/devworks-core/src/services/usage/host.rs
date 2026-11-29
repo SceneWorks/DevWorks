@@ -253,6 +253,7 @@ impl AttemptHost {
         let router = self.router.clone();
         let control = self.control.clone();
         let dispatch_id = id.clone();
+        let live_custody = custody.clone();
         let admission = self.write(move |tx| {
             let dispatch = tx.savepoint()?;
             let checked = router
@@ -323,7 +324,7 @@ impl AttemptHost {
         // registry polls `cancellation_required` and cancels this handle, so a streamed frame
         // costs no store read.
         if failure.is_none() {
-            match self.interrupted(&attempt) {
+            match self.custody_interrupted(&attempt, live_custody) {
                 Err(error) => {
                     failure = Some(error);
                     cancellation.cancel();
@@ -463,11 +464,36 @@ impl AttemptHost {
     }
 
     pub fn cancellation_required(&self, id: &Id) -> Result<bool, StorageError> {
+        self.cancellation_with_custody(id, None)
+    }
+    pub fn cancellation_with_custody(
+        &self,
+        id: &Id,
+        custody: Option<Arc<dyn AttemptCustody>>,
+    ) -> Result<bool, StorageError> {
         let attempt = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
             s.usage().inference_attempt(id)
         })?
         .ok_or_else(|| StorageError::InvalidRecord("owned inference attempt disappeared".into()))?;
-        self.interrupted(&attempt)
+        self.custody_interrupted(&attempt, custody)
+    }
+    fn custody_interrupted(
+        &self,
+        attempt: &StoredInferenceAttempt,
+        custody: Option<Arc<dyn AttemptCustody>>,
+    ) -> Result<bool, StorageError> {
+        if self.interrupted(attempt)? {
+            return Ok(true);
+        }
+        if let Some(custody) = custody {
+            let attempt = attempt.clone();
+            return self.write(move |tx| match custody.before_send(tx, &attempt) {
+                Ok(()) => Ok(false),
+                Err(StorageError::ScopeDenied | StorageError::LeaseLost { .. }) => Ok(true),
+                Err(e) => Err(e),
+            });
+        }
+        Ok(false)
     }
     fn interrupted(&self, attempt: &StoredInferenceAttempt) -> Result<bool, StorageError> {
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {

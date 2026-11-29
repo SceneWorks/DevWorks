@@ -92,58 +92,15 @@ fn delivered(profile: &ManagedProfile, result: &ManagedResult) -> Result<bool, S
                     && json!(a.tier) == json!(tier))
             }
             ManagedResponse::Turn { .. } | ManagedResponse::Text { .. } => {
-                use crate::providers::managed_turn::ManagedFrame;
-                use devworks_core::fingerprint::sha256_hex;
-                let mut text = String::new();
-                let mut calls = std::collections::BTreeMap::new();
-                let mut native = Vec::new();
-                match &result.response {
-                    ManagedResponse::Text { text: body } => text.push_str(body),
-                    ManagedResponse::Turn { turn } => {
-                        for frame in &turn.frames {
-                            match frame {
-                                ManagedFrame::Text { text: body, .. } => text.push_str(body),
-                                ManagedFrame::ToolCall {
-                                    native_call_id,
-                                    ordinal,
-                                    capability_id,
-                                    input_schema,
-                                    arguments_raw,
-                                    native_item,
-                                } => {
-                                    let key = (native_call_id.clone(), *ordinal);
-                                    let data = (
-                                        capability_id,
-                                        input_schema,
-                                        sha256_hex(arguments_raw.as_bytes()),
-                                        sha256_hex(
-                                            &serde_json::to_vec(native_item)
-                                                .map_err(|_| StorageError::ScopeDenied)?,
-                                        ),
-                                        false,
-                                        false,
-                                    );
-                                    if calls.insert(key, data).is_some() {
-                                        return Ok(false);
-                                    }
-                                }
-                                ManagedFrame::NativeContinuation { item } => {
-                                    native.push(sha256_hex(
-                                        &serde_json::to_vec(item)
-                                            .map_err(|_| StorageError::ScopeDenied)?,
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                    _ => return Ok(false),
-                }
+                let Some(start) = &result.transcript else {
+                    return Ok(false);
+                };
+                let mut proof = super::transcript::Delivery::new(&result.response)?;
                 let current = s
                     .sessions()
                     .session(session)?
                     .ok_or(StorageError::ScopeDenied)?;
-                let mut seq = 0;
-                let mut acknowledged = false;
+                let mut seq = start.after_sequence;
                 while seq < current.last_durable_sequence() {
                     let page = s.sessions().entries(session, seq, 500)?;
                     if page.is_empty() {
@@ -154,6 +111,9 @@ fn delivered(profile: &ManagedProfile, result: &ManagedResult) -> Result<bool, S
                             return Err(StorageError::ScopeDenied);
                         }
                         seq = entry.sequence;
+                        if entry.context_epoch != start.binding.context_epoch.get() {
+                            return Ok(false);
+                        }
                         if !matches!(
                             entry.kind.as_str(),
                             "AssistantAttempt"
@@ -163,58 +123,35 @@ fn delivered(profile: &ManagedProfile, result: &ManagedResult) -> Result<bool, S
                         ) {
                             continue;
                         }
-                        match decoded::<TranscriptBody>(entry.body)? {
-                            TranscriptBody::AssistantAttempt {
-                                request_id,
-                                attempt_id,
-                                visible_text,
-                                interrupted: false,
-                            } if request_id == result.request && attempt_id.0 == result.attempt => {
-                                acknowledged = visible_text == text
-                            }
-                            TranscriptBody::ToolCallRecorded { tool_call }
-                                if tool_call.call.attempt_id.0 == result.attempt =>
-                            {
-                                let key = (
-                                    tool_call.call.native_call_id,
-                                    tool_call.call.ordinal.get() as u64,
-                                );
-                                let Some((cap, schema, args, native, seen, _)) =
-                                    calls.get_mut(&key)
-                                else {
+                        let body = decoded::<TranscriptBody>(entry.body)?;
+                        let native_ok =
+                            if let TranscriptBody::NativeItem { binding, artifact } = &body {
+                                let Some(v) = s.artifacts().version(&artifact.version_id)? else {
                                     return Ok(false);
                                 };
-                                if **cap != tool_call.capability_id
-                                    || json!(schema) != json!(tool_call.input_schema)
-                                    || args.as_str() != tool_call.arguments.sha256.as_str()
-                                    || native.as_str() != tool_call.native_item.sha256.as_str()
-                                {
-                                    return Ok(false);
-                                }
-                                *seen = true;
-                            }
-                            TranscriptBody::ToolResponseRecorded { call, .. }
-                                if call.attempt_id.0 == result.attempt =>
-                            {
-                                if let Some((_, _, _, _, true, settled)) =
-                                    calls.get_mut(&(call.native_call_id, call.ordinal.get() as u64))
-                                {
-                                    *settled = true;
-                                }
-                            }
-                            TranscriptBody::NativeItem { artifact, .. } => {
-                                if let Some(pos) = native
-                                    .iter()
-                                    .position(|sha| sha == artifact.sha256.as_str())
-                                {
-                                    native.remove(pos);
-                                }
-                            }
-                            _ => {}
+                                v.live()
+                                    && v.artifact_id == artifact.artifact_id
+                                    && v.blob_digest == artifact.sha256.as_str()
+                                    && v.byte_count == artifact.byte_length.get()
+                                    && v.media_type == artifact.media_type
+                                    && *binding == start.binding
+                                    && super::transcript::attributed_native(
+                                        &v.source,
+                                        &profile.store().info().host_actor,
+                                        &result.request,
+                                        &result.attempt,
+                                        session,
+                                        binding,
+                                    )
+                            } else {
+                                false
+                            };
+                        if !proof.observe(&body, &result.request, &result.attempt, native_ok)? {
+                            return Ok(false);
                         }
-                    }
-                    if acknowledged && native.is_empty() && calls.values().all(|v| v.4 && v.5) {
-                        return Ok(true);
+                        if proof.complete() {
+                            return Ok(true);
+                        }
                     }
                 }
                 Ok(false)
