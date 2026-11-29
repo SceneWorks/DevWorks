@@ -381,14 +381,23 @@ fn changed_eval_dependencies_retire_the_install_grant_before_dispatch() {
         .updates()
         .evaluation_candidate(engine.host().user(), &id)
         .unwrap();
-    assert_eq!(candidate.change.source_id.as_str(), "devworks-app");
-    assert_eq!(candidate.change.candidate.content.as_str(), "b".repeat(64));
+    assert_eq!(candidate.change().source_id.as_str(), "devworks-app");
     assert_eq!(
-        candidate.change.baseline.unwrap().content.as_str(),
+        candidate.change().candidate.content.as_str(),
+        "b".repeat(64)
+    );
+    assert_eq!(
+        candidate
+            .change()
+            .baseline
+            .as_ref()
+            .unwrap()
+            .content
+            .as_str(),
         "a".repeat(64)
     );
     assert_eq!(
-        candidate.preparation,
+        candidate.preparation(),
         backend.review_app_update(&id).unwrap().evaluation.unwrap()["subjects"][0]["preparation"]
     );
     backend
