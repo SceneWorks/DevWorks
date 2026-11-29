@@ -53,6 +53,7 @@ fn bound_native_receipts(
                     inference: None,
                 };
                 let receipt = TrialReceipt {
+                    build: None,
                     id: run.clone(),
                     project: project.clone(),
                     owner: ActorId(id("host")),

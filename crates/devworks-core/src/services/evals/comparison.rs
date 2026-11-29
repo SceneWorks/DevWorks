@@ -504,6 +504,10 @@ pub struct ReportProvenance {
     pub prior_measurement_binding: Option<Digest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_trial: Option<NativeTrialSummary>,
+    /// Actual image of the process that recorded each observed step of a production build
+    /// comparison. Null marks pre-attribution or unsupported hosts.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub running_images: BTreeMap<i64, Option<Digest>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<TranscriptBoundary>,
 }
@@ -541,7 +545,9 @@ pub struct ComparisonEvidence {
 }
 
 impl ComparisonEvidence {
-    pub fn definition(&self) -> &ComparisonDefinition { &self.definition }
+    pub fn definition(&self) -> &ComparisonDefinition {
+        &self.definition
+    }
 
     pub fn label_for(&self, current: &ComparisonDefinition) -> Result<EvidenceLabel, StorageError> {
         Ok(if self.binding == current.binding()? {

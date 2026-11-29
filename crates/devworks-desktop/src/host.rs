@@ -118,6 +118,8 @@ pub struct DesktopConfig {
     /// Use relaxed SQLite writer durability for a disposable test store.
     #[cfg(feature = "test-support")]
     pub relax_sqlite_durability_for_tests: bool,
+    /// Exact executable measured by the native desktop entry point.
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Shared bound of the owned-process stop at shutdown (AD20 default 30 s).
     pub shutdown_bound: Duration,
     /// An explicitly configured Chromium-family browser executable (`DEVWORKS_BROWSER`), offered
@@ -181,6 +183,7 @@ impl DesktopConfig {
         Self {
             data_root: data_root.into(),
             user_name: user_display_name(),
+            running_image: None,
             app_build: concat!("devworks-desktop/", env!("CARGO_PKG_VERSION")).to_owned(),
             app_update: None,
             startup_admission: None,
@@ -997,6 +1000,7 @@ impl Engine {
                         Arc::new(NativePackageFiles::new(config.data_root.join("packages"))),
                     ));
                     sqlite.workspace_archives = Some(archive_files.clone());
+                    sqlite.running_image = config.running_image.clone();
                     let opened = tokio::task::spawn_blocking(move || SqliteStore::open(sqlite))
                         .await
                         .map_err(|e| StartError::Thread(e.to_string()))

@@ -72,8 +72,11 @@ pub(crate) fn parse(
             "comparison.json must name distinct case identities backed by suite case files".into(),
         );
     }
-    if checks.iter().any(|check| !criteria.metrics.iter().any(|metric|
-        metric.check_id == check.id && matches!(metric.source, MetricSource::RecordedCheck))) {
+    if checks.iter().any(|check| {
+        !criteria.metrics.iter().any(|metric| {
+            metric.check_id == check.id && matches!(metric.source, MetricSource::RecordedCheck)
+        })
+    }) {
         return Err("comparison.json must cover every recorded check".into());
     }
     if criteria.metrics.iter().any(|metric| {

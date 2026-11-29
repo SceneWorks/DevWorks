@@ -63,6 +63,7 @@ pub(crate) struct WriterHandle {
 }
 
 pub(crate) struct WriterConfig {
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     pub capacity: usize,
     pub bulk_share: u32,
     pub clock: Arc<dyn Clock>,
@@ -332,6 +333,7 @@ impl Worker {
         let changes_before = self.conn.total_changes();
         let (ran, open_savepoints) = {
             let mut unit = Unit {
+                running_image: self.cfg.running_image.as_ref(),
                 conn: &self.conn,
                 now,
                 ids: &*self.cfg.ids,

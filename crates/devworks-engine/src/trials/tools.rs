@@ -79,6 +79,9 @@ pub(super) struct Sandbox {
     dirty: bool,
 }
 impl Sandbox {
+    pub fn instruction_resource_names(&self) -> impl Iterator<Item = &String> {
+        self.instruction_resources.keys()
+    }
     pub fn open(
         workspace: super::Workspace,
         cancel: devworks_core::ports::storage::Cancellation,
@@ -125,12 +128,6 @@ impl Sandbox {
     }
     pub fn delivered(&self) -> bool {
         self.complete && !self.dirty && self.integrated.as_ref() == Some(&self.repo.head)
-    }
-    pub fn scenario(&self, case: &TrialCase) -> Value {
-        json!({"task":case.task,"files":self.files.keys().chain(self.instruction_resources.keys()).collect::<Vec<_>>(),"newPaths":case.new_paths,"readOnly":self.read_only,
-            "operations":CAPABILITIES.iter().map(|(name,_)|name).collect::<Vec<_>>(),
-            "identities":{"project":"project","task":"task","repository":"repo","worktree":"work","remote":"remote","delivery":"delivery","root":"task","directory":"workspace","baseRef":"refs/heads/main","headRef":"refs/heads/trial","noteArtifact":note()},
-            "instructions":"Return one JSON object per turn: {\"describe\":\"operation\"} to inspect a real tool schema, {\"operation\":\"name\",\"arguments\":{...}} to call it, or {\"answer\":\"...\"} to finish. Host supplies envelope identity. Start revisions at 1. Claim the project queue and start the task root with runs.start before changes. Process output is read through process.output. process.execute admits only read-file [path] and write-file [path, replacement] (or [path] for empty content) and delete-file [path] with Confined profile, empty environment, root task, directory workspace. No shell. Commit and PR use the supplied note artifact. Push normally. Query checks/reviews on PR 1 at its head. After integration move the task to complete."})
     }
     pub fn step(&mut self, action: Value, private: &BTreeSet<Resource>) -> Step {
         let mut step = Step::new();
@@ -619,4 +616,16 @@ pub(super) fn tool_digest() -> devworks_core::protocol::provider::Digest {
             .expect("SHA-256")
         })
         .clone()
+}
+
+pub(super) fn scenario(
+    task: &str,
+    files: &[String],
+    new_paths: &[String],
+    read_only: bool,
+) -> Value {
+    json!({"task":task,"files":files,"newPaths":new_paths,"readOnly":read_only,
+            "operations":CAPABILITIES.iter().map(|(name,_)|name).collect::<Vec<_>>(),
+            "identities":{"project":"project","task":"task","repository":"repo","worktree":"work","remote":"remote","delivery":"delivery","root":"task","directory":"workspace","baseRef":"refs/heads/main","headRef":"refs/heads/trial","noteArtifact":note()},
+            "instructions":"Return one JSON object per turn: {\"describe\":\"operation\"} to inspect a real tool schema, {\"operation\":\"name\",\"arguments\":{...}} to call it, or {\"answer\":\"...\"} to finish. Host supplies envelope identity. Start revisions at 1. Claim the project queue and start the task root with runs.start before changes. Process output is read through process.output. process.execute admits only read-file [path] and write-file [path, replacement] (or [path] for empty content) and delete-file [path] with Confined profile, empty environment, root task, directory workspace. No shell. Commit and PR use the supplied note artifact. Push normally. Query checks/reviews on PR 1 at its head. After integration move the task to complete."})
 }

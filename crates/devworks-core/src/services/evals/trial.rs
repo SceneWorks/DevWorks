@@ -15,6 +15,7 @@ use serde_json::Value;
 pub enum TrialSubjectField {
     Instructions,
     Model,
+    Build,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,6 +23,23 @@ pub enum TrialSubjectField {
 pub struct SubjectRevision {
     pub revision: Revision,
     pub content: Digest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuildArm {
+    Baseline,
+    Candidate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildEvidence {
+    pub role: BuildArm,
+    pub authorization: Digest,
+    pub source_commit: String,
+    pub artifact: crate::protocol::provider::ArtifactRef,
+    pub worker_protocol: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -69,6 +87,8 @@ pub struct TrialReceipt {
     pub settings: TrialSettings,
     pub configuration: TrialConfiguration,
     pub isolation_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildEvidence>,
     pub check_id: Id,
     pub measurement: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
