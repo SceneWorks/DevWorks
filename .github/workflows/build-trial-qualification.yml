@@ -7,6 +7,7 @@ on:
       - .github/workflows/build-trial-qualification.yml
       - tools/ci/build-trial/**
       - crates/devworks-desktop/src/main.rs
+      - crates/devworks-desktop/tests/production_build_identity.rs
       - crates/devworks-engine/src/trials/**
       - crates/devworks-engine/tests/providers/build_trials.rs
       - crates/devworks-adapters/src/build_trial/**
