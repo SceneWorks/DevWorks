@@ -578,9 +578,15 @@ impl NativeProviders {
             logical.purpose,
             devworks_core::services::router::Purpose::TierClassification
         );
+        let managed_tools = custody.is_some()
+            && nested.is_some()
+            && !classification
+            && !compaction
+            && matches!(&request.input,InferenceInput::Generation{tools,..} if !tools.is_empty());
         let detached = compaction || classification || nested.is_some();
         if compaction != (logical.purpose == devworks_core::services::router::Purpose::Compaction)
             || (detached
+                && !managed_tools
                 && !matches!(&request.input, InferenceInput::Generation { tools, .. } if tools.is_empty()))
             || (compaction && nested.is_some())
             || (classification
@@ -814,6 +820,7 @@ impl NativeProviders {
             shared,
             result: result.clone(),
             turn_start_sequence,
+            managed_tools,
             detached,
             inner: None,
         };
@@ -1591,6 +1598,7 @@ struct LazySink {
     result: ResultChannel,
     turn_start_sequence: Option<i64>,
     detached: bool,
+    managed_tools: bool,
     inner: Option<ProviderSink>,
 }
 impl LazySink {
@@ -1634,6 +1642,8 @@ impl LazySink {
             self.inner = Some(
                 if matches!(self.request.purpose, InferencePurpose::Compaction) {
                     sink.with_compaction()
+                } else if self.managed_tools {
+                    sink.with_managed_turn()
                 } else if self.detached {
                     sink.with_sampled_text()
                 } else {

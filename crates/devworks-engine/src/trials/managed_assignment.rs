@@ -754,9 +754,11 @@ impl ManagedProfile {
             || manifest.snapshot != k.snapshot
             || manifest.project != k.project
             || k.repetition > manifest.repetitions
+            || manifest.managed != Some(k.arm)
             || manifest.arm.subject != k.proposal
             || manifest.arm.check_id != self.request.check
-            || !(1..=4096).contains(&manifest.arm.max_tokens)
+            || !(1..=crate::agent_turns::output_headroom(None) as u32)
+                .contains(&manifest.arm.max_tokens)
         {
             return Err(StorageError::ScopeDenied);
         }

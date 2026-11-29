@@ -82,26 +82,11 @@ fn latest(
         if attempt.state == AttemptState::CancelledBeforeDispatch
             && tx.store().boot_id.as_ref() != Some(&admission.admitted_boot_id)
         {
-            if tx
-                .evals()
-                .eval_evidence(
-                    &key.project,
-                    &key.campaign,
-                    &format!("managed/effect/{}/dispatch", request.as_str()),
-                )?
-                .is_some()
-                && tx
-                    .evals()
-                    .eval_evidence(
-                        &key.project,
-                        &key.campaign,
-                        &format!(
-                            "managed/effect/{}/{}",
-                            request.as_str(),
-                            claim_part(number.checked_add(1).ok_or(StorageError::ScopeDenied)?)
-                        ),
-                    )?
-                    .is_none()
+            if tx.evals().eval_evidence(
+                &key.project,
+                &key.campaign,
+                &format!("managed/effect/{}/dispatch", request.as_str()),
+            )? == Some(json!(attempt.attempt_id))
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -132,6 +117,18 @@ pub(super) fn current_reservation(
     reference: &ManagedEffectRef,
 ) -> Result<u16, StorageError> {
     let prior = latest(profile, tx, request)?;
+    if prior.attempt.is_none()
+        && tx
+            .evals()
+            .eval_evidence(
+                &profile.key().project,
+                &profile.key().campaign,
+                &format!("managed/effect/{}/dispatch", request.as_str()),
+            )?
+            .is_some()
+    {
+        return Err(StorageError::ScopeDenied);
+    }
     if prior.reference.as_ref().is_some_and(|r| r != reference)
         || prior
             .attempt

@@ -181,7 +181,20 @@ async fn run_case(scenario: Scenario, f: Fx, ports: Composition, wire: Arc<AutoW
         measurement_binding: Some(measurement),
     };
     let campaign = campaign(&human, &arm.id);
-    owner.begin(&human, arm, &case, 1).await.unwrap();
+    owner
+        .begin_managed(
+            &human,
+            arm,
+            &case,
+            1,
+            if baseline {
+                Arm::Baseline
+            } else {
+                Arm::Candidate
+            },
+        )
+        .await
+        .unwrap();
     let profiles = owner.managed_assignments(
         Arc::new(SqliteManagedProfiles::new(
             f.h.root.clone(),

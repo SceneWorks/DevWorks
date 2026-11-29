@@ -62,6 +62,7 @@ enum ArtifactKind {
     NativeContinuation,
     CompactionSummary,
     SampledText,
+    ManagedTurn,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Detached {
@@ -75,6 +76,7 @@ pub struct ProviderSink {
     context: InvocationContext,
     prepared: PreparedRequest,
     detached: Detached,
+    managed: Option<super::managed_turn::ManagedFrames>,
     assembler: TurnAssembler,
     /// Private content slots use provider item/sub-block positions, independently of when
     /// completion evidence becomes releasable. No placeholder enters the transcript.
@@ -123,6 +125,7 @@ impl ProviderSink {
             context,
             prepared,
             detached: Detached::No,
+            managed: None,
             assembler: TurnAssembler::positioned(),
             content: BTreeMap::new(),
             content_bytes: 0,
@@ -153,6 +156,11 @@ impl ProviderSink {
         self
     }
     /// Text for an MCP sampling request: an artifact only, with no transcript or live preview.
+    pub(crate) fn with_managed_turn(mut self) -> Self {
+        self.detached = Detached::SampledText;
+        self.managed = Some(Default::default());
+        self
+    }
     pub(crate) fn with_sampled_text(mut self) -> Self {
         self.detached = Detached::SampledText;
         self
@@ -348,6 +356,7 @@ impl ProviderSink {
             }
             ArtifactKind::CompactionSummary => "ProviderCompactionSummary",
             ArtifactKind::SampledText => "ProviderSampledText",
+            ArtifactKind::ManagedTurn=>"ManagedTrialProviderTurn",
         };
         fence.publication(|| {
             // Existing artifact staging journals and file publication run off the DB writer.
@@ -423,7 +432,7 @@ impl ProviderSink {
         call: DecodedToolCall,
         fence: &WriteFence,
     ) -> Result<(), StorageError> {
-        if self.detached != Detached::No {
+        if self.detached != Detached::No && self.managed.is_none() {
             return Err(invalid("detached generation cannot emit tool calls"));
         }
         let tool = self
@@ -441,6 +450,10 @@ impl ProviderSink {
                 return Err(invalid("delegate calls exceed per-turn limit"));
             }
             self.delegate_calls += 1;
+        }
+        let position = self.position(call.ordinal, call.content_position.unwrap_or(0), 2);
+        if let Some(frames) = &mut self.managed {
+            return frames.call(position, tool, call);
         }
         let skill_read = if skill_delivery::is_skill_read(tool.capability_id.as_str()) {
             skill_delivery::decode_skill_read(call.arguments_raw.as_bytes())
@@ -465,7 +478,6 @@ impl ProviderSink {
             ArtifactKind::Evidence,
             fence,
         )?;
-        let position = self.position(call.ordinal, call.content_position.unwrap_or(0), 2);
         self.stage_content(
             position,
             ProviderBody::ToolCallComplete {
@@ -654,6 +666,20 @@ impl OwnedInferenceSink for ProviderSink {
                 }
                 let position = self.position(block_index, content_index, 1);
                 for chunk in turn::chunks(&text) {
+                    if let Some(frames) = &mut self.managed {
+                        let block_index = Counter::new(
+                            i64::try_from(block_index).map_err(|_| invalid("block index"))?,
+                        )
+                        .map_err(invalid)?;
+                        frames.add(
+                            position,
+                            super::managed_turn::ManagedFrame::Text {
+                                block_index,
+                                text: chunk.to_string(),
+                            },
+                        )?;
+                        continue;
+                    }
                     self.stage_content(
                         position,
                         ProviderBody::TextDelta {
@@ -716,6 +742,19 @@ impl OwnedInferenceSink for ProviderSink {
                     }),
                     fence,
                 )?;
+                if let (Some(item), Some(ordinal)) =
+                    (&observation.continuation, observation.ordinal)
+                {
+                    let pos = self.position(ordinal, observation.content_position.unwrap_or(0), 0);
+                    if let Some(frames) = &mut self.managed {
+                        frames.add(
+                            pos,
+                            super::managed_turn::ManagedFrame::NativeContinuation {
+                                item: item.clone(),
+                            },
+                        )?;
+                    }
+                }
                 if let Some(value) = observation
                     .continuation
                     .filter(|_| self.detached == Detached::No)
@@ -1115,6 +1154,23 @@ impl ProviderSink {
             } else {
                 self.result.locked().outcome = Some(outcome);
             }
+            return Ok(());
+        }
+        if let Some(frames) = self.managed.take() {
+            if matches!(outcome, AttemptEnd::Completed | AttemptEnd::ToolCallsReady) {
+                let bytes = serde_json::to_vec(&frames.finish())
+                    .map_err(|_| invalid("managed provider turn encoding"))?;
+                let artifact = self.artifact(
+                    attempt,
+                    &bytes,
+                    "Managed trial provider turn",
+                    super::managed_turn::MEDIA_TYPE,
+                    ArtifactKind::ManagedTurn,
+                    fence,
+                )?;
+                self.result.locked().result_artifact = Some(artifact);
+            }
+            self.result.locked().outcome = Some(outcome);
             return Ok(());
         }
         if self.detached != Detached::No {

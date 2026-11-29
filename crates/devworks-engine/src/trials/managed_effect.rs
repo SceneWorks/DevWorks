@@ -1,6 +1,8 @@
 //! Parent-side custody of one billable effect of a registered private assignment.
 #[path = "managed_effect/custody.rs"]
 mod custody;
+#[path = "managed_effect/material.rs"]
+mod material;
 #[path = "managed_effect/resolve.rs"]
 mod resolve;
 #[path = "managed_effect/sandbox.rs"]
@@ -51,6 +53,9 @@ pub enum ManagedResponse {
     },
     Text {
         text: String,
+    },
+    Turn {
+        turn: crate::providers::managed_turn::ManagedTurn,
     },
     Unusable {
         retry_at_ms: Option<i64>,
@@ -320,23 +325,7 @@ impl NativeTrials {
                         .recorded_result(&effect.native_request, &effect.native_request)?
                 } else {
                     let mut material = resolved.material;
-                    let mut images = false;
-                    for block in material.messages.iter_mut().flat_map(|m| &mut m.content) {
-                        if let ContentBlock::Image { artifact, .. } = block {
-                            let (bytes, _) = profile
-                                .artifacts()
-                                .read_exact(
-                                    profile.store().as_ref(),
-                                    profile.actor(),
-                                    artifact,
-                                    8 * 1024 * 1024,
-                                )
-                                .map_err(|_| StorageError::ScopeDenied)?;
-                            *artifact =
-                                self.managed_bytes(effect.clone(), &bytes, &artifact.media_type)?;
-                            images = true;
-                        }
-                    }
+                    let images = self.transfer_context(&effect, &grant.context, &mut material)?;
                     let material = serde_json::to_vec(&material)
                         .map_err(|_| invalid("managed generation context"))?;
                     let input = self.managed_bytes(
@@ -470,15 +459,31 @@ impl NativeTrials {
                 };
                 use devworks_core::services::usage::accounting::AttemptEnd;
                 match (result.outcome, result.result_artifact) {
-                    (Some(AttemptEnd::Completed), Some(output)) => {
+                    (Some(AttemptEnd::Completed | AttemptEnd::ToolCallsReady), Some(output)) => {
                         let binding = result.binding.ok_or(StorageError::ScopeDenied)?;
                         if binding.model_id != effect.model
                             || binding.connection_id != effect.connection
                         {
                             return Err(StorageError::ScopeDenied);
                         }
-                        let limit = if classifier { 1024 } else { 1024 * 1024 };
-                        match self.artifacts.read_exact(self.store.as_ref(),&grant.context,&output,limit){
+                        if output.media_type == crate::providers::managed_turn::MEDIA_TYPE
+                            && !classifier
+                        {
+                            let (bytes, _) = self
+                                .artifacts
+                                .read_exact(
+                                    self.store.as_ref(),
+                                    &grant.context,
+                                    &output,
+                                    crate::providers::managed_turn::MAX_BYTES as u64,
+                                )
+                                .map_err(|_| StorageError::ScopeDenied)?;
+                            let turn = serde_json::from_slice(&bytes)
+                                .map_err(|_| invalid("managed provider turn"))?;
+                            ManagedResponse::Turn { turn }
+                        } else {
+                            let limit = if classifier { 1024 } else { 1024 * 1024 };
+                            match self.artifacts.read_exact(self.store.as_ref(),&grant.context,&output,limit){
                             Ok((bytes,_))=>match String::from_utf8(bytes) {
                                 Ok(text) if classifier=>devworks_core::services::router::auto_routing::parse_tier(text.trim()).map_or(
                                     ManagedResponse::Unusable{retry_at_ms:None}, |tier|ManagedResponse::Tier{tier}),
@@ -487,6 +492,7 @@ impl NativeTrials {
                             },
                             Err(devworks_core::services::artifacts::lifecycle::ExactReadRefusal::TooLarge{..})=>ManagedResponse::Unusable{retry_at_ms:None},
                             Err(_)=>return Err(StorageError::ViewUnavailable),
+                        }
                         }
                     }
                     (None | Some(AttemptEnd::UnknownTail), _) => ManagedResponse::Uncertain,
@@ -522,13 +528,23 @@ impl NativeTrials {
         bytes: &[u8],
         media: &str,
     ) -> Result<ArtifactRef, StorageError> {
+        self.publish_managed_bytes(effect, bytes, media, None)
+    }
+
+    fn publish_managed_bytes(
+        &self,
+        effect: Arc<Effect>,
+        bytes: &[u8],
+        media: &str,
+        binding: Option<&devworks_core::protocol::provider::NativeBinding>,
+    ) -> Result<ArtifactRef, StorageError> {
         use devworks_core::{
             ports::storage::{ArtifactScope, run_write},
             services::artifacts::{host::HostArtifactPublication, version_ref},
         };
         let key = format!(
             "input/{}/{}",
-            sha256_hex(media.as_bytes()),
+            digest(&(media, binding)).as_str(),
             sha256_hex(bytes)
         );
         if let Some(v) = snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
@@ -536,7 +552,11 @@ impl NativeTrials {
         })? {
             return decoded(v);
         }
-        let provenance = json!({"kind":"ManagedTrialInput","request":effect.request,"source":effect.profile.source_digest()});
+        let provenance = if let Some(binding) = binding {
+            json!({"kind":devworks_core::kernel::derivation::DerivedKind::ProviderNativeContinuation.as_str(),"nativeBinding":binding,"managedRequest":effect.request,"source":effect.profile.source_digest()})
+        } else {
+            json!({"kind":"ManagedTrialInput","request":effect.request,"source":effect.profile.source_digest()})
+        };
         let stage = self
             .artifacts
             .stage_host_bytes(self.store.as_ref(), bytes, provenance.clone())?

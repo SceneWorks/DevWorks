@@ -81,6 +81,13 @@ fn unavailable(reason: &'static str) -> impl Fn(StorageError) -> SamplingRefusal
     move |_| SamplingRefusal::Failed(reason)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputBudget {
+    Requested,
+    NativeClassifier,
+    ManagedTrial,
+}
+
 impl McpSampling {
     pub fn new(
         store: Arc<dyn ApplicationStore>,
@@ -316,7 +323,7 @@ impl McpSampling {
         &self,
         grant: &SamplingGrant,
         call: &SamplingCall,
-        native_classifier: bool,
+        budget: OutputBudget,
     ) -> Result<Route, SamplingRefusal> {
         let ctx = &grant.context;
         let session_id = ctx.session_id().ok_or(SamplingRefusal::Unauthorized(
@@ -376,7 +383,9 @@ impl McpSampling {
             };
             // The subscription Responses endpoint accepts no output limit, so it could exceed
             // the requested maxTokens and the attempt's reservation.
-            if !native_classifier && route.endpoint_profile == "CodexSubscriptionResponses" {
+            if budget == OutputBudget::Requested
+                && route.endpoint_profile == "CodexSubscriptionResponses"
+            {
                 return Ok(Err("the routed model cannot enforce maxTokens"));
             }
             let model = read
@@ -386,7 +395,20 @@ impl McpSampling {
             let headroom = model
                 .context_tokens
                 .map_or(i64::from(MAX_OUTPUT_TOKENS), |window| (window / 4).max(1));
-            if i64::from(call.max_tokens) > headroom.min(i64::from(MAX_OUTPUT_TOKENS)) {
+            let max = if budget == OutputBudget::ManagedTrial {
+                crate::agent_turns::output_headroom(model.context_tokens)
+            } else {
+                headroom.min(i64::from(MAX_OUTPUT_TOKENS))
+            };
+            if budget == OutputBudget::ManagedTrial
+                && route.endpoint_profile == "CodexSubscriptionResponses"
+                && i64::from(call.max_tokens) != max
+            {
+                return Ok(Err(
+                    "native subscription reservation is not covered by the managed trial",
+                ));
+            }
+            if i64::from(call.max_tokens) > max {
                 return Ok(Err("maxTokens exceeds the routed model's output headroom"));
             }
             let Ok(owner) = auxiliary::ownership(read, &info, ctx) else {
@@ -419,12 +441,13 @@ impl McpSampling {
                 processing_region: None,
                 required_modalities: vec!["Text".into()],
             };
-            let output_headroom =
-                if native_classifier && route.endpoint_profile == "CodexSubscriptionResponses" {
-                    crate::agent_turns::output_headroom(model.context_tokens)
-                } else {
-                    i64::from(call.max_tokens)
-                };
+            let output_headroom = if budget == OutputBudget::NativeClassifier
+                && route.endpoint_profile == "CodexSubscriptionResponses"
+            {
+                crate::agent_turns::output_headroom(model.context_tokens)
+            } else {
+                i64::from(call.max_tokens)
+            };
             Ok(Ok(Route {
                 output_headroom,
                 quote: CatalogPriceResolver.quote(read, &query)?,
@@ -453,7 +476,7 @@ impl McpSampling {
         grant: &SamplingGrant,
         call: &SamplingCall,
     ) -> Result<NativeInvocation, SamplingRefusal> {
-        let route = self.route(grant, call, false)?;
+        let route = self.route(grant, call, OutputBudget::Requested)?;
         // Temperature and stop sequences are hints the client may omit. They are sent only to a
         // model whose host registration qualifies them; otherwise encoding would refuse them.
         let qualified = self
@@ -501,7 +524,20 @@ impl McpSampling {
             temperature: None,
             stop_sequences: vec![],
         };
-        self.invocation(grant, &call, self.route(grant, &call, classifier)?, context)
+        self.invocation(
+            grant,
+            &call,
+            self.route(
+                grant,
+                &call,
+                if classifier {
+                    OutputBudget::NativeClassifier
+                } else {
+                    OutputBudget::ManagedTrial
+                },
+            )?,
+            context,
+        )
     }
 
     fn invocation(

@@ -86,7 +86,8 @@ impl TrialTurn {
                 || manifest.snapshot != key.snapshot
                 || manifest.project != key.project
                 || key.repetition > manifest.repetitions
-                || !(1..=4096).contains(&manifest.arm.max_tokens)
+                || !(1..=crate::agent_turns::output_headroom(None) as u32)
+                    .contains(&manifest.arm.max_tokens)
             {
                 return Err(StorageError::ScopeDenied);
             }

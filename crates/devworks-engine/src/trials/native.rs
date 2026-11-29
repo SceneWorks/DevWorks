@@ -58,6 +58,8 @@ struct Manifest {
     instruction: Option<InstructionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tier: Option<TierBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<devworks_core::services::evals::managed_profile::Arm>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct TierBinding {
@@ -68,6 +70,7 @@ struct TierBinding {
     preparation: String,
 }
 enum OwnerInput {
+    Managed(devworks_core::services::evals::managed_profile::Arm),
     Instruction(InstructionBinding),
     Tier(TierBinding),
 }
@@ -255,6 +258,27 @@ impl NativeTrials {
         self.begin_bound(ctx, arm, case, repetitions, None).await
     }
 
+    /// Freeze the approved arm and its aggregate native output reservation for this policy.
+    pub async fn begin_managed(
+        &self,
+        ctx: &InvocationContext,
+        arm: TrialArm,
+        case: &FrozenTrial,
+        repetitions: u16,
+        policy: devworks_core::services::evals::managed_profile::Arm,
+    ) -> Result<(), StorageError> {
+        if arm.measurement_binding.is_none() {
+            return Err(StorageError::ScopeDenied);
+        }
+        self.begin_bound(
+            ctx,
+            arm,
+            case,
+            repetitions,
+            Some(OwnerInput::Managed(policy)),
+        )
+        .await
+    }
     /// Freeze the instruction owner's bytes, including each resource and execute flag.
     /// The trial receives the owner-resolved system prompt and can read only its captured resources.
     pub async fn begin_instruction(
@@ -518,8 +542,13 @@ impl NativeTrials {
         repetitions: u16,
         input: Option<OwnerInput>,
     ) -> Result<(), StorageError> {
+        let max = if matches!(&input, Some(OwnerInput::Managed(_))) {
+            crate::agent_turns::output_headroom(None) as u32
+        } else {
+            4096
+        };
         if !(1..=1000).contains(&repetitions)
-            || !(1..=4096).contains(&arm.max_tokens)
+            || !(1..=max).contains(&arm.max_tokens)
             || arm.instructions.len() > 32768
             || arm
                 .temperature
@@ -532,10 +561,11 @@ impl NativeTrials {
         let source = serde_json::to_string(case.private_snapshot())
             .map_err(|_| invalid("snapshot unavailable"))?;
         let chunks = evidence_chunks(&source);
-        let (instruction, tier) = match input {
-            Some(OwnerInput::Instruction(bound)) => (Some(bound), None),
-            Some(OwnerInput::Tier(bound)) => (None, Some(bound)),
-            None => (None, None),
+        let (instruction, tier, managed) = match input {
+            Some(OwnerInput::Managed(policy)) => (None, None, Some(policy)),
+            Some(OwnerInput::Instruction(bound)) => (Some(bound), None, None),
+            Some(OwnerInput::Tier(bound)) => (None, Some(bound), None),
+            None => (None, None, None),
         };
         let manifest = Manifest {
             owner: ctx.principal().clone(),
@@ -544,6 +574,7 @@ impl NativeTrials {
             snapshot: case.identity.clone().try_into().expect("snapshot digest"),
             repetitions,
             chunks: chunks.len(),
+            managed,
             instruction,
             tier,
         };
@@ -642,6 +673,9 @@ impl NativeTrials {
         repetition: u16,
         cancel: Cancellation,
     ) -> Result<TrialReceipt, StorageError> {
+        if m.managed.is_some() {
+            return Err(StorageError::ScopeDenied);
+        }
         if repetition == 0 || repetition > m.repetitions {
             return Err(invalid("repetition outside frozen configuration"));
         }

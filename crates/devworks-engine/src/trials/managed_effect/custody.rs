@@ -30,7 +30,10 @@ impl Effect {
                 serde_json::from_value(row).map_err(|_| invalid("managed trial result"))?;
             match (&self.stage, result.response) {
                 (Stage::Classifier(_), ManagedResponse::Unusable { .. })
-                | (Stage::Conversation(_), ManagedResponse::Text { .. }) => {}
+                | (
+                    Stage::Conversation(_),
+                    ManagedResponse::Text { .. } | ManagedResponse::Turn { .. },
+                ) => {}
                 _ => return Err(StorageError::ScopeDenied),
             }
         }
