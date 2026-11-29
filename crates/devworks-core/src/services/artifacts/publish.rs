@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 /// What the publishing write re-checks, inside the write, before it records anything.
 pub(super) enum Gate {
+    Build(InvocationContext, crate::protocol::ProjectId),
     /// The invocation's authorization: store and restore epoch, every authority fence and every
     /// grant it relied on.
     Authorization(InvocationContext, Authorization),
@@ -46,6 +47,17 @@ impl Gate {
             Self::Authorization(ctx, authorization) => {
                 crate::authority::authorization_holds_in(tx, ctx, authorization)
             }
+            Self::Build(ctx, project) => Ok(ctx.project_id() == Some(project)
+                && ctx.root_id().is_none()
+                && ctx.principal_kind() == crate::context::PrincipalKind::Human
+                && &tx.store().store_id == ctx.store_id()
+                && tx.store().restore_epoch == ctx.restore_epoch().get()
+                && tx.actors().actor_kind(ctx.principal())?
+                    == Some(crate::context::PrincipalKind::Human)
+                && tx
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == crate::ports::storage::ACTIVE)),
             Self::Producer(actor) => Ok(tx
                 .authority()
                 .principal(actor)?
@@ -65,6 +77,16 @@ enum Recorded<T> {
     Refused(Refusal),
 }
 
+/// Only the release authority can select this second input form. The file owner
+/// consumes the reader once and verifies its exact length and digest while staging it.
+pub(super) enum Input<'a> {
+    Bytes(&'a [u8]),
+    Release(
+        &'a mut dyn std::io::Read,
+        &'a crate::services::evals::builds::ReleaseImage,
+    ),
+}
+
 impl ArtifactService {
     /// Publishes `bytes` into `scope`: `record` writes the artifact for the staged file and
     /// `then` runs in the same write with the new version's reference.
@@ -75,7 +97,7 @@ impl ArtifactService {
         scope: ArtifactScope,
         source: &Value,
         gate: Gate,
-        bytes: &[u8],
+        input: Input<'_>,
         record: R,
         then: F,
     ) -> Result<(ArtifactRef, T), Failure>
@@ -93,12 +115,23 @@ impl ArtifactService {
             + 'static,
     {
         let env = Preparation::new(store, None, None);
-        let digest = sha256_hex(bytes);
-        let n = bytes.len() as i64;
+        let mut slice;
+        let (reader, digest, n, release): (&mut dyn std::io::Read, _, _, _) = match input {
+            Input::Bytes(bytes) => {
+                slice = bytes;
+                (&mut slice, sha256_hex(bytes), bytes.len() as i64, false)
+            }
+            Input::Release(stream, pin) => (
+                stream,
+                pin.revision.content.as_str().to_owned(),
+                pin.byte_length as i64,
+                true,
+            ),
+        };
         let (checked, d) = (scope.clone(), digest.clone());
         let producer = match &gate {
             Gate::Producer(actor) | Gate::PinnedProducer(actor, _) => Some(actor.clone()),
-            Gate::Authorization(..) => None,
+            Gate::Authorization(..) | Gate::Build(..) => None,
         };
         let (max, quota, used, reuse, bound) = env.read(move |s| {
             let max = setting_i64(s.configuration(), None, ARTIFACT_MAX_FILE_KEY);
@@ -119,7 +152,7 @@ impl ArtifactService {
             (gate, _) => gate,
         };
         let (max, quota) = (max?, quota?);
-        if n > max {
+        if !release && n > max {
             return Err(Refusal::new(
                 DomainErrorCode::InvalidArgument,
                 "artifact_file_limit",
@@ -135,9 +168,8 @@ impl ArtifactService {
             "projectId": scope.project().map(|p| p.0.as_str()),
             "source": source,
         });
-        let mut reader = bytes;
         let (staging, published) =
-            self.journal_and_publish(&env, &mut reader, &digest, n, reuse.as_deref(), payload)?;
+            self.journal_and_publish(&env, reader, &digest, n, reuse.as_deref(), payload)?;
         let published = match published {
             Ok(p) => p,
             Err(fault) => {

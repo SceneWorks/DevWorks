@@ -3,119 +3,13 @@
 use super::{worker, *};
 use devworks_core::{
     context::InvocationContext,
-    ports::storage::{ApplicationStore, StorageError},
-    protocol::{ProjectId, provider::ArtifactRef},
-    services::{
-        artifacts::ArtifactService,
-        evals::trial::{BuildArm, BuildEvidence, SubjectRevision},
-    },
+    ports::storage::ApplicationStore,
+    protocol::ProjectId,
+    services::{artifacts::ArtifactService, evals::trial::BuildEvidence},
 };
-use ed25519_dalek::{Signature, VerifyingKey};
 use std::{io::Read, pin::Pin, time::Duration};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReleaseImage {
-    pub source_commit: String,
-    pub revision: SubjectRevision,
-    pub byte_length: u64,
-    pub media_type: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReleasePair {
-    pub schema: String,
-    pub repository: String,
-    pub project: ProjectId,
-    pub subject: Id,
-    pub operating_system: String,
-    pub architecture: String,
-    pub worker_protocol: u8,
-    pub baseline: ReleaseImage,
-    pub candidate: ReleaseImage,
-}
-
-/// The host binds exact arm identities to a verified release selection or signed import.
-#[derive(Clone)]
-pub struct AuthorizedPair {
-    pair: ReleasePair,
-    identity: Digest,
-}
-impl AuthorizedPair {
-    pub fn verify(
-        key: &[u8; 32],
-        expected: &Digest,
-        signed: &[u8],
-        signature: &[u8; 64],
-    ) -> Result<Self, &'static str> {
-        if signed.len() > 16 * 1024 || expected.as_str() != sha256_hex(signed) {
-            return Err("build authorization digest mismatch");
-        }
-        let key = VerifyingKey::from_bytes(key).map_err(|_| "unknown build authority")?;
-        key.verify_strict(signed, &Signature::from_bytes(signature))
-            .map_err(|_| "invalid build authority signature")?;
-        let pair: ReleasePair = serde_json::from_value(
-            devworks_core::framing::parse(signed).map_err(|_| "invalid build authorization")?,
-        )
-        .map_err(|_| "invalid build authorization")?;
-        Self::checked(pair, expected.clone())
-    }
-
-    fn checked(pair: ReleasePair, identity: Digest) -> Result<Self, &'static str> {
-        if pair.schema != "devworks-build-trial-pair/v1"
-            || pair.repository != "SceneWorks/DevWorks"
-            || pair.subject.as_str() != "devworks-app"
-            || pair.operating_system != std::env::consts::OS
-            || pair.architecture != std::env::consts::ARCH
-            || pair.worker_protocol != 1
-            || pair.baseline.revision.content == pair.candidate.revision.content
-            || [&pair.baseline, &pair.candidate].iter().any(|pin| {
-                !devworks_core::fingerprint::is_lower_hex(&pin.source_commit, 40)
-                    || pin.revision.revision.get() != 1
-                    || pin.media_type.is_empty()
-                    || pin.media_type.len() > 128
-                    || !(1..=1_073_741_824).contains(&pin.byte_length)
-            })
-        {
-            return Err("incompatible build authorization");
-        }
-        Ok(Self { pair, identity })
-    }
-
-    fn image(&self, role: BuildArm) -> &ReleaseImage {
-        match role {
-            BuildArm::Baseline => &self.pair.baseline,
-            BuildArm::Candidate => &self.pair.candidate,
-        }
-    }
-    pub(super) fn bind(
-        &self,
-        project: &ProjectId,
-        subject: &Id,
-        role: BuildArm,
-        artifact: ArtifactRef,
-    ) -> Result<BuildEvidence, StorageError> {
-        let pin = self.image(role);
-        if project != &self.pair.project
-            || subject != &self.pair.subject
-            || pin.revision.content != artifact.sha256
-            || artifact.byte_length.get() as u64 != pin.byte_length
-            || artifact.media_type != pin.media_type
-        {
-            return Err(StorageError::ScopeDenied);
-        }
-        Ok(BuildEvidence {
-            role,
-            authorization: self.identity.clone(),
-            source_commit: pin.source_commit.clone(),
-            artifact,
-            worker_protocol: self.pair.worker_protocol,
-        })
-    }
-    pub(super) fn revision(&self, role: BuildArm) -> SubjectRevision {
-        self.image(role).revision.clone()
-    }
-}
+pub use devworks_core::services::evals::builds::{AuthorizedPair, ReleaseImage, ReleasePair};
 
 type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, &'static str>> + Send + 'a>>;
 /// Trusted backend interface. The channel must own its whole disposable process tree.
