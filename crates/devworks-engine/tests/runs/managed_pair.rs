@@ -246,7 +246,11 @@ fn decide(
 fn native_managed_policy_pair_reaches_the_current_settings_approval() {
     let path = std::env::var_os("DEVWORKS_TRIAL_QUALIFICATION").unwrap();
     let _serial = native_runtime_case();
-    runtime().block_on(Box::pin(async {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(Box::pin(async {
         for worker in [false, true] {
             qualify(Path::new(&path), worker).await;
         }
