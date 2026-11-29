@@ -659,8 +659,8 @@ impl TurnEngine {
         if old_lessons.is_some() {
             base.instructions.pop();
         }
-        // An assignment's context starts with its role's instructions, captured when the work
-        // began; a role changed since is adopted here, like changed guidance and skills.
+        // An assignment or Home reply starts with its role's instructions. Adopt a role change
+        // here alongside changed guidance and skills.
         let mut role_changed = false;
         if let Some(role) = self.current_role_prefix(ctx)?
             && let Some(rebound) = with_role(&base.instructions, role)
@@ -711,30 +711,42 @@ impl TurnEngine {
         )
     }
 
-    /// The current role instructions of the agent assignment `ctx` runs, as the role prefix of
-    /// its provider context (empty when the role has no instructions); `None` outside an agent
-    /// assignment.
+    /// The current role prefix for an assignment or Home reply. An empty prefix represents a
+    /// role with no instructions.
     fn current_role_prefix(
         &self,
         ctx: &InvocationContext,
     ) -> Result<Option<Vec<devworks_core::providers::context::TextBlock>>, StorageError> {
-        let Some(assignment) = ctx.assignment_id() else {
+        let assignment = ctx.assignment_id();
+        let home = ctx.workspace_reply().is_some();
+        if !home && assignment.is_none() {
             return Ok(None);
-        };
+        }
         devworks_core::ports::storage::read_snapshot(
             self.store.as_ref(),
             &devworks_core::ports::storage::ReadOptions::default(),
             |read| {
-                let Some(source) = read.runs().agent_assignment_context(assignment)? else {
-                    return Ok(None);
+                let (role, project) = if home {
+                    (
+                        devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator,
+                        None,
+                    )
+                } else {
+                    let Some(source) = read
+                        .runs()
+                        .agent_assignment_context(assignment.expect("assignment outside Home"))?
+                    else {
+                        return Ok(None);
+                    };
+                    let role =
+                        devworks_core::settings::catalog::AgentRole::parse(source.role_id.as_str())
+                            .ok_or_else(|| StorageError::InvalidRecord("assignment role".into()))?;
+                    (role, Some(source.project_id))
                 };
-                let role =
-                    devworks_core::settings::catalog::AgentRole::parse(source.role_id.as_str())
-                        .ok_or_else(|| StorageError::InvalidRecord("assignment role".into()))?;
                 let text = devworks_core::settings::service::role_instructions(
                     read.configuration(),
                     role,
-                    Some(&source.project_id),
+                    project.as_ref(),
                 )
                 .map_err(|failure| match failure {
                     devworks_core::settings::service::Failure::Storage(e) => e,
