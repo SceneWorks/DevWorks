@@ -832,6 +832,12 @@ pub enum OperationResult {
     #[schemars(extend("x-since" = 23))]
     #[serde(rename = "evals.accept_exception")]
     EvalsAcceptException { value: EvalSuiteRecord },
+    #[schemars(extend("x-since" = 35))]
+    #[serde(rename = "evals.grade_mcp_command")]
+    EvalsGradeMcpCommand { value: EvalMcpCommandReport },
+    #[schemars(extend("x-since" = 35))]
+    #[serde(rename = "evals.mcp_results")]
+    EvalsMcpResults { value: EvalMcpCommandPage },
     #[schemars(extend("x-since" = 8))]
     #[serde(rename = "watch.create")]
     WatchCreate { value: WatcherRecord },
@@ -1241,6 +1247,8 @@ impl OperationResult {
             Self::EvalsProposeSuite { .. } => "evals.propose_suite",
             Self::EvalsActivateSuite { .. } => "evals.activate_suite",
             Self::EvalsAcceptException { .. } => "evals.accept_exception",
+            Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
+            Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::WatchCreate { .. } => "watch.create",
             Self::WatchList { .. } => "watch.list",
             Self::WatchInspect { .. } => "watch.inspect",
@@ -1640,6 +1648,8 @@ impl Check for OperationResult {
             Self::EvalsProposeSuite { value } => value.check()?,
             Self::EvalsActivateSuite { value } => value.check()?,
             Self::EvalsAcceptException { value } => value.check()?,
+            Self::EvalsGradeMcpCommand { value } => value.check()?,
+            Self::EvalsMcpResults { value } => value.check()?,
             Self::WatchCreate { value } => value.check()?,
             Self::WatchList { value } => value.check()?,
             Self::WatchInspect { value } => value.check()?,
@@ -1987,6 +1997,12 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsAcceptException { .. } if revision < 23 => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsGradeMcpCommand { .. } if revision < 35 => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsMcpResults { .. } if revision < 35 => {
                 Err("operation result predates its introduction".into())
             }
             Self::WatchCreate { .. } if revision < 8 => {

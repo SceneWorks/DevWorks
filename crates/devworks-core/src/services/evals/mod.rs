@@ -3,6 +3,7 @@
 //! Supplied suite snapshots are measurements for this run, not activated or gating suites.
 pub mod attribution;
 pub mod automatic;
+mod mcp;
 pub mod records;
 
 use crate::context::InvocationContext;
@@ -30,7 +31,12 @@ use crate::services::kernel::{
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
-pub const OPERATIONS: [&str; 2] = ["evals.grade", "evals.results"];
+pub const OPERATIONS: [&str; 4] = [
+    "evals.grade",
+    "evals.results",
+    "evals.grade_mcp_command",
+    "evals.mcp_results",
+];
 /// Bounds retained evidence, never silently removes instances from coverage.
 const REPORT_BYTES: usize = 512 * 1024;
 const RETAINED_BYTES: usize = 384 * 1024;
@@ -747,6 +753,16 @@ impl CommandHandler for EvalService {
         command: &AdmittedCommand,
         env: &Preparation<'_>,
     ) -> Result<Option<Prepared>, StorageError> {
+        if let OperationInput::Evals(ops::Input::GradeMcpCommand(input)) = command.input() {
+            let prepared = env.read(|snapshot| {
+                match mcp::prepare(snapshot, ctx, input, self.clock.now_ms().get()) {
+                    Ok(report) => Ok(Ok(report)),
+                    Err(Failure::Refused(refusal)) => Ok(Err(refusal)),
+                    Err(Failure::Storage(error)) => Err(error),
+                }
+            })?;
+            return Ok(Some(Prepared::new(prepared)));
+        }
         let OperationInput::Evals(ops::Input::Grade(input)) = command.input() else {
             return Ok(None);
         };
@@ -775,6 +791,27 @@ impl CommandHandler for EvalService {
         tx: &mut dyn WriteTransaction,
     ) -> Result<Decided, HandlerFailure> {
         let result = (|| {
+            if let OperationInput::Evals(ops::Input::GradeMcpCommand(input)) = command.input() {
+                let event = tx
+                    .evals()
+                    .mcp_command_event(&input.project_id, &input.command_id)?;
+                let event = mcp::visible(
+                    event,
+                    tx.sessions(),
+                    ctx,
+                    &input.project_id,
+                    &input.command_id,
+                )?;
+                let report = command
+                    .prepared::<Result<EvalMcpCommandReport, Refusal>>()
+                    .ok_or_else(|| invalid("missing prepared MCP evaluation"))?
+                    .clone()?;
+                return Ok(DomainDecision::Applied {
+                    result: OperationResult::EvalsGradeMcpCommand {
+                        value: mcp::persist(tx, &report, &event, false)?,
+                    },
+                });
+            }
             let OperationInput::Evals(ops::Input::Grade(input)) = command.input() else {
                 return Err(
                     Refusal::new(DomainErrorCode::UnsupportedCapability, "eval", None).into(),
@@ -801,6 +838,9 @@ impl QueryHandler for EvalService {
         snapshot: &dyn ReadSnapshot,
     ) -> Result<QueryAnswer, DomainFault> {
         let result = (|| -> Result<_, Failure> {
+            if let OperationInput::Evals(ops::Input::McpResults(input)) = query.input() {
+                return mcp::results(snapshot, ctx, input);
+            }
             let OperationInput::Evals(ops::Input::Results(input)) = query.input() else {
                 return Err(
                     Refusal::new(DomainErrorCode::UnsupportedCapability, "eval", None).into(),

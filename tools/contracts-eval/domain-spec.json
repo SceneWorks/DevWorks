@@ -4904,6 +4904,47 @@
         "has_more": "bool"
       }
     },
+    "EvalMcpCommandSource": {
+      "kind": "record",
+      "fields": {
+        "project_id": "ProjectId",
+        "client_id": "ActorId",
+        "command_id": "Id",
+        "event_id": "Id",
+        "sequence": "Counter",
+        "operation": "?Label"
+      }
+    },
+    "EvalMcpCommandRun": {
+      "kind": "record",
+      "fields": {
+        "outcome": "EvalOutcome",
+        "coverage": "EvalCoverage",
+        "instances": "Rows<EvalInstanceResult>"
+      }
+    },
+    "EvalMcpCommandReport": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "source": "EvalMcpCommandSource",
+        "suite": "EvalSuiteSnapshot",
+        "created_at_ms": "Counter",
+        "measurement_digest": "Digest",
+        "evidence_digest": "Digest",
+        "outcome": "EvalOutcome",
+        "coverage": "EvalCoverage",
+        "run": "EvalMcpCommandRun"
+      }
+    },
+    "EvalMcpCommandPage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<EvalMcpCommandReport>",
+        "next_cursor": "?Cursor",
+        "has_more": "bool"
+      }
+    },
     "EvalSuiteOrigin": {
       "kind": "enum",
       "values": [
@@ -12382,6 +12423,34 @@
       "authority": "Scoped",
       "rules": "Read immutable reports for one currently visible session through bounded, scope-revalidated pagination. Historical reports retain their source watermark, supplied measurement digest, suite snapshot, per-step revision attribution, explicit outcomes and coverage; no report is recomputed or adopted by this query."
     },
+    "evals.grade_mcp_command": {
+      "operation": "evals.grade_mcp_command",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "command_id": "Id",
+        "suite": "EvalSuiteSnapshot"
+      },
+      "result": "EvalMcpCommandReport",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Grade a recorded incoming MCP command of the selected project from its committed decision and exact journal evidence. Retain explicit outcomes and coverage in an immutable report. Recheck the exact evidence and project access in the write transaction.",
+      "introducedRevision": 35
+    },
+    "evals.mcp_results": {
+      "operation": "evals.mcp_results",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "command_id": "Id",
+        "page": "PageRequest"
+      },
+      "result": "EvalMcpCommandPage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Page immutable reports for an attributed incoming MCP command of the selected project. Current project access is required. Revoking an MCP client preserves its historical evidence.",
+      "introducedRevision": 35
+    },
     "evals.suites": {
       "operation": "evals.suites",
       "mode": "Query",
@@ -12741,6 +12810,12 @@
   "schemaRevisions": {
     "agents.list": [
       21
+    ],
+    "evals.grade_mcp_command": [
+      35
+    ],
+    "evals.mcp_results": [
+      35
     ],
     "evals.suites": [
       23,
@@ -14269,6 +14344,8 @@
     "mcp_server.set_client_access": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.grade": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.grade_mcp_command": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.mcp_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suites": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite_history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

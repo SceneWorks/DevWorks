@@ -1064,6 +1064,28 @@ impl EmbeddingRepository for Unmodelled {
     }
 }
 impl EvalRead for Unmodelled {
+    fn mcp_command_event(
+        &self,
+        _: &ProjectId,
+        _: &Id,
+    ) -> Result<Option<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_command_events(&self, _: i64, _: i64, _: u16) -> Result<Vec<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_eval_run(&self, _: &Id) -> Result<Option<StoredMcpEvalRun>, StorageError> {
+        unmodelled()
+    }
+    fn mcp_eval_runs(
+        &self,
+        _: &ProjectId,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredMcpEvalRun>, StorageError> {
+        unmodelled()
+    }
     fn eval_run(&self, _: &Id) -> Result<Option<StoredEvalRun>, StorageError> {
         unmodelled()
     }
@@ -1078,6 +1100,9 @@ impl EvalRead for Unmodelled {
 }
 impl EvalRepository for Unmodelled {
     fn insert_eval_run(&mut self, _: &StoredEvalRun) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn insert_mcp_eval_run(&mut self, _: &StoredMcpEvalRun) -> Result<(), StorageError> {
         unmodelled()
     }
 }

@@ -13,7 +13,7 @@ use crate::protocol::provider::{ArtifactRef, Digest};
 use crate::protocol::records::*;
 #[allow(unused_imports)]
 use crate::protocol::support::*;
-use crate::protocol::{Id, Revision};
+use crate::protocol::{Id, ProjectId, Revision};
 use crate::registry::Mode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -213,6 +213,46 @@ impl Revisioned for AcceptExceptionInput {
     fn retain_revision(&mut self, _: u32) {}
 }
 
+/// `evals.grade_mcp_command` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GradeMcpCommandInput {
+    pub project_id: ProjectId,
+    pub command_id: Id,
+    pub suite: EvalSuiteSnapshot,
+}
+impl Check for GradeMcpCommandInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.command_id.check()?;
+        self.suite.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for GradeMcpCommandInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.mcp_results` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpResultsInput {
+    pub project_id: ProjectId,
+    pub command_id: Id,
+    pub page: PageRequest,
+}
+impl Check for McpResultsInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.command_id.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for McpResultsInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
 /// An admitted input of the `evals` family, built only for the selected operation and mode.
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -234,6 +274,10 @@ pub enum Input {
     ActivateSuite(ActivateSuiteInput),
     /// `evals.accept_exception` (Command).
     AcceptException(AcceptExceptionInput),
+    /// `evals.grade_mcp_command` (Command).
+    GradeMcpCommand(GradeMcpCommandInput),
+    /// `evals.mcp_results` (Query).
+    McpResults(McpResultsInput),
 }
 impl Input {
     pub fn operation(&self) -> &'static str {
@@ -247,6 +291,8 @@ impl Input {
             Self::ProposeSuite(_) => "evals.propose_suite",
             Self::ActivateSuite(_) => "evals.activate_suite",
             Self::AcceptException(_) => "evals.accept_exception",
+            Self::GradeMcpCommand(_) => "evals.grade_mcp_command",
+            Self::McpResults(_) => "evals.mcp_results",
         }
     }
     pub fn mode(&self) -> Mode {
@@ -260,6 +306,8 @@ impl Input {
             Self::ProposeSuite(_) => Mode::Command,
             Self::ActivateSuite(_) => Mode::Command,
             Self::AcceptException(_) => Mode::Command,
+            Self::GradeMcpCommand(_) => Mode::Command,
+            Self::McpResults(_) => Mode::Query,
         }
     }
     /// The `/body` members of this input, without the `kind` discriminator.
@@ -274,6 +322,8 @@ impl Input {
             Self::ProposeSuite(i) => serde_json::to_value(i),
             Self::ActivateSuite(i) => serde_json::to_value(i),
             Self::AcceptException(i) => serde_json::to_value(i),
+            Self::GradeMcpCommand(i) => serde_json::to_value(i),
+            Self::McpResults(i) => serde_json::to_value(i),
         }
     }
 }

@@ -8,6 +8,7 @@ use devworks_core::ports::storage::{
     ApplicationStore, SessionPosition, SessionScope, StorageError,
 };
 use devworks_core::protocol::records::EvalSuiteSnapshot;
+use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::evals::EvalService;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -15,6 +16,11 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const PAGE: u16 = 64;
+
+enum Target {
+    Session(Id),
+    McpCommand(ProjectId, Id),
+}
 
 /// Latest completed background catch-up pass, including an observable storage failure.
 #[derive(Clone, Debug)]
@@ -126,29 +132,9 @@ impl EvalSupervisor {
                     if self.ticker.is_stopped() {
                         break;
                     }
-                    let (store, service, suite, session_id, fence, stopping) = (
-                        self.store.clone(),
-                        self.service.clone(),
-                        suite.clone(),
-                        session.id.clone(),
-                        self.ticker.fence(),
-                        self.ticker.flag(),
-                    );
-                    let result = tokio::task::spawn_blocking(move || {
-                        let closed = fence.read_locked();
-                        if *closed || stopping.load(Ordering::SeqCst) {
-                            return Ok(false);
-                        }
-                        service
-                            .grade_automatically_cancellable(&*store, &session_id, &suite, &|| {
-                                stopping.load(Ordering::SeqCst)
-                            })
-                            .map(|_| true)
-                    })
-                    .await
-                    .map_err(|_| {
-                        StorageError::InvalidRecord("automatic grading task panicked".into())
-                    })?;
+                    let result = self
+                        .grade_one(Target::Session(session.id.clone()), suite)
+                        .await;
                     match result {
                         Ok(true) => graded += 1,
                         Ok(false) => {}
@@ -169,9 +155,99 @@ impl EvalSupervisor {
             }
             tokio::task::yield_now().await;
         }
+        self.grade_mcp_commands(&mut graded, &mut failure).await;
         match failure {
             Some(e) => Err(e),
             None => Ok(graded),
+        }
+    }
+
+    async fn grade_one(
+        &self,
+        target: Target,
+        suite: &EvalSuiteSnapshot,
+    ) -> Result<bool, StorageError> {
+        let (store, service, suite, fence, stopping) = (
+            self.store.clone(),
+            self.service.clone(),
+            suite.clone(),
+            self.ticker.fence(),
+            self.ticker.flag(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let closed = fence.read_locked();
+            let stopped = || stopping.load(Ordering::SeqCst);
+            if *closed || stopped() {
+                return Ok(false);
+            }
+            match target {
+                Target::Session(session) => service
+                    .grade_automatically_cancellable(&*store, &session, &suite, &stopped)
+                    .map(|_| true),
+                Target::McpCommand(project, command) => {
+                    service.grade_mcp_automatically(&*store, &project, &command, &suite, &stopped)
+                }
+            }
+        })
+        .await
+        .map_err(|_| StorageError::InvalidRecord("automatic grading task panicked".into()))?
+    }
+
+    async fn grade_mcp_commands(&self, graded: &mut usize, failure: &mut Option<StorageError>) {
+        if self.ticker.is_stopped() {
+            return;
+        }
+        let through = match store::read(&self.store, |s| Ok(s.stamp().committed_sequence)).await {
+            Ok(through) => through,
+            Err(error) => {
+                failure.get_or_insert(error);
+                return;
+            }
+        };
+        let mut after = 0;
+        while !self.ticker.is_stopped() {
+            let page = match store::read(&self.store, move |s| {
+                s.evals().mcp_command_events(after, through, PAGE)
+            })
+            .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    return;
+                }
+            };
+            let more = page.len() == usize::from(PAGE);
+            for event in page {
+                if self.ticker.is_stopped() {
+                    return;
+                }
+                after = event.sequence;
+                let (Some(project), Ok(command)) = (event.project_id, Id::new(event.aggregate_id))
+                else {
+                    failure.get_or_insert_with(|| {
+                        StorageError::InvalidRecord("invalid MCP grading candidate".into())
+                    });
+                    continue;
+                };
+                for suite in &self.suites {
+                    let result = self
+                        .grade_one(Target::McpCommand(project.clone(), command.clone()), suite)
+                        .await;
+                    match result {
+                        Ok(true) => *graded += 1,
+                        Ok(false) | Err(StorageError::RevisionConflict(_)) => {}
+                        Err(StorageError::Cancelled) if self.ticker.is_stopped() => return,
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
     }
 }

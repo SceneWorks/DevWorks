@@ -13321,6 +13321,106 @@ impl Check for EvalReportPage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandSource {
+    pub project_id: ProjectId,
+    pub client_id: ActorId,
+    pub command_id: Id,
+    pub event_id: Id,
+    pub sequence: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Label>,
+}
+impl Check for EvalMcpCommandSource {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.client_id.check()?;
+        self.command_id.check()?;
+        self.event_id.check()?;
+        self.sequence.check()?;
+        self.operation.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandSource",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandRun {
+    pub outcome: EvalOutcome,
+    pub coverage: EvalCoverage,
+    pub instances: Rows<EvalInstanceResult>,
+}
+impl Check for EvalMcpCommandRun {
+    fn check(&self) -> Result<(), String> {
+        self.outcome.check()?;
+        self.coverage.check()?;
+        self.instances.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandReport {
+    pub id: Id,
+    pub source: EvalMcpCommandSource,
+    pub suite: EvalSuiteSnapshot,
+    pub created_at_ms: Counter,
+    pub measurement_digest: Digest,
+    pub evidence_digest: Digest,
+    pub outcome: EvalOutcome,
+    pub coverage: EvalCoverage,
+    pub run: EvalMcpCommandRun,
+}
+impl Check for EvalMcpCommandReport {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.source.check()?;
+        self.suite.check()?;
+        self.created_at_ms.check()?;
+        self.measurement_digest.check()?;
+        self.evidence_digest.check()?;
+        self.outcome.check()?;
+        self.coverage.check()?;
+        self.run.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandReport",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandPage {
+    pub items: Rows<EvalMcpCommandReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalMcpCommandPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub enum EvalSuiteOrigin {
     Shared,
     Harness,

@@ -1,5 +1,5 @@
 //! Immutable eval reports, stored separately from the session and the work they measure.
-use super::StorageError;
+use super::{EventRecord, StorageError};
 use crate::protocol::{Id, ProjectId};
 use serde_json::Value;
 
@@ -24,7 +24,40 @@ pub struct StoredEvalRun {
     pub report: Value,
 }
 
+/// An immutable report for a durable external command. It has no transcript session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredMcpEvalRun {
+    pub id: Id,
+    pub project_id: ProjectId,
+    pub command_id: Id,
+    pub source_sequence: i64,
+    pub measurement_digest: String,
+    pub evidence_digest: String,
+    pub report: Value,
+}
+
 pub trait EvalRead {
+    /// A decided command of a registered historical MCP client in the exact project.
+    fn mcp_command_event(
+        &self,
+        project: &ProjectId,
+        command: &Id,
+    ) -> Result<Option<EventRecord>, StorageError>;
+    /// Keyset page of attributable external command events through a captured watermark.
+    fn mcp_command_events(
+        &self,
+        after: i64,
+        through: i64,
+        limit: u16,
+    ) -> Result<Vec<EventRecord>, StorageError>;
+    fn mcp_eval_run(&self, id: &Id) -> Result<Option<StoredMcpEvalRun>, StorageError>;
+    fn mcp_eval_runs(
+        &self,
+        project: &ProjectId,
+        command: &Id,
+        after: Option<&Id>,
+        limit: u16,
+    ) -> Result<Vec<StoredMcpEvalRun>, StorageError>;
     fn eval_run(&self, id: &Id) -> Result<Option<StoredEvalRun>, StorageError>;
     /// Ascending opaque ID order, exclusive cursor; limit is `1..=MAX_PAGE`.
     fn eval_runs(
@@ -38,4 +71,5 @@ pub trait EvalRead {
 pub trait EvalRepository: EvalRead {
     /// Inserts once; duplicate identities never replace or amend a report.
     fn insert_eval_run(&mut self, run: &StoredEvalRun) -> Result<(), StorageError>;
+    fn insert_mcp_eval_run(&mut self, run: &StoredMcpEvalRun) -> Result<(), StorageError>;
 }
