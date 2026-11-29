@@ -75,6 +75,7 @@ impl Feed {
                 executable: true,
             }],
             destructive_migration: false,
+            human_author: None,
         };
         manifest.check(&release, &target).unwrap();
         (
@@ -129,7 +130,15 @@ impl ReleaseSource for Feed {
 }
 
 fn frame(backend: &dyn Backend) -> (Vec<u8>, devworks_core::protocol::Id) {
-    let selected = backend.update_status().unwrap().current.unwrap();
+    let status = backend.update_status().unwrap();
+    let selected = status.current.unwrap();
+    let evaluation = status.evaluation.unwrap();
+    let reason = devworks_core::services::evals::adoption::decision_reason(
+        &evaluation,
+        "Reviewed the signed test build",
+        evaluation["overrideRequired"] == true,
+    )
+    .unwrap();
     let frame = fixture::command(
         backend,
         APPROVE,
@@ -137,10 +146,12 @@ fn frame(backend: &dyn Backend) -> (Vec<u8>, devworks_core::protocol::Id) {
             "updateId":selected.record.id,
             "expectedRevision":selected.record.revision,
             "binaryDigest":selected.record.digest,
-            "proposalId":selected.proposal_id,
+            "proposalId":selected.proposal_id, "evaluationReason":reason,
         }),
     );
-    (frame, selected.proposal_id)
+    let mut frame: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+    frame["schemaRevision"] = json!(40);
+    (serde_json::to_vec(&frame).unwrap(), selected.proposal_id)
 }
 
 #[test]
@@ -198,6 +209,26 @@ fn generic_and_stale_approval_fail_exact_native_approval_replays_without_a_secon
         DomainQueryReply::Result {result:OperationResult::WorkspaceUpdateStatus{value},..}
             if value.items.0.len()==1 && value.items.0[0].signature_verified
     ));
+    let (unbound, proposal) = frame(&*backend);
+    let mut unbound: serde_json::Value = serde_json::from_slice(&unbound).unwrap();
+    unbound["body"]["evaluationReason"] = json!("An ordinary release approval");
+    assert!(
+        backend
+            .approve_app_update(
+                &serde_json::to_vec(&unbound).unwrap(),
+                &proposal,
+                backend.control_epoch()
+            )
+            .is_err()
+    );
+    assert!(
+        engine
+            .host()
+            .updates()
+            .pending_approval()
+            .unwrap()
+            .is_none()
+    );
     let (generic, proposal) = frame(&*backend);
     assert!(matches!(
         backend.command(APPROVE, &generic).unwrap(),
@@ -327,4 +358,132 @@ fn asset_failure_keeps_the_verified_stage_and_cancellation_settles_before_dispat
         OperationState::CancelledBeforeDispatch
     );
     assert!(reopened.shutdown().is_some());
+}
+
+#[test]
+fn changed_eval_dependencies_retire_the_install_grant_before_dispatch() {
+    use devworks_core::ports::storage::{ConfigScope, WriteOptions, run_write};
+    let _case = native_runtime_case();
+    let root = Root::new("app-update-eval-recheck");
+    let (feed, running) = Feed::new();
+    let mut settings = config(&root.0);
+    settings.update_fixture = Some((feed, running));
+    let engine = Engine::start(settings).unwrap();
+    let backend = engine.backend();
+    backend.poll_updates(false).unwrap();
+    let (request, id) = frame(&*backend);
+    let candidate = engine
+        .host()
+        .updates()
+        .evaluation_candidate(engine.host().user(), &id)
+        .unwrap();
+    assert_eq!(candidate.change.source_id.as_str(), "devworks-app");
+    assert_eq!(candidate.change.candidate.content.as_str(), "b".repeat(64));
+    assert_eq!(
+        candidate.change.baseline.unwrap().content.as_str(),
+        "a".repeat(64)
+    );
+    assert_eq!(
+        candidate.preparation,
+        backend.update_status().unwrap().evaluation.unwrap()["subjects"][0]["preparation"]
+    );
+    backend
+        .approve_app_update(&request, &id, backend.control_epoch())
+        .unwrap();
+    let approval = engine.host().updates().pending_approval().unwrap().unwrap();
+    run_write(
+        engine.host().runtime().store().as_ref(),
+        WriteOptions::observed(),
+        |tx| {
+            tx.configuration().append_revision(
+                &ConfigScope::Workspace,
+                "eval.routing.inputs",
+                1,
+                1,
+                json!({"changed":true}),
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(engine.host().updates().begin_install(&approval).is_err());
+    drop(backend);
+    engine.shutdown();
+}
+
+#[test]
+fn signer_attributed_own_build_keeps_ordinary_approval_and_records_adoption_after_install() {
+    use devworks_core::ports::{
+        storage::{EventFilter, ReadOptions, read_snapshot},
+        update::SignedHumanAuthor,
+    };
+    use devworks_core::services::update::InstallOutcome;
+    let _case = native_runtime_case();
+    let root = Root::new("app-update-own-build");
+    let settings = config(&root.0);
+    let first = Engine::start(settings.clone()).unwrap();
+    let witness = SignedHumanAuthor {
+        store: first.host().user().store_id().clone(),
+        actor: first.host().user().principal().clone(),
+    };
+    first.shutdown();
+    let (mut feed, running) = Feed::new();
+    let manifest = &mut Arc::get_mut(&mut feed).unwrap().manifest;
+    manifest.format = 2;
+    manifest.human_author = Some(witness);
+    let mut settings = settings;
+    settings.update_fixture = Some((feed, running));
+    let engine = Engine::start(settings).unwrap();
+    let backend = engine.backend();
+    backend.poll_updates(false).unwrap();
+    let status = backend.update_status().unwrap();
+    let evaluation = status.evaluation.unwrap();
+    assert_eq!(evaluation["subjects"][0]["label"], "unvalidated");
+    assert_eq!(evaluation["overrideRequired"], false);
+    let update = status.current.unwrap();
+    let request = fixture::command(
+        &*backend,
+        APPROVE,
+        json!({"updateId":update.record.id,"expectedRevision":update.record.revision,
+        "binaryDigest":update.record.digest,"proposalId":update.proposal_id}),
+    );
+    backend
+        .approve_app_update(&request, &update.proposal_id, backend.control_epoch())
+        .unwrap();
+    let owner = engine.host().updates();
+    let approval = owner.pending_approval().unwrap().unwrap();
+    owner.begin_install(&approval).unwrap();
+    owner
+        .finish(
+            &approval,
+            InstallOutcome::Installed,
+            "Fixture observed the installed image",
+        )
+        .unwrap();
+    owner
+        .finish(&approval, InstallOutcome::Installed, "Repeated observation")
+        .unwrap();
+    let events = read_snapshot(
+        engine.host().runtime().store().as_ref(),
+        &ReadOptions::default(),
+        |r| {
+            r.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_adoption".into(),
+                    id: "devworks-app".into(),
+                },
+                0,
+                20,
+            )
+        },
+    )
+    .unwrap()
+    .events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].payload["subject"]["candidate"]["content"],
+        approval.stage.manifest.entrypoint().content.sha256
+    );
+    drop(backend);
+    engine.shutdown();
 }

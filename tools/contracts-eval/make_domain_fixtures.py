@@ -1773,5 +1773,9 @@ for name, aliases in ALIASES.items():
   for revision,entry in ((wire,alias_entry('domain-request',wire,shape)),(shape,f'domain-request.r{shape}')):
    if not any(c['typedValid'] and c['entry']==entry and json.loads(c['raw']).get('body',{}).get('kind')==name for c in CASES):
     case(f'eval-r{revision}-input-{name}',entry,{**frame,'schemaRevision':revision})
+update_review=request('workspace.approve_install','Command')
+update_review['schemaRevision']=40
+update_review['body']['evaluationReason']='Override eval digest\nReviewed signed binary against observed baseline.'
+case('signed-update-exact-eval-review','domain-request.r40',update_review)
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

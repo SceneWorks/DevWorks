@@ -3,7 +3,7 @@
   "architectureVersion": "1.1",
   "status": "Reviewed architecture publication candidates; actual MCP schema projection and client interoperability unimplemented",
   "source": "contracts/family-coverage.json",
-  "sourceSha256": "ebdada832b412c14a9305a18d86dce6a322df5365bbc8a561d2f23c8f51e2793",
+  "sourceSha256": "f3c1fa078af257a96202f892520b0fb60f8c203109f7d94fce0df20c2102344f",
   "contract": "mcp-server-contracts.html",
   "argumentProjection": "Existing selected request schema and exact mode; adapter pins protocol and operation and derives authenticated actor/context. A JSON-RPC ID is not a command idempotency key.",
   "newRegistrationPolicy": "Disabled and no grants; human approval selects reads/scopes; commands remain separately opt-in.",

@@ -351,6 +351,7 @@ mod tests {
                     content: digest,
                 }],
                 destructive_migration: false,
+                human_author: None,
             },
             manifest_digest: hash.clone(),
         };

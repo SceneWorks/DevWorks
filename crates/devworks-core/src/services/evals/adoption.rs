@@ -48,6 +48,17 @@ impl Reader<'_> {
     }
 }
 
+pub(crate) fn proposal_review(
+    read: &mut Reader<'_>,
+    p: &StoredApproval,
+) -> Result<Option<Value>, StorageError> {
+    if p.operation_kind == crate::services::dreaming::proposals::PROPOSAL_OPERATION {
+        crate::services::dreaming::proposals::draft_review(read, p)
+    } else {
+        instructions::approved_review(read, p)
+    }
+}
+
 fn namespace(change: &Change, suite: Option<&Id>) -> String {
     format!("eval.proposal.{}", digest(&json!([change, suite])))
 }

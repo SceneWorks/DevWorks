@@ -9993,7 +9993,7 @@ pub(super) static CATALOG: [OperationDescriptor; 408] = [
         result_type: "UpdateRecord",
         result_schema: schema_of::<UpdateRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1)],
+        revisions: &[SchemaRevision(1), SchemaRevision(40)],
         native_execution: false,
         approval_required: true,
         human_only: true,

@@ -365,7 +365,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2557), 2557);
+    assert_eq!(run("domain-fixtures.json", 2558), 2558);
 }
 
 #[test]
@@ -488,7 +488,7 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-458 negotiates six operations returning SessionRecord at revision 33.
     // DW-485 adds canonical revision 34 for imports and maintenance, revision 35 for
     // repository documentation, and operation-specific installer compatibility bindings.
-    assert_eq!(admitted.len(), 873);
+    assert_eq!(admitted.len(), 874);
 }
 
 #[test]

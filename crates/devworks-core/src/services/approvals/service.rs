@@ -229,7 +229,7 @@ impl ApprovalService {
             use crate::services::evals::adoption::{Reader, instructions};
             instructions::attach_view(
                 &mut view,
-                instructions::approved_review(&mut Reader::Snapshot(s), &p)?,
+                crate::services::evals::adoption::proposal_review(&mut Reader::Snapshot(s), &p)?,
             );
         }
         if p.state == "Pending" && p.payload["content"]["kind"] == "FindingRisk" {

@@ -21,6 +21,7 @@ use crate::protocol::support::{BoundedList, Page};
 use crate::protocol::{
     CorrelationId, DomainErrorCode, DomainFault, Id, OperationState, RetryAdvice,
 };
+use crate::services::evals::adoption::{self, Reader};
 use crate::services::kernel::{Failure, Refusal, decided, label, rev};
 use semver::Version;
 use serde_json::json;
@@ -49,11 +50,20 @@ pub struct UpdateStatus {
     pub checked_at_ms: Option<i64>,
     pub issue: Option<String>,
     pub current: Option<DownloadedUpdate>,
+    pub evaluation: Option<serde_json::Value>,
     pub last: Option<UpdateRecord>,
     pub last_detail: Option<String>,
     pub progress: Progress,
     pub can_install: bool,
     pub build: String,
+}
+
+/// Scoped native input for a trial of an already verified release.
+pub struct BuildEvaluationCandidate {
+    pub change: adoption::Change,
+    pub preparation: String,
+    pub baseline_build: String,
+    pub stage: StagedRelease,
 }
 
 #[derive(Default)]
@@ -116,19 +126,82 @@ impl UpdateService {
         })
     }
 
-    pub fn status(&self) -> Result<UpdateStatus, StorageError> {
-        let state = self.state()?;
+    pub fn status(&self, ctx: &InvocationContext) -> Result<UpdateStatus, StorageError> {
+        let (state, evaluation) = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            update_reader(read, ctx)?;
+            let state = read.updates()?.update_state()?;
+            let evaluation = if let (Some(current), Some(old)) =
+                (&state.update, &self.running.installed_binary_digest)
+            {
+                Some(build_review(
+                    &mut Reader::Snapshot(read),
+                    &read.stamp().store_id,
+                    ctx.principal(),
+                    old,
+                    &current.stage,
+                )?)
+            } else {
+                None
+            };
+            Ok((state, evaluation))
+        })?;
         let can_install = self.qualifies(&state, self.clock.now_ms().get());
         Ok(UpdateStatus {
             channel: state.channel,
             checked_at_ms: state.checked_at_ms,
             issue: state.issue,
             current: state.update,
+            evaluation,
             last: state.last,
             last_detail: state.last_detail,
             progress: self.poll.locked().progress.clone(),
             can_install,
             build: self.running.build.clone(),
+        })
+    }
+
+    pub fn evaluation_candidate(
+        &self,
+        ctx: &InvocationContext,
+        proposal: &Id,
+    ) -> Result<BuildEvaluationCandidate, StorageError> {
+        let selected = |read: &dyn ReadSnapshot| {
+            update_reader(read, ctx)?;
+            let state = read.updates()?.update_state()?;
+            if !self.qualifies(&state, read.stamp().now_ms) {
+                return Err(StorageError::ViewUnavailable);
+            }
+            state
+                .update
+                .filter(|u| &u.proposal_id == proposal)
+                .map(|u| u.stage)
+                .ok_or(StorageError::ScopeDenied)
+        };
+        let stage = read_snapshot(&*self.store, &ReadOptions::default(), selected)?;
+        self.source
+            .verify(&stage, &Cancellation::default())
+            .map_err(|_| StorageError::ViewUnavailable)?;
+        read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            if selected(read)? != stage {
+                return Err(StorageError::ViewUnavailable);
+            }
+            let old = self
+                .running
+                .installed_binary_digest
+                .as_ref()
+                .ok_or(StorageError::ViewUnavailable)?;
+            let change = build_change(old, &stage)?;
+            let preparation = adoption::preparation(
+                read,
+                &crate::ports::storage::ConfigScope::Workspace,
+                &change,
+            )?;
+            Ok(BuildEvaluationCandidate {
+                change,
+                preparation,
+                baseline_build: self.running.build.clone(),
+                stage: stage.clone(),
+            })
         })
     }
 
@@ -409,6 +482,21 @@ impl UpdateService {
                 .operations()
                 .operation(&approval.operation)?
                 .ok_or(StorageError::ViewUnavailable)?;
+            let evaluation = build_review(
+                &mut Reader::Write(tx),
+                &approval.store,
+                &approval.actor,
+                &approval.old_binary_digest,
+                &approval.stage,
+            )?;
+            if evaluation["ownBuild"] != true
+                && (op.payload["evaluation"] != evaluation
+                    || !op.payload["evaluationReason"]
+                        .as_str()
+                        .is_some_and(|r| adoption::accepts(&evaluation, r)))
+            {
+                return Err(StorageError::ScopeDenied);
+            }
             let attempt =
                 tx.operations()
                     .begin_attempt(&op.id, op.revision, AttemptBinding::default())?;
@@ -478,6 +566,12 @@ impl UpdateService {
                     terminal,
                     (!no_attempt).then_some(observation),
                 )?;
+            }
+            if matches!(outcome, InstallOutcome::Installed) && terminal != op.state {
+                let change = build_change(&approval.old_binary_digest, &approval.stage)?;
+                let scope = crate::ports::storage::ConfigScope::Workspace;
+                let evidence = adoption::evaluate(&mut Reader::Write(tx), &scope, &change)?;
+                adoption::adopted(tx, &approval.actor, &scope, &change, evidence, APPROVE)?;
             }
             state.last_detail = Some(detail);
             if terminal == OperationState::OutcomeUnknown {
@@ -582,6 +676,24 @@ impl UpdateService {
             profile_migrations: source_migrations.to_vec(),
             stage: current.stage.clone(),
         };
+        let evaluation = build_review(
+            &mut Reader::Write(tx),
+            &approval.store,
+            &approval.actor,
+            &approval.old_binary_digest,
+            &approval.stage,
+        )?;
+        let reason = input.evaluation_reason.as_ref().map(|r| r.0.as_str());
+        if evaluation["ownBuild"] != true
+            && !reason.is_some_and(|r| adoption::accepts(&evaluation, r))
+        {
+            return Err(Refusal::new(
+                DomainErrorCode::PermissionDenied,
+                "review_exact_eval_comparison",
+                Some(input.update_id.clone()),
+            )
+            .into());
+        }
         tx.operations().record_intent(NewOperation {
             id: approval.operation.clone(),
             root_id: None,
@@ -589,7 +701,7 @@ impl UpdateService {
             capability: APPROVE.to_owned(),
             schema_version: command.schema_revision().0 as i64,
             args_digest: approval.request_sha256.clone(),
-            payload: json!({"approval":approval}),
+            payload: json!({"approval":approval, "evaluation":evaluation, "evaluationReason":reason}),
         })?;
         current.record.state = OperationState::IntentRecorded;
         current.record.revision = rev(current.record.revision.get() + 1);
@@ -602,6 +714,52 @@ impl UpdateService {
             operation_id: Some(approval.operation),
         })
     }
+}
+
+fn update_reader(read: &dyn ReadSnapshot, ctx: &InvocationContext) -> Result<(), StorageError> {
+    super::workspace_archive::human(ctx)?;
+    if read.stamp().store_id != *ctx.store_id()
+        || read.stamp().restore_epoch != ctx.restore_epoch().get()
+        || read.actors().actor_kind(ctx.principal())? != Some(crate::context::PrincipalKind::Human)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
+}
+
+/// Each executable has an immutable content identity. The release service has no
+/// shared monotone version counter across platforms or rollback installations.
+fn build_change(old_binary: &str, stage: &StagedRelease) -> Result<adoption::Change, StorageError> {
+    Ok(adoption::Change {
+        subject: crate::protocol::records::EvalSubjectRef {
+            kind: crate::protocol::records::EvalSubjectKind::Build,
+            name: crate::protocol::support::BoundedText("DevWorks".into()),
+        },
+        source_id: Id::new("devworks-app").expect("built-in application ID"),
+        baseline: Some(adoption::revision(1, old_binary)?),
+        candidate: adoption::revision(1, &stage.manifest.entrypoint().content.sha256)?,
+    })
+}
+
+fn build_review(
+    read: &mut Reader<'_>,
+    store: &crate::protocol::StoreId,
+    actor: &crate::protocol::ActorId,
+    old_binary: &str,
+    stage: &StagedRelease,
+) -> Result<serde_json::Value, StorageError> {
+    let scope = crate::ports::storage::ConfigScope::Workspace;
+    let mut evidence = adoption::evaluate(read, &scope, &build_change(old_binary, stage)?)?;
+    let own = stage
+        .manifest
+        .human_author
+        .as_ref()
+        .is_some_and(|witness| &witness.store == store && &witness.actor == actor);
+    evidence["release"] = json!({"build":stage.manifest.build,"target":stage.manifest.target,"manifestDigest":stage.manifest_digest,"humanAuthor":stage.manifest.human_author});
+    let mut evaluation =
+        adoption::review(vec![evidence], !own).ok_or(StorageError::ViewUnavailable)?;
+    evaluation["ownBuild"] = json!(own);
+    Ok(evaluation)
 }
 
 #[derive(Clone, Copy, Debug)]

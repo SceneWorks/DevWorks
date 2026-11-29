@@ -130,7 +130,7 @@ class SchemaRevisionRules(unittest.TestCase):
             'evals.suites', 'evals.suite', 'evals.suite_history', 'evals.draft_suite',
             'evals.propose_suite', 'evals.activate_suite', 'evals.accept_exception',
             'evals.grade_mcp_command', 'evals.mcp_results','evals.skill_delivery_report',
-            'repository_docs.generate'})
+            'workspace.approve_install', 'repository_docs.generate'})
         self.assertEqual(carried['repository_docs.generate'], {35})
 
         for name in MCP:

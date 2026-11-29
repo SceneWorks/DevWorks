@@ -563,6 +563,7 @@ mod tests {
                 executable: true,
             }],
             destructive_migration: false,
+            human_author: None,
         };
         let encoded = serde_json::to_vec(&manifest).unwrap();
         let signature = key.sign(&encoded).to_bytes();

@@ -19866,6 +19866,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 40,
+              "inputSchema": "domain-request.r40.schema.json",
+              "resultSchema": "operation-result.r39.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r39.schema.json",
+              "completionSchema": "operation-completion.r39.schema.json"
             }
           ],
           "authority": "HumanDecision",

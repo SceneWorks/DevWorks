@@ -14,6 +14,7 @@ use crate::protocol::records::{
 };
 use crate::protocol::results::OperationResult;
 use crate::protocol::{DomainErrorCode, Id, Revision, RevisionDimension};
+use crate::services::evals::adoption::{self, Reader};
 use crate::services::kernel::{Failure, Refusal, content, label, not_found};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,10 +86,28 @@ impl DreamingService {
             .into());
         }
         let approve = matches!(input.decision, ProposalDecision::Approve);
+        let evaluation = draft_review(&mut Reader::Write(tx), &stored)?;
+        if approve
+            && evaluation
+                .as_ref()
+                .is_some_and(|value| !adoption::accepts(value, &input.rationale.0))
+        {
+            return Err(Refusal::new(
+                DomainErrorCode::PermissionDenied,
+                "review_exact_eval_comparison",
+                Some(stored.id.clone()),
+            )
+            .into());
+        }
         decide_effect(tx, ctx, &stored, approve)?;
         let at = tx.now_ms();
         let actor = ctx.principal().clone();
         let mut changed = stored.clone();
+        let mut snapshot = stored.payload["reviewed"].clone();
+        if let Some(evaluation) = evaluation {
+            changed.payload["evaluation"] = evaluation.clone();
+            snapshot["evaluation"] = evaluation;
+        }
         changed.revision += 1;
         changed.state = if approve { "Approved" } else { "Rejected" }.into();
         changed.decided_by = Some(actor.clone());
@@ -106,7 +125,7 @@ impl DreamingService {
             at_ms: at,
             content_digest: stored.content_digest,
             scope_digest: stored.scope_digest,
-            reviewed_snapshot: stored.payload["reviewed"].clone(),
+            reviewed_snapshot: snapshot,
         })?;
         Ok(OperationResult::DreamingReview {
             value: render(&changed)?,
@@ -264,7 +283,7 @@ fn stage(
         }
     }
     let id = tx.new_id(crate::ports::IdKind::Proposal);
-    let stored = StoredApproval {
+    let mut stored = StoredApproval {
         id,
         scope: ConfigScope::from(&run.scope),
         revision: 1,
@@ -290,6 +309,9 @@ fn stage(
         rationale: None,
         restore_epoch: tx.store().restore_epoch,
     };
+    if let Some(evaluation) = draft_review(&mut Reader::Write(tx), &stored)? {
+        stored.payload["evaluation"] = evaluation;
+    }
     tx.decisions().put_approval(&stored, None)?;
     super::super::notifications::notify_approval(
         tx,
@@ -300,6 +322,56 @@ fn stage(
         &stored.summary,
     )?;
     Ok((stored, false))
+}
+
+/// The private authoring tool proposes a draft for an existing effective lesson.
+pub(crate) fn draft_review(
+    read: &mut Reader<'_>,
+    row: &StoredApproval,
+) -> Result<Option<Value>, StorageError> {
+    if row.operation_kind != PROPOSAL_OPERATION
+        || row.payload["content"]["kind"] != "DreamingProposal"
+    {
+        return Ok(None);
+    }
+    let proposal: Proposal = serde_json::from_value(row.payload["reviewed"].clone())
+        .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
+    if !matches!(
+        proposal.change,
+        Some(
+            DreamProposalChange::SkillDraft {}
+                | DreamProposalChange::HookDraft {}
+                | DreamProposalChange::TestDraft {}
+        )
+    ) {
+        return Ok(None);
+    }
+    let knowledge = match read {
+        Reader::Snapshot(s) => s.knowledge(),
+        Reader::Write(tx) => tx.knowledge() as &dyn crate::ports::storage::KnowledgeRead,
+    };
+    let current = knowledge
+        .knowledge_claim(&row.target_id)?
+        .filter(|claim| crate::ports::storage::ConfigScope::from(&claim.scope) == row.scope)
+        .ok_or(StorageError::ScopeDenied)?;
+    let snapshot = knowledge
+        .knowledge_history_at(&current.id, current.revision)?
+        .ok_or(StorageError::ViewUnavailable)?;
+    let change = adoption::Change {
+        subject: crate::protocol::records::EvalSubjectRef {
+            kind: crate::protocol::records::EvalSubjectKind::LessonRule,
+            name: crate::protocol::support::BoundedText(current.id.as_str().into()),
+        },
+        source_id: current.id,
+        baseline: Some(adoption::revision(
+            current.revision,
+            &adoption::knowledge::rule_content(&snapshot.snapshot),
+        )?),
+        candidate: adoption::revision(row.revision, proposal.artifact.sha256.as_str())?,
+    };
+    let mut evidence = adoption::evaluate(read, &row.scope, &change)?;
+    evidence["draft"] = json!({"proposalId":row.id,"contentDigest":row.content_digest,"artifact":proposal.artifact,"change":proposal.change});
+    Ok(adoption::review(vec![evidence], true))
 }
 
 fn has_fresh_evidence(

@@ -1255,7 +1255,7 @@ impl Backend for DesktopBackend {
     fn update_status(&self) -> Result<UpdateStatus, String> {
         self.host
             .updates
-            .status()
+            .status(&self.host.ctx)
             .map_err(|error| error.to_string())
     }
 

@@ -15,6 +15,22 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_ALIASES: &[(&str, u32, u32)] = &[
+    ("evals.accept_exception", 23, 37),
+    ("evals.accept_exception", 34, 38),
+    ("evals.activate_suite", 23, 37),
+    ("evals.activate_suite", 34, 38),
+    ("evals.propose_suite", 23, 37),
+    ("evals.propose_suite", 34, 38),
+    ("evals.draft_suite", 23, 37),
+    ("evals.draft_suite", 34, 38),
+    ("evals.suite_history", 23, 37),
+    ("evals.suite_history", 34, 38),
+    ("evals.suite", 23, 37),
+    ("evals.suite", 34, 38),
+    ("evals.suites", 23, 37),
+    ("evals.suites", 34, 38),
+    ("evals.mcp_results", 35, 39),
+    ("evals.grade_mcp_command", 35, 39),
     ("dreaming.run", 9, 24),
     ("dreaming.runs", 9, 24),
     ("dreaming.report", 9, 24),
@@ -69,22 +85,6 @@ pub const SCHEMA_ALIASES: &[(&str, u32, u32)] = &[
     ("maintenance.scheduled_prune", 1, 34),
     ("maintenance.scheduled_prune", 19, 34),
     ("repository_docs.generate", 14, 35),
-    ("evals.grade_mcp_command", 35, 39),
-    ("evals.mcp_results", 35, 39),
-    ("evals.suites", 23, 37),
-    ("evals.suites", 34, 38),
-    ("evals.suite", 23, 37),
-    ("evals.suite", 34, 38),
-    ("evals.suite_history", 23, 37),
-    ("evals.suite_history", 34, 38),
-    ("evals.draft_suite", 23, 37),
-    ("evals.draft_suite", 34, 38),
-    ("evals.propose_suite", 23, 37),
-    ("evals.propose_suite", 34, 38),
-    ("evals.activate_suite", 23, 37),
-    ("evals.activate_suite", 34, 38),
-    ("evals.accept_exception", 23, 37),
-    ("evals.accept_exception", 34, 38),
 ];
 fn aliased_schema_revision(operation: &str, wire: u32) -> Option<u32> {
     SCHEMA_ALIASES
@@ -28282,6 +28282,13 @@ pub enum DomainCommand {
         expected_revision: Revision,
         binary_digest: Digest,
         proposal_id: Id,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Text", extend("x-since" = 40))]
+        evaluation_reason: Option<Text>,
     },
     #[serde(rename = "repositories.remove_index")]
     RepositoriesRemoveIndex {
@@ -30645,11 +30652,13 @@ impl Check for DomainCommand {
                 expected_revision,
                 binary_digest,
                 proposal_id,
+                evaluation_reason,
             } => {
                 update_id.check()?;
                 expected_revision.check()?;
                 binary_digest.check()?;
                 proposal_id.check()?;
+                evaluation_reason.check()?;
             }
             Self::RepositoriesRemoveIndex {
                 repository_id,
@@ -31561,6 +31570,13 @@ impl Revisioned for DomainCommand {
                 }
                 if revision < 2 {
                     *output = None;
+                }
+            }
+            Self::WorkspaceApproveInstall {
+                evaluation_reason, ..
+            } => {
+                if revision < 40 {
+                    *evaluation_reason = None;
                 }
             }
             Self::ImportsConfigure {

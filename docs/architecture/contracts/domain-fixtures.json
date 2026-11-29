@@ -17897,5 +17897,12 @@
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"evals.grade_mcp_command\",\"projectId\":\"project-a\",\"commandId\":\"id-a\",\"suite\":{\"id\":\"id-a\",\"revision\":\"1\",\"name\":\"fixture\",\"checks\":[{\"id\":\"id-a\",\"ruleRef\":\"fixture\",\"measurement\":\"Proxy\",\"predicate\":{\"kind\":\"ToolSucceeded\",\"operation\":\"fixture\"}}]}},\"schemaRevision\":35}",
     "typedValid": true,
     "schemaValid": true
+  },
+  {
+    "id": "signed-update-exact-eval-review",
+    "entry": "domain-request.r40",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"workspace.approve_install\",\"updateId\":\"id-a\",\"expectedRevision\":\"1\",\"binaryDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"proposalId\":\"id-a\",\"evaluationReason\":\"Override eval digest\\nReviewed signed binary against observed baseline.\"},\"schemaRevision\":40}",
+    "typedValid": true,
+    "schemaValid": true
   }
 ]

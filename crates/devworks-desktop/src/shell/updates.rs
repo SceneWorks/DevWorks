@@ -21,7 +21,8 @@ crate::backend::screen_slot!(UpdateSlot, Updates);
 pub(super) struct Panel {
     pub open: bool,
     status: Option<UpdateStatus>,
-    confirm: Option<DownloadedUpdate>,
+    confirm: Option<(DownloadedUpdate, serde_json::Value)>,
+    rationale: String,
     next_check: Option<Instant>,
     next_status: Option<Instant>,
     error: Option<String>,
@@ -148,12 +149,13 @@ impl Panel {
                         );
                     }
 
-                    if let Some(update) = &status.current
+                    if let (Some(update), Some(evaluation)) = (&status.current, &status.evaluation)
                         && ui
                             .add_enabled(status.can_install, egui::Button::new("Review update"))
                             .clicked()
                     {
-                        self.confirm = Some(update.clone());
+                        self.rationale.clear();
+                        self.confirm = Some((update.clone(), evaluation.clone()));
                     }
 
                     if matches!(status.progress, Progress::Downloading { .. })
@@ -173,7 +175,9 @@ impl Panel {
                 }
             });
         self.open = open;
-        if let Some(update) = self.confirm.clone() {
+        if let Some((update, evaluation)) = self.confirm.clone() {
+            let own = evaluation["ownBuild"] == true;
+            let overridden = evaluation["overrideRequired"] == true;
             let mut dismissed = false;
             let confirmed = egui::Modal::new(egui::Id::unique("confirm-app-update")).show(ctx, |ui| {
                 let stage = &update.stage;
@@ -186,9 +190,26 @@ impl Panel {
                     let next = stage.manifest.migrations.last().map_or(0, |item| item.version);
                     ui.label(format!("This release updates the workspace to storage revision {next}. The previous app can return only if it can still write the resulting data safely."));
                 }
+                let result = &evaluation["subjects"][0];
+                ui.label(format!("Evaluation: {}", result["label"].as_str().unwrap_or("unvalidated")));
+                if let Some(suites) = result["suites"].as_array() {
+                    for suite in suites {
+                        ui.collapsing(format!("Suite {} · {}", suite["id"], suite["label"]), |ui| {
+                            ui.monospace(serde_json::to_string_pretty(&suite["comparison"]).unwrap_or_default());
+                        });
+                    }
+                }
+                if let Some(contrast) = result.get("pairedContrast").filter(|c| !c.is_null()) {
+                    ui.collapsing("Paired contrast", |ui| { ui.monospace(contrast.to_string()); });
+                }
+                if !own {
+                    ui.label(if overridden { "Override reason" } else { "Decision rationale" });
+                    ui.text_edit_multiline(&mut self.rationale);
+                }
                 ui.horizontal(|ui| {
                     dismissed = ui.button("Keep current version").clicked();
-                    ui.button("Approve install and restart").clicked()
+                    let caption = if overridden { "Override evaluation and restart" } else { "Approve install and restart" };
+                    ui.add_enabled(own || !self.rationale.trim().is_empty(), egui::Button::new(caption)).clicked()
                 }).inner
             }).inner;
             if confirmed || dismissed || !self.open {
@@ -201,6 +222,23 @@ impl Panel {
                     expected_revision: update.record.revision,
                     binary_digest: update.record.digest,
                     proposal_id: update.proposal_id,
+                    evaluation_reason: if own {
+                        None
+                    } else {
+                        let Some(bound) =
+                            devworks_core::services::evals::adoption::decision_reason(
+                                &evaluation,
+                                &self.rationale,
+                                overridden,
+                            )
+                            .and_then(|r| frame::text(&r))
+                        else {
+                            self.error =
+                                Some("Enter a decision reason of at most 4,000 characters.".into());
+                            return;
+                        };
+                        Some(bound)
+                    },
                 };
                 client.task(
                     UpdateSlot::ApproveAppRestart.into(),
@@ -208,7 +246,7 @@ impl Panel {
                     move |backend| {
                         let frame = frame::build(
                             backend,
-                            Negotiate::Initial,
+                            Negotiate::Latest,
                             Some(OperationInput::Workspace(workspace::Input::ApproveInstall(
                                 input.clone(),
                             ))),

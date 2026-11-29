@@ -12482,8 +12482,10 @@
         "update_id": "Id",
         "expected_revision": "Revision",
         "binary_digest": "Digest",
-        "proposal_id": "Id"
+        "proposal_id": "Id",
+        "evaluation_reason": "?Text"
       },
+      "since": {"evaluation_reason": 40},
       "result": "UpdateRecord",
       "effect": "External",
       "authority": "HumanDecision",
@@ -13470,6 +13472,7 @@
     "repository_docs.generate": {"14": 35}
   },
   "schemaRevisions": {
+    "workspace.approve_install": [1, 40],
     "repository_docs.generate": [1, 35],
     "documents.transfer_propose": [29],
     "documents.transfer_respond": [29],

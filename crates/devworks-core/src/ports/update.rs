@@ -52,6 +52,15 @@ pub struct ReleaseFile {
     pub executable: bool,
 }
 
+/// Optional attribution by the release signer to one workspace's authenticated human.
+/// A signature on an unattributed release authenticates the bytes only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignedHumanAuthor {
+    pub store: StoreId,
+    pub actor: ActorId,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReleaseManifest {
@@ -68,13 +77,15 @@ pub struct ReleaseManifest {
     pub migrations: Vec<MigrationWitness>,
     pub files: Vec<ReleaseFile>,
     pub destructive_migration: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_author: Option<SignedHumanAuthor>,
 }
 
 impl ReleaseManifest {
     /// GitHub metadata supplies discovery and revocation. Only the verified signed
     /// manifest supplies content authority after identity is compared to this observation.
     pub fn check(&self, release: &Release, target: &str) -> Result<(), ReleaseError> {
-        if self.format != 1
+        if !matches!((self.format, &self.human_author), (1, None) | (2, Some(_)))
             || self.product != "SceneWorks/DevWorks"
             || self.release_id != release.id
             || self.tag != release.tag
