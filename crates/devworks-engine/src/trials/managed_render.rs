@@ -487,7 +487,7 @@ fn write_sandbox_fact(
             BatchOutcome::Refused(_) => return Err(StorageError::ScopeDenied),
         }
         tx.configuration()
-            .append_revision(&scope, &name, 0, 1, expected)?;
+            .append_revision(&scope, &name, 1, 1, expected)?;
         Ok(())
     })?;
     Ok(body)
