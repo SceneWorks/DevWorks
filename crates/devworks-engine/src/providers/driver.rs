@@ -1325,6 +1325,19 @@ impl NativeProviders {
                         let scope = devworks_core::ports::storage::ConfigScope::from(
                             &effective.source.source_scope,
                         );
+                        let role_item =
+                            devworks_core::services::instructions::role_item_id(role, &scope);
+                        if let Some(revision) = read
+                            .instructions()
+                            .instruction_item(&role_item)?
+                            .and_then(|item| item.active_revision)
+                            && let Some(source) = read
+                                .instructions()
+                                .instruction_revision(&role_item, revision)?
+                            && source.content["sha256"].as_str() == Some(digest.as_str())
+                        {
+                            return Ok(Some(format!("{}:{}", role_item.as_str(), revision)));
+                        }
                         return Ok(Some(format!(
                             "{}:{}",
                             scope.key(),
