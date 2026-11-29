@@ -125,6 +125,20 @@ impl FrozenRouting {
     pub fn model_revision(&self, id: &Id) -> Option<i64> {
         self.models.iter().find(|m| &m.id == id).map(|m| m.revision)
     }
+    /// The disposable store gives catalog rows their own CAS revision. Compare the
+    /// immutable selected model material while retaining the parent revision separately.
+    pub fn matches_local_model(&self, model: &StoredRouteModel) -> bool {
+        self.models
+            .iter()
+            .find(|entry| entry.id == model.id)
+            .is_some_and(|source| {
+                let mut source = source.clone();
+                source.revision = model.revision;
+                source.updated_at_ms = model.updated_at_ms;
+                source == *model
+            })
+    }
+
     pub fn decision_revision(&self, id: &Id) -> Option<i64> {
         self.decisions
             .iter()

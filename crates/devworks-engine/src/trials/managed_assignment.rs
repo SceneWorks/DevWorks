@@ -7,6 +7,7 @@ mod managed_plan_source;
 mod managed_render;
 #[path = "managed_restart.rs"]
 mod managed_restart;
+pub(crate) use managed_render::ManagedSandboxInput;
 use super::*;
 use crate::agent_supervisor::AgentLauncher;
 use devworks_core::protocol::provider::ArtifactRef;

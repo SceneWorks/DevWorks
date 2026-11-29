@@ -14,6 +14,8 @@ pub struct ManagedOutbound {
     pub binding: NativeBinding,
     pub pin: Id,
     pub pin_revision: Revision,
+    pub parent_account_revision: Revision,
+    pub parent_model_revision: Revision,
     pub intent: RouteIntent,
     pub requested_effort: EffortName,
     pub effective_effort: EffortName,
@@ -32,6 +34,16 @@ fn parse<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, StorageError>
 
 fn task_key(profile: Digest, input: &Digest) -> String {
     format!("managed/outbound/{}/{}", profile.as_str(), input.as_str())
+}
+
+/// The native sandbox owner creates this from one immutable public TrialTurn.
+pub(crate) struct ManagedSandboxInput<'a> {
+    pub campaign: &'a Id,
+    pub case_identity: &'a Digest,
+    pub snapshot: &'a Digest,
+    pub repetition: u16,
+    pub turn: u8,
+    pub prompt: &'a str,
 }
 
 impl ManagedProfile {
@@ -65,7 +77,46 @@ impl ManagedProfile {
         {
             return Err(StorageError::ScopeDenied);
         }
-        Ok(())
+        let actor = self.actor();
+        let session = actor.session_id().ok_or(StorageError::ScopeDenied)?;
+        devworks_core::ports::storage::read_snapshot(
+            &**self.store(),
+            &devworks_core::ports::storage::ReadOptions::default(),
+            |s| {
+                let head = s
+                    .sessions()
+                    .provider_context_head(session)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let session_row = s
+                    .sessions()
+                    .session(session)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let pin = s
+                    .router()
+                    .session_pin(session)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let activation = actor.activation().ok_or(StorageError::ScopeDenied)?;
+                if head.artifact != row["head"]
+                    || head.binding != row["binding"]
+                    || head.context_epoch != session_row.context_epoch
+                    || head.observed_sequence != session_row.last_durable_sequence()
+                    || session_row.closed()
+                    || session_row.agent_id != *actor.principal()
+                    || row["pin"] != json!(pin.pin_id)
+                    || row["pinRevision"] != json!(pin.revision.to_string())
+                    || s.runs().activation(activation.0)?.is_none_or(|a| {
+                        a.owner_epoch != activation.1
+                            || Some(&a.boot_id) != s.stamp().boot_id.as_ref()
+                            || a.lease_until_ms
+                                .is_none_or(|lease| lease <= s.stamp().now_ms)
+                            || a.phase != devworks_core::ports::storage::ActivationPhase::Running
+                    })
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Render the child request using the current native pin and SessionWriter head.
@@ -73,6 +124,32 @@ impl ManagedProfile {
     pub async fn outbound_task(
         self: &Arc<Self>,
         window: usize,
+    ) -> Result<(ManagedOutbound, Digest), StorageError> {
+        self.outbound_task_with(window, None).await
+    }
+
+    pub(crate) async fn outbound_sandbox_task(
+        self: &Arc<Self>,
+        input: ManagedSandboxInput<'_>,
+    ) -> Result<(ManagedOutbound, Digest), StorageError> {
+        let key = self.key();
+        if input.campaign != &key.campaign
+            || input.case_identity != &key.case_identity
+            || input.snapshot != &key.snapshot
+            || input.repetition != key.repetition
+            || !(1..=crate::trials::MAX_TURNS).contains(&input.turn)
+            || input.prompt.len() > 512 * 1024
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        self.outbound_task_with(0, Some((input.turn, input.prompt.to_owned())))
+            .await
+    }
+
+    async fn outbound_task_with(
+        self: &Arc<Self>,
+        window: usize,
+        scenario: Option<(u8, String)>,
     ) -> Result<(ManagedOutbound, Digest), StorageError> {
         self.revalidate().await?;
         let profile = self.clone();
@@ -91,7 +168,7 @@ impl ManagedProfile {
         }
         let precursor = self.agent_context().await?;
         let outbound = tokio::task::spawn_blocking(move || {
-            routed_head(&profile, precursor, source_enabled, window)
+            routed_head(&profile, precursor, source_enabled, window, scenario)
         })
         .await
         .map_err(|_| StorageError::ViewUnavailable)??;
@@ -127,6 +204,10 @@ impl ManagedProfile {
                 "binding": retained.binding,
                 "pin": retained.pin,
                 "pinRevision": retained.pin_revision,
+                "parentAccountRevision": retained.parent_account_revision,
+                "parentModelRevision": retained.parent_model_revision,
+                "producer": profile.assignment_producer(),
+                "source": profile.source_digest(),
                 "intent": retained.intent,
                 "requestedEffort": retained.requested_effort,
                 "effectiveEffort": retained.effective_effort,
@@ -157,6 +238,7 @@ fn routed_head(
     mut precursor: ProviderContext,
     source_enabled: bool,
     window: usize,
+    scenario: Option<(u8, String)>,
 ) -> Result<ManagedOutbound, StorageError> {
     use crate::{agent_turns, tool_turn};
     use devworks_core::ports::storage::{ReadOptions, read_snapshot};
@@ -164,7 +246,7 @@ fn routed_head(
     let artifacts = profile.artifacts();
     let actor = profile.actor();
     let session = actor.session_id().ok_or(StorageError::ScopeDenied)?;
-    let (pin, binding, response_headroom, upstream_model) =
+    let (pin, binding, response_headroom, upstream_model, account_revision, model_revision) =
         read_snapshot(store, &ReadOptions::default(), |s| {
             let pin = s
                 .router()
@@ -194,10 +276,9 @@ fn routed_head(
                 .upstream_model_id
                 .clone()
                 .ok_or(StorageError::ScopeDenied)?;
-            if account.account != connection.account_revision
-                || endpoint != account.profile
+            if endpoint != account.profile
                 || endpoint != connection.profile
-                || profile.selection().model_revision(&pin.model_id) != Some(model.revision)
+                || !profile.selection().matches_local_model(&model)
                 || model.upstream_model_id != upstream
                 || session_row.closed()
                 || session_row.agent_id != *actor.principal()
@@ -218,31 +299,60 @@ fn routed_head(
                 binding,
                 agent_turns::output_headroom(model.context_tokens),
                 upstream,
+                account.account,
+                profile
+                    .selection()
+                    .model_revision(&model.id)
+                    .ok_or(StorageError::ScopeDenied)?,
             ))
         })?;
-    let available = if profile.agent().role_id.as_str() == AgentRole::PlanReviewer.as_str() {
+    let is_plan = profile.agent().role_id.as_str() == AgentRole::PlanReviewer.as_str();
+    let is_code = profile.agent().role_id.as_str() == AgentRole::CodeReviewer.as_str()
+        && read_snapshot(store, &ReadOptions::default(), |s| {
+            devworks_core::services::reviews::bound_local_review(s, actor)
+        })?
+        .is_some();
+    let available = if is_plan {
         crate::providers::schemas::managed_plan_tools(store, actor)?
     } else {
         Vec::new()
     };
     let tools = agent_turns::tool_window(&available, window)?.to_vec();
+    let scenario = if is_plan || is_code {
+        None
+    } else {
+        Some(scenario.ok_or(StorageError::ScopeDenied)?)
+    };
+    let bound_scenario = scenario.is_some();
+    let already_published =
+        tool_turn::recover_context_head(store, artifacts, actor, session)?.is_some();
+    if let Some((turn, prompt)) = scenario {
+        let body = write_sandbox_fact(profile, turn, &prompt)?;
+        if !already_published {
+            tool_turn::append_context_fact(&mut precursor, store, artifacts, actor, session, body)?;
+        }
+    }
+    agent_turns::prepare_first_generation(
+        &mut precursor,
+        &binding.endpoint_profile,
+        response_headroom,
+        available.len(),
+    );
     let head = if let Some((head, current, _)) =
         tool_turn::recover_context_head(store, artifacts, actor, session)?
     {
         if current != binding {
             return Err(StorageError::ScopeDenied);
         }
-        head
+        if bound_scenario {
+            agent_turns::recover_generation_context(store, artifacts, actor)?.0
+        } else {
+            head
+        }
     } else {
         if source_enabled || binding.context_epoch.get() != 0 {
             return Err(StorageError::ScopeDenied);
         }
-        agent_turns::prepare_first_generation(
-            &mut precursor,
-            &binding.endpoint_profile,
-            response_headroom,
-            available.len(),
-        );
         tool_turn::publish_initial_context(store, artifacts, actor, session, &binding, &precursor)?
     };
     let (bytes, _) = artifacts
@@ -250,16 +360,11 @@ fn routed_head(
         .map_err(|_| StorageError::ScopeDenied)?;
     let context: ProviderContext =
         serde_json::from_slice(&bytes).map_err(|_| StorageError::ScopeDenied)?;
-    if !source_enabled {
-        agent_turns::prepare_first_generation(
-            &mut precursor,
-            &binding.endpoint_profile,
-            response_headroom,
-            available.len(),
-        );
-        if digest(&context) != digest(&precursor) {
-            return Err(StorageError::ScopeDenied);
-        }
+    if !source_enabled
+        && (!bound_scenario || !already_published)
+        && digest(&context) != digest(&precursor)
+    {
+        return Err(StorageError::ScopeDenied);
     }
     let expected = (binding.endpoint_profile != EndpointProfile::CodexSubscriptionResponses)
         .then_some(response_headroom as u32);
@@ -273,6 +378,10 @@ fn routed_head(
         binding,
         pin: pin.pin_id,
         pin_revision: Revision::new(pin.revision).map_err(|_| StorageError::ScopeDenied)?,
+        parent_account_revision: Revision::new(account_revision)
+            .map_err(|_| StorageError::ScopeDenied)?,
+        parent_model_revision: Revision::new(model_revision)
+            .map_err(|_| StorageError::ScopeDenied)?,
         intent: serde_json::from_str(&pin.intent).map_err(|_| StorageError::ScopeDenied)?,
         requested_effort: parse(&pin.requested_effort)?,
         effective_effort: parse(&pin.effective_effort)?,
@@ -282,4 +391,69 @@ fn routed_head(
         response_headroom,
         requires_images,
     })
+}
+
+fn write_sandbox_fact(
+    profile: &ManagedProfile,
+    turn: u8,
+    prompt: &str,
+) -> Result<devworks_core::protocol::provider::TranscriptBody, StorageError> {
+    use devworks_core::{
+        ports::{
+            IdKind,
+            storage::{WriteOptions, run_write},
+        },
+        protocol::provider::{TranscriptBody, UserContent},
+        services::sessions::{
+            transcript::{BatchOutcome, SessionBatch, SessionWriter},
+            turn::batch_of,
+        },
+    };
+    let actor = profile.actor();
+    let store = &**profile.store();
+    let host = crate::plan_review::review_host(store, actor)
+        .with_session(actor.session_id().ok_or(StorageError::ScopeDenied)?.clone());
+    let profile_id = profile.key.digest()?;
+    let name = format!("eval.managed.sandbox.{}.{turn}", profile_id.as_str());
+    let body = TranscriptBody::UserMessage {
+        content: crate::trials::native::evidence_chunks(prompt)
+            .into_iter()
+            .map(|text| UserContent::Text {
+                text: text.to_owned(),
+            })
+            .collect(),
+    };
+    let body_to_write = body.clone();
+    run_write(store, WriteOptions::host_state(), move |tx| {
+        let scope = ConfigScope::Workspace;
+        let expected = json!(body_to_write);
+        if let Some(previous) = tx.configuration().current(&scope, &name)? {
+            return if previous.body == expected {
+                Ok(())
+            } else {
+                Err(StorageError::ScopeDenied)
+            };
+        }
+        let session = tx
+            .sessions()
+            .session(host.session_id().ok_or(StorageError::ScopeDenied)?)?
+            .filter(|session| !session.closed())
+            .ok_or(StorageError::ScopeDenied)?;
+        let batch = batch_of(
+            &session.id,
+            tx.new_id(IdKind::TranscriptBatch),
+            session.context_epoch,
+            session.next_sequence,
+            vec![body_to_write],
+            || tx.new_id(IdKind::TranscriptEntry),
+        );
+        match SessionWriter::append_in(tx, &host, &SessionBatch::entries(batch))? {
+            BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_) => {}
+            BatchOutcome::Refused(_) => return Err(StorageError::ScopeDenied),
+        }
+        tx.configuration()
+            .append_revision(&scope, &name, 0, 1, expected)?;
+        Ok(())
+    })?;
+    Ok(body)
 }

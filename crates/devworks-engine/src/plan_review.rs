@@ -359,6 +359,7 @@ pub(crate) fn publish_report_in(
     if report.needs_source {
         return Err(StorageError::ScopeDenied);
     }
+    let expected_report = serde_json::to_value(&report).map_err(|_| StorageError::ScopeDenied)?;
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     let redactor = devworks_core::authority::redact::Redactor::new();
     let findings: Vec<_> = report
@@ -395,6 +396,10 @@ pub(crate) fn publish_report_in(
         },
         &bytes,
         move |tx, reference| {
+            let actual_report = plan_review::report_in(tx.sessions(), &report_ctx)?;
+            if serde_json::to_value(actual_report).map_err(|_| StorageError::ScopeDenied)? != expected_report {
+                return Err(StorageError::ScopeDenied);
+            }
             let notice = format!(
                 "The independent plan review completed with {count} material findings. Read artifact {} at version {}. In the readiness assessment, record a disposition for every finding using its supplied ID and the report as evidence. Check findings against the plan and code before escalating.",
                 reference.artifact_id.as_str(), reference.version_id.as_str(),
