@@ -61,28 +61,6 @@ impl AuthorizedPair {
         Self::checked(pair, expected.clone())
     }
 
-    /// This in-process constructor is for the trusted UpdateService caller after it
-    /// revalidates the staged signed release and the running installation. It does
-    /// not ask the publisher to sign a project-specific experiment.
-    pub fn from_verified_update(
-        pair: ReleasePair,
-        proposal: &Id,
-        prepared: &str,
-        staged_manifest: &Digest,
-    ) -> Result<Self, &'static str> {
-        if !devworks_core::fingerprint::is_sha256_hex(prepared) {
-            return Err("invalid update preparation");
-        }
-        let identity = digest(&(
-            "verified-update-build-trial-v1",
-            proposal,
-            prepared,
-            staged_manifest,
-            &pair,
-        ));
-        Self::checked(pair, identity)
-    }
-
     fn checked(pair: ReleasePair, identity: Digest) -> Result<Self, &'static str> {
         if pair.schema != "devworks-build-trial-pair/v1"
             || pair.repository != "SceneWorks/DevWorks"
