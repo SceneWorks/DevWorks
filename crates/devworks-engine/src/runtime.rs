@@ -1269,7 +1269,8 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
                     store: store.clone(),
                 }),
                 clock.clone(),
-            ),
+            )
+            .with_packages(package_service.clone()),
         )
     });
     let use_cases = match &instructions {

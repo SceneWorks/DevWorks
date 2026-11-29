@@ -4908,8 +4908,12 @@
       "kind": "enum",
       "values": [
         "Shared",
-        "Harness"
-      ]
+        "Harness",
+        "Package"
+      ],
+      "introducedVariants": {
+        "Package": 34
+      }
     },
     "EvalSubjectKind": {
       "kind": "enum",
@@ -4919,8 +4923,12 @@
         "Convention",
         "LessonRule",
         "Routing",
-        "Build"
-      ]
+        "Build",
+        "PackageContribution"
+      ],
+      "introducedVariants": {
+        "PackageContribution": 34
+      }
     },
     "EvalSuitePart": {
       "kind": "enum",
@@ -4964,6 +4972,16 @@
         "artifact": "ArtifactRef"
       }
     },
+    "EvalSuitePackage": {
+      "kind": "record",
+      "fields": {
+        "package_id": "Id",
+        "version": "Label",
+        "manifest_digest": "Digest",
+        "contribution_id": "Label",
+        "directory": "RelativePath"
+      }
+    },
     "EvalSuiteRecord": {
       "kind": "record",
       "fields": {
@@ -4985,7 +5003,11 @@
         "exceptions": "Items<EvalAcceptedException>",
         "author": "?ActorId",
         "rationale": "?Content",
-        "approval_outcome": "?ApprovalState"
+        "approval_outcome": "?ApprovalState",
+        "package_origin": "?EvalSuitePackage"
+      },
+      "since": {
+        "package_origin": 34
       }
     },
     "EvalSuitePage": {
@@ -12369,7 +12391,7 @@
       "result": "EvalSuitePage",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": "List the workspace's shared and harness eval suites in ID order, each at its active revision (else its latest visible one) with its origin, folder location, active and latest revision, documentation, measured subjects, checks, resources and accepted exceptions. Reads only.",
+      "rules": "List the workspace's shared and harness eval suites in ID order, each at its active revision (else its latest visible one) with its origin, folder location, active and latest revision, documentation, measured subjects, checks, resources and accepted exceptions. Reads only. Revision 34 includes installed package suites in the caller's scope, with exact version and manifest identity. It selects an active package revision only while its exact package version is eligible.",
       "introducedRevision": 23
     },
     "evals.suite": {
@@ -12382,7 +12404,7 @@
       "result": "EvalSuiteRecord",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": "Read one visible suite at a revision (default: its active revision, else its latest visible one).",
+      "rules": "Read one visible suite at a revision (default: its active revision, else its latest visible one). Revision 34 includes package suite identity and bundle-relative location. Earlier callers cannot address package suites.",
       "introducedRevision": 23
     },
     "evals.suite_history": {
@@ -12395,7 +12417,7 @@
       "result": "EvalSuitePage",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": "Every visible revision of one suite, newest first, with its state, author, rationale and approval outcome. Revisions are immutable.",
+      "rules": "Every visible revision of one suite, newest first, with its state, author, rationale and approval outcome. Revisions are immutable. Revision 34 retains exact package provenance for every historical revision. Earlier callers cannot address package suites.",
       "introducedRevision": 23
     },
     "evals.draft_suite": {
@@ -12428,7 +12450,7 @@
       "result": "ProposalRecord",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": "Stage an agent's exact suite draft for a person's approval as its own proposal; the approval activates that revision through evals.activate_suite. A proposal changes one suite and never a subject it measures.",
+      "rules": "Stage an agent's exact suite draft for a person's approval as its own proposal; the approval activates that revision through evals.activate_suite. A proposal changes one suite and never a subject it measures. Revision 34 lets authorized humans and agents propose an exact package draft while its version is eligible. Package installation gives no measurement approval.",
       "introducedRevision": 23
     },
     "evals.activate_suite": {
@@ -12443,7 +12465,7 @@
       "result": "EvalSuiteRecord",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": "Make a revision the suite's active one: a person restores an approved revision or confirms a folder change observed on disk; agent content activates only with its exact approved proposal. Confirming a folder change that alters accepted exceptions is refused.",
+      "rules": "Make a revision the suite's active one: a person restores an approved revision or confirms a folder change observed on disk; agent content activates only with its exact approved proposal. Confirming a folder change that alters accepted exceptions is refused. Revision 34 activates a package draft only through a separate approved proposal bound to its exact installed package version. A human may restore a previously approved revision of the current package version.",
       "introducedRevision": 23
     },
     "evals.accept_exception": {
@@ -12459,7 +12481,7 @@
       "result": "EvalSuiteRecord",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": "A person accepts an exception to one check of the suite's active revision for one matched instance, with a reason; it is recorded with its approver in a new approved, active suite revision. Only a person may accept an exception.",
+      "rules": "A person accepts an exception to one check of the suite's active revision for one matched instance, with a reason; it is recorded with its approver in a new approved, active suite revision. Only a person may accept an exception. Revision 34 accepts a human exception on a currently active package suite and preserves that revision's exact package provenance.",
       "introducedRevision": 23
     },
     "next_work.inspect_queue": {
@@ -12721,25 +12743,32 @@
       21
     ],
     "evals.suites": [
-      23
+      23,
+      34
     ],
     "evals.suite": [
-      23
+      23,
+      34
     ],
     "evals.suite_history": [
-      23
+      23,
+      34
     ],
     "evals.draft_suite": [
-      23
+      23,
+      34
     ],
     "evals.propose_suite": [
-      23
+      23,
+      34
     ],
     "evals.activate_suite": [
-      23
+      23,
+      34
     ],
     "evals.accept_exception": [
-      23
+      23,
+      34
     ],
     "runs.start": [
       1,

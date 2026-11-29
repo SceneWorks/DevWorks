@@ -1575,5 +1575,22 @@ case('reject-r1-input-github.poll_status-page','domain-request',poll_page_r1,Fal
 github_poll_view={**sample('GithubPollStatusView'),'endpoints':[sample('GithubPollEndpoint')],'intake':{'items':[{**sample('GithubIssueIntakeView'),'url':'https://github.com/Acme/kit/issues/42'}],'hasMore':False}}
 case('r3-result-github.poll_status','operation-result.r3',{'kind':'github.poll_status','value':github_poll_view})
 case('reject-r1-result-github.poll_status-view','operation-result',{'kind':'github.poll_status','value':github_poll_view},False,False)
+# DW-80 keeps package provenance and exact owned subjects in revision 34.
+package_suite = {
+ **sample('EvalSuiteRecord'), 'origin':'Package', 'name':'fixture/tool-quality',
+ 'packageOrigin':{'packageId':'fixture','version':'1.2.3','manifestDigest':'a'*64,
+                  'contributionId':'fixture/tool-quality','directory':'evals/tool-quality'},
+ 'measures':[{'kind':'PackageContribution','name':'fixture/echo'}],
+}
+package_suite_result = {'kind':'evals.suite','value':package_suite}
+case('dw80-r34-package-suite','operation-result.r34',package_suite_result)
+case('dw80-package-suite-refused-at-r23','operation-result.r23',package_suite_result,False,False)
+bad_package_suite = copy.deepcopy(package_suite_result)
+bad_package_suite['value']['packageOrigin']['manifestDigest']='invalid'
+case('dw80-invalid-package-suite-digest','operation-result.r34',bad_package_suite,False,False)
+for operation in ('evals.suites','evals.suite','evals.suite_history','evals.draft_suite',
+                  'evals.propose_suite','evals.activate_suite','evals.accept_exception'):
+ case('dw80-r34-input-'+operation,'domain-request.r34',
+      {**request(operation,OPS[operation]['mode']),'schemaRevision':34})
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

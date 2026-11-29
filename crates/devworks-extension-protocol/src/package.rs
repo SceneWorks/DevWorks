@@ -190,6 +190,12 @@ pub enum Contribution {
         content_kind: ContentKind,
         artifact: ArtifactRef,
     },
+    /// Static, separately approved measurement. No extension callback owns these files.
+    #[schemars(extend("x-since" = 4))]
+    EvalSuite {
+        meta: ContributionMeta,
+        directory: String,
+    },
     Provider {
         meta: ContributionMeta,
         #[schemars(length(min = 1, max = 16))]
@@ -211,6 +217,7 @@ impl Contribution {
             | Self::EventHandler { meta, .. }
             | Self::ContextHook { meta, .. }
             | Self::Content { meta, .. }
+            | Self::EvalSuite { meta, .. }
             | Self::Provider { meta, .. }
             | Self::NativeUi { meta, .. } => meta,
         }
@@ -376,6 +383,7 @@ impl PackageManifest {
             }
         }
         let mut contributions = HashSet::new();
+        let mut suite_roots = Vec::<String>::new();
         for c in &self.contributions {
             let name = c.meta().id.as_str();
             if !name.starts_with(&(self.package_id.0.clone() + "/")) || !contributions.insert(name)
@@ -415,6 +423,23 @@ impl PackageManifest {
                     return Err("invalid provider profiles");
                 }
                 Contribution::Content { artifact, .. } => artifact.validate()?,
+                Contribution::EvalSuite { directory, .. } => {
+                    if !safe_relative(directory) {
+                        return Err("invalid eval suite directory");
+                    }
+                    let folded = directory.to_ascii_lowercase();
+                    let prefix = format!("{folded}/");
+                    if files.contains(&folded)
+                        || suite_roots.iter().any(|other| {
+                            other == &folded
+                                || other.starts_with(&prefix)
+                                || folded.starts_with(&format!("{other}/"))
+                        })
+                    {
+                        return Err("aliased or overlapping eval suite directories");
+                    }
+                    suite_roots.push(folded);
+                }
                 _ => {}
             }
         }

@@ -52,7 +52,7 @@ fn proposal_request(
     });
     let request = crate::services::approvals::requests::decode(
         activation_operation(item.kind),
-        activation_revision(item.kind),
+        activation_revision(item),
         &args,
         true,
     )
@@ -137,6 +137,7 @@ impl InstructionService {
         env: &Preparation<'_>,
         id: &Id,
         target: i64,
+        schema: u32,
     ) -> Result<Option<Prepared>, Failure> {
         let proposal_id = self.ids.next_id(IdKind::Operation);
         let reviewed = env.read(|read| {
@@ -145,10 +146,19 @@ impl InstructionService {
                     Some(item) if item_visible(ctx, &item) => item,
                     _ => return Ok(None),
                 };
+                super::package_suites::require_schema(&item, schema)?;
                 let Ok(revision) = visible_revision(read.instructions(), ctx, &item, target) else {
                     return Ok(None);
                 };
-                let token = visible_latest(read.instructions(), ctx, &item)?;
+                super::package_suites::require_current(
+                    read.packages(),
+                    ctx,
+                    &item,
+                    &revision,
+                    schema,
+                )?;
+                let token =
+                    approval::expected_revision(read.instructions(), ctx, &item, &revision)?;
                 let shadows = approval::shadowed_workspace_skill(read.instructions(), &item)?;
                 Ok(Some((item, revision, token, shadows)))
             })())
@@ -316,7 +326,7 @@ impl InstructionService {
             OperationInput::Skills(skill_ops::Input::Propose(i)) => self.propose(
                 ctx,
                 tx,
-                command.prepared::<PreparedProposal>(),
+                command,
                 kind,
                 &i.instruction_id,
                 i.expected_revision.get(),
@@ -325,7 +335,7 @@ impl InstructionService {
             OperationInput::Roles(role_ops::Input::Propose(i)) => self.propose(
                 ctx,
                 tx,
-                command.prepared::<PreparedProposal>(),
+                command,
                 kind,
                 &i.instruction_id,
                 i.expected_revision.get(),
@@ -360,7 +370,7 @@ impl InstructionService {
                 .propose(
                     ctx,
                     tx,
-                    command.prepared::<PreparedProposal>(),
+                    command,
                     kind,
                     &i.suite_id,
                     i.expected_revision.get(),
@@ -660,6 +670,9 @@ impl InstructionService {
         match input.id {
             Some(id) => {
                 let source = visible_item(tx.instructions(), ctx, id, kind)?;
+                if source.origin == InstructionOrigin::Package {
+                    return Err(not_found_failure(kind, id));
+                }
                 let expected = input
                     .expected
                     .ok_or_else(|| invalid("expected_revision"))?
@@ -770,19 +783,28 @@ impl InstructionService {
         &self,
         ctx: &InvocationContext,
         tx: &mut dyn WriteTransaction,
-        prepared: Option<&PreparedProposal>,
+        command: &AdmittedCommand,
         kind: InstructionKind,
         id: &Id,
         expected: i64,
         digest: &str,
     ) -> Result<DomainDecision, Failure> {
-        if ctx.principal_kind() == PrincipalKind::Human {
-            // A person saves directly (`*.draft`); proposals carry agent content to a person.
-            return Err(invalid("human_saves_directly"));
-        }
         require_author(tx, ctx, &*self.roles)?;
         let item = visible_item(tx.instructions(), ctx, id, kind)?;
+        super::package_suites::require_schema(&item, command.schema_revision().0)?;
+        let package = item.origin == InstructionOrigin::Package;
+        if !package && ctx.principal_kind() == PrincipalKind::Human {
+            // A person saves their own local drafts directly.
+            return Err(invalid("human_saves_directly"));
+        }
         let revision = visible_revision(tx.instructions(), ctx, &item, expected)?;
+        super::package_suites::require_current(
+            tx.packages(),
+            ctx,
+            &item,
+            &revision,
+            command.schema_revision().0,
+        )?;
         if revision.state != InstructionRevisionState::Draft {
             return Err(refusal(
                 DomainErrorCode::Conflict,
@@ -790,7 +812,7 @@ impl InstructionService {
                 Some(&item.id),
             ));
         }
-        if revision.author != *ctx.principal() {
+        if !package && revision.author != *ctx.principal() {
             return Err(denied("draft_author"));
         }
         if revision.content_digest != digest {
@@ -816,7 +838,8 @@ impl InstructionService {
                 Some(&item.id),
             ));
         }
-        let expected_token = visible_latest(tx.instructions(), ctx, &item)?;
+        let expected_token = approval::expected_revision(tx.instructions(), ctx, &item, &revision)?;
+        let prepared = command.prepared::<PreparedProposal>();
         let proposal_id = match prepared {
             Some(p) => p.proposal_id.clone(),
             None => tx.new_id(IdKind::Operation),
@@ -860,7 +883,7 @@ impl InstructionService {
             "contentDigest": request.fingerprint.as_str(),
             "summary": preview.summary,
             "artifact": revision.content,
-            "payload": {"kind": "SavedOperation", "schemaRevision": activation_revision(kind).to_string(), "input": args},
+            "payload": {"kind": "SavedOperation", "schemaRevision": activation_revision(&item).to_string(), "input": args},
         }))
         .map_err(|e| StorageError::InvalidRecord(format!("instruction proposal: {e}")))?;
         let approval =
@@ -908,11 +931,28 @@ impl InstructionService {
         a: Activation<'_>,
     ) -> Result<DomainDecision, Failure> {
         let mut item = visible_item(tx.instructions(), ctx, a.id, kind)?;
-        let current = visible_latest(tx.instructions(), ctx, &item)?;
-        if current != a.expected {
-            return Err(stale(&item, a.expected, current));
+        super::package_suites::require_schema(&item, command.schema_revision().0)?;
+        let scoped_proposal = item.origin == InstructionOrigin::Package && a.proposal.is_some();
+        if !scoped_proposal {
+            let current = visible_latest(tx.instructions(), ctx, &item)?;
+            if current != a.expected {
+                return Err(stale(&item, a.expected, current));
+            }
         }
         let target = visible_revision(tx.instructions(), ctx, &item, a.target)?;
+        super::package_suites::require_current(
+            tx.packages(),
+            ctx,
+            &item,
+            &target,
+            command.schema_revision().0,
+        )?;
+        if scoped_proposal {
+            let current = approval::expected_revision(tx.instructions(), ctx, &item, &target)?;
+            if current != a.expected {
+                return Err(stale(&item, a.expected, current));
+            }
+        }
         let mut confirmed = false;
         let approval_id = match a.proposal {
             // Activation of reviewed agent content: only the exact approved proposal.
@@ -956,7 +996,11 @@ impl InstructionService {
                         Some(n) => tx.instructions().instruction_revision(&item.id, n)?,
                         None => None,
                     };
-                    if active.as_ref().and_then(super::suite::exceptions_digest)
+                    let active = active.as_ref().filter(|active| {
+                        item.origin != InstructionOrigin::Package
+                            || active.origin["packageOrigin"] == target.origin["packageOrigin"]
+                    });
+                    if active.and_then(super::suite::exceptions_digest)
                         != super::suite::exceptions_digest(&target)
                     {
                         return Err(refusal(
@@ -1485,8 +1529,11 @@ pub(crate) fn activation_operation(kind: InstructionKind) -> &'static str {
 }
 /// The schema revision a saved activation of `kind` is stored and replayed at: the first one
 /// that has the operation.
-pub(crate) fn activation_revision(kind: InstructionKind) -> u32 {
-    match kind {
+fn activation_revision(item: &StoredInstructionItem) -> u32 {
+    if item.origin == InstructionOrigin::Package {
+        return super::package_suites::REVISION;
+    }
+    match item.kind {
         InstructionKind::Suite => 23,
         _ => 1,
     }

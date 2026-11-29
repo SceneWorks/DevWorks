@@ -20632,11 +20632,19 @@
               "queryReplySchema": "domain-query-reply.r23.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "List the workspace's shared and harness eval suites in ID order, each at its active revision (else its latest visible one) with its origin, folder location, active and latest revision, documentation, measured subjects, checks, resources and accepted exceptions. Reads only.",
+          "semanticRules": "List the workspace's shared and harness eval suites in ID order, each at its active revision (else its latest visible one) with its origin, folder location, active and latest revision, documentation, measured subjects, checks, resources and accepted exceptions. Reads only. Revision 34 includes installed package suites in the caller's scope, with exact version and manifest identity. It selects an active package revision only while its exact package version is eligible.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -20679,11 +20687,19 @@
               "queryReplySchema": "domain-query-reply.r23.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Read one visible suite at a revision (default: its active revision, else its latest visible one).",
+          "semanticRules": "Read one visible suite at a revision (default: its active revision, else its latest visible one). Revision 34 includes package suite identity and bundle-relative location. Earlier callers cannot address package suites.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -20726,11 +20742,19 @@
               "queryReplySchema": "domain-query-reply.r23.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": "domain-query-reply.r34.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Every visible revision of one suite, newest first, with its state, author, rationale and approval outcome. Revisions are immutable.",
+          "semanticRules": "Every visible revision of one suite, newest first, with its state, author, rationale and approval outcome. Revisions are immutable. Revision 34 retains exact package provenance for every historical revision. Earlier callers cannot address package suites.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -20773,6 +20797,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r23.schema.json",
               "completionSchema": "operation-completion.r23.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -20820,11 +20852,19 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r23.schema.json",
               "completionSchema": "operation-completion.r23.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Stage an agent's exact suite draft for a person's approval as its own proposal; the approval activates that revision through evals.activate_suite. A proposal changes one suite and never a subject it measures.",
+          "semanticRules": "Stage an agent's exact suite draft for a person's approval as its own proposal; the approval activates that revision through evals.activate_suite. A proposal changes one suite and never a subject it measures. Revision 34 lets authorized humans and agents propose an exact package draft while its version is eligible. Package installation gives no measurement approval.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -20867,11 +20907,19 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r23.schema.json",
               "completionSchema": "operation-completion.r23.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Make a revision the suite's active one: a person restores an approved revision or confirms a folder change observed on disk; agent content activates only with its exact approved proposal. Confirming a folder change that alters accepted exceptions is refused.",
+          "semanticRules": "Make a revision the suite's active one: a person restores an approved revision or confirms a folder change observed on disk; agent content activates only with its exact approved proposal. Confirming a folder change that alters accepted exceptions is refused. Revision 34 activates a package draft only through a separate approved proposal bound to its exact installed package version. A human may restore a previously approved revision of the current package version.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -20914,11 +20962,19 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r23.schema.json",
               "completionSchema": "operation-completion.r23.schema.json"
+            },
+            {
+              "revision": 34,
+              "inputSchema": "domain-request.r34.schema.json",
+              "resultSchema": "operation-result.r34.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r34.schema.json",
+              "completionSchema": "operation-completion.r34.schema.json"
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "A person accepts an exception to one check of the suite's active revision for one matched instance, with a reason; it is recorded with its approver in a new approved, active suite revision. Only a person may accept an exception.",
+          "semanticRules": "A person accepts an exception to one check of the suite's active revision for one matched instance, with a reason; it is recorded with its approver in a new approved, active suite revision. Only a person may accept an exception. Revision 34 accepts a human exception on a currently active package suite and preserves that revision's exact package provenance.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",

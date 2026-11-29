@@ -9,6 +9,7 @@
 use super::commands::{
     FolderRequest, Names, PreparedActivation, Target, harness_named, supersede_disk,
 };
+use super::package_suites;
 use super::scan::{self, ScannedFile, valid_name};
 use super::suite::{self, Definition, Parsed};
 use super::sync::{Capture, RecordedRevision, StagedCapture, record_capture};
@@ -63,16 +64,17 @@ impl InstructionService {
         ctx: &InvocationContext,
         env: &Preparation<'_>,
         input: &ops::Input,
+        schema: u32,
     ) -> Result<Option<Prepared>, Failure> {
         match input {
             ops::Input::DraftSuite(i) => self.prepare_suite_draft(ctx, env, i),
             ops::Input::ProposeSuite(i) => {
-                self.prepare_proposal(ctx, env, &i.suite_id, i.expected_revision.get())
+                self.prepare_proposal(ctx, env, &i.suite_id, i.expected_revision.get(), schema)
             }
             ops::Input::ActivateSuite(i) => {
                 self.prepare_activation(ctx, env, &i.suite_id, i.target_revision.get())
             }
-            ops::Input::AcceptException(i) => self.prepare_exception(ctx, env, i),
+            ops::Input::AcceptException(i) => self.prepare_exception(ctx, env, i, schema),
             _ => Ok(None),
         }
     }
@@ -167,6 +169,9 @@ impl InstructionService {
             Some(id) => env.read(|read| {
                 Ok((|| -> Result<_, Failure> {
                     let item = visible_item(read.instructions(), ctx, id, KIND)?;
+                    if item.origin == InstructionOrigin::Package {
+                        return Err(not_found("eval_suite", id).into());
+                    }
                     let current = visible_current(read.instructions(), ctx, &item)?;
                     Ok((Some(current), active_revision(read.instructions(), &item)?))
                 })())
@@ -185,6 +190,7 @@ impl InstructionService {
             checks: input.checks.0.clone(),
         };
         let checked = suite::check_definition(&definition)
+            .and_then(|()| suite::check_folder_subjects(&definition.measures))
             .and_then(|()| suite::check_exceptions(&definition.checks, &exceptions))
             .and_then(|()| suite::validate_documentation(&text, &definition.checks));
         if checked.is_err() {
@@ -234,6 +240,7 @@ impl InstructionService {
         ctx: &InvocationContext,
         env: &Preparation<'_>,
         input: &ops::AcceptExceptionInput,
+        schema: u32,
     ) -> Result<Option<Prepared>, Failure> {
         // Only a person accepts an exception; the gateway refuses every other caller first.
         if ctx.principal_kind() != PrincipalKind::Human {
@@ -252,6 +259,7 @@ impl InstructionService {
         let active = env.read(|read| {
             Ok((|| -> Result<_, Failure> {
                 let item = visible_item(read.instructions(), ctx, &input.suite_id, KIND)?;
+                package_suites::require_schema(&item, schema)?;
                 let Some(n) = item.active_revision else {
                     return Err(refusal(
                         DomainErrorCode::Conflict,
@@ -259,10 +267,12 @@ impl InstructionService {
                         Some(&item.id),
                     ));
                 };
-                Ok(read
+                let active = read
                     .instructions()
                     .instruction_revision(&item.id, n)?
-                    .ok_or_else(|| not_found("eval_suite", &item.id))?)
+                    .ok_or_else(|| not_found("eval_suite", &item.id))?;
+                package_suites::require_current(read.packages(), ctx, &item, &active, schema)?;
+                Ok(active)
             })())
         })??;
         let mut parsed = suite::parsed_of(&active)?;
@@ -567,6 +577,7 @@ impl InstructionService {
             .prepared::<PreparedException>()
             .ok_or_else(|| invalid("eval_exception"))?;
         let source = visible_item(tx.instructions(), ctx, &input.suite_id, KIND)?;
+        package_suites::require_schema(&source, command.schema_revision().0)?;
         let current = visible_latest(tx.instructions(), ctx, &source)?;
         if current != input.expected_revision.get() {
             return Err(stale(&source, input.expected_revision.get(), current));
@@ -578,6 +589,19 @@ impl InstructionService {
                 Some(&source.id),
             ));
         }
+        let package_origin = if source.origin == InstructionOrigin::Package {
+            let active = visible_revision(tx.instructions(), ctx, &source, prepared.base)?;
+            package_suites::require_current(
+                tx.packages(),
+                ctx,
+                &source,
+                &active,
+                command.schema_revision().0,
+            )?;
+            Some(package_suites::origin(&active)?)
+        } else {
+            None
+        };
         let now = tx.now_ms();
         // A shared suite's files are never written: the exception goes to a same-name harness
         // suite holding the shared revision's files plus the exception.
@@ -611,6 +635,19 @@ impl InstructionService {
         let mut all = paths.as_array().cloned().unwrap_or_default();
         all.extend(prepared.carried.iter().map(|r| json!({"path": r["path"]})));
         self.check_materializable(&item, &Value::Array(all))?;
+        let mut origin = json!({
+            "kind": "ExceptionAccepted",
+            "provenance": provenance(ctx),
+            "baseRevision": prepared.base,
+            "overrides": overrides.as_ref().map(|(id, r)| json!({"instructionId": id, "revision": r})),
+            "exception": prepared.exception,
+            "validation": suite::validation(),
+            "suite": serde_json::to_value(&prepared.parsed).map_err(|e| StorageError::InvalidRecord(e.to_string()))?,
+        });
+        if let Some(source) = package_origin {
+            origin["packageOrigin"] = serde_json::to_value(source)
+                .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
+        }
         let revision = record_capture(
             tx,
             &self.artifacts,
@@ -619,15 +656,7 @@ impl InstructionService {
             RecordedRevision {
                 state: InstructionRevisionState::Approved,
                 author: ctx.principal().clone(),
-                origin: json!({
-                    "kind": "ExceptionAccepted",
-                    "provenance": provenance(ctx),
-                    "baseRevision": prepared.base,
-                    "overrides": overrides.as_ref().map(|(id, r)| json!({"instructionId": id, "revision": r})),
-                    "exception": prepared.exception,
-                    "validation": suite::validation(),
-                    "suite": serde_json::to_value(&prepared.parsed).map_err(|e| StorageError::InvalidRecord(e.to_string()))?,
-                }),
+                origin,
                 applicability: Vec::new(),
                 title: format!("Eval suite {}", item.name),
                 carried_resources: None,
@@ -709,6 +738,7 @@ impl InstructionService {
         snapshot: &dyn ReadSnapshot,
         ctx: &InvocationContext,
         input: &ops::Input,
+        schema: u32,
     ) -> Result<(OperationResult, i64), Failure> {
         let read = snapshot.instructions();
         match input {
@@ -734,11 +764,28 @@ impl InstructionService {
                 }
                 let mut records = Vec::new();
                 let mut fence = 0i64;
-                for item in &items {
+                for mut item in items {
+                    let revision = if item.origin == InstructionOrigin::Package {
+                        if schema < package_suites::REVISION {
+                            continue;
+                        }
+                        let Some(revision) =
+                            package_suites::view(snapshot.packages(), read, ctx, &mut item)?
+                        else {
+                            continue;
+                        };
+                        revision
+                    } else {
+                        visible_current(read, ctx, &item)?
+                    };
                     fence = fence.max(item.version);
-                    let revision = visible_current(read, ctx, item)?;
-                    let latest = visible_latest(read, ctx, item)?;
-                    records.push(suite_record(snapshot.decisions(), item, &revision, latest)?);
+                    let latest = visible_latest(read, ctx, &item)?;
+                    records.push(suite_record(
+                        snapshot.decisions(),
+                        &item,
+                        &revision,
+                        latest,
+                    )?);
                 }
                 let listed = sha256_hex(
                     serde_json::to_string(
@@ -766,10 +813,28 @@ impl InstructionService {
                 ))
             }
             ops::Input::Suite(i) => {
-                let item = visible_item(read, ctx, &i.suite_id, KIND)?;
-                let revision = match &i.revision {
-                    Some(n) => visible_revision(read, ctx, &item, n.get())?,
-                    None => visible_current(read, ctx, &item)?,
+                let mut item = visible_item(read, ctx, &i.suite_id, KIND)?;
+                package_suites::require_schema(&item, schema)?;
+                let revision = if item.origin == InstructionOrigin::Package {
+                    let current = package_suites::view(snapshot.packages(), read, ctx, &mut item)?;
+                    match &i.revision {
+                        Some(n) => {
+                            let revision = visible_revision(read, ctx, &item, n.get())?;
+                            package_suites::require_history_scope(
+                                snapshot.packages(),
+                                ctx,
+                                &item,
+                                &revision,
+                            )?;
+                            revision
+                        }
+                        None => current.ok_or_else(|| not_found("eval_suite", &item.id))?,
+                    }
+                } else {
+                    match &i.revision {
+                        Some(n) => visible_revision(read, ctx, &item, n.get())?,
+                        None => visible_current(read, ctx, &item)?,
+                    }
                 };
                 let latest = visible_latest(read, ctx, &item)?;
                 Ok((
@@ -780,7 +845,18 @@ impl InstructionService {
                 ))
             }
             ops::Input::SuiteHistory(i) => {
-                let item = visible_item(read, ctx, &i.suite_id, KIND)?;
+                let mut item = visible_item(read, ctx, &i.suite_id, KIND)?;
+                package_suites::require_schema(&item, schema)?;
+                if item.origin == InstructionOrigin::Package {
+                    let latest = visible_revision(read, ctx, &item, item.latest_revision)?;
+                    package_suites::require_history_scope(
+                        snapshot.packages(),
+                        ctx,
+                        &item,
+                        &latest,
+                    )?;
+                    package_suites::view(snapshot.packages(), read, ctx, &mut item)?;
+                }
                 let binding =
                     CursorBinding::new(ctx, "evals.suite_history", &[item.id.as_str()], 1);
                 let rows = cursor::page(

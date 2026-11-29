@@ -319,11 +319,17 @@ instruction_reads!(Snapshot<'_>);
 instruction_reads!(Unit<'_>);
 
 fn check_item(item: &StoredInstructionItem) -> Result<(), StorageError> {
-    let file_backed = matches!(item.kind, InstructionKind::Skill | InstructionKind::Suite);
+    let packaged = item.origin == InstructionOrigin::Package;
+    let file_backed =
+        !packaged && matches!(item.kind, InstructionKind::Skill | InstructionKind::Suite);
     if item.name.is_empty()
         || item.name.chars().count() > 128
         || item.name.contains(['\0', '/', '\\'])
         || (item.kind == InstructionKind::Role) != (item.origin == InstructionOrigin::Role)
+        || (packaged
+            && (item.kind != InstructionKind::Suite
+                || item.scope != ConfigScope::Workspace
+                || item.confined_project.is_some()))
         || file_backed != item.source_path.is_some()
         || file_backed != item.root_path.is_some()
         || item.latest_revision < 0

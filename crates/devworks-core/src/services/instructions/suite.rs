@@ -26,8 +26,9 @@ use crate::ports::storage::{
 use crate::protocol::Id;
 use crate::protocol::provider::{ArtifactRef, Digest};
 use crate::protocol::records::{
-    EvalAcceptedException, EvalDeterministicCheck, EvalSubjectRef, EvalSuiteOrigin, EvalSuitePart,
-    EvalSuiteRecord, EvalSuiteResource, InstructionState, RegisteredPath,
+    EvalAcceptedException, EvalDeterministicCheck, EvalSubjectKind, EvalSubjectRef,
+    EvalSuiteOrigin, EvalSuitePart, EvalSuiteRecord, EvalSuiteResource, InstructionState,
+    RegisteredPath,
 };
 use crate::protocol::support::{BoundedList, Check, RelativePath};
 use crate::services::kernel::{Failure, label, rev};
@@ -178,6 +179,17 @@ pub fn check_definition(definition: &Definition) -> Result<(), String> {
     Ok(())
 }
 
+/// The package subject selector is backed by the verified package registry.
+pub(super) fn check_folder_subjects(measures: &[EvalSubjectRef]) -> Result<(), String> {
+    if measures
+        .iter()
+        .any(|subject| matches!(subject.kind, EvalSubjectKind::PackageContribution))
+    {
+        return Err("package contribution subjects require a verified package suite".into());
+    }
+    Ok(())
+}
+
 /// Every exception is valid, names a check of the suite and is accepted once per instance.
 pub fn check_exceptions(
     checks: &[EvalDeterministicCheck],
@@ -316,10 +328,18 @@ pub fn record(
         });
     }
     resources.truncate(MAX_ENTRIES);
-    let origin = match item.origin {
-        InstructionOrigin::Shared => EvalSuiteOrigin::Shared,
-        _ => EvalSuiteOrigin::Harness,
+    let (origin, package_origin) = match item.origin {
+        InstructionOrigin::Shared => (EvalSuiteOrigin::Shared, None),
+        InstructionOrigin::Package => (
+            EvalSuiteOrigin::Package,
+            Some(super::package_suites::origin(revision)?),
+        ),
+        _ => (EvalSuiteOrigin::Harness, None),
     };
+    let name = package_origin.as_ref().map_or_else(
+        || label(&item.name, "suite"),
+        |source| source.contribution_id.clone(),
+    );
     let location = item.source_path.as_ref().map(|_| RegisteredPath {
         root_id: Id::new(if item.origin == InstructionOrigin::Shared {
             SHARED_ROOT_ID
@@ -331,8 +351,9 @@ pub fn record(
     });
     Ok(EvalSuiteRecord {
         id: item.id.clone(),
-        name: label(&item.name, "suite"),
+        name,
         origin,
+        package_origin,
         location,
         revision: rev(revision.revision),
         latest_revision: rev(latest.max(revision.revision)),

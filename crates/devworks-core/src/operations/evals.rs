@@ -137,7 +137,13 @@ impl Check for DraftSuiteInput {
     }
 }
 impl Revisioned for DraftSuiteInput {
-    fn retain_revision(&mut self, _: u32) {}
+    fn retain_revision(&mut self, revision: u32) {
+        self.measures.retain_revision(revision);
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.measures.check_revision(revision)?;
+        Ok(())
+    }
 }
 
 /// `evals.propose_suite` Command input.
