@@ -48,10 +48,15 @@ const REPORT_PAGE: u32 = 8;
 pub struct EvalService {
     ids: Arc<dyn IdSource>,
     clock: Arc<dyn Clock>,
+    recorded_artifacts: Option<Arc<crate::services::artifacts::ArtifactService>>,
 }
 impl EvalService {
     pub fn new(ids: Arc<dyn IdSource>, clock: Arc<dyn Clock>) -> Self {
-        Self { ids, clock }
+        Self {
+            ids,
+            clock,
+            recorded_artifacts: None,
+        }
     }
     fn correlation(&self) -> CorrelationId {
         CorrelationId(self.ids.next_id(IdKind::Correlation))

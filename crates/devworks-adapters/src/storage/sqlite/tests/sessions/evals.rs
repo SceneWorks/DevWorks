@@ -861,17 +861,22 @@ fn skill_delivery_report_uses_distinct_sessions_and_preserves_unavailable_covera
         fx.seed_session(session, "agent-a", Some("root-a"));
     }
     fx.h.set_now(T0 + 1);
-    fx.write(|tx| {
-        // This projection comes from host-produced tool arguments. A recorded call with a
-        // target and no response still counts when it explicitly names the revision.
-        let id = id("artifact-a");
-        let mut arguments = tx.artifacts().artifact(&id)?.unwrap();
-        arguments.provenance = json!({"principalKind":"Host","derived":{
-            "kind":"ProviderEvidence","sessionId":"session-a","attemptId":"turn-a",
-            "evalSkillRead":{"instructionId":"skill-a","revision":"1"}
-        }});
-        tx.artifacts().update_artifact(&arguments)
-    });
+    fx.store
+        .with_writer_connection(|connection| {
+            // Production writes immutable provenance at artifact publication. This fixture assigns
+            // it to the arguments artifact seeded by the shared SQLite session fixture.
+            super::super::super::conn::db(
+                connection.execute(
+                    "UPDATE artifacts SET provenance_json=?1 WHERE id='artifact-a'",
+                    [json!({"principalKind":"Host","derived":{
+                        "kind":"ProviderEvidence","sessionId":"session-a","attemptId":"turn-a",
+                        "evalSkillRead":{"instructionId":"skill-a","revision":"1"}
+                    }})
+                    .to_string()],
+                ),
+            )
+        })
+        .unwrap();
     let reads: Vec<_> = ["open-a", "open-again"]
         .into_iter()
         .enumerate()

@@ -966,7 +966,9 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             p.client.clone(),
         ))
     });
-    let eval_service = Arc::new(EvalService::new(ids.clone(), clock.clone()));
+    let eval_service = Arc::new(
+        EvalService::new(ids.clone(), clock.clone()).with_recorded_artifacts(artifacts.clone()),
+    );
     let use_cases = use_cases
         .with_evals(eval_service.clone())
         .with_projects(Arc::new(projects))

@@ -2961,7 +2961,7 @@ fn native_skill_delivery_records_the_sent_catalog_and_exact_read_target() {
 
     runtime().block_on(async {
         let arguments = r#"{"instructionId":"skill-a","revision":"2"}"#;
-        let event = json!({"choices":[{"index":0,"delta":{"content":"Opening the skill.","tool_calls":[
+        let event = json!({"choices":[{"index":0,"delta":{"tool_calls":[
             {"index":0,"id":"skill-call","type":"function","function":{"name":"read_skill","arguments":arguments}}
         ]},"finish_reason":null}]});
         let wire = format!(
@@ -2995,7 +2995,8 @@ fn native_skill_delivery_records_the_sent_catalog_and_exact_read_target() {
         assert_eq!(outbound["messages"][0]["role"], "system");
         assert_eq!(outbound["messages"][0]["content"], expected_instructions.join("\n\n"));
         assert!(outbound.get("evalContext").is_none());
-        let grader = EvalService::new(f.h.ids.clone(), f.h.clock());
+        let grader = EvalService::new(f.h.ids.clone(), f.h.clock())
+            .with_recorded_artifacts(f.artifacts.clone());
         let report = grader.skill_delivery_report(
             f.store.as_ref(),
             &SkillDeliveryScope::Workspace,
@@ -3010,5 +3011,31 @@ fn native_skill_delivery_records_the_sent_catalog_and_exact_read_target() {
         assert_eq!(skill.skill.instruction_id, id("skill-a"));
         assert_eq!(skill.skill.revision.get(), 2);
         assert_eq!((skill.eligible_sessions, skill.delivered_sessions, skill.opened_sessions), (1, 1, 1));
+
+        // Retain the same native history in the shape written before the projections existed.
+        // Both the exact input and the arguments were already immutable host artifacts.
+        let connection = rusqlite::Connection::open(
+            f.h.root.join(devworks_adapters::storage::sqlite::DATABASE_FILE),
+        ).unwrap();
+        connection.execute(
+            "UPDATE events SET payload_json=json_remove(payload_json, '$.evalContext', '$.evalRole', '$.sessionId')
+             WHERE kind='ProviderResultRecorded'",
+            [],
+        ).unwrap();
+        connection.execute(
+            "UPDATE artifacts SET provenance_json=json_remove(provenance_json, '$.derived.evalSkillRead')
+             WHERE title='Provider tool arguments'",
+            [],
+        ).unwrap();
+        let legacy = grader.skill_delivery_report(
+            f.store.as_ref(),
+            &SkillDeliveryScope::Workspace,
+            SkillDeliveryPeriod { start_ms: T0, end_ms: T0 + 1 },
+            &ReadOptions::default(),
+        ).unwrap();
+        assert_eq!(legacy.delivery_evidence_unavailable, 0);
+        assert_eq!(legacy.opening_evidence_unavailable, 0);
+        assert_eq!(legacy.skills[0].delivered_sessions, 1);
+        assert_eq!(legacy.skills[0].opened_sessions, 1);
     });
 }

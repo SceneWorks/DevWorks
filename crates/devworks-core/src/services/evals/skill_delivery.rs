@@ -5,16 +5,29 @@ use crate::ports::storage::{
     SessionRead, SessionScope, StorageError, StoredContextSource, StoredEntry, StoredSession,
     read_snapshot,
 };
-use crate::protocol::provider::TranscriptBody;
+use crate::protocol::provider::{ArtifactRef, TranscriptBody};
 use crate::protocol::{Id, ProjectId, Revision};
 use crate::providers::context::ProviderContext;
+use crate::services::artifacts::ArtifactService;
+use crate::settings::catalog::AgentRole;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 pub const PROVIDER_RESULT_AGGREGATE: &str = "provider_result";
 pub const PROVIDER_RESULT_KIND: &str = "ProviderResultRecorded";
 pub const SKILL_READ_FIELD: &str = "evalSkillRead";
 pub const CONTEXT_FIELD: &str = "evalContext";
+const PROVIDER_CONTEXT_LIMIT: u64 = 8 * 1024 * 1024;
+const SKILL_READ_LIMIT: u64 = 64 * 1024;
+
+pub fn provider_role(role: &str) -> Option<Id> {
+    AgentRole::ALL
+        .into_iter()
+        .chain([AgentRole::PlanReviewer])
+        .find(|candidate| format!("{candidate:?}") == role)
+        .map(|candidate| Id::new(candidate.as_str()).expect("agent role ID"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -201,6 +214,7 @@ struct SessionEvidence {
     unknown_opening: HashSet<Id>,
     unknown_opening_target: bool,
     delivery_complete: bool,
+    observed_omissions: Option<BTreeSet<SkillRevision>>,
     context_complete: bool,
     opening_complete: bool,
     role: Option<Id>,
@@ -219,6 +233,14 @@ impl SessionEvidence {
             ) {
                 self.delivered.insert(source.skill);
             }
+        }
+    }
+
+    fn incomplete_delivery(&mut self, omissions: BTreeSet<SkillRevision>) {
+        self.delivery_complete = false;
+        match &mut self.observed_omissions {
+            Some(previous) => previous.retain(|skill| omissions.contains(skill)),
+            None => self.observed_omissions = Some(omissions),
         }
     }
 
@@ -294,6 +316,7 @@ fn provider_context(
     session: &StoredSession,
     entry: &StoredEntry,
     attempt: &Id,
+    artifacts: Option<&ArtifactService>,
 ) -> Result<Option<(Option<Id>, RecordedProviderContext)>, StorageError> {
     let page = snapshot.history().page(
         &EventFilter::Aggregate {
@@ -307,7 +330,6 @@ fn provider_context(
         event.kind == PROVIDER_RESULT_KIND
             && event.project_id == session.project_id
             && event.root_id == session.root_id
-            && event.payload["sessionId"].as_str() == Some(session.id.as_str())
             && event.payload["attemptId"].as_str() == Some(attempt.as_str())
             && event.payload["binding"]["contextEpoch"]
                 .as_str()
@@ -319,40 +341,119 @@ fn provider_context(
     }) else {
         return Ok(None);
     };
-    let Ok(context) = serde_json::from_value(event.payload[CONTEXT_FIELD].clone()) else {
+    if event.payload["sessionId"].as_str() == Some(session.id.as_str())
+        && let Ok(context) = serde_json::from_value(event.payload[CONTEXT_FIELD].clone())
+    {
+        let role = event.payload["evalRole"]
+            .as_str()
+            .and_then(|role| Id::new(role).ok());
+        return Ok(Some((role, context)));
+    }
+
+    // Before compact projections were recorded, the provider result and the admission
+    // ledger still linked completed work to its exact input artifact. Unsuccessful legacy
+    // results cannot prove that the endpoint received the context.
+    if !matches!(
+        event.payload["outcome"].as_str(),
+        Some("Completed" | "ToolCallsReady" | "Incomplete")
+    ) || event.payload.get("sessionId").is_some()
+    {
+        return Ok(None);
+    }
+    let Some(bound) = snapshot
+        .usage()
+        .inference_attempt(attempt)?
+        .filter(|bound| {
+            bound.session_id.as_ref() == Some(&session.id)
+                && bound.actor_id == event.actor
+                && bound.project_id == event.project_id
+                && event.operation_id.as_ref() == Some(&bound.operation_id)
+        })
+    else {
         return Ok(None);
     };
-    let role = event.payload["evalRole"]
-        .as_str()
-        .and_then(|role| Id::new(role).ok());
-    Ok(Some((role, context)))
+    let Ok(source) = serde_json::from_value(event.payload["sourceContext"].clone()) else {
+        return Ok(None);
+    };
+    let Some(bytes) = recorded_bytes(artifacts, snapshot, &source, PROVIDER_CONTEXT_LIMIT)? else {
+        return Ok(None);
+    };
+    let Ok(context) = serde_json::from_slice::<ProviderContext>(&bytes) else {
+        return Ok(None);
+    };
+    if context.validate().is_err() {
+        return Ok(None);
+    }
+    Ok(Some((
+        provider_role(&bound.role),
+        RecordedProviderContext::from_material(&context),
+    )))
+}
+
+fn recorded_bytes(
+    artifacts: Option<&ArtifactService>,
+    snapshot: &dyn ReadSnapshot,
+    reference: &ArtifactRef,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    match artifacts {
+        Some(service) => service.read_recorded_evidence(snapshot, reference, limit),
+        None => Ok(None),
+    }
+}
+
+pub fn decode_skill_read(arguments: &[u8]) -> Option<RecordedSkillRead> {
+    let value = crate::framing::parse(arguments).ok()?;
+    let input: crate::operations::skills::ReadInput = serde_json::from_value(value).ok()?;
+    Some(RecordedSkillRead {
+        instruction_id: input.instruction_id,
+        revision: input.revision,
+    })
 }
 
 fn skill_read(
     snapshot: &dyn ReadSnapshot,
     session: &StoredSession,
     call: &crate::protocol::provider::CompleteToolCall,
+    artifacts: Option<&ArtifactService>,
 ) -> Result<Option<RecordedSkillRead>, StorageError> {
-    let field = |artifact: &crate::ports::storage::StoredArtifact| {
-        if artifact.origin_project_id != session.project_id
-            || artifact.provenance["principalKind"] != "Host"
-            || artifact.provenance["derived"]["kind"] != "ProviderEvidence"
-            || artifact.provenance["derived"]["sessionId"].as_str() != Some(session.id.as_str())
-            || artifact.provenance["derived"]["attemptId"].as_str()
-                != Some(call.call.attempt_id.0.as_str())
-        {
-            return None;
-        }
-        serde_json::from_value::<RecordedSkillRead>(
-            artifact.provenance["derived"][SKILL_READ_FIELD].clone(),
-        )
-        .ok()
+    let Some(artifact) = snapshot.artifacts().artifact(&call.arguments.artifact_id)? else {
+        return Ok(None);
     };
-    Ok(snapshot
-        .artifacts()
-        .artifact(&call.arguments.artifact_id)?
-        .as_ref()
-        .and_then(field))
+    let provenance = &artifact.provenance;
+    if artifact.origin_project_id != session.project_id
+        || provenance["principalKind"] != "Host"
+        || provenance["derived"]["kind"] != "ProviderEvidence"
+        || provenance["derived"]["sessionId"].as_str() != Some(session.id.as_str())
+        || provenance["derived"]["attemptId"].as_str() != Some(call.call.attempt_id.0.as_str())
+    {
+        return Ok(None);
+    }
+    if let Ok(observed) = serde_json::from_value(provenance["derived"][SKILL_READ_FIELD].clone()) {
+        return Ok(Some(observed));
+    }
+    Ok(
+        recorded_bytes(artifacts, snapshot, &call.arguments, SKILL_READ_LIMIT)?
+            .as_deref()
+            .and_then(decode_skill_read),
+    )
+}
+
+pub fn opened_skill(
+    reply: &crate::protocol::results::DomainQueryReply,
+) -> Option<RecordedSkillRead> {
+    use crate::protocol::results::{DomainQueryReply, OperationResult};
+    let DomainQueryReply::Result {
+        result: OperationResult::SkillsRead { value },
+        ..
+    } = reply
+    else {
+        return None;
+    };
+    Some(RecordedSkillRead {
+        instruction_id: value.id.clone(),
+        revision: Some(value.revision.clone()),
+    })
 }
 
 /// Read the response to an unversioned call using durable call identity, which is scoped to
@@ -362,6 +463,7 @@ fn resolve_opened_revision(
     session: &StoredSession,
     call: &crate::protocol::provider::CompleteToolCall,
     observed: &mut RecordedSkillRead,
+    artifact_service: Option<&ArtifactService>,
 ) -> Result<(), StorageError> {
     if observed.revision.is_some() {
         return Ok(());
@@ -404,12 +506,18 @@ fn resolve_opened_revision(
         {
             continue;
         }
-        let Ok(resolved) = serde_json::from_value::<RecordedSkillRead>(
-            artifact.provenance["derived"][SKILL_READ_FIELD].clone(),
-        ) else {
-            continue;
+        let resolved = match serde_json::from_value::<RecordedSkillRead>(
+            provenance["derived"][SKILL_READ_FIELD].clone(),
+        ) {
+            Ok(resolved) => Some(resolved),
+            Err(_) => recorded_bytes(artifact_service, snapshot, &reference, SKILL_READ_LIMIT)?
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .as_ref()
+                .and_then(opened_skill),
         };
-        if resolved.instruction_id == observed.instruction_id {
+        if let Some(resolved) =
+            resolved.filter(|resolved| resolved.instruction_id == observed.instruction_id)
+        {
             observed.revision = resolved.revision;
             break;
         }
@@ -433,6 +541,12 @@ impl SkillDeliveryPeriod {
 }
 
 impl EvalService {
+    /// Compose the native artifact reader for records that predate compact eval projections.
+    pub fn with_recorded_artifacts(mut self, artifacts: Arc<ArtifactService>) -> Self {
+        self.recorded_artifacts = Some(artifacts);
+        self
+    }
+
     /// Host-only period report for the production grader. All inputs, including coverage, are
     /// read from one committed snapshot. Refreshing runs no tools or inference and writes nothing.
     pub fn skill_delivery_report(
@@ -445,7 +559,9 @@ impl EvalService {
         if period.start_ms < 0 || period.start_ms >= period.end_ms {
             return Err(invalid("skill delivery requires a nonempty period"));
         }
-        read_snapshot(store, options, |snapshot| report(snapshot, scope, period))
+        read_snapshot(store, options, |snapshot| {
+            report(snapshot, scope, period, self.recorded_artifacts.as_deref())
+        })
     }
 }
 
@@ -453,6 +569,7 @@ fn report(
     snapshot: &dyn ReadSnapshot,
     scope: &SkillDeliveryScope,
     period: SkillDeliveryPeriod,
+    artifacts: Option<&ArtifactService>,
 ) -> Result<SkillDeliveryReport, StorageError> {
     let (native_scope, project, workspace_only) = match scope {
         SkillDeliveryScope::All => (SessionScope::All, None, false),
@@ -499,7 +616,7 @@ fn report(
             {
                 continue;
             }
-            let Some(evidence) = session_evidence(snapshot, &session, period)? else {
+            let Some(evidence) = session_evidence(snapshot, &session, period, artifacts)? else {
                 continue;
             };
             result.native_sessions += 1;
@@ -515,7 +632,14 @@ fn report(
                 let opened = evidence.opened.contains(&skill);
                 counts.eligible += 1;
                 counts.delivered += u64::from(delivered);
-                counts.delivery_observed += u64::from(delivered || evidence.delivery_complete);
+                counts.delivery_observed += u64::from(
+                    delivered
+                        || evidence.delivery_complete
+                        || evidence
+                            .observed_omissions
+                            .as_ref()
+                            .is_some_and(|known| known.contains(&skill)),
+                );
                 counts.opened += u64::from(opened);
                 counts.opening_observed += u64::from(
                     opened
@@ -585,6 +709,7 @@ fn session_evidence(
     snapshot: &dyn ReadSnapshot,
     session: &StoredSession,
     period: SkillDeliveryPeriod,
+    artifacts: Option<&ArtifactService>,
 ) -> Result<Option<SessionEvidence>, StorageError> {
     let read = snapshot.sessions();
     let mut evidence = SessionEvidence {
@@ -625,7 +750,7 @@ fn session_evidence(
                 saw_turn = true;
                 if let Some(attempt) = attempt
                     && let Some((role, context)) =
-                        provider_context(snapshot, session, &entry, &attempt)?
+                        provider_context(snapshot, session, &entry, &attempt, artifacts)?
                 {
                     attempts.insert(attempt);
                     evidence.add_sources(context.sources);
@@ -655,7 +780,15 @@ fn session_evidence(
                             .filter(|row| Some(row.sequence) == effective)
                             .cloned()
                             .collect();
-                        evidence.add_sources(rows.iter().filter_map(source_row));
+                        let skill_sources: Vec<_> = rows.iter().filter_map(source_row).collect();
+                        let omissions = skill_sources
+                            .iter()
+                            .filter(|source| {
+                                matches!(source.disposition, SkillDisposition::Omitted)
+                            })
+                            .map(|source| source.skill.clone())
+                            .collect();
+                        evidence.add_sources(skill_sources);
                         use crate::protocol::records::EvalRevisionContext;
                         if let EvalRevisionContext::Exact { sources, .. } =
                             attribution::evaluate(&rows, entry.context_epoch)?
@@ -689,8 +822,9 @@ fn session_evidence(
                                 evidence.context_complete = false;
                             }
                         } else {
-                            evidence.delivery_complete = false;
+                            evidence.incomplete_delivery(omissions);
                             evidence.context_complete = false;
+                            evidence.opening_complete &= !rows.is_empty();
                         }
                     }
                 }
@@ -705,8 +839,14 @@ fn session_evidence(
                 if !is_skill_read(tool_call.capability_id.as_str()) {
                     continue;
                 }
-                if let Some(mut observed) = skill_read(snapshot, session, &tool_call)? {
-                    resolve_opened_revision(snapshot, session, &tool_call, &mut observed)?;
+                if let Some(mut observed) = skill_read(snapshot, session, &tool_call, artifacts)? {
+                    resolve_opened_revision(
+                        snapshot,
+                        session,
+                        &tool_call,
+                        &mut observed,
+                        artifacts,
+                    )?;
                     if let Some(revision) = observed.revision {
                         evidence.opened.insert(SkillRevision {
                             instruction_id: observed.instruction_id,
@@ -727,6 +867,6 @@ fn session_evidence(
     evidence.delivery_complete &= saw_turn;
     evidence.context_complete &= saw_turn;
     // Without a witnessed native turn, silence in the transcript is not a proven absence.
-    evidence.opening_complete = saw_turn && evidence.delivery_complete;
+    evidence.opening_complete &= saw_turn;
     Ok(active.then_some(evidence))
 }

@@ -23,7 +23,7 @@ use devworks_core::{
     registry::{Envelope, Mode, OperationDescriptor, SchemaRevision},
     services::{
         artifacts::{ArtifactService, host::HostArtifactPublication, version_ref},
-        evals::skill_delivery::{RecordedSkillRead, SKILL_READ_FIELD},
+        evals::skill_delivery::{RecordedSkillRead, SKILL_READ_FIELD, opened_skill},
         sessions::{
             transcript::{BatchOutcome, SessionBatch, SessionWriter},
             turn,
@@ -1959,7 +1959,7 @@ pub(crate) fn dispatch_step(
     if cancellation.is_some_and(Cancellation::is_cancelled) {
         return Err(StorageError::Cancelled);
     }
-    let mut opened_skill = None;
+    let mut skill_read = None;
     let (outcome, bytes) = if call.capability_id.as_str().starts_with("mcp/") {
         let alias = schemas
             .selected_mcp_tools(ctx)?
@@ -2094,17 +2094,7 @@ pub(crate) fn dispatch_step(
                 },
             ) {
                 Ok(reply @ DomainQueryReply::Result { .. }) => {
-                    if let DomainQueryReply::Result {
-                        result:
-                            devworks_core::protocol::results::OperationResult::SkillsRead { value },
-                        ..
-                    } = &reply
-                    {
-                        opened_skill = Some(RecordedSkillRead {
-                            instruction_id: value.id.clone(),
-                            revision: Some(value.revision.clone()),
-                        });
-                    }
+                    skill_read = opened_skill(&reply);
                     completed(serde_json::to_vec(&reply).map_err(invalid)?)
                 }
                 Ok(DomainQueryReply::Rejected { fault, .. }) => {
@@ -2169,14 +2159,7 @@ pub(crate) fn dispatch_step(
         }
     };
     record_response(
-        store,
-        artifacts,
-        ctx,
-        session_id,
-        key,
-        outcome,
-        bytes,
-        opened_skill,
+        store, artifacts, ctx, session_id, key, outcome, bytes, skill_read,
     )
     .map(DispatchStep::Answered)
 }

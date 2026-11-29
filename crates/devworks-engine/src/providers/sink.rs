@@ -443,16 +443,7 @@ impl ProviderSink {
             self.delegate_calls += 1;
         }
         let skill_read = if skill_delivery::is_skill_read(tool.capability_id.as_str()) {
-            devworks_core::framing::parse(call.arguments_raw.as_bytes())
-                .ok()
-                .and_then(|value| {
-                    serde_json::from_value::<devworks_core::operations::skills::ReadInput>(value)
-                        .ok()
-                })
-                .map(|input| RecordedSkillRead {
-                    instruction_id: input.instruction_id,
-                    revision: input.revision,
-                })
+            skill_delivery::decode_skill_read(call.arguments_raw.as_bytes())
         } else {
             None
         };
@@ -878,14 +869,7 @@ impl OwnedInferenceSink for ProviderSink {
                     .expect("workspace coordinator ID"),
                 )
             } else {
-                use devworks_core::settings::catalog::AgentRole;
-                AgentRole::ALL
-                    .into_iter()
-                    .chain([AgentRole::PlanReviewer])
-                    .find(|role| format!("{role:?}") == current.role)
-                    .map(|role| {
-                        devworks_core::protocol::Id::new(role.as_str()).expect("native role ID")
-                    })
+                skill_delivery::provider_role(&current.role)
             };
             let event = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
