@@ -204,6 +204,60 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     let auth = verify(&sum(&signed), &signed, &sig).unwrap();
     assert!(verify(&sum(b"another authorization"), &signed, &sig).is_err());
     assert!(verify(&sum(&signed), &signed, &[0; 64]).is_err());
+    let set_file_limit = |limit: i64| {
+        use devworks_core::settings::{
+            catalog::{ARTIFACT_MAX_FILE_KEY, descriptor},
+            model,
+        };
+        let author = owner.principal().clone();
+        write(&*f.store, move |tx| {
+            let scope = ConfigScope::Workspace;
+            let current = model::current_layer(tx.configuration(), &scope)?;
+            let key = ARTIFACT_MAX_FILE_KEY;
+            let schema = descriptor(key).unwrap().schema_ref();
+            let value = serde_json::from_value(
+                json!({"key":key, "value":{"schema":schema, "value":limit}}),
+            )
+            .unwrap();
+            let plan = model::plan(&current, &[value]);
+            let body = model::body(&plan, &author, tx.now_ms(), json!({"kind":"test"}));
+            tx.configuration().append_revision(
+                &scope,
+                model::NAMESPACE,
+                current.revision,
+                model::BODY_SCHEMA_VERSION,
+                body,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    let original_limit = read(f.store.as_ref(), |s| {
+        Ok(f.artifacts
+            .storage_status(s, &ArtifactScope::Project(project.clone()))
+            .unwrap()
+            .max_file_bytes)
+    });
+    if native.is_none() {
+        set_file_limit(4);
+        use devworks_core::services::artifacts::evidence::{Evidence, EvidenceFailure};
+        let ordinary = Evidence {
+            scope: ArtifactScope::Project(project.clone()),
+            producer: owner.principal().clone(),
+            principal_kind: "Human".into(),
+            agent_session: None,
+            root: None,
+            assignment: None,
+            title: "Ordinary evidence".into(),
+            media_type: "application/octet-stream".into(),
+            tags: vec![],
+            source: json!({"kind":"Test"}),
+        };
+        assert!(
+            matches!(f.artifacts.publish_evidence(&*f.store,ordinary,&baseline,|_,_|Ok(())),
+            Err(EvidenceFailure::Refused(fault)) if fault.target_kind == "artifact_file_limit")
+        );
+    }
     let policy = read(f.store.as_ref(), |s| {
         Ok(f.artifacts
             .storage_status(s, &ArtifactScope::Project(project.clone()))
@@ -229,6 +283,9 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         publish(BuildArm::Baseline, &baseline).unwrap(),
         publish(BuildArm::Candidate, &candidate).unwrap(),
     ];
+    if native.is_none() {
+        set_file_limit(original_limit);
+    }
     assert_ne!(images[0].sha256, images[1].sha256);
 
     let launches = Arc::new(AtomicUsize::new(0));
