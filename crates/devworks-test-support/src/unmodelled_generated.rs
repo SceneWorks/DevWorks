@@ -3584,6 +3584,9 @@ impl RunRead for Unmodelled {
     fn work_inherited_requirements(&self, _: &RootId) -> Result<Vec<Id>, StorageError> {
         unmodelled()
     }
+    fn session_assignment_live(&self, _: &RootId, _: &Id) -> Result<Option<bool>, StorageError> {
+        unmodelled()
+    }
     fn assignments(
         &self,
         _: &RootId,

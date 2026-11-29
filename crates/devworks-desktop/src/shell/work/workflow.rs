@@ -842,8 +842,10 @@ pub(crate) fn controls(
                         .map_or("unknown", |r| r.as_str())
                 ),
             );
-            if let Some(session) = &claim.owner_session_id {
-                widgets::caption(ui, format!("Owner session {}", session.as_str()));
+            if let Some(session) = &claim.owner_session_id
+                && ui.link("Open owner conversation").clicked()
+            {
+                actions.push(Action::OpenGitSession(session.as_str().into()));
             }
             if work.allocation_reused.contains(claim.id.as_str()) {
                 widgets::caption(ui, "Existing selection reused.");

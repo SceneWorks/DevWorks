@@ -499,13 +499,17 @@ pub fn settings_saved(outcome: CommandOutcome) -> Result<(), Failure> {
 // Sessions (UI-01..04, UI-11..13)
 
 pub fn sessions_list(backend: &dyn Backend, cursor: Option<&str>) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
-        Some(In::Sessions(sessions::Input::List(sessions::ListInput {
-            scope: DataScope::Workspace,
-            page: frame::page(PAGE_LIMIT.into(), cursor)?,
-            closed: None,
-        })))
-    })
+    frame::with(
+        backend,
+        Negotiate::pinned(2, "the workspace history needs session activity timestamps"),
+        || {
+            Some(In::Sessions(sessions::Input::List(sessions::ListInput {
+                scope: DataScope::Workspace,
+                page: frame::page(PAGE_LIMIT.into(), cursor)?,
+                closed: None,
+            })))
+        },
+    )
 }
 pub fn sessions(outcome: QueryOutcome) -> Result<Page<SessionRecord>, Failure> {
     match query_result(outcome)? {
@@ -519,13 +523,17 @@ pub fn sessions(outcome: QueryOutcome) -> Result<Page<SessionRecord>, Failure> {
     }
 }
 pub fn session_start(backend: &dyn Backend, title: &str) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
-        Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
-            scope: DataScope::Workspace,
-            root_id: None,
-            title: frame::text(title)?,
-        })))
-    })
+    frame::with(
+        backend,
+        Negotiate::pinned(2, "the workspace start needs session activity timestamps"),
+        || {
+            Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
+                scope: DataScope::Workspace,
+                root_id: None,
+                title: frame::text(title)?,
+            })))
+        },
+    )
 }
 pub fn started(outcome: CommandOutcome) -> Result<SessionRecord, Failure> {
     match command_result(outcome)? {
@@ -540,15 +548,22 @@ pub fn screen_context(
     screen: &str,
     context: &str,
 ) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
-        Some(In::Sessions(sessions::Input::AppendScreenContext(
-            sessions::AppendScreenContextInput {
-                session_id: frame::id(session)?,
-                screen_id: frame::id(screen)?,
-                context: frame::text(context)?,
-            },
-        )))
-    })
+    frame::with(
+        backend,
+        Negotiate::pinned(
+            23,
+            "the workspace screen notice needs its original revision",
+        ),
+        || {
+            Some(In::Sessions(sessions::Input::AppendScreenContext(
+                sessions::AppendScreenContextInput {
+                    session_id: frame::id(session)?,
+                    screen_id: frame::id(screen)?,
+                    context: frame::text(context)?,
+                },
+            )))
+        },
+    )
 }
 /// Tells `session`'s coordinator that the user is on `screen`, described by `context` and the
 /// version of the screen's local Help topic when Help has one. Blocking: run it as a task.
@@ -620,7 +635,7 @@ pub fn append_message_with_route(
     route: Option<ConversationRoutePreference>,
 ) -> Vec<u8> {
     let revision_mode = if route.is_some() {
-        Negotiate::Latest
+        Negotiate::pinned(3, "the workspace reply route travels with its message")
     } else {
         Negotiate::pinned(2, "message append without workspace routing preferences")
     };
@@ -656,8 +671,7 @@ pub fn appended(outcome: CommandOutcome) -> Result<SessionRecord, Failure> {
 // ---------------------------------------------------------------------------------------------
 // Artifacts (UI-09) and resources
 
-/// The tag that keeps a workspace attachment's conversation provenance (UI-09) until it is
-/// associated with work.
+/// The tag that identifies an attachment's conversation.
 pub fn conversation_tag(session: &str) -> Option<String> {
     let tag = format!("conversation:{session}");
     (tag.chars().count() <= devworks_core::protocol::data::MAX_ARTIFACT_TAG_CHARS).then_some(tag)
@@ -673,38 +687,17 @@ pub fn save_workspace_artifact(
     bytes: u64,
     tags: &[String],
 ) -> Vec<u8> {
-    frame::with(backend, WORKSPACE_ARTIFACT_NEGOTIATION, || {
-        artifact_save(
-            backend,
-            ArtifactCommand::Save {
-                project_id: None,
-                workspace: Some(true),
-                title: title.to_owned(),
-                media_type: media_type.to_owned(),
-                source: ArtifactSource::Upload {
-                    ticket_id: frame::id(ticket)?,
-                },
-                expected_digest: frame::text(digest)?,
-                expected_bytes: frame::text(&bytes.to_string())?,
-                tags: if tags.is_empty() {
-                    None
-                } else {
-                    Some(ArtifactTags::new(tags.to_vec()).ok()?)
-                },
-            },
-        )
-    })
+    save_artifact_upload(
+        backend,
+        None,
+        ticket,
+        title,
+        media_type,
+        (digest, bytes),
+        tags,
+    )
 }
-/// The `artifacts.save` input of one save command.
-fn artifact_save(backend: &dyn Backend, command: ArtifactCommand) -> Option<In> {
-    Some(In::Artifacts(artifacts::Input::Save(
-        ArtifactCommandRequest {
-            protocol: frame::protocol(),
-            request_key: frame::request_key(backend)?,
-            command,
-        },
-    )))
-}
+
 /// An `artifacts.save` frame storing an upload into `project` (ticket from
 /// `mint_project_upload`).
 pub fn save_project_artifact(
@@ -716,22 +709,56 @@ pub fn save_project_artifact(
     digest: &str,
     bytes: u64,
 ) -> Vec<u8> {
-    frame::with(backend, Negotiate::Initial, || {
-        artifact_save(
-            backend,
-            ArtifactCommand::Save {
-                project_id: Some(ProjectId(frame::id(project)?)),
-                workspace: None,
-                title: title.to_owned(),
-                media_type: media_type.to_owned(),
-                source: ArtifactSource::Upload {
-                    ticket_id: frame::id(ticket)?,
-                },
-                expected_digest: frame::text(digest)?,
-                expected_bytes: frame::text(&bytes.to_string())?,
-                tags: None,
+    save_artifact_upload(
+        backend,
+        Some(project),
+        ticket,
+        title,
+        media_type,
+        (digest, bytes),
+        &[],
+    )
+}
+
+/// Store an upload within the scope of its ticket. Conversation tags require revision 3.
+pub(crate) fn save_artifact_upload(
+    backend: &dyn Backend,
+    project: Option<&str>,
+    ticket: &str,
+    title: &str,
+    media_type: &str,
+    (digest, bytes): (&str, u64),
+    tags: &[String],
+) -> Vec<u8> {
+    let negotiate = if project.is_some() && tags.is_empty() {
+        Negotiate::Initial
+    } else {
+        WORKSPACE_ARTIFACT_NEGOTIATION
+    };
+    frame::with(backend, negotiate, || {
+        let command = ArtifactCommand::Save {
+            project_id: frame::lift(project.map(|id| frame::id(id).map(ProjectId)))?,
+            workspace: project.is_none().then_some(true),
+            title: title.to_owned(),
+            media_type: media_type.to_owned(),
+            source: ArtifactSource::Upload {
+                ticket_id: frame::id(ticket)?,
             },
-        )
+            expected_digest: frame::text(digest)?,
+            expected_bytes: frame::text(&bytes.to_string())?,
+            tags: if tags.is_empty() {
+                None
+            } else {
+                Some(ArtifactTags::new(tags.to_vec()).ok()?)
+            },
+        };
+        Some(In::Artifacts(artifacts::Input::Save(
+            ArtifactCommandRequest {
+                protocol: frame::protocol(),
+                request_key: frame::request_key(backend)?,
+                command,
+            },
+        )))
     })
 }
 pub fn saved_artifact(outcome: CommandOutcome) -> Result<ArtifactRecord, Failure> {
@@ -1342,11 +1369,18 @@ pub fn route_models(
     }
 }
 pub fn session_get(backend: &dyn Backend, session: &str) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
-        Some(In::Sessions(sessions::Input::Get(sessions::GetInput {
-            session_id: frame::id(session)?,
-        })))
-    })
+    frame::with(
+        backend,
+        Negotiate::pinned(
+            devworks_core::services::sessions::SCOPED_GET_REVISION,
+            "conversation editing requires authoritative project scope and input availability",
+        ),
+        || {
+            Some(In::Sessions(sessions::Input::Get(sessions::GetInput {
+                session_id: frame::id(session)?,
+            })))
+        },
+    )
 }
 pub fn session_record(outcome: QueryOutcome) -> Result<SessionRecord, Failure> {
     match query_result(outcome)? {
@@ -1414,6 +1448,17 @@ pub fn router_route(
     intent: &RouteIntent,
     effort: &EffortName,
 ) -> Vec<u8> {
+    router_route_for(backend, session, context_epoch, intent, effort, &[])
+}
+
+pub(crate) fn router_route_for(
+    backend: &dyn Backend,
+    session: &str,
+    context_epoch: i64,
+    intent: &RouteIntent,
+    effort: &EffortName,
+    required: &[&str],
+) -> Vec<u8> {
     frame::with(backend, Negotiate::Latest, || {
         Some(In::Router(router::Input::Route(router::RouteInput {
             session_id: frame::id(session)?,
@@ -1421,7 +1466,12 @@ pub fn router_route(
             expected_pin_revision: Some(frame::number(0)?),
             intent: intent.clone(),
             effort: effort.clone(),
-            required_capabilities: BoundedList(Vec::new()),
+            required_capabilities: BoundedList(
+                required
+                    .iter()
+                    .map(|value| frame::text(value))
+                    .collect::<Option<_>>()?,
+            ),
         })))
     })
 }

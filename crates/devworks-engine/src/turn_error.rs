@@ -30,9 +30,17 @@ pub enum TurnError {
     Worker(String),
 }
 
+pub(crate) const SESSION_ROUTE_PIN: &str = "session_route_pin";
+
 impl From<StorageError> for TurnError {
     fn from(error: StorageError) -> Self {
-        Self::Store(error)
+        if matches!(&error, StorageError::RevisionConflict(conflict)
+            if conflict.target_kind == SESSION_ROUTE_PIN)
+        {
+            Self::RouteChanged
+        } else {
+            Self::Store(error)
+        }
     }
 }
 

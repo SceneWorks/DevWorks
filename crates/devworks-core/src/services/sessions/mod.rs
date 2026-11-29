@@ -51,6 +51,9 @@ pub mod transcript;
 pub mod turn;
 pub mod workspace_reply;
 
+/// The revision of `sessions.get` with authoritative project and input availability metadata.
+pub const SCOPED_GET_REVISION: u32 = 33;
+
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::{OperationInput, sessions as ops};
@@ -151,6 +154,8 @@ pub fn session_record(s: &StoredSession, last_entry_ms: Option<i64>) -> SessionR
         closed: s.closed(),
         created_at_ms: Some(counter(s.created_at_ms)),
         last_activity_ms: Some(counter(last)),
+        project_id: s.project_id.clone(),
+        accepts_input: None,
     }
 }
 
@@ -1140,9 +1145,21 @@ impl QueryHandler for SessionService {
             ops::Input::List(i) => self.list(snapshot, ctx, i),
             ops::Input::Get(i) => visible_session(snapshot.sessions(), ctx, &i.session_id)
                 .and_then(|s| {
-                    Ok(OperationResult::SessionsGet {
-                        value: record_from(snapshot.sessions(), &s)?,
-                    })
+                    let mut value = record_from(snapshot.sessions(), &s)?;
+                    if query.schema_revision().0 >= SCOPED_GET_REVISION {
+                        let live = match s.root_id.as_ref().filter(|_| !s.closed()) {
+                            Some(root) => snapshot
+                                .runs()
+                                .session_assignment_live(root, &s.id)?
+                                .unwrap_or(true),
+                            None => true,
+                        };
+                        let workspace_owner = s.project_id.is_some()
+                            || ctx.principal_kind() != PrincipalKind::Human
+                            || ctx.principal() == &s.created_by;
+                        value.accepts_input = Some(!s.closed() && live && workspace_owner);
+                    }
+                    Ok(OperationResult::SessionsGet { value })
                 }),
             ops::Input::Transcript(i) => self.transcript(snapshot, ctx, query, i),
             ops::Input::Briefing(i) => self.briefing(snapshot, ctx, i),

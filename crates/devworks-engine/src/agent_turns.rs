@@ -6,7 +6,7 @@ use devworks_core::ports::IdKind;
 use devworks_core::ports::storage::{
     ActivationOutcome, ActivationPurpose, ApplicationStore, ArtifactScope, AssignmentPurpose,
     AssignmentState, Cancellation, DeliveryFilter, ReadOptions, StorageError, StoredEpoch,
-    WriteOptions, read_snapshot, run_write,
+    StoredPin, WriteOptions, read_snapshot, run_write,
 };
 use devworks_core::ports::usage::{PriceQuery, PriceResolver};
 use devworks_core::protocol::provider::{
@@ -18,6 +18,7 @@ use devworks_core::protocol::provider::{
 };
 use devworks_core::protocol::records::{AgentRecord, EffortName, RouteChoice, RouteIntent};
 use devworks_core::protocol::results::{DomainDecision, OperationResult};
+use devworks_core::protocol::support::RevisionDimension;
 use devworks_core::protocol::{
     AttemptId, CommandReply, Counter, Id, OperationState, ProjectId, Protocol, RetryAdvice,
     Revision,
@@ -876,8 +877,13 @@ async fn run_native_loop(
             continue;
         }
         let invocation = {
-            let (engine, ctx, binding, head) =
-                (engine.clone(), ctx.clone(), binding.clone(), head.clone());
+            let (engine, ctx, binding, head, route) = (
+                engine.clone(),
+                ctx.clone(),
+                binding.clone(),
+                head.clone(),
+                route.clone(),
+            );
             tokio::task::spawn_blocking(move || {
                 plan_generation_window(&engine, &ctx, &route, &binding, &head, window)
             })
@@ -929,6 +935,23 @@ async fn run_native_loop(
             Err(error) => return Err(error.into()),
         };
         stale_refusals = None;
+        use devworks_core::services::usage::{accounting::Admission, host::DriveOutcome};
+        if matches!(
+            progress.provider.accounting,
+            DriveOutcome::Refused(Admission::SourceChanged(_))
+        ) {
+            let session = session_id.clone();
+            let changed = store::read(engine.store(), move |read| {
+                Ok(read
+                    .router()
+                    .session_pin(&session)?
+                    .is_some_and(|pin| !route_pin_matches(&pin, &route)))
+            })
+            .await?;
+            if changed {
+                return Err(TurnError::RouteChanged);
+            }
+        }
         if let Some(sequence) = progress.provider.result.turn_start_sequence {
             turn_progress.input_sequence = sequence;
         }
@@ -2901,6 +2924,29 @@ fn publish_first_context_until(
     Ok((head, binding))
 }
 
+fn route_pin_matches(pin: &StoredPin, route: &RouteChoice) -> bool {
+    pin.pin_id == route.pin_id && pin.revision == route.pin_revision.get()
+}
+
+fn require_route_pin(
+    session: &Id,
+    pin: &StoredPin,
+    route: &RouteChoice,
+) -> Result<(), StorageError> {
+    if route_pin_matches(pin, route) {
+        return Ok(());
+    }
+    let current = Revision::new(pin.revision)
+        .map_err(|_| StorageError::InvalidRecord("stored route pin revision".into()))?;
+    Err(StorageError::conflict(
+        RevisionDimension::Configuration,
+        crate::turn_error::SESSION_ROUTE_PIN,
+        session.clone(),
+        route.pin_revision.clone(),
+        current,
+    ))
+}
+
 /// Validate the first durable pin and derive the native binding shared by new conversations.
 pub(crate) fn initial_route_binding(
     engine: &TurnEngine,
@@ -2924,9 +2970,8 @@ pub(crate) fn initial_route_binding(
             .router()
             .route_model(&route.model_id)?
             .ok_or(StorageError::ScopeDenied)?;
-        if pin.pin_id != route.pin_id
-            || pin.revision != route.pin_revision.get()
-            || connection.id != pin.connection_id
+        require_route_pin(session_id, &pin, route)?;
+        if connection.id != pin.connection_id
             || session.context_epoch != 0
             || connection.account_revision < 1
         {
@@ -3190,9 +3235,8 @@ fn plan_request(
             }
             None
         };
-        if pin.pin_id != route.pin_id
-            || pin.revision != route.pin_revision.get()
-            || pin.model_id != binding.model_id
+        require_route_pin(session_id, &pin, route)?;
+        if pin.model_id != binding.model_id
             || pin.connection_id != binding.connection_id
             || connection.account_revision != binding.account_revision.get()
             || serde_json::from_value::<EndpointProfile>(Value::String(connection.profile.clone()))

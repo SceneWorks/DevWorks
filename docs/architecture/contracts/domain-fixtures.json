@@ -16231,5 +16231,117 @@
     "raw": "{\"kind\":\"github.poll_status\",\"value\":{\"repositoryId\":\"id-a\",\"endpoints\":[{\"endpoint\":\"fixture\",\"state\":\"fixture\",\"nextPollAtMs\":\"0\"}],\"intake\":{\"items\":[{\"remoteIssueNumber\":\"1\",\"sourceRevision\":\"fixture\",\"state\":\"fixture\",\"url\":\"https://github.com/Acme/kit/issues/42\"}],\"hasMore\":false},\"intervalSeconds\":\"1\",\"nextAdmissionAtMs\":\"0\"}}",
     "typedValid": false,
     "schemaValid": false
+  },
+  {
+    "id": "r33-input-sessions.get",
+    "entry": "domain-request.r33",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"sessions.get\",\"sessionId\":\"id-a\"},\"schemaRevision\":33}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.get-project",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.get\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.get-workspace",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.get\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"acceptsInput\":true}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.get-retired",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.get\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":false,\"rootId\":\"root-a\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r1-session-scope",
+    "entry": "operation-result",
+    "raw": "{\"kind\":\"sessions.get\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-r2-session-scope",
+    "entry": "operation-result.r2",
+    "raw": "{\"kind\":\"sessions.get\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "r33-input-sessions.list",
+    "entry": "domain-request.r33",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"sessions.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":33}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.list",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.list\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-input-sessions.start",
+    "entry": "domain-request.r33",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"sessions.start\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\"},\"schemaRevision\":33}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.start",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.start\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-input-sessions.end",
+    "entry": "domain-request.r33",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"sessions.end\",\"sessionId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":33}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.end",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.end\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-input-sessions.append_message",
+    "entry": "session-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":33,\"replyRoute\":{\"intent\":{\"kind\":\"DevWorksAuto\"},\"effort\":\"Default\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-input-sessions.append_screen_context",
+    "entry": "domain-request.r33",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"sessions.append_screen_context\",\"sessionId\":\"id-a\",\"screenId\":\"id-a\",\"context\":\"fixture\"},\"schemaRevision\":33}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.append_message",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.append_message\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r33-result-sessions.append_screen_context",
+    "entry": "operation-result.r33",
+    "raw": "{\"kind\":\"sessions.append_screen_context\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": true,
+    "schemaValid": true
   }
 ]
