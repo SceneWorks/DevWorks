@@ -38,7 +38,7 @@ pub struct ReleasePair {
 pub struct AuthorizedPair {
     pair: ReleasePair,
     identity: Digest,
-    preparation: Option<String>,
+    proposal: Option<(super::adoption::Change, String)>,
     staged_release: Option<super::trial::StagedBuild>,
 }
 impl AuthorizedPair {
@@ -115,7 +115,7 @@ impl AuthorizedPair {
         .try_into()
         .map_err(|_| "invalid package identity")?;
         let mut selection = Self::checked(pair, identity)?;
-        selection.preparation = Some(update.preparation.clone());
+        selection.proposal = Some((update.change.clone(), update.preparation.clone()));
         selection.staged_release = Some(
             crate::services::evals::trial::StagedBuild::from_stage(&update.stage)
                 .ok_or("invalid signed package identity")?,
@@ -144,7 +144,7 @@ impl AuthorizedPair {
         Ok(Self {
             pair,
             identity,
-            preparation: None,
+            proposal: None,
             staged_release: None,
         })
     }
@@ -186,8 +186,8 @@ impl AuthorizedPair {
             worker_protocol: self.pair.worker_protocol,
         })
     }
-    pub fn preparation(&self) -> Option<&str> {
-        self.preparation.as_deref()
+    pub fn proposal(&self) -> Option<&(super::adoption::Change, String)> {
+        self.proposal.as_ref()
     }
     pub fn revision(&self, role: BuildArm) -> SubjectRevision {
         self.image(role).revision.clone()

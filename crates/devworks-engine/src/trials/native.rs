@@ -635,6 +635,7 @@ impl NativeTrials {
             .as_ref()
             .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
         let project = project(ctx, self.store.as_ref())?;
+        self.authorize_build_case(host, &controls, case).await?;
         let roles = [BuildArm::Baseline, BuildArm::Candidate];
         let ids = roles.map(|role| opaque("build-arm", &(&controls.id, role)));
         let mut arms = Vec::new();
@@ -664,6 +665,28 @@ impl NativeTrials {
         }
         self.begin_arms(ctx, arms, case, repetitions, None).await?;
         Ok(ids)
+    }
+    async fn authorize_build_case(
+        &self,
+        host: &build::BuildTrials,
+        arm: &TrialArm,
+        case: &FrozenTrial,
+    ) -> Result<(), StorageError> {
+        let Some((change, prepared)) = host.authority.proposal().cloned() else {
+            return Ok(());
+        };
+        let arm = arm.clone();
+        let case = case.clone();
+        store::read(&self.store, move |read| {
+            let scope = devworks_core::ports::storage::ConfigScope::Workspace;
+            if devworks_core::services::evals::adoption::preparation(read, &scope, &change)?
+                != prepared
+            {
+                return Err(StorageError::ViewUnavailable);
+            }
+            authorize_case(read, &scope, &change.subject, &arm, &case)
+        })
+        .await
     }
     pub fn with_builds(mut self, builds: build::BuildTrials) -> Self {
         self.builds = Some(builds);
@@ -720,8 +743,8 @@ impl NativeTrials {
                             self.builds
                                 .as_ref()?
                                 .authority
-                                .preparation()
-                                .map(str::to_owned)
+                                .proposal()
+                                .map(|(_, prepared)| prepared.clone())
                         }),
                         build,
                         instruction: instruction.clone(),
@@ -865,6 +888,11 @@ impl NativeTrials {
         {
             return Ok(old);
         }
+        if m.build.is_some()
+            && let Some(host) = &self.builds
+        {
+            self.authorize_build_case(host, &m.arm, case).await?;
+        }
         let mut workspace = self.workspace.clone();
         if let Some(bound) = &m.instruction
             && let Some(settings) = &bound.settings
@@ -998,7 +1026,11 @@ impl NativeTrials {
                     grant,
                     arm: &execution.arm,
                     route: selected.clone(),
-                    skill_catalog: workspace.skills.as_ref().and_then(|set| set.stamp.as_ref()).map(|stamp| stamp.text_block().text),
+                    skill_catalog: workspace
+                        .skills
+                        .as_ref()
+                        .and_then(|set| set.stamp.as_ref())
+                        .map(|stamp| stamp.text_block().text),
                 };
                 run_one_with_worker(
                     &campaign,
@@ -1380,7 +1412,8 @@ fn receipt(
         )),
         other: digest(&(
             arm.temperature,
-            if field_model || m.build.is_some()
+            if field_model
+                || m.build.is_some()
                 || m.instruction
                     .as_ref()
                     .is_some_and(|binding| binding.skill.is_some())
