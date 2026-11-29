@@ -243,19 +243,17 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         },
     })
     .unwrap();
-    use devworks_core::services::evals::comparison::*;
-    let measurement = MeasurementRevision {
-        suite_id: id("development-suite"),
-        suite_revision: Revision::new(1).unwrap(),
-        suite_content: sum(b"development-suite-1"),
-        cases: case.case_identity(),
-        fixtures: case.fixture_digest(),
-        grader: case.measurement_digest(&id("completion")),
-        judge: None,
-        accepted_exceptions: sum(b"[]"),
-        session_evaluator: sum(b"development native evaluation"),
-        mcp_evaluator: None,
+    use devworks_core::protocol::{
+        records::{EvalSubjectKind, EvalSubjectRef},
+        support::BoundedText,
     };
+    use devworks_core::services::evals::comparison::*;
+    let subject = EvalSubjectRef {
+        kind: EvalSubjectKind::Build,
+        name: BoundedText("DevWorks".into()),
+    };
+    let suite = build_update_stage::approved_suite(&f, subject.clone(), &case, artifact);
+    let measurement = suite.measurement;
     let arm = TrialArm {
         id: id("experiment-a"),
         subject: id("devworks-app"),
@@ -409,11 +407,6 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     assert_eq!(receipts[0].snapshot, receipts[1].snapshot);
     assert_ne!(receipts[0].id, receipts[1].id);
     if native.is_some() {
-        use devworks_core::protocol::{
-            records::{EvalSubjectKind, EvalSubjectRef},
-            support::{BoundedText, Probability},
-        };
-        let check = id("completion");
         let definition = ComparisonDefinition {
             subject: SubjectComparison {
                 subject: EvalSubjectRef {
@@ -425,20 +418,8 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
                 candidate: grant.candidate.revision.clone(),
             },
             measurement,
-            target_metric: check.clone(),
-            metrics: vec![MetricDefinition {
-                check_id: check,
-                source: MetricSource::RecordedCheck,
-                direction: MetricDirection::HigherIsBetter,
-                method: MetricMethod::DifferenceInMeanRunPassRates,
-                uncertainty: UncertaintyMethod::Hoeffding,
-                confidence: Probability::new(0.95).unwrap(),
-                minimum_effect: Probability::new(0.1).unwrap(),
-                minimum_sample: 2,
-                minimum_coverage: Probability::new(1.).unwrap(),
-                provisional: false,
-                require_held_out_cases: false,
-            }],
+            target_metric: suite.target_metric,
+            metrics: suite.metrics,
             design: ComparisonDesign::MatchedTrials {
                 settings: receipts[0].settings.clone(),
                 cases: vec![FrozenCase {
@@ -454,7 +435,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         let evidence = read(f.store.as_ref(), |s| {
             compare_recorded(
                 s,
-                definition,
+                definition.clone(),
                 &ComparisonCohorts::NativeTrials {
                     project_id: project.clone(),
                     pairs: vec![NativeTrialPair {
@@ -472,7 +453,6 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             assert_eq!(arm.coverage.graded.get(), 1);
             assert_eq!(arm.coverage.passed.get(), 0);
         }
-        let fields = &receipts[0];
         for arm in &receipts {
             assert_eq!(
                 arm.proposal_preparation.as_ref(),
@@ -480,18 +460,6 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             );
             assert_eq!(arm.verified_subject.as_ref().unwrap().name.0, "DevWorks");
         }
-        let subject = SubjectComparison {
-            subject: selected.change.subject.clone(),
-            source_id: selected.change.source_id.clone(),
-            baseline: selected.change.baseline.clone().unwrap(),
-            candidate: selected.change.candidate.clone(),
-        };
-        let definition = PairedContrastDefinition {
-            subject,
-            snapshot: fields.snapshot.clone(),
-            fixture: Some(fields.fixture.clone()),
-            settings: fields.settings.clone(),
-        };
         let supervisor = devworks_engine::evals::EvalSupervisor::new(
             f.store.clone(),
             Arc::new(devworks_core::services::evals::EvalService::new(
@@ -501,15 +469,18 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             vec![],
         );
         supervisor
-            .record_proposal_contrast(
+            .record_proposal_comparison(
                 &workspace,
                 ConfigScope::Workspace,
                 selected.change.clone(),
                 selected.preparation.clone(),
                 project.clone(),
                 definition,
-                vec![receipts[0].id.clone()],
-                vec![receipts[1].id.clone()],
+                vec![NativeTrialPair {
+                    case_id: id("public-case"),
+                    baseline_run: receipts[0].id.clone(),
+                    candidate_run: receipts[1].id.clone(),
+                }],
                 vec![],
             )
             .await
@@ -519,8 +490,8 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             .unwrap()
             .evaluation
             .unwrap();
-        assert_eq!(review["subjects"][0]["label"], "unvalidated");
-        assert!(review["subjects"][0]["pairedContrast"]["evidenceDigest"].is_string());
+        assert_eq!(review["subjects"][0]["label"], "inconclusive");
+        assert!(review["subjects"][0]["suites"][0]["comparison"]["evidenceDigest"].is_string());
         assert!(updater.pending_approval().unwrap().is_none());
         for arm in &receipts {
             println!(

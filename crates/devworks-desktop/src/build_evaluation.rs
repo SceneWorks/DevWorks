@@ -8,17 +8,14 @@ use devworks_core::{
         Id, Revision,
         provider::{ArtifactRef, Digest},
     },
-    services::{
-        artifacts::version_ref,
-        evals::{adoption, comparison::*, measurement},
-        update::BuildEvaluationCandidate,
-    },
+    services::{artifacts::version_ref, evals::comparison::*, update::BuildEvaluationCandidate},
 };
 use devworks_engine::{
     Runtime,
     trials::{
         FrozenTrial, Grade, TrialCase,
         build::{AuthorizedPair, BuildTrials},
+        measurement::FrozenMeasurement,
         native::{SubjectField, TrialArm},
     },
 };
@@ -111,72 +108,24 @@ pub(super) fn run(
     let images = [experiment.baseline, experiment.candidate];
     let grant =
         AuthorizedPair::from_verified_update(&stage, image, proposal, project.clone(), &images)?;
-    let suite_revisions = read_snapshot(store, &ReadOptions::default(), |s| {
-        adoption::applicable_suites(s, &ConfigScope::Workspace, &stage.change.subject)
-    })
-    .map_err(|e| e.to_string())?;
-    let mut cases = Vec::new();
-    let suite = match (&experiment.suite, suite_revisions.is_empty()) {
-        (None, true) => {
-            cases.push((
-                Id::new("public-file-list")?,
-                CaseOrigin::Motivating,
-                public_case()?,
-            ));
-            None
-        }
-        (Some(name), false) => {
-            let (item, revision) = suite_revisions
-                .iter()
-                .find(|(i, _)| &i.id == name)
-                .ok_or("The selected suite is no longer applicable.")?;
-            let suite = measurement::resolve(item, revision)
-                .map_err(|e| e.to_string())?
-                .ok_or("The selected suite has no approved measurement.")?;
-            let resources = revision
-                .resources
-                .as_array()
-                .ok_or("The suite resources are unavailable.")?;
-            if suite.unknown_case_projects != 0 || suite.case_projects.is_empty() {
-                return Err("The approved suite must declare each frozen case.".into());
-            }
-            for (path, expected) in &suite.case_projects {
-                let resource = resources
-                    .iter()
-                    .find(|r| r["path"] == path.as_str())
-                    .ok_or("An approved suite case is unavailable.")?;
-                let artifact: ArtifactRef = serde_json::from_value(resource["artifact"].clone())
-                    .map_err(|_| "Invalid suite case artifact.")?;
-                if resource["sha256"] != artifact.sha256.as_str() {
-                    return Err("The suite case digest changed.".into());
-                }
-                let case: TrialCase = serde_json::from_slice(&read(&artifact, 4 * 1024 * 1024)?)
-                    .map_err(|_| "The suite case lacks a frozen native trial fixture.")?;
-                let frozen = FrozenTrial::freeze(case)?;
-                if expected.case_identity != frozen.case_identity()
-                    || expected.snapshot.as_ref().map(Digest::as_str) != Some(frozen.identity())
-                    || expected.fixture.as_ref() != Some(&frozen.fixture_digest())
-                {
-                    return Err("The suite case differs from its approved snapshot.".into());
-                }
-                cases.push((
-                    Id::new(format!("case-{}", frozen.case_identity().as_str()))?,
-                    if expected.project == project {
-                        CaseOrigin::Motivating
-                    } else {
-                        CaseOrigin::Independent
-                    },
-                    frozen,
-                ));
-            }
-            Some(suite)
-        }
-        _ => {
-            return Err(
-                "The experiment must select an applicable suite when the proposal has one.".into(),
-            );
-        }
+    let suite = FrozenMeasurement::load(
+        runtime,
+        &ConfigScope::Workspace,
+        &stage.change,
+        ctx,
+        experiment.suite.as_ref(),
+    )?;
+    let cases: Vec<_> = match &suite {
+        Some(suite) => suite
+            .cases
+            .iter()
+            .map(|c| (c.id.clone(), c.frozen.clone()))
+            .collect(),
+        None => vec![(Id::new("public-file-list")?, public_case()?)],
     };
+    if cases.len() * usize::from(experiment.repetitions) > 1000 {
+        return Err("The paired comparison supports up to 1,000 trials per arm.".into());
+    }
     let service = runtime
         .trial_executor(
             "/usr/bin/git".into(),
@@ -199,19 +148,18 @@ pub(super) fn run(
     };
     let check = suite
         .as_ref()
-        .map(|s| s.target_metric.clone())
+        .map(|s| s.suite.target_metric.clone())
         .unwrap_or(Id::new("completion")?);
     let binding = suite
         .as_ref()
-        .map(|s| s.measurement.binding())
+        .map(|s| s.suite.measurement.binding())
         .transpose()
         .map_err(|e| e.to_string())?;
     handle.block_on(async {
         let mut pairs = Vec::new();
-        let mut definitions = Vec::new();
         let mut settings = None;
         let mut unavailable = None;
-        for (case_id, origin, case) in &cases {
+        for (case_id, case) in &cases {
             let identity = devworks_core::fingerprint::canonical_digest(&serde_json::json!([
                 proposal,
                 reference,
@@ -235,14 +183,6 @@ pub(super) fn run(
                 .begin_build_pair(ctx, arm, images.clone(), case, experiment.repetitions)
                 .await
                 .map_err(|e| e.to_string())?;
-            definitions.push(FrozenCase {
-                id: case_id.clone(),
-                snapshot: Digest::try_from(case.identity().to_owned())?,
-                fixture: case.fixture_digest(),
-                origin: *origin,
-                trial_measurement: Some(case.measurement_digest(&check)),
-                case_identity: Some(case.case_identity()),
-            });
             for index in 1..=experiment.repetitions {
                 let baseline = service
                     .repetition(ctx, &campaigns[0], index, Cancellation::new())
@@ -275,16 +215,7 @@ pub(super) fn run(
         }
         let settings = settings.ok_or("No native trials were selected.")?;
         if let Some(suite) = suite {
-            let definition = ComparisonDefinition {
-                subject,
-                measurement: suite.measurement,
-                metrics: suite.metrics,
-                target_metric: suite.target_metric,
-                design: ComparisonDesign::MatchedTrials {
-                    settings,
-                    cases: definitions,
-                },
-            };
+            let definition = suite.definition(&stage.change, settings)?;
             runtime
                 .evals()
                 .record_proposal_comparison(
@@ -300,11 +231,11 @@ pub(super) fn run(
                 .await
                 .map_err(|e| e.to_string())?;
         } else if unavailable.is_none() {
-            let case = &definitions[0];
+            let case = &cases[0].1;
             let definition = PairedContrastDefinition {
                 subject,
-                snapshot: case.snapshot.clone(),
-                fixture: Some(case.fixture.clone()),
+                snapshot: case.identity().to_owned().try_into()?,
+                fixture: Some(case.fixture_digest()),
                 settings,
             };
             let (baseline, candidate) = pairs
