@@ -318,6 +318,10 @@ pub fn record_assessment(
             body: json!(review),
             calibration: None,
         })?;
+        let scope=ConfigScope::Project(project.clone());
+        let key=format!("eval.failure.assessment.{}",sample.fingerprint.as_str());
+        let current=tx.configuration().current(&scope,&key)?;
+        tx.configuration().append_revision(&scope,&key,current.map_or(1,|r|r.revision),1,json!({"review":review.id}))?;
     }
     Ok(review)
 }

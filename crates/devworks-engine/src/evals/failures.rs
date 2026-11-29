@@ -143,6 +143,8 @@ impl Runtime {
                     .ok_or(StorageError::ScopeDenied)?;
                 let review: ReviewedFailure =
                     serde_json::from_value(row).map_err(|_| bad("invalid stored review"))?;
+                let latest=read.configuration().current(&ConfigScope::Project(drafts.project.clone()),&format!("eval.failure.assessment.{}",review.fingerprint.as_str()))?;
+                if latest.as_ref().is_none_or(|entry|entry.body["review"]!=json!(id)){return Err(bad("A later failure assessment supersedes this review"));}
                 if review.id != *id
                     || review.project != drafts.project
                     || review.assessment != Assessment::ObservedBehavior

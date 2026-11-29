@@ -90,27 +90,7 @@ pub fn applicable_suites(
             else {
                 continue;
             };
-            if item.origin == InstructionOrigin::Package {
-                let package: &Value = &revision.origin["packageOrigin"];
-                let Some(owner) = package["packageId"].as_str() else {
-                    continue;
-                };
-                let Some(installed) = snapshot.packages().package(owner)? else {
-                    continue;
-                };
-                if !installed.installed
-                    || !installed.enabled
-                    || installed.active_digest.as_deref() != package["manifestDigest"].as_str()
-                    || scope.project_id().is_none_or(|p| {
-                        crate::services::packages::policy::project_disabled(
-                            &installed,
-                            p.0.as_str(),
-                        )
-                    })
-                {
-                    continue;
-                }
-            }
+            if item.origin==InstructionOrigin::Package && !crate::services::instructions::package_suites::active_for_scope(snapshot.packages(),scope,&revision)?{continue;}
             let Some(suite) = measurement::resolve(item, &revision)? else {
                 continue;
             };

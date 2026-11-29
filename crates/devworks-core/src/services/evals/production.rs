@@ -106,15 +106,25 @@ pub fn prepared_sources(
         } else {
             None
         };
-        let (rev, digest) = if let Some(row) = row {
-            (row.revision, row.content_digest)
-        } else {
-            (
-                actual.source.revision.get(),
-                canonical_digest(&actual.source.value.value.0)
-                    .map_err(|_| super::invalid("role material"))?,
-            )
-        };
+        // Instruction approval and a direct settings save can both mirror the same text.
+        // The native owner journal distinguishes their independently numbered revisions.
+        let setting_digest=canonical_digest(&actual.source.value.value.0).map_err(|_|super::invalid("role material"))?;
+        let mut after=0;let mut latest=None;
+        loop{
+            let events=read.history().page(&crate::ports::storage::EventFilter::Aggregate{kind:"eval_adoption".into(),id:id.as_str().into()},after,100)?;
+            for event in events.events{
+                if event.kind=="EvalSubjectAdopted" && event.payload["scope"]==scope.key(){latest=Some(event.payload);}
+            }
+            if !events.has_more{break;}after=events.next_after;
+        }
+        let (rev,digest)=if let Some(event)=latest {
+            let candidate:super::comparison::SubjectRevision=serde_json::from_value(event["subject"]["candidate"].clone()).map_err(|_|super::invalid("role adoption"))?;
+            let exact=if event["evidence"]["owner"]=="settings"{
+                candidate.revision.get()<=actual.source.revision.get() && candidate.content.as_str()==setting_digest
+            }else{row.as_ref().is_some_and(|r|r.revision==candidate.revision.get() && r.content_digest==candidate.content.as_str())};
+            if !exact{return Ok(None);}
+            (candidate.revision.get(),candidate.content.as_str().to_owned())
+        }else if let Some(row)=row{(row.revision,row.content_digest)}else{(actual.source.revision.get(),setting_digest)};
         add(&mut out, "eval.role", id, rev, &digest);
     } else if delivery.role_instruction_digest == sha256_hex(b"") {
         out.push(absent("eval.role"));
