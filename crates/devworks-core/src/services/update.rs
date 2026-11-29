@@ -127,12 +127,40 @@ impl UpdateService {
     }
 
     pub fn status(&self, ctx: &InvocationContext) -> Result<UpdateStatus, StorageError> {
+        self.read_status(ctx, None)
+    }
+
+    /// Resolve the selected offer and its comparison together when a human opens the review.
+    pub fn review(
+        &self,
+        ctx: &InvocationContext,
+        proposal: &Id,
+    ) -> Result<UpdateStatus, StorageError> {
+        self.read_status(ctx, Some(proposal))
+    }
+
+    fn read_status(
+        &self,
+        ctx: &InvocationContext,
+        proposal: Option<&Id>,
+    ) -> Result<UpdateStatus, StorageError> {
         let (state, evaluation) = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
             update_reader(read, ctx)?;
             let state = read.updates()?.update_state()?;
-            let evaluation = if let (Some(current), Some(old)) =
-                (&state.update, &self.running.installed_binary_digest)
-            {
+            let evaluation = if let Some(proposal) = proposal {
+                let current = state
+                    .update
+                    .as_ref()
+                    .filter(|update| &update.proposal_id == proposal)
+                    .ok_or(StorageError::ViewUnavailable)?;
+                let old = self
+                    .running
+                    .installed_binary_digest
+                    .as_ref()
+                    .ok_or(StorageError::ViewUnavailable)?;
+                if !self.qualifies(&state, read.stamp().now_ms) {
+                    return Err(StorageError::ViewUnavailable);
+                }
                 Some(build_review(
                     &mut Reader::Snapshot(read),
                     &read.stamp().store_id,

@@ -113,7 +113,7 @@ pub struct ApprovalText {
 }
 
 /// Show measured behavior and coverage alongside the signed-off result.
-fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
+pub(crate) fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or("unknown").to_owned();
     ui.strong(format!(
         "{} · {}",

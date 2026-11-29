@@ -1259,6 +1259,13 @@ impl Backend for DesktopBackend {
             .map_err(|error| error.to_string())
     }
 
+    fn review_app_update(&self, proposal: &Id) -> Result<UpdateStatus, String> {
+        self.host
+            .updates
+            .review(&self.host.ctx, proposal)
+            .map_err(|error| error.to_string())
+    }
+
     fn poll_updates(&self, manual: bool) -> Result<(), String> {
         self.host
             .updates

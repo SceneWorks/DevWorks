@@ -1183,10 +1183,7 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
         claim: Mutex::new(None),
         round: AtomicUsize::default(),
     });
-    let mut ports = workspace_ports(&fx, wire.clone());
-    ports.config.providers = ports.config.providers.take().map(|providers| {
-        providers.with_schema_validator(Arc::new(devworks_adapters::packages::JsonSchemaValidator))
-    });
+    let ports = dream_ports(&fx, wire.clone());
     let scope = KnowledgeScope::Project(ProjectId(id("project-a")));
     fx.tx({
         let scope = scope.clone();
@@ -1234,12 +1231,17 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
         }}).await;
         let actions=read(&*fx.store,|s|s.dreaming()?.dream_actions(&run.id,None,20));
         let proposals:Vec<_>=actions.iter().filter_map(|a|a.action["result"]["proposalId"].as_str().map(id)).collect();
-        assert_eq!(proposals.len(),3,"{actions:?}");
+        assert_eq!(proposals.len(),3,"{:?} {:?} {actions:?}",run.phase,run.report);
         for (n,id) in proposals.iter().enumerate() {
             let saved = read(&*fx.store, |s| s.decisions().approval(id)).unwrap();
             assert_eq!(saved.state,"Pending");
             let evaluation=&saved.payload["evaluation"];
             assert_eq!(evaluation["overrideRequired"],true);
+            let material=read(&*fx.store, |s| devworks_core::services::dreaming::evaluation_candidate(s,&fx.user,id));
+            assert_eq!(material.change.source_id,claim);
+            assert_eq!(material.artifact.sha256,material.change.candidate.content);
+            assert_eq!(material.preparation,evaluation["subjects"][0]["preparation"]);
+            assert_eq!(material.baseline_snapshot["lesson"]["ruleState"],"Effective");
             let reason=devworks_core::services::evals::adoption::decision_reason(evaluation,"Review and retain this draft",true).unwrap();
             let ingress=devworks_core::context::HostIngress::new(&*fx.store);
             for (text,pass) in [("Plain approval",false),(reason.as_str(),true)] {
@@ -1260,7 +1262,10 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 let result=app.command(&ctx,op,request.to_string().as_bytes()).unwrap();
                 let after=read(&*fx.store,|r|r.decisions().approval(id)).unwrap();
                 assert_eq!(after.state,if pass {"Approved"} else {"Pending"},"{result:?}");
-                if pass { assert_eq!(after.payload["evaluation"],*evaluation); }
+                if pass {
+                    let audit=read(&*fx.store,|s|s.decisions().human_decision(devworks_core::ports::storage::ApprovalSource::Generic,id)).unwrap();
+                    assert!(audit.reviewed_snapshot.to_string().contains(evaluation["binding"].as_str().unwrap()));
+                }
             }
         }
         assert_eq!(read(&*fx.store,|s|s.knowledge().knowledge_claim(&claim)).unwrap().revision,1);

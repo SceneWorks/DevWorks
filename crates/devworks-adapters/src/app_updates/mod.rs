@@ -577,6 +577,30 @@ mod tests {
             .is_err()
         );
         assert!(verify_manifest(&[b' '; 4], &signature, &source.trust).is_err());
+        let mut attributed = manifest.clone();
+        let author = serde_json::from_value(
+            serde_json::json!({"store":"fixture-store","actor":"fixture-human"}),
+        )
+        .unwrap();
+        attributed.human_author = Some(author);
+        let release = Release {
+            id: manifest.release_id,
+            tag: manifest.tag.clone(),
+            prerelease: false,
+            assets: vec![],
+        };
+        assert!(attributed.check(&release, target).is_err());
+        attributed.format = 2;
+        attributed.check(&release, target).unwrap();
+        let attributed_bytes = serde_json::to_vec(&attributed).unwrap();
+        assert!(verify_manifest(&attributed_bytes, &signature, &source.trust).is_err());
+        let signed_attribution = key.sign(&attributed_bytes).to_bytes();
+        assert_eq!(
+            verify_manifest(&attributed_bytes, &signed_attribution, &source.trust)
+                .unwrap()
+                .manifest,
+            attributed
+        );
         let cancel = Cancellation::default();
         let directory = source
             .staging()

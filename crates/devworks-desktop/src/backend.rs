@@ -125,6 +125,12 @@ pub trait Backend: Send + Sync {
     fn update_status(&self) -> Result<devworks_core::services::update::UpdateStatus, String> {
         Err("App updates are unavailable.".into())
     }
+    fn review_app_update(
+        &self,
+        _proposal: &Id,
+    ) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("App updates are unavailable.".into())
+    }
     fn poll_updates(&self, _manual: bool) -> Result<(), String> {
         Err("App updates are unavailable.".into())
     }

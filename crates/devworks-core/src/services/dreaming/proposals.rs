@@ -105,7 +105,6 @@ impl DreamingService {
         let mut changed = stored.clone();
         let mut snapshot = stored.payload["reviewed"].clone();
         if let Some(evaluation) = evaluation {
-            changed.payload["evaluation"] = evaluation.clone();
             snapshot["evaluation"] = evaluation;
         }
         changed.revision += 1;
@@ -324,11 +323,77 @@ fn stage(
     Ok((stored, false))
 }
 
-/// The private authoring tool proposes a draft for an existing effective lesson.
+/// An authoring proposal retains a draft artifact. Approving it leaves the active rule
+/// and executable skills, hooks and tests untouched.
+pub struct DraftEvaluationCandidate {
+    pub scope: ConfigScope,
+    pub change: adoption::Change,
+    pub preparation: String,
+    pub baseline_snapshot: Value,
+    pub artifact: ArtifactRef,
+    pub action: DreamProposalChange,
+}
+
+pub fn evaluation_candidate(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    ctx: &InvocationContext,
+    proposal_id: &Id,
+) -> Result<DraftEvaluationCandidate, StorageError> {
+    if ctx.principal_kind() != PrincipalKind::Human
+        || read.stamp().store_id != *ctx.store_id()
+        || read.stamp().restore_epoch != ctx.restore_epoch().get()
+        || read.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Human)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let row = read
+        .decisions()
+        .approval(proposal_id)?
+        .filter(|r| {
+            r.state == "Pending"
+                && r.restore_epoch == read.stamp().restore_epoch
+                && ctx
+                    .project_id()
+                    .is_none_or(|p| r.scope.project_id() == Some(p))
+        })
+        .ok_or(StorageError::ScopeDenied)?;
+    let mut read = Reader::Snapshot(read);
+    let (change, proposal, baseline_snapshot) =
+        draft_source(&mut read, &row)?.ok_or(StorageError::ViewUnavailable)?;
+    if change
+        .baseline
+        .as_ref()
+        .is_none_or(|r| r.revision.get() != row.target_revision)
+    {
+        return Err(StorageError::ViewUnavailable);
+    }
+    let preparation = adoption::preparation_in(&mut read, &row.scope, &change)?;
+    Ok(DraftEvaluationCandidate {
+        scope: row.scope,
+        change,
+        preparation,
+        baseline_snapshot,
+        artifact: proposal.artifact,
+        action: proposal.change.ok_or(StorageError::ViewUnavailable)?,
+    })
+}
+
 pub(crate) fn draft_review(
     read: &mut Reader<'_>,
     row: &StoredApproval,
 ) -> Result<Option<Value>, StorageError> {
+    let Some((change, proposal, _)) = draft_source(read, row)? else {
+        return Ok(None);
+    };
+    let mut evidence = adoption::evaluate(read, &row.scope, &change)?;
+    evidence["draft"] = json!({"proposalId":row.id,"contentDigest":row.content_digest,"artifact":proposal.artifact,"change":proposal.change});
+    Ok(adoption::review(vec![evidence], true))
+}
+
+fn draft_source(
+    read: &mut Reader<'_>,
+    row: &StoredApproval,
+) -> Result<Option<(adoption::Change, Proposal, Value)>, StorageError> {
     if row.operation_kind != PROPOSAL_OPERATION
         || row.payload["content"]["kind"] != "DreamingProposal"
     {
@@ -369,9 +434,7 @@ pub(crate) fn draft_review(
         )?),
         candidate: adoption::revision(row.revision, proposal.artifact.sha256.as_str())?,
     };
-    let mut evidence = adoption::evaluate(read, &row.scope, &change)?;
-    evidence["draft"] = json!({"proposalId":row.id,"contentDigest":row.content_digest,"artifact":proposal.artifact,"change":proposal.change});
-    Ok(adoption::review(vec![evidence], true))
+    Ok(Some((change, proposal, snapshot.snapshot)))
 }
 
 fn has_fresh_evidence(

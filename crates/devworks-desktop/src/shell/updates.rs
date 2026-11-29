@@ -13,6 +13,7 @@ pub enum UpdateSlot {
     ObserveAppUpdate,
     DiscoverAppUpdate,
     SetAppReleaseChannel,
+    ReviewAppUpdate,
     ApproveAppRestart,
 }
 crate::backend::screen_slot!(UpdateSlot, Updates);
@@ -94,6 +95,13 @@ impl Panel {
 
     pub fn apply(&mut self, slot: UpdateSlot, reply: Reply) -> bool {
         match reply {
+            Reply::Task(Ok(TaskOutput::AppUpdateStatus(status)))
+                if slot == UpdateSlot::ReviewAppUpdate =>
+            {
+                self.confirm = status.current.zip(status.evaluation);
+                self.rationale.clear();
+                self.error = None;
+            }
             Reply::Task(Ok(TaskOutput::AppUpdateStatus(status))) => self.status = Some(*status),
             Reply::Task(Ok(TaskOutput::Refreshed)) => {
                 self.error = None;
@@ -149,13 +157,22 @@ impl Panel {
                         );
                     }
 
-                    if let (Some(update), Some(evaluation)) = (&status.current, &status.evaluation)
+                    if let Some(update) = &status.current
+                        && let Some(client) = client.as_deref_mut()
                         && ui
                             .add_enabled(status.can_install, egui::Button::new("Review update"))
                             .clicked()
                     {
-                        self.rationale.clear();
-                        self.confirm = Some((update.clone(), evaluation.clone()));
+                        let proposal = update.proposal_id.clone();
+                        client.task(
+                            UpdateSlot::ReviewAppUpdate.into(),
+                            "Reading the selected update comparison",
+                            move |backend| {
+                                backend
+                                    .review_app_update(&proposal)
+                                    .map(|status| TaskOutput::AppUpdateStatus(Box::new(status)))
+                            },
+                        );
                     }
 
                     if matches!(status.progress, Progress::Downloading { .. })
@@ -190,21 +207,10 @@ impl Panel {
                     let next = stage.manifest.migrations.last().map_or(0, |item| item.version);
                     ui.label(format!("This release updates the workspace to storage revision {next}. The previous app can return only if it can still write the resulting data safely."));
                 }
-                let result = &evaluation["subjects"][0];
-                ui.label(format!("Evaluation: {}", result["label"].as_str().unwrap_or("unvalidated")));
-                if let Some(suites) = result["suites"].as_array() {
-                    for suite in suites {
-                        ui.collapsing(format!("Suite {} · {}", suite["id"], suite["label"]), |ui| {
-                            ui.monospace(serde_json::to_string_pretty(&suite["comparison"]).unwrap_or_default());
-                        });
-                    }
-                }
-                if let Some(contrast) = result.get("pairedContrast").filter(|c| !c.is_null()) {
-                    ui.collapsing("Paired contrast", |ui| { ui.monospace(contrast.to_string()); });
-                }
+                crate::decisions_screen::eval_summary(ui, &evaluation["subjects"][0]);
                 if !own {
-                    ui.label(if overridden { "Override reason" } else { "Decision rationale" });
-                    ui.text_edit_multiline(&mut self.rationale);
+                    let label = ui.label(if overridden { "Override reason" } else { "Decision rationale" });
+                    ui.text_edit_multiline(&mut self.rationale).labelled_by(label.id);
                 }
                 ui.horizontal(|ui| {
                     dismissed = ui.button("Keep current version").clicked();

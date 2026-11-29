@@ -132,7 +132,11 @@ impl ReleaseSource for Feed {
 fn frame(backend: &dyn Backend) -> (Vec<u8>, devworks_core::protocol::Id) {
     let status = backend.update_status().unwrap();
     let selected = status.current.unwrap();
-    let evaluation = status.evaluation.unwrap();
+    let evaluation = backend
+        .review_app_update(&selected.proposal_id)
+        .unwrap()
+        .evaluation
+        .unwrap();
     let reason = devworks_core::services::evals::adoption::decision_reason(
         &evaluation,
         "Reviewed the signed test build",
@@ -385,7 +389,7 @@ fn changed_eval_dependencies_retire_the_install_grant_before_dispatch() {
     );
     assert_eq!(
         candidate.preparation,
-        backend.update_status().unwrap().evaluation.unwrap()["subjects"][0]["preparation"]
+        backend.review_app_update(&id).unwrap().evaluation.unwrap()["subjects"][0]["preparation"]
     );
     backend
         .approve_app_update(&request, &id, backend.control_epoch())
@@ -437,10 +441,14 @@ fn signer_attributed_own_build_keeps_ordinary_approval_and_records_adoption_afte
     let backend = engine.backend();
     backend.poll_updates(false).unwrap();
     let status = backend.update_status().unwrap();
-    let evaluation = status.evaluation.unwrap();
+    let update = status.current.unwrap();
+    let evaluation = backend
+        .review_app_update(&update.proposal_id)
+        .unwrap()
+        .evaluation
+        .unwrap();
     assert_eq!(evaluation["subjects"][0]["label"], "unvalidated");
     assert_eq!(evaluation["overrideRequired"], false);
-    let update = status.current.unwrap();
     let request = fixture::command(
         &*backend,
         APPROVE,
