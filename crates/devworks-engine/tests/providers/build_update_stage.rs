@@ -164,6 +164,8 @@ pub(super) fn approved_suite(
                 case_identity: case.case_identity(),
                 snapshot: Some(case.identity().to_owned().try_into().unwrap()),
                 fixture: Some(case.fixture_digest()),
+                check_id: Some(id("completion")),
+                scorer_digest: Some(case.measurement_digest(&id("completion"))),
             },
         )]
         .into(),
