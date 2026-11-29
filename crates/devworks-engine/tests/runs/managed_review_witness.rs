@@ -47,6 +47,64 @@ pub(super) fn record_report(
     outbound: &ManagedOutbound,
     needs_source: bool,
 ) {
+    let suffix = if needs_source { "initial" } else { "final" };
+    record_exchange(
+        profile,
+        outbound,
+        suffix,
+        json!({"needsSource":needs_source,"findings":[]}).to_string(),
+        None,
+    );
+}
+
+pub(super) fn record_source_tool(
+    profile: &ManagedProfile,
+    outbound: &ManagedOutbound,
+    request: &Value,
+    result: &Value,
+) {
+    use devworks_core::protocol::provider::ArtifactRef;
+    use devworks_core::services::artifacts::evidence::Evidence;
+    let publish = |title: &str, body: &Value| {
+        let actor = profile.actor();
+        let bytes = serde_json::to_vec(body).unwrap();
+        profile
+            .artifacts()
+            .publish_evidence(
+                &**profile.store(),
+                Evidence {
+                    scope: ArtifactScope::Project(actor.project_id().unwrap().clone()),
+                    producer: actor.principal().clone(),
+                    principal_kind: "Agent".into(),
+                    agent_session: actor.session_id().cloned(),
+                    root: actor.root_id().cloned(),
+                    assignment: actor.assignment_id().cloned(),
+                    title: title.into(),
+                    media_type: "application/json".into(),
+                    tags: Vec::new(),
+                    source: json!({"kind":"ScriptedSourceTool"}),
+                },
+                &bytes,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .0
+    };
+    let artifacts: [ArtifactRef; 3] = [
+        publish("Exact source tool arguments", request),
+        publish("Native source call", &json!({"name":"code_source_query"})),
+        publish("Exact authorized source result", result),
+    ];
+    record_exchange(profile, outbound, "source", String::new(), Some(artifacts));
+}
+
+fn record_exchange(
+    profile: &ManagedProfile,
+    outbound: &ManagedOutbound,
+    suffix: &'static str,
+    text: String,
+    tool: Option<[devworks_core::protocol::provider::ArtifactRef; 3]>,
+) {
     let actor = profile.actor().clone();
     let session_id = actor.session_id().unwrap().clone();
     let files = profile.artifacts().clone();
@@ -61,9 +119,9 @@ pub(super) fn record_report(
     let commit_stage = staged.clone();
     let service = files.clone();
     let binding = outbound.binding.clone();
+    let schema = outbound.tools.first().cloned();
     write(&**profile.store(), move |tx| {
         let now = tx.now_ms();
-        let suffix = if needs_source { "initial" } else { "final" };
         let request_id = id(&format!("managed-review-request-{suffix}"));
         let operation_id = OperationId(id(&format!("managed-review-operation-{suffix}")));
         let project = actor.project_id().unwrap().clone();
@@ -139,23 +197,55 @@ pub(super) fn record_report(
             },
         )?;
         let session = tx.sessions().session(&session_id)?.unwrap();
+        let attempt_id = AttemptId(attempt.attempt_id);
+        let mut bodies = vec![
+            TranscriptBody::NativeItem {
+                binding,
+                artifact: version_ref(&native_item),
+            },
+            TranscriptBody::AssistantAttempt {
+                request_id,
+                attempt_id: attempt_id.clone(),
+                visible_text: text,
+                interrupted: false,
+            },
+        ];
+        if let Some([arguments, native_item, result]) = tool {
+            use devworks_core::protocol::{
+                Counter,
+                provider::{CompleteToolCall, ToolCallKey, ToolOutcome},
+            };
+            let schema = schema.ok_or(StorageError::ScopeDenied)?;
+            let call = ToolCallKey {
+                attempt_id,
+                native_call_id: "scripted-code-source".into(),
+                ordinal: Counter::new(0).unwrap(),
+            };
+            bodies.extend([
+                TranscriptBody::ToolCallRecorded {
+                    tool_call: CompleteToolCall {
+                        call: call.clone(),
+                        capability_id: schema.capability_id,
+                        input_schema: schema.input_schema,
+                        arguments,
+                        native_item,
+                    },
+                },
+                TranscriptBody::ToolDispatchStarted { call: call.clone() },
+                TranscriptBody::ToolResponseRecorded {
+                    call,
+                    outcome: ToolOutcome::Completed {
+                        artifacts: vec![result],
+                    },
+                },
+            ]);
+        }
         let batch = batch_of(
             &session.id,
             tx.new_id(IdKind::TranscriptBatch),
             session.context_epoch,
             session.next_sequence,
-            vec![
-                TranscriptBody::NativeItem {
-                    binding,
-                    artifact: version_ref(&native_item),
-                },
-                TranscriptBody::AssistantAttempt {
-                    request_id,
-                    attempt_id: AttemptId(attempt.attempt_id),
-                    visible_text: json!({"needsSource":needs_source,"findings":[]}).to_string(),
-                    interrupted: false,
-                },
-            ],
+            bodies,
             || tx.new_id(IdKind::TranscriptEntry),
         );
         match SessionWriter::append_in(tx, &actor, &SessionBatch::entries(batch))? {

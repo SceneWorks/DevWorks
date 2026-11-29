@@ -920,8 +920,8 @@ fn check_plan_profile(change: PlanChange) {
             run.block_on(p.outbound_task(0)).unwrap().0.head,
             continued.head
         );
-        managed_review_witness::record_report(p, &continued, false);
         let query=serde_json::from_value(json!({"protocol":PROTOCOL,"queryId":"managed-review-source","scope":{"kind":"Project","projectId":p.actor().project_id()},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":"lib.rs","startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}})).unwrap();
+        let request=serde_json::to_value(&query).unwrap();
         for path in ["internal.rs", "changed.rs"] {
             let mut denied = serde_json::to_value(&query).unwrap();
             denied["query"]["selection"]["path"] = json!(path);
@@ -957,11 +957,34 @@ fn check_plan_profile(change: PlanChange) {
                 .to_string()
                 .contains("captured_rebuild_contract")
         );
+        let ready_for_final = if matches!(change, PlanChange::Superseded) {
+            managed_review_witness::record_source_tool(p, &continued, &request, &json!(&value));
+            let (next, _) = run.block_on(p.outbound_task(0)).unwrap();
+            assert_eq!(next.pin, continued.pin);
+            assert_eq!(next.binding, continued.binding);
+            assert_ne!(next.head, continued.head);
+            let blocks = next.context.messages.iter().flat_map(|message| &message.content);
+            assert!(blocks.clone().any(|item| matches!(
+                item, devworks_core::providers::context::ContentBlock::ToolCall { wire_name, .. }
+                    if wire_name == "code_source_query"
+            )));
+            assert!(blocks.clone().any(|item| matches!(
+                item, devworks_core::providers::context::ContentBlock::ToolResult { content, .. }
+                    if json!(content).to_string().contains("captured_rebuild_contract")
+            )));
+            next
+        } else {
+            continued
+        };
+        managed_review_witness::record_report(p, &ready_for_final, false);
     }
     if matches!(change, PlanChange::Superseded) {
         let prior = profiles.pop().unwrap();
         let identity = prior.store().info().store_id;
         let seal = prior.source_digest().clone();
+        let session = prior.actor().session_id().unwrap().clone();
+        let retained = read(&**prior.store(), |s| s.sessions().provider_context_head(&session))
+            .unwrap();
         drop(prior);
         let recovered = run
             .block_on(owner.open(
@@ -981,7 +1004,18 @@ fn check_plan_profile(change: PlanChange) {
             run.block_on(recovered.revalidate()).is_err(),
             "a restarted child needs a newly authorized activation to send"
         );
-        profiles.push(Arc::new(recovered));
+        let after = read(&**recovered.store(), |s| s.sessions().provider_context_head(&session))
+            .unwrap();
+        assert_eq!(retained, after);
+        let head = serde_json::from_value(after.artifact).unwrap();
+        let bytes = recovered.artifacts().read_exact(
+            &**recovered.store(), recovered.actor(), &head, 64 * 1024,
+        ).unwrap().0;
+        let context = String::from_utf8(bytes).unwrap();
+        assert!(context.contains("scripted-code-source") && context.contains("captured_rebuild_contract"));
+        let recovered = Arc::new(recovered);
+        assert!(run.block_on(recovered.outbound_task(0)).is_err());
+        profiles.push(recovered);
     }
     // Normal completion in the child prevents another send. The parent still accepts its
     // settled effect evidence until the independent source owner changes.

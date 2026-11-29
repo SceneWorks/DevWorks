@@ -176,6 +176,26 @@ fn route(fx: &Fx, app: &devworks_engine::Runtime) {
     );
 }
 
+/// Select one local classifier and keep the fixture's normal High generation pin.
+pub(super) fn configure_managed_review(fx: &Fx) {
+    fx.tx(|_, tx| {
+        let scope = ConfigScope::Workspace;
+        let current = tx.configuration().current(&scope, "settings")?.unwrap();
+        let mut settings = current.body;
+        for (key, value) in [
+            ("routing.managedAuto", json!(true)),
+            ("routing.tierLow.members", json!(["watch-model"])),
+        ] {
+            settings["values"][key] = json!({
+                "schema": devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref(),
+                "value": value,
+            });
+        }
+        tx.configuration().append_revision(&scope, "settings", current.revision, 1, settings)?;
+        Ok(())
+    });
+}
+
 pub(super) async fn source_runtime(fx: &Fx) -> devworks_engine::Runtime {
     let mut composed = composition_with(
         fx,
@@ -480,22 +500,7 @@ fn native_plan_review_routing(managed_auto: bool) {
 
         route(&fx, &app);
         if managed_auto {
-            fx.tx(|_, tx| {
-                let scope = ConfigScope::Workspace;
-                let current = tx.configuration().current(&scope, "settings")?.unwrap();
-                let mut settings = current.body;
-                for (key, value) in [
-                    ("routing.managedAuto", json!(true)),
-                    ("routing.tierLow.members", json!(["watch-model"])),
-                ] {
-                    settings["values"][key] = json!({
-                        "schema": devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref(),
-                        "value": value,
-                    });
-                }
-                tx.configuration().append_revision(&scope, "settings", current.revision, 1, settings)?;
-                Ok(())
-            });
+            configure_managed_review(&fx);
         }
         applied(&start(&fx.key(), fx.control("root-f").revision));
         within("A new review completes through native routing", async {

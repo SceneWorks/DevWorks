@@ -605,6 +605,45 @@ pub(super) async fn prove_projection(
             )
             .await
             .unwrap();
+        let profile =
+            if matches!(change, Some(ProjectionChange::Superseded)) && arm == Arm::Candidate {
+                let previous_activation = profile.actor().activation().unwrap().0.clone();
+                let previous_session = profile.actor().session_id().cloned();
+                let previous_assignment = profile.agent().assignment_id.clone();
+                let previous_task = profile.agent_input().clone();
+                drop(profile);
+                let reopened = Arc::new(
+                    owner
+                        .open(
+                            &person,
+                            campaign.clone(),
+                            proposal.clone(),
+                            assignment.clone(),
+                            &case,
+                            id("check"),
+                            arm,
+                            1,
+                        )
+                        .await
+                        .unwrap(),
+                );
+                assert!(reopened.revalidate().await.is_err());
+                let authorization = reopened.restart_request().await.unwrap();
+                let current = reopened
+                    .continue_before_first_effect(&person, &authorization)
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    current.actor().activation().unwrap().0,
+                    &previous_activation
+                );
+                assert_eq!(current.actor().session_id(), previous_session.as_ref());
+                assert_eq!(current.agent().assignment_id, previous_assignment);
+                assert_eq!(current.agent_input(), &previous_task);
+                current
+            } else {
+                profile
+            };
         profile.revalidate().await.unwrap();
         let child = read(&**profile.store(), |s| {
             bound_local_review(s, profile.actor())
@@ -636,7 +675,15 @@ pub(super) async fn prove_projection(
                 .read_exact(&**profile.store(), profile.actor(), &unrelated, 4096)
                 .is_err()
         );
-        let classifier = sealed(profile.classifier_input());
+        let classifier = sealed(profile.classifier_rendered_input());
+        assert!(
+            classifier.contains("Assigned role: CodeReviewer")
+                && classifier.contains("Rubric version")
+        );
+        assert_ne!(
+            profile.classifier_rendered_input(),
+            profile.classifier_input()
+        );
         let review = sealed(profile.agent_input());
         assert!(
             !classifier.contains("saved_review_source")

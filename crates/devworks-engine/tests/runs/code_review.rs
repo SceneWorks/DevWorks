@@ -44,7 +44,11 @@ impl StreamingHttp for CodeReviewWire {
             );
             self.reviews.lock().unwrap().push(payload);
         }
-        let content = if reviewed && self.report_finding {
+        let classifier = rendered.contains("Rubric version")
+            && rendered.contains("Return exactly one of Low");
+        let content = if classifier {
+            "High"
+        } else if reviewed && self.report_finding {
             r#"{"findings":[{"summary":"The runtime fixture must check the corrected marker.","location":"lib.rs:1","severity":"Major","repositoryId":"review-git-repository"}]}"#
         } else if reviewed {
             r#"{"findings":[]}"#
@@ -96,7 +100,20 @@ fn local_code_review_fixes_require_an_observed_check_of_the_corrected_worktree()
     local_review_case(true, None);
 }
 
+#[test]
+fn native_managed_code_review_classifies_once_and_preserves_its_exact_git_turn() {
+    local_review_routing(false, None, true);
+}
+
 fn local_review_case(report_finding: bool, projection: Option<(bool, Option<ProjectionChange>)>) {
+    local_review_routing(report_finding, projection, false);
+}
+
+fn local_review_routing(
+    report_finding: bool,
+    projection: Option<(bool, Option<ProjectionChange>)>,
+    managed_auto: bool,
+) {
     let _case = native_runtime_case();
     let fx = if projection.is_some() {
         managed_code_review::fixture()
@@ -250,6 +267,9 @@ fn local_review_case(report_finding: bool, projection: Option<(bool, Option<Proj
                 "kind":"Tier","tier":"High","expectedRevision":"1","memberIds":["watch-model"]
             }},
         }).to_string().as_bytes()).unwrap());
+        if managed_auto {
+            super::plan_review_tests::configure_managed_review(&fx);
+        }
         let target = json!({"taskId":"task-f1","diffs":projected_diffs.iter().map(|(repository, tree, base, head)| json!({
             "repositoryId":repository,"worktreeId":tree.id,"base":{"format":"Sha1","hex":base},
             "head":{"format":"Sha1","hex":head}
@@ -312,6 +332,28 @@ fn local_review_case(report_finding: bool, projection: Option<(bool, Option<Proj
             Ok((history,sessions,wire.requests.lock().unwrap().clone()))
         }));
         assert_eq!(wire.reviews.lock().unwrap().len(), 1);
+        let (pin, automatic) = read(&*fx.store, |s| {
+            let review = s.git().code_reviews(Some(&project), Some(&rid("root-f")), None, 3)?.remove(0);
+            let session = id(review.body["local_binding"]["session_id"].as_str().unwrap());
+            Ok((s.router().session_pin(&session)?.unwrap(), s.router().auto_route(&session)?))
+        });
+        {
+            let requests = wire.requests.lock().unwrap();
+            let classifiers: Vec<_> = requests.iter().filter(|request| {
+                let body = request.to_string();
+                body.contains("Assigned role: CodeReviewer") && body.contains("Rubric version")
+            }).collect();
+            assert_eq!(classifiers.len(), usize::from(managed_auto));
+            if let Some(classifier) = classifiers.first() {
+                let text = classifier.to_string();
+                assert!(text.contains("Project:") && text.contains("Work:"));
+                assert!(!text.contains("saved_review_source") && !text.contains("Independently review these exact Git diffs"));
+                assert_eq!(automatic.unwrap().decision.unwrap()["tier"], "High");
+            } else {
+                assert!(automatic.is_none());
+                assert_eq!(serde_json::from_str::<Value>(&pin.intent).unwrap(), json!({"kind":"Tier", "tier":"High"}));
+            }
+        }
         let readiness = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":15,
             "queryId":"review-readiness","body":{"kind":"reviews.readiness","rootId":"root-f",
             "policyRevision":"1","localTarget":target}});
