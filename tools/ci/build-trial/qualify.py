@@ -23,6 +23,8 @@ import tempfile
 import time
 
 
+# First compatible development source. Never substitute a rebuild for a released image.
+BASELINE_SOURCE = "e9a1c827edd5858ea61892f1fcaaaa7398e0b279"
 WORKER = "--devworks-build-trial-worker-v1"
 BWRAP = "/usr/bin/bwrap"  # dev-host: allow-path system-provided Linux sandbox tool
 LIBRARIES = Path("/usr/lib").resolve()  # dev-host: allow-path system Linux libraries
@@ -205,6 +207,38 @@ def sha(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def run_arm(image, source, image_digest, root):
+    # Real per-arm disposable checkout and empty profile, both owned by the outer runner.
+    # The worker receives only the public projection. Grading happens after its exit.
+    profile = root / "profile"
+    repo = root / "repository"
+    profile.mkdir(parents=True)
+    repo.mkdir()
+    git_env = {"HOME": str(profile), "XDG_CONFIG_HOME": str(profile), "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "PATH": os.defpath}
+    subprocess.run(["git", "init", "--quiet", "--template=", "--initial-branch=main", str(repo)],
+                   check=True, env=git_env)
+    fixture = b"fixture with one tracked public file"
+    (repo / "a.txt").write_bytes(fixture)
+    subprocess.run(["git", "-C", str(repo), "add", "--", "a.txt"], check=True, env=git_env)
+    tree = subprocess.check_output(["git", "-C", str(repo), "write-tree"], env=git_env, text=True).strip()
+    names = subprocess.check_output(["git", "-C", str(repo), "ls-files"], env=git_env, text=True).splitlines()
+    start = {"kind": "start", "scenario": {"task": "List public files", "files": names,
+             "newPaths": [], "readOnly": True}}
+    data = frame(start) + frame({"kind": "providerReply", "text": '{"answer":"a.txt"}'}) + frame({"kind": "finish"})
+    with (repo / "a.txt").open("rb") as public:
+        messages = frames(execute(image, public, data, 65536))
+    if len(messages) != 3 or messages[0] != {"kind": "ready", "protocol": 1}:
+        raise RuntimeError("incompatible worker")
+    if messages[1].get("kind") != "generate" or messages[1].get("turn") != 1:
+        raise RuntimeError("missing actual generation request")
+    task = json.loads(messages[1]["prompt"])["scenario"]["task"]
+    if task != start["scenario"]["task"] or messages[2] != {"kind": "action", "turn": 1, "action": {"answer": "a.txt"}}:
+        raise RuntimeError("worker's observed prompt or action did not match the public fixture")
+    return {"sourceCommit": source, "sha256": image_digest, "workerProtocol": 1,
+            "fixtureTree": tree, "observedAction": messages[2], "scriptedRequestCount": 1}
+
+
 def main():
     if sys.platform != "linux" or platform.machine() != "x86_64" or os.getuid() == 0:
         raise RuntimeError("native Ubuntu x86-64 unprivileged qualification required")
@@ -234,23 +268,30 @@ def main():
                 with sealed("canary", canary, sha(canary)) as image:
                     if execute(image, public_fd, b"", 8) != b"isolated":
                         raise RuntimeError("sandbox canary did not verify")
-                # Snapshot the current CI-built binary only after the trusted canary succeeds.
+                results = []
                 digest = sha(desktop)
-                with sealed("worker", desktop, digest) as image:
-                    public_fd.seek(0)
-                    start = {"kind":"start","scenario":{"task":"List public files",
-                             "files":["a.txt"],"newPaths":[],"readOnly":True}}
-                    data = frame(start) + frame({"kind":"providerReply","text":'{"answer":"a.txt"}'}) + frame({"kind":"finish"})
-                    messages = frames(execute(image, public_fd, data, 65536))
-                    if len(messages) != 3 or messages[0] != {"kind":"ready","protocol":1}:
-                        raise RuntimeError("incompatible worker")
-                    if messages[1].get("kind") != "generate" or messages[1].get("turn") != 1:
-                        raise RuntimeError("missing actual generation request")
-                    task = json.loads(messages[1]["prompt"])["scenario"]["task"]
-                    if task != start["scenario"]["task"] or messages[2] != {"kind":"action","turn":1,"action":{"answer":"a.txt"}}:
-                        raise RuntimeError("worker's observed prompt or action did not match")
-                print(json.dumps({"sourceCommit":revision, "sha256":digest, "workerProtocol":1,
-                                  "scope":"one CI binary and benign confinement canaries"}))
+                with sealed("candidate", desktop, digest) as image:
+                    results.append(run_arm(image, revision, digest, root / "candidate"))
+                # Check out only the reviewed first compatible source, already present in this
+                # branch's history. A shallow clone or missing revision cannot qualify a pair.
+                subprocess.run(["git", "merge-base", "--is-ancestor", BASELINE_SOURCE, revision], check=True)
+                baseline = root / "baseline-source"
+                subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "worktree", "add",
+                                "--quiet", "--detach", str(baseline), BASELINE_SOURCE], check=True)
+                try:
+                    subprocess.run(["cargo", "build", "-p", "devworks-desktop", "--locked",
+                                    "--target-dir", metadata["target_directory"]], cwd=baseline, check=True)
+                    baseline_digest = sha(desktop)
+                    if baseline_digest == digest:
+                        raise RuntimeError("baseline and candidate resolved to the same executable")
+                    with sealed("baseline", desktop, baseline_digest) as image:
+                        results.append(run_arm(image, BASELINE_SOURCE, baseline_digest, root / "baseline"))
+                finally:
+                    subprocess.run(["git", "worktree", "remove", "--force", str(baseline)], check=True)
+                if results[0]["fixtureTree"] != results[1]["fixtureTree"]:
+                    raise RuntimeError("the two arms observed different fixture trees")
+                print(json.dumps({"candidate": results[0], "baseline": results[1],
+                                  "scope": "two developer-built workers and benign confinement canaries"}))
             finally:
                 os.close(80)
 

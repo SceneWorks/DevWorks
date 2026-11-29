@@ -1,0 +1,40 @@
+name: Build trial qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/dw-f13]
+    paths:
+      - .github/workflows/build-trial-qualification.yml
+      - tools/ci/build-trial/**
+      - crates/devworks-desktop/src/main.rs
+      - crates/devworks-engine/src/trials/**
+      - crates/devworks-engine/tests/providers/build_trials.rs
+permissions:
+  contents: read
+concurrency:
+  group: build-trial-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: symbols
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install the pinned toolchain and Linux system packages
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          shared-key: test-desktop
+          save-if: 'false'
+      - name: Exercise the worker and benign kernel confinement canaries
+        run: python3 -I tools/ci/build-trial/qualify.py
