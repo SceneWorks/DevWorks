@@ -13334,9 +13334,21 @@ impl Check for EvalReportPage {
 pub enum EvalSuiteOrigin {
     Shared,
     Harness,
+    #[schemars(extend("x-since" = 34))]
+    Package,
 }
 impl Check for EvalSuiteOrigin {
     fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSuiteOrigin {
+    fn retain_revision(&mut self, _revision: u32) {}
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        if revision < 34 && matches!(self, Self::Package) {
+            return Err("enum variant predates its introduction: Package".into());
+        }
         Ok(())
     }
 }
@@ -13349,9 +13361,21 @@ pub enum EvalSubjectKind {
     LessonRule,
     Routing,
     Build,
+    #[schemars(extend("x-since" = 34))]
+    PackageContribution,
 }
 impl Check for EvalSubjectKind {
     fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSubjectKind {
+    fn retain_revision(&mut self, _revision: u32) {}
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        if revision < 34 && matches!(self, Self::PackageContribution) {
+            return Err("enum variant predates its introduction: PackageContribution".into());
+        }
         Ok(())
     }
 }
@@ -13384,6 +13408,16 @@ impl Check for EvalSubjectRef {
             "EvalSubjectRef",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSubjectRef {
+    fn retain_revision(&mut self, revision: u32) {
+        self.kind.retain_revision(revision);
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.kind.check_revision(revision)?;
         Ok(())
     }
 }
@@ -13452,6 +13486,30 @@ impl Check for EvalSuiteResourceInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuitePackage {
+    pub package_id: Id,
+    pub version: Label,
+    pub manifest_digest: Digest,
+    pub contribution_id: Label,
+    pub directory: RelativePath,
+}
+impl Check for EvalSuitePackage {
+    fn check(&self) -> Result<(), String> {
+        self.package_id.check()?;
+        self.version.check()?;
+        self.manifest_digest.check()?;
+        self.contribution_id.check()?;
+        self.directory.check()?;
+        super::domain_rules::record(
+            "EvalSuitePackage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvalSuiteRecord {
     pub id: Id,
     pub name: Label,
@@ -13478,6 +13536,13 @@ pub struct EvalSuiteRecord {
     pub rationale: Option<Content>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_outcome: Option<ApprovalState>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "EvalSuitePackage", extend("x-since" = 34))]
+    pub package_origin: Option<EvalSuitePackage>,
 }
 impl Check for EvalSuiteRecord {
     fn check(&self) -> Result<(), String> {
@@ -13500,10 +13565,26 @@ impl Check for EvalSuiteRecord {
         self.author.check()?;
         self.rationale.check()?;
         self.approval_outcome.check()?;
+        self.package_origin.check()?;
         super::domain_rules::record(
             "EvalSuiteRecord",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSuiteRecord {
+    fn retain_revision(&mut self, revision: u32) {
+        self.origin.retain_revision(revision);
+        self.measures.retain_revision(revision);
+        if revision < 34 {
+            self.package_origin = None;
+        }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.origin.check_revision(revision)?;
+        self.measures.check_revision(revision)?;
         Ok(())
     }
 }
@@ -13523,6 +13604,16 @@ impl Check for EvalSuitePage {
             "EvalSuitePage",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSuitePage {
+    fn retain_revision(&mut self, revision: u32) {
+        self.items.retain_revision(revision);
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.items.check_revision(revision)?;
         Ok(())
     }
 }
@@ -29462,6 +29553,9 @@ impl Revisioned for DomainCommand {
                     *placement = None;
                 }
             }
+            Self::EvalsDraftSuite { measures, .. } => {
+                measures.retain_revision(revision);
+            }
             Self::WatchCreate {
                 github,
                 attached_process,
@@ -29565,6 +29659,10 @@ impl Revisioned for DomainCommand {
             }
             Self::RouterConfigure { action, .. } => {
                 action.check_revision(revision)?;
+                Ok(())
+            }
+            Self::EvalsDraftSuite { measures, .. } => {
+                measures.check_revision(revision)?;
                 Ok(())
             }
             _ => Ok(()),
@@ -31435,6 +31533,12 @@ impl Revisioned for OperationResult {
             Self::WorkspaceRecordDiagnostic { value } => value.retain_revision(revision),
             Self::RepositoriesNodes { value } => value.retain_revision(revision),
             Self::TasksSetFeature { value } => value.retain_revision(revision),
+            Self::EvalsSuites { value } => value.retain_revision(revision),
+            Self::EvalsSuite { value } => value.retain_revision(revision),
+            Self::EvalsSuiteHistory { value } => value.retain_revision(revision),
+            Self::EvalsDraftSuite { value } => value.retain_revision(revision),
+            Self::EvalsActivateSuite { value } => value.retain_revision(revision),
+            Self::EvalsAcceptException { value } => value.retain_revision(revision),
             Self::ApprovalsReviewQueue { value } => value.retain_revision(revision),
             Self::NotificationsMarkRead { value } => value.retain_revision(revision),
             Self::RouterEmbeddingSpaces { value } => value.retain_revision(revision),
@@ -31638,6 +31742,12 @@ impl Revisioned for OperationResult {
             Self::HelpTopicForScreen { value } => value.check_revision(revision),
             Self::HelpPackageGuides { value } => value.check_revision(revision),
             Self::RepositoriesNodes { value } => value.check_revision(revision),
+            Self::EvalsSuites { value } => value.check_revision(revision),
+            Self::EvalsSuite { value } => value.check_revision(revision),
+            Self::EvalsSuiteHistory { value } => value.check_revision(revision),
+            Self::EvalsDraftSuite { value } => value.check_revision(revision),
+            Self::EvalsActivateSuite { value } => value.check_revision(revision),
+            Self::EvalsAcceptException { value } => value.check_revision(revision),
             Self::WatchCreate { value } => value.check_revision(revision),
             Self::WatchList { value } => value.check_revision(revision),
             Self::WatchInspect { value } => value.check_revision(revision),

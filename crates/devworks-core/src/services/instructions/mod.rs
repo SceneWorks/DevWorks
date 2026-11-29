@@ -60,6 +60,7 @@
 pub mod adoption;
 mod approval;
 mod commands;
+mod package_suites;
 mod queries;
 pub mod scan;
 pub mod suite;
@@ -167,12 +168,14 @@ pub struct InstructionService {
     pub(crate) roots: SkillRoots,
     /// Eval suite folders; `None` when the host keeps no suites.
     pub(crate) suites: Option<SuiteFolders>,
+    pub(crate) packages: Option<Arc<crate::services::packages::PackageService>>,
     pub(crate) ids: Arc<dyn IdSource>,
     pub(crate) roles: Arc<dyn PrincipalRoles>,
     pub(crate) clock: Arc<dyn crate::ports::Clock>,
     /// One host sync at a time (observation is idempotent, but serializing avoids racing
     /// duplicate captures of one change).
-    pub(crate) sync_lock: Mutex<()>,
+    /// Its value is the last successfully observed package registry revision for eval suites.
+    pub(crate) sync_lock: Mutex<Option<i64>>,
 }
 
 /// The host's skill directories and their file access.
@@ -201,10 +204,11 @@ impl InstructionService {
             files: access.files,
             roots: access.roots,
             suites: access.suites,
+            packages: None,
             ids,
             roles,
             clock,
-            sync_lock: Mutex::new(()),
+            sync_lock: Mutex::new(None),
         }
     }
     /// The skill files of a scope: the workspace folder, or a project's own store (`None`
@@ -232,6 +236,15 @@ impl InstructionService {
             (InstructionKind::Skill, _) => self.skill_files(scope),
         }
     }
+    /// Connect the native owner of verified installed package files.
+    pub fn with_packages(
+        mut self,
+        packages: Option<Arc<crate::services::packages::PackageService>>,
+    ) -> Self {
+        self.packages = packages;
+        self
+    }
+
     /// The folder items of `kind` in `scope` are written to (and observed in).
     pub(crate) fn folder_root(
         &self,
@@ -834,7 +847,9 @@ impl QueryHandler for InstructionService {
         let result = match query.input() {
             OperationInput::Skills(input) => self.skill_query(read, ctx, input),
             OperationInput::Roles(input) => self.role_query(read, ctx, input),
-            OperationInput::Evals(input) => self.suite_query(read, ctx, input),
+            OperationInput::Evals(input) => {
+                self.suite_query(read, ctx, input, query.schema_revision().0)
+            }
             _ => Err(invalid("instruction_operation")),
         };
         let (result, revision) =
@@ -898,19 +913,29 @@ impl CommandHandler for InstructionService {
             OperationInput::Roles(role_ops::Input::Draft(i)) => {
                 self.prepare_draft(ctx, env, &i.content)
             }
-            OperationInput::Skills(skill_ops::Input::Propose(i)) => {
-                self.prepare_proposal(ctx, env, &i.instruction_id, i.expected_revision.get())
-            }
-            OperationInput::Roles(role_ops::Input::Propose(i)) => {
-                self.prepare_proposal(ctx, env, &i.instruction_id, i.expected_revision.get())
-            }
+            OperationInput::Skills(skill_ops::Input::Propose(i)) => self.prepare_proposal(
+                ctx,
+                env,
+                &i.instruction_id,
+                i.expected_revision.get(),
+                command.schema_revision().0,
+            ),
+            OperationInput::Roles(role_ops::Input::Propose(i)) => self.prepare_proposal(
+                ctx,
+                env,
+                &i.instruction_id,
+                i.expected_revision.get(),
+                command.schema_revision().0,
+            ),
             OperationInput::Skills(skill_ops::Input::Rollback(i)) => {
                 self.prepare_activation(ctx, env, &i.instruction_id, i.target_revision.get())
             }
             OperationInput::Roles(role_ops::Input::Rollback(i)) => {
                 self.prepare_activation(ctx, env, &i.instruction_id, i.target_revision.get())
             }
-            OperationInput::Evals(input) => self.prepare_suite_command(ctx, env, input),
+            OperationInput::Evals(input) => {
+                self.prepare_suite_command(ctx, env, input, command.schema_revision().0)
+            }
             _ => Ok(None),
         };
         match result {
@@ -965,7 +990,11 @@ impl InstructionService {
             _ => return Ok(None),
         };
         crate::ports::storage::read_snapshot(&*self.store, &Default::default(), |read| {
-            Ok(read.instructions().instruction_item(&id)?.map(|i| i.name))
+            Ok(read
+                .instructions()
+                .instruction_item(&id)?
+                .filter(|i| i.origin != InstructionOrigin::Package)
+                .map(|i| i.name))
         })
     }
 }

@@ -4,7 +4,7 @@ Recorded evaluation measures durable evidence without running a model or mutatin
 
 Choose the exact session/work, suite and evidence source supported by the current operation contract. Reports retain source identity, evaluator/suite versions, coverage and actual outcomes. Distinguish a failed behavior, a grader error, missing/unvalidated evidence, and an inconclusive result. A closed conversation or an agent's success statement is not verified completion.
 
-Automatic recorded grading is not yet active: a suite can be versioned and activated (below), but activating one does not yet grade completed and stopped work automatically. Grade a session with `evals.grade`. When suites can be activated, automatic grading uses actual settled work/evidence boundaries and must not mistake an open durable session for a live owner. Do not repeatedly grade mutable evidence and present it as a comparable historical measurement. Use the report's source/suite identity when comparing results.
+Activate a suite to record the approved measurement. To grade a specific recorded session, submit its suite snapshot with `evals.grade`. Activating a managed suite does not schedule grading. Do not repeatedly grade mutable evidence and present it as a comparable historical measurement. Use the report's source/suite identity when comparing results.
 
 ## Eval suites
 
@@ -17,12 +17,18 @@ An eval suite is a folder kept apart from the skills, roles and other subjects i
 
 A folder that is missing a section, a grader note or a valid `suite.json` is not recorded, and the listing does not show it. A suite never holds a skill (`SKILL.md`). A skill proposal whose files hold a suite (`SUITE.md` or `suite.json`) is refused, so one proposal never changes both a subject and the suite that measures it.
 
-Every change makes a new, unchangeable revision. `evals.suites` lists each suite with its origin (shared or harness), its folder, its active revision and its latest revision. `evals.suite` reads one revision, and `evals.suite_history` lists every revision with its author, rationale and approval outcome.
+Every change makes a new, unchangeable revision. `evals.suites` lists each suite with its origin (shared, harness or package), its location, its active revision and its latest revision. `evals.suite` reads one revision, and `evals.suite_history` lists every revision with its author, rationale and approval outcome.
 
 - **A person's change** (`evals.draft_suite`) is approved and active at once. A change to a shared suite becomes a DevWorks suite of the same name.
 - **An agent's change** is a draft that changes nothing. The agent proposes its exact revision with `evals.propose_suite`. Only after a person approves that proposal in Approvals does `evals.activate_suite` make it active.
 - **A change made in a suite folder on disk** is recorded as a revision that waits for a person to confirm it with `evals.activate_suite`. The previous revision stays active until then. A folder change that alters `exceptions.json` is never confirmed.
-- **A person can restore** any earlier approved revision with `evals.activate_suite`.
+- **A person can restore** an earlier approved revision with `evals.activate_suite`. A package revision can be restored while its exact package version is enabled.
+
+### Suites contributed by packages
+
+A package author declares an `EvalSuite` contribution with its own qualified ID and a bundle-relative `directory` in manifest schema revision 4. List the directory's files and their digests in the normal manifest inventory. Use `PackageContribution` subjects in `suite.json` and give each subject the exact ID of a different, non-suite contribution in the same package version. A tool-success check names one of those subjects. Package suite assets are read as data from the verified installation. Keep executable files, skill manifests and exception files outside the suite directory.
+
+The suite list shows the package version, manifest digest, contribution ID and bundle location in `packageOrigin` at eval schema revision 34. Installation makes the suite a draft. Use `evals.propose_suite` to review its exact revision separately, then approve it in Approvals. Each new package version starts with its own draft. Disabling the package, a project opt-out or uninstall removes it from the corresponding current list. History keeps the package version for every revision. Use `evals.accept_exception` to record a person's exception on an active package suite.
 
 Only a person can accept an exception, with `evals.accept_exception`. It names the check, the matched instance (session, sequence, entry and kind) and a reason. DevWorks records the exception with the person as its approver in a new approved, active revision. An exception for an unknown check, or a second exception for the same instance, is refused. An agent's later draft keeps the accepted exceptions unchanged.
 

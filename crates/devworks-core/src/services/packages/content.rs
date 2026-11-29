@@ -4,7 +4,7 @@ use super::{PackageService, conflict, not_found, policy};
 use crate::context::InvocationContext;
 use crate::operations::addons::ReadContentInput;
 use crate::ports::Preparation;
-use crate::ports::packages::Inspection;
+use crate::ports::packages::{InspectedFile, Inspection, PackageFileError};
 use crate::ports::storage::{
     ArtifactScope, PackageRegistryRead, StorageError, StoredPackageVersion, WriteTransaction,
 };
@@ -48,6 +48,41 @@ fn current(
 }
 
 impl PackageService {
+    /// Verified manifests for static suites in the committed workspace package set. Older
+    /// compact installations predate this contribution kind.
+    pub(crate) fn suite_manifests(
+        &self,
+        packages: &dyn PackageRegistryRead,
+    ) -> Result<Vec<Inspection>, StorageError> {
+        Ok(self
+            .registry(packages)?
+            .into_values()
+            .filter(|(record, _)| record.installed && record.enabled)
+            .filter_map(|(_, version)| version)
+            .filter(|version| version.phase == crate::ports::storage::VersionPhase::Installed)
+            .filter(|version| {
+                version.inspection["contributions"]
+                    .as_array()
+                    .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "EvalSuite"))
+            })
+            .filter_map(|version| policy::inspection(&version))
+            .collect())
+    }
+
+    pub(crate) fn read_suite_file(
+        &self,
+        inspection: &Inspection,
+        file: &InspectedFile,
+        limit: u64,
+    ) -> Result<Vec<u8>, PackageFileError> {
+        self.files.read_verified(
+            &inspection.package_id,
+            &inspection.manifest_digest,
+            file,
+            limit,
+        )
+    }
+
     pub(super) fn prepare_content(
         &self,
         ctx: &InvocationContext,

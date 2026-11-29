@@ -15881,5 +15881,75 @@
     "raw": "{\"kind\":\"github.poll_status\",\"value\":{\"repositoryId\":\"id-a\",\"endpoints\":[{\"endpoint\":\"fixture\",\"state\":\"fixture\",\"nextPollAtMs\":\"0\"}],\"intake\":{\"items\":[{\"remoteIssueNumber\":\"1\",\"sourceRevision\":\"fixture\",\"state\":\"fixture\",\"url\":\"https://github.com/Acme/kit/issues/42\"}],\"hasMore\":false},\"intervalSeconds\":\"1\",\"nextAdmissionAtMs\":\"0\"}}",
     "typedValid": false,
     "schemaValid": false
+  },
+  {
+    "id": "dw80-r34-package-suite",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"evals.suite\",\"value\":{\"id\":\"id-a\",\"name\":\"fixture/tool-quality\",\"origin\":\"Package\",\"revision\":\"1\",\"latestRevision\":\"1\",\"state\":\"Draft\",\"approved\":false,\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"documentation\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"measures\":[{\"kind\":\"PackageContribution\",\"name\":\"fixture/echo\"}],\"checks\":[],\"resources\":[],\"exceptions\":[],\"packageOrigin\":{\"packageId\":\"fixture\",\"version\":\"1.2.3\",\"manifestDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"contributionId\":\"fixture/tool-quality\",\"directory\":\"evals/tool-quality\"}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw80-package-suite-refused-at-r23",
+    "entry": "operation-result.r23",
+    "raw": "{\"kind\":\"evals.suite\",\"value\":{\"id\":\"id-a\",\"name\":\"fixture/tool-quality\",\"origin\":\"Package\",\"revision\":\"1\",\"latestRevision\":\"1\",\"state\":\"Draft\",\"approved\":false,\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"documentation\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"measures\":[{\"kind\":\"PackageContribution\",\"name\":\"fixture/echo\"}],\"checks\":[],\"resources\":[],\"exceptions\":[],\"packageOrigin\":{\"packageId\":\"fixture\",\"version\":\"1.2.3\",\"manifestDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"contributionId\":\"fixture/tool-quality\",\"directory\":\"evals/tool-quality\"}}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw80-invalid-package-suite-digest",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"evals.suite\",\"value\":{\"id\":\"id-a\",\"name\":\"fixture/tool-quality\",\"origin\":\"Package\",\"revision\":\"1\",\"latestRevision\":\"1\",\"state\":\"Draft\",\"approved\":false,\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"documentation\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"measures\":[{\"kind\":\"PackageContribution\",\"name\":\"fixture/echo\"}],\"checks\":[],\"resources\":[],\"exceptions\":[],\"packageOrigin\":{\"packageId\":\"fixture\",\"version\":\"1.2.3\",\"manifestDigest\":\"invalid\",\"contributionId\":\"fixture/tool-quality\",\"directory\":\"evals/tool-quality\"}}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw80-r34-input-evals.suites",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"evals.suites\",\"page\":{\"limit\":20}},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw80-r34-input-evals.suite",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"evals.suite\",\"suiteId\":\"id-a\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw80-r34-input-evals.suite_history",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"evals.suite_history\",\"suiteId\":\"id-a\",\"page\":{\"limit\":20}},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw80-r34-input-evals.draft_suite",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"evals.draft_suite\",\"name\":\"fixture\",\"documentation\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"measures\":[{\"kind\":\"Skill\",\"name\":\"fixture\"}],\"checks\":[{\"id\":\"id-a\",\"ruleRef\":\"fixture\",\"measurement\":\"Proxy\",\"predicate\":{\"kind\":\"ToolSucceeded\",\"operation\":\"fixture\"}}],\"resources\":[]},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw80-r34-input-evals.propose_suite",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"evals.propose_suite\",\"suiteId\":\"id-a\",\"expectedRevision\":\"1\",\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw80-r34-input-evals.activate_suite",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"evals.activate_suite\",\"suiteId\":\"id-a\",\"expectedRevision\":\"1\",\"targetRevision\":\"1\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw80-r34-input-evals.accept_exception",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"evals.accept_exception\",\"suiteId\":\"id-a\",\"expectedRevision\":\"1\",\"checkId\":\"id-a\",\"matchedInstance\":{\"sessionId\":\"id-a\",\"sequence\":\"0\",\"entryId\":\"id-a\",\"kind\":\"fixture\"},\"reason\":\"Fixture content\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
   }
 ]

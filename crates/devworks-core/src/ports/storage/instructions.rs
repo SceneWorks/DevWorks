@@ -40,6 +40,8 @@ pub enum InstructionOrigin {
     Shared,
     /// A harness-specific skill under the app's managed skill root (local skill or override).
     Harness,
+    /// Measurement declared and verified by the installed package registry.
+    Package,
     /// A default role instruction; settings hold its effective text.
     Role,
 }
@@ -49,10 +51,12 @@ impl InstructionOrigin {
             Self::Shared => "Shared",
             Self::Harness => "Harness",
             Self::Role => "Role",
+            Self::Package => "Package",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "Package" => Some(Self::Package),
             "Shared" => Some(Self::Shared),
             "Harness" => Some(Self::Harness),
             "Role" => Some(Self::Role),

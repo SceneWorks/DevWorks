@@ -141,7 +141,7 @@ impl InstructionService {
         &self,
         kind: Option<InstructionKind>,
     ) -> Result<SyncReport, StorageError> {
-        let _guard = self.sync_lock.locked();
+        let mut package_registry = self.sync_lock.locked();
         let mut report = SyncReport::default();
         if kind.is_none_or(|k| k == InstructionKind::Skill) {
             let harness = self
@@ -198,6 +198,11 @@ impl InstructionService {
                         .push(format!("{} suites: {e}", origin.as_str().to_lowercase()));
                 }
             }
+        }
+        if kind.is_none_or(|k| k == InstructionKind::Suite)
+            && let Some(packages) = &self.packages
+        {
+            self.sync_package_suites(packages, &mut package_registry, &mut report)?;
         }
         Ok(report)
     }
@@ -1114,5 +1119,7 @@ fn parse_folder(folder: &ScannedSkill) -> Result<super::suite::Parsed, String> {
         .iter()
         .map(|r| (r.path.as_str(), r.bytes.as_slice()))
         .collect();
-    super::suite::parse(text, &files)
+    let parsed = super::suite::parse(text, &files)?;
+    super::suite::check_folder_subjects(&parsed.measures)?;
+    Ok(parsed)
 }

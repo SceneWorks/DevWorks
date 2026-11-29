@@ -393,6 +393,7 @@ struct Spec {
     content: bool,
     semantic_format: Option<&'static str>,
     native_view: Option<Value>,
+    eval_suites: Vec<eval_suites::Declaration>,
 }
 impl Spec {
     fn new(package: &str, version: &str) -> Self {
@@ -426,6 +427,7 @@ impl Spec {
             content: false,
             semantic_format: None,
             native_view: None,
+            eval_suites: Vec::new(),
         }
     }
     fn ids(&self) -> Vec<String> {
@@ -433,6 +435,7 @@ impl Spec {
             .iter()
             .copied()
             .chain(self.native_view.as_ref().map(|_| "native-view"))
+            .chain(self.eval_suites.iter().map(|suite| suite.name))
             .map(|c| format!("{}/{c}", self.package))
             .collect()
     }
@@ -475,6 +478,14 @@ fn bundle(spec: &Spec) -> (Vec<u8>, String) {
     ];
     if let Some(e) = &spec.extra {
         files.push(e.clone());
+    }
+    for suite in &spec.eval_suites {
+        files.extend(
+            suite
+                .files
+                .iter()
+                .map(|(path, bytes)| (format!("{}/{path}", suite.directory), bytes.clone())),
+        );
     }
     let config_doc = spec
         .config_schema
@@ -580,7 +591,9 @@ fn bundle(spec: &Spec) -> (Vec<u8>, String) {
                 "outputSchema": schema(&format!("{}/output", spec.package), &"c".repeat(64)),
                 "helpTopic": "help", "required": false, "cancellation": "Cooperative"});
             let local = id.split('/').nth(1).unwrap_or_default();
-            if local == "native-view" {
+            if let Some(suite) = spec.eval_suites.iter().find(|suite| suite.name == local) {
+                json!({"kind": "EvalSuite", "meta": meta, "directory": suite.directory})
+            } else if local == "native-view" {
                 meta["outputSchema"] = view_output.clone();
                 json!({"kind": "NativeUi", "meta": meta, "view": spec.native_view})
             } else if spec.content && matches!(local, "skill" | "role" | "prompt") {
@@ -5232,3 +5245,6 @@ mod artifact_io;
 
 #[path = "packages/person_and_event_dispatch.rs"]
 mod person_and_event_dispatch;
+
+#[path = "packages/eval_suites.rs"]
+mod eval_suites;
