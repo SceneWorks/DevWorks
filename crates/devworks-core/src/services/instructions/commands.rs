@@ -613,6 +613,7 @@ impl InstructionService {
                 &item,
                 &revision,
                 "HumanSaved",
+                None,
             )?;
             item.active_revision = Some(revision.revision);
             item.confined_project = None;
@@ -986,6 +987,7 @@ impl InstructionService {
             }
         }
         let mut confirmed = false;
+        let mut reviewed_binding = None;
         let approval_id = match a.proposal {
             // Activation of reviewed agent content: only the exact approved proposal.
             Some(proposal) => {
@@ -1035,7 +1037,6 @@ impl InstructionService {
                         .ok_or_else(|| denied("review_exact_eval_comparison"))?;
                     if audit.decision != "Approved"
                         || audit.reviewed_snapshot["reviewedContent"]["evaluation"] != current
-                        || approval.payload["evaluation"] != current
                         || !audit
                             .rationale
                             .as_ref()
@@ -1043,6 +1044,7 @@ impl InstructionService {
                     {
                         return Err(denied("review_exact_eval_comparison"));
                     }
+                    reviewed_binding = current.get("binding").cloned();
                 }
                 // An agent's suite draft keeps the active revision's accepted exceptions; one
                 // whose exceptions differ (taken from an unconfirmed folder change, or overtaken
@@ -1191,6 +1193,7 @@ impl InstructionService {
             } else {
                 "HumanRestore"
             },
+            reviewed_binding.as_ref(),
         )?;
         item.active_revision = Some(target.revision);
         item.confined_project = None;
@@ -1415,6 +1418,7 @@ impl InstructionService {
             &item,
             &revision,
             "HumanRestore",
+            None,
         )?;
         item.latest_revision = revision.revision;
         item.active_revision = Some(revision.revision);

@@ -371,6 +371,10 @@ pub fn tier_members(
     Ok(out)
 }
 
+fn round_robin_index(turn: i64, len: usize) -> usize {
+    turn.rem_euclid(len as i64) as usize
+}
+
 fn all_models(read: &dyn RouterRead) -> Result<Vec<StoredRouteModel>, StorageError> {
     let mut out: Vec<StoredRouteModel> = Vec::new();
     loop {
@@ -382,6 +386,38 @@ fn all_models(read: &dyn RouterRead) -> Result<Vec<StoredRouteModel>, StorageErr
             return Ok(out);
         }
     }
+}
+
+/// Native route inputs that can alter either arm. Discovery, credential generations,
+/// account state and cooldown expiry can change independently of a settings save.
+pub(crate) fn trial_environment(read: &dyn RouterRead, now: i64) -> Result<String, StorageError> {
+    let models = all_models(read)?
+        .into_iter()
+        .map(|m| (m.id, m.revision))
+        .collect::<Vec<_>>();
+    let decisions = connections::all_decision_models(read)?
+        .into_iter()
+        .map(|m| (m.id, m.revision))
+        .collect::<Vec<_>>();
+    let accounts = connections::all_connections(read)?
+        .into_iter()
+        .map(|c| {
+            (
+                c.id,
+                c.revision,
+                c.account_revision,
+                c.access_expires_at_ms.is_some_and(|at| at <= now),
+            )
+        })
+        .collect::<Vec<_>>();
+    let cooldowns = read
+        .cooldowns()?
+        .into_iter()
+        .map(|c| (c.model_id, c.until_ms, c.observed_at_ms, c.until_ms > now))
+        .collect::<Vec<_>>();
+    Ok(crate::fingerprint::canonical_digest_or_text(
+        &serde_json::json!([models, decisions, accounts, cooldowns]),
+    ))
 }
 
 fn facts(
@@ -871,7 +907,7 @@ impl InferenceRouter {
             RouteIntent::Tier { tier } => {
                 let tier = wire(tier);
                 let turn = tx.router().tier_cursor(&tier)?;
-                let pick = eligible[(turn.rem_euclid(eligible.len() as i64)) as usize];
+                let pick = eligible[round_robin_index(turn, eligible.len())];
                 tx.router().advance_tier_cursor(&tier, turn)?;
                 pick
             }
@@ -1420,6 +1456,50 @@ impl InferenceRouter {
 
     // -----------------------------------------------------------------------------------------
     // Host pipeline API
+
+    /// Evaluate a workspace tier overlay exactly as a new unpinned managed session would.
+    /// The isolated repetition has its own cursor and never modifies production pins or turns.
+    pub fn trial_tier_route(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+        key: &str,
+        members: Vec<Id>,
+        turn: u16,
+    ) -> Result<AuxiliaryRoute, StorageError> {
+        let tier = TIERS
+            .iter()
+            .find(|(_, setting)| *setting == key)
+            .map(|(tier, _)| *tier)
+            .ok_or(StorageError::ScopeDenied)?;
+        let intent = RouteIntent::Tier {
+            tier: parse_wire::<TierName>(tier)?,
+        };
+        let mut tiers = tier_members(snapshot.configuration())?;
+        tiers.insert(tier, members);
+        let facts = facts_with(tiers, snapshot.router(), self.clock.now_ms().get())?;
+        let connections = self.connections.connections(snapshot.router())?;
+        let need = Need::parse(select::DEFAULT_EFFORT, std::iter::empty())
+            .map_err(StorageError::InvalidRecord)?;
+        let pool = facts.assess_pool(&intent, &connections, &need, None);
+        let eligible = pool.iter().filter(|a| a.eligible()).collect::<Vec<_>>();
+        if eligible.is_empty() {
+            return Err(StorageError::ViewUnavailable);
+        }
+        let chosen = eligible[round_robin_index(i64::from(turn), eligible.len())];
+        let model = chosen.model.as_ref().ok_or(StorageError::ViewUnavailable)?;
+        Ok(AuxiliaryRoute {
+            model_id: model.id.clone(),
+            connection_id: chosen
+                .connection
+                .clone()
+                .ok_or(StorageError::ViewUnavailable)?,
+            upstream_model_id: model.upstream_model_id.clone(),
+            endpoint_profile: model.endpoint_profile.clone(),
+            requested_effort: need.effort.clone(),
+            effective_effort: need.effort,
+            pin_id: None,
+        })
+    }
 
     /// The route of an auxiliary request (titles, compaction, enrichment, embeddings, vision):
     /// the session's pin when it is eligible for this need, otherwise the first eligible member

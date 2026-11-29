@@ -46,6 +46,17 @@ impl Reader<'_> {
             Self::Write(t) => t.packages(),
         }
     }
+    fn routing_environment(&mut self) -> Result<String, StorageError> {
+        match self {
+            Self::Snapshot(s) => {
+                crate::services::router::trial_environment(s.router(), s.stamp().now_ms)
+            }
+            Self::Write(t) => {
+                let now = t.now_ms();
+                crate::services::router::trial_environment(t.router(), now)
+            }
+        }
+    }
     fn config(&mut self) -> &dyn ConfigurationRead {
         match self {
             Self::Snapshot(s) => s.configuration(),
@@ -60,10 +71,18 @@ fn namespace(change: &Change, suite: Option<&Id>) -> String {
 
 // Only public active measurement revisions can contribute to approval. A draft or a
 // project-confined grade must never become readable through a workspace proposal.
+pub fn applicable_suites(
+    read: &dyn ReadSnapshot,
+    scope: &ConfigScope,
+    subject: &EvalSubjectRef,
+) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
+    applicable(&mut Reader::Snapshot(read), scope, subject)
+}
+
 fn applicable(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
-    change: &Change,
+    subject: &EvalSubjectRef,
 ) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     if let Some(project) = scope.project_id() {
@@ -111,11 +130,7 @@ fn applicable(
                 continue;
             }
             let parsed = crate::services::instructions::suite::parsed_of(&rev)?;
-            if parsed
-                .measures
-                .iter()
-                .any(|s| json!(s) == json!(change.subject))
-            {
+            if parsed.measures.iter().any(|s| json!(s) == json!(subject)) {
                 found.push((item, rev));
             }
         }
@@ -188,7 +203,7 @@ pub(crate) fn preparation_in(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<String, StorageError> {
-    let suites = applicable(read, scope, change)?;
+    let suites = applicable(read, scope, &change.subject)?;
     fingerprint(read, scope, change, &suites)
 }
 
@@ -216,6 +231,7 @@ fn fingerprint(
         change,
         baseline_id,
         settings_digest(read.config(), scope)?,
+        read.routing_environment()?,
         suites
             .iter()
             .map(|(i, r)| (&i.id, i.active_revision, &r.content_digest))
@@ -273,7 +289,7 @@ pub fn attach_comparison(
             "proposal comparison binding changed".into(),
         ));
     }
-    let suites = applicable(&mut Reader::Write(tx), scope, change)?;
+    let suites = applicable(&mut Reader::Write(tx), scope, &change.subject)?;
     let measured = suites.iter().find(|(i, r)| {
         i.id == definition.measurement.suite_id
             && r.revision == definition.measurement.suite_revision.get()
@@ -376,8 +392,17 @@ pub fn attach_contrast(
     >,
 ) -> Result<(), StorageError> {
     authorize_publication(tx, owner, scope)?;
+    let project = &contrast
+        .runs()
+        .next()
+        .ok_or(StorageError::ViewUnavailable)?
+        .project_id;
+    if scope.project_id().is_some_and(|bound| bound != project) {
+        return Err(StorageError::ScopeDenied);
+    }
+    super::authorize_regrade(tx, owner, Some(project))?;
     if contrast.runs().any(|r| {
-        Some(&r.project_id) != scope.project_id()
+        &r.project_id != project
             || r.proposal_preparation.as_deref() != Some(prepared)
             || r.verified_subject
                 .as_ref()
@@ -386,16 +411,32 @@ pub fn attach_contrast(
         return Err(StorageError::ScopeDenied);
     }
     if json!(contrast.definition().subject) != json!(change)
-        || !applicable(&mut Reader::Write(tx), scope, change)?.is_empty()
+        || !applicable(&mut Reader::Write(tx), scope, &change.subject)?.is_empty()
         || preparation_in(&mut Reader::Write(tx), scope, change)? != prepared
     {
         return Err(StorageError::InvalidRecord("paired contrast requires the same subject and frozen preparation without an applicable suite".into()));
     }
+    let display = if scope.project_id().is_some() {
+        json!(contrast)
+    } else {
+        // Retain the linked evidence with the project that owns the steps. The shared
+        // proposal exposes counts and an exact digest; claim text can include private work.
+        save(
+            tx,
+            &ConfigScope::Project(project.clone()),
+            &format!("eval.contrast.{}", contrast.evidence_digest().as_str()),
+            json!(contrast),
+        )?;
+        let (baseline, candidate) = contrast.run_counts();
+        json!({"evidenceDigest":contrast.evidence_digest(),"baselineRunCount":baseline,
+            "candidateRunCount":candidate,"supportedClaims":contrast.claims().iter().filter(|c|c.supported).count(),
+            "totalClaims":contrast.claims().len(),"label":contrast.label()})
+    };
     save(
         tx,
         scope,
         &namespace(change, None),
-        json!({"preparation":prepared,"contrast":contrast}),
+        json!({"preparation":prepared,"contrast":display}),
     )
 }
 
@@ -413,7 +454,7 @@ pub(crate) fn evaluate(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<Value, StorageError> {
-    let suites = applicable(read, scope, change)?;
+    let suites = applicable(read, scope, &change.subject)?;
     let prepared = fingerprint(read, scope, change, &suites)?;
     let mut results = Vec::new();
     for (item, rev) in &suites {

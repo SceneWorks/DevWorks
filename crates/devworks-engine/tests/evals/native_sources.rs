@@ -25,7 +25,7 @@ fn native_receipts(
     cases: &[FrozenCase],
     binding: Digest,
 ) -> Vec<NativeTrialPair> {
-    bound_native_receipts(store, project, cases, binding, None)
+    bound_native_receipts(store, project, cases, binding, None, [false, true])
 }
 
 fn bound_native_receipts(
@@ -34,14 +34,19 @@ fn bound_native_receipts(
     cases: &[FrozenCase],
     binding: Digest,
     prepared: Option<String>,
+    passed: [bool; 2],
 ) -> Vec<NativeTrialPair> {
     let project = project.clone();
     let cases = cases.to_vec();
     write(store, move |tx| {
         let mut pairs = Vec::new();
         for (index, case) in cases.iter().enumerate() {
-            let baseline_run = id(&format!("runner-base-{index}"));
-            let candidate_run = id(&format!("runner-cand-{index}"));
+            let suffix = match passed {
+                [false, true] => "".into(),
+                [a, b] => format!("-{}-{}", u8::from(a), u8::from(b)),
+            };
+            let baseline_run = id(&format!("runner-base-{index}{suffix}"));
+            let candidate_run = id(&format!("runner-cand-{index}{suffix}"));
             for (run, candidate) in [(&baseline_run, false), (&candidate_run, true)] {
                 let step = TrialStepEvidence {
                     id: id("recorded-step"),
@@ -86,8 +91,12 @@ fn bound_native_receipts(
                     measurement: case.trial_measurement.clone().unwrap(),
                     measurement_binding: Some(binding.clone()),
                     case_identity: case.case_identity.clone(),
-                    score: Some(if candidate { 1.0 } else { 0.0 }),
-                    passed: Some(candidate),
+                    score: Some(if passed[usize::from(candidate)] {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    passed: Some(passed[usize::from(candidate)]),
                     unavailable: None,
                     detection_limit: "Only recorded accesses were checked.".into(),
                     steps: vec![step.id.clone()],
@@ -723,7 +732,7 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
                 settings: settings(),
             },
         );
-        let measure_scope = scope.clone();
+        let measure_scope = ConfigScope::Workspace;
         let metrics = definition.metrics.clone();
         let declared_cases = cases.clone();
         let (item, revision) = write(&*store, move |tx| {
@@ -812,6 +821,7 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
             &cases,
             definition.measurement.binding().unwrap(),
             Some(prepared.clone()),
+            [false, true],
         );
         let show = || read(&*store, |s| adoption::evidence(s, &scope, &change));
         assert_eq!(show()["label"], "unvalidated");
@@ -834,6 +844,30 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
             exact["suites"][0]["comparison"]["metrics"][0]["baselineRuns"],
             16
         );
+        for (outcomes, label) in [([true, false], "regressed"), ([true, true], "inconclusive")] {
+            let cases = bound_native_receipts(
+                &*store,
+                &project,
+                &cases,
+                definition.measurement.binding().unwrap(),
+                Some(prepared.clone()),
+                outcomes,
+            );
+            service
+                .record_proposal_comparison(
+                    &ctx,
+                    scope.clone(),
+                    change.clone(),
+                    prepared.clone(),
+                    project.clone(),
+                    definition.clone(),
+                    cases,
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(show()["label"], label);
+        }
         let mut other = definition.clone();
         if let ComparisonDesign::MatchedTrials { cases, .. } = &mut other.design {
             cases[0].snapshot = digest("changed only frozen input");
@@ -872,6 +906,94 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
                 )
                 .await
                 .is_err()
+        );
+    });
+}
+
+#[test]
+fn shared_paired_contrast_keeps_claims_and_step_references_in_the_originating_project() {
+    use devworks_core::services::evals::adoption;
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        seed_work(&*store);
+        let project = ProjectId(id("project"));
+        let project_owner = comparison_context(&*store);
+        let owner = principal(&*store, "workspace-reviewer", PrincipalKind::Human);
+        let scope = ConfigScope::Workspace;
+        let change: adoption::Change = serde_json::from_value(json!(subject())).unwrap();
+        let service = supervisor(&h, store.clone());
+        let prepared = service
+            .proposal_preparation(&owner, scope.clone(), change.clone())
+            .await
+            .unwrap();
+        let cases = cases(1);
+        let pairs = bound_native_receipts(
+            &*store,
+            &project,
+            &cases,
+            digest("unused-suite"),
+            Some(prepared.clone()),
+            [false, true],
+        );
+        let pair = &pairs[0];
+        let definition = PairedContrastDefinition {
+            subject: subject(),
+            snapshot: cases[0].snapshot.clone(),
+            fixture: Some(cases[0].fixture.clone()),
+            settings: settings(),
+        };
+        let step = |run: &Id| NativeTrialStepRef {
+            run_id: run.clone(),
+            step_id: id("recorded-step"),
+        };
+        let claim = || ContrastClaim {
+            statement: BoundedText("Project private observation.".into()),
+            baseline: Some(step(&pair.baseline_run)),
+            candidate: Some(step(&pair.candidate_run)),
+        };
+        for ctx in [&project_owner, &owner] {
+            let published = service
+                .record_proposal_contrast(
+                    ctx,
+                    scope.clone(),
+                    change.clone(),
+                    prepared.clone(),
+                    project.clone(),
+                    definition.clone(),
+                    vec![pair.baseline_run.clone()],
+                    vec![pair.candidate_run.clone()],
+                    vec![claim()],
+                )
+                .await;
+            if ctx.project_id().is_some() {
+                assert!(matches!(published, Err(StorageError::ScopeDenied)));
+            } else {
+                published.unwrap();
+            }
+        }
+        let shown = read(&*store, |s| adoption::evidence(s, &scope, &change));
+        assert_eq!(shown["label"], "unvalidated");
+        let contrast = &shown["pairedContrast"];
+        assert_eq!(contrast["supportedClaims"], 1);
+        assert_eq!(contrast["baselineRunCount"], 1);
+        assert!(
+            !contrast.to_string().contains("Project private")
+                && !contrast.to_string().contains("runner-base")
+        );
+        let full = read(&*store, |s| {
+            s.configuration().current(
+                &ConfigScope::Project(project.clone()),
+                &format!(
+                    "eval.contrast.{}",
+                    contrast["evidenceDigest"].as_str().unwrap()
+                ),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            full.body["claims"][0]["statement"],
+            "Project private observation."
         );
     });
 }
