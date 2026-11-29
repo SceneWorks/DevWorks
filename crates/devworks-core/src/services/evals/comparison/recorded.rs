@@ -282,6 +282,12 @@ fn production_attribution(
         let Some(step) = &instance.source else {
             continue;
         };
+        if !matches!(subject.subject.kind, EvalSubjectKind::Build)
+            && !matches!(instance.revision, EvalRevisionContext::Exact { .. })
+        {
+            matched = false;
+            continue;
+        }
         let key = (step.sequence.get(), step.entry_id.clone());
         let verified_step = if let Some(verified_step) = verified.get(&key) {
             *verified_step

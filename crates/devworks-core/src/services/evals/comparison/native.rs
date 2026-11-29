@@ -17,6 +17,8 @@ pub struct NativeTrialPair {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<crate::services::evals::trial::BuildEvidence>,
     pub check_id: Id,
     pub score: Option<f64>,
     pub passed: Option<bool>,
@@ -218,7 +220,24 @@ fn setup_matches(
         | EvalSubjectKind::Role
         | EvalSubjectKind::Convention
         | EvalSubjectKind::LessonRule => Some(TrialSubjectField::Instructions),
-        EvalSubjectKind::Build | EvalSubjectKind::PackageContribution => None,
+        EvalSubjectKind::Build => {
+            use crate::services::evals::trial::BuildArm;
+            let role = if candidate {
+                BuildArm::Candidate
+            } else {
+                BuildArm::Baseline
+            };
+            if !receipt.build.as_ref().is_some_and(|b| {
+                b.role == role
+                    && b.worker_protocol == 1
+                    && b.artifact.sha256 == expected.content
+                    && crate::fingerprint::is_lower_hex(&b.source_commit, 40)
+            }) {
+                return false;
+            }
+            Some(TrialSubjectField::Build)
+        }
+        EvalSubjectKind::PackageContribution => None,
     };
     Some(receipt.subject_field) == field
         && receipt.subject == subject.source_id
@@ -281,6 +300,7 @@ fn observe_trial(
         transcript: None,
         running_images: BTreeMap::new(),
         native_trial: Some(NativeTrialSummary {
+            build: receipt.build,
             check_id: receipt.check_id,
             score: receipt.score,
             passed: receipt.passed,
