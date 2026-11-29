@@ -51,36 +51,49 @@ impl EvalSupervisor {
         assessment: Assessment,
         rationale: String,
     ) -> Result<ReviewedFailure, StorageError> {
-        let owner = ctx.clone();
-        let (sample, through) = {
+        for _ in 0..8 {
+            let owner = ctx.clone();
+            let (sample, through) = {
+                let project = project.clone();
+                let subject = subject.clone();
+                let owner = owner.clone();
+                let selection = selection.clone();
+                let reviewed = reviewed.clone();
+                store::read(&self.store, move |read| {
+                    scope::authorize(read, &owner)?;
+                    scope::project(read, &owner, &project)?;
+                    let sample = failure_review::inspect(read, &project, &selection, &subject)?;
+                    if sample.fingerprint != reviewed {
+                        return Err(StorageError::InvalidRecord(
+                            "failure sample changed since inspection".into(),
+                        ));
+                    }
+                    Ok((sample, read.stamp().committed_sequence))
+                })
+                .await?
+            };
             let project = project.clone();
             let subject = subject.clone();
-            let owner = owner.clone();
-            store::read(&self.store, move |read| {
-                scope::authorize(read, &owner)?;
-                scope::project(read, &owner, &project)?;
-                let sample = failure_review::inspect(read, &project, &selection, &subject)?;
-                if sample.fingerprint != reviewed {
-                    return Err(StorageError::InvalidRecord(
-                        "failure sample changed since inspection".into(),
-                    ));
+            let rationale = rationale.clone();
+            let write = store::write(&self.store, WriteOptions::host_state(), move |tx| {
+                if tx.committed_sequence()? != through {
+                    return Err(StorageError::Busy);
                 }
-                Ok((sample, read.stamp().committed_sequence))
+                failure_review::record_assessment(
+                    tx, &owner, &project, &subject, &sample, assessment, rationale,
+                )
             })
-            .await?
-        };
-        store::write(&self.store, WriteOptions::host_state(), move |tx| {
-            if tx.committed_sequence()? != through {
-                return Err(StorageError::Busy);
+            .await;
+            match write {
+                Err(StorageError::Busy) => tokio::task::yield_now().await,
+                other => return other,
             }
-            failure_review::record_assessment(
-                tx, &owner, &project, &subject, &sample, assessment, rationale,
-            )
-        })
-        .await
+        }
+        Err(StorageError::Busy)
     }
 }
 
+#[derive(Clone)]
 pub struct ImprovementDrafts {
     pub project: ProjectId,
     pub reviews: Vec<Id>,
@@ -170,6 +183,45 @@ impl Runtime {
                 for (project, _) in receipts {
                     scope::project(read, ctx, project)?
                 }
+                let mut draft = draft.clone();
+                if let Some((project, id)) = receipts.first() {
+                    let receipt = devworks_core::services::evals::trial::load_receipt(
+                        read.evals(),
+                        project,
+                        id,
+                    )?
+                    .ok_or_else(|| bad("Missing candidate validation record"))?;
+                    if draft
+                        .source_id
+                        .as_ref()
+                        .is_some_and(|i| i != &receipt.subject)
+                        || draft
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|r| r != &receipt.subject_revision)
+                    {
+                        return Err(bad("Candidate identity does not match its validation"));
+                    }
+                    draft.source_id = Some(receipt.subject.clone());
+                    draft.candidate = Some(receipt.subject_revision.clone());
+                    if general {
+                        let raw = devworks_core::fingerprint::sha256_hex(draft.edit.as_bytes());
+                        let instruction = read.instructions().instruction_revision(
+                            &receipt.subject,
+                            receipt.subject_revision.revision.get(),
+                        )?;
+                        if !instruction.is_some_and(|r| {
+                            r.content_digest == receipt.subject_revision.content.as_str()
+                                && r.content["sha256"] == raw
+                        }) && canonical_digest(&json!(draft.edit)).ok().as_deref()
+                            != Some(receipt.subject_revision.content.as_str())
+                        {
+                            return Err(bad(
+                                "Validated general instruction bytes differ from the proposed edit",
+                            ));
+                        }
+                    }
+                }
                 let suites = monitor::applicable_suites(
                     read,
                     &ConfigScope::Project(drafts.project.clone()),
@@ -179,12 +231,20 @@ impl Runtime {
                     read.evals(),
                     &drafts.project,
                     &suites,
-                    draft,
+                    &draft,
                     receipts,
                 )?;
+                if general
+                    && validation.applicable_other_project
+                    && validation.status != "validated_on_other_project"
+                {
+                    return Err(bad(
+                        "This general proposal requires a successful case from another project in its current applicable suites",
+                    ));
+                }
                 let args = failure_review::proposal_input(
                     &drafts.project,
-                    draft,
+                    &draft,
                     general,
                     &reviews,
                     &validation,
@@ -192,7 +252,10 @@ impl Runtime {
                 let value = json!(args);
                 let key = canonical_digest(&json!(["eval-improvement", general, &value]))
                     .map_err(|_| bad("draft request key"))?;
-                requests::frame("knowledge.record", 3, &value, &key)
+                let binding = devworks_core::registry::find("knowledge.record")
+                    .and_then(|d| d.revisions.iter().max())
+                    .ok_or_else(|| bad("Knowledge command unavailable"))?;
+                requests::frame("knowledge.record", binding.0, &value, &key)
                     .map_err(|_| bad("invalid knowledge draft request"))
             };
             Ok([

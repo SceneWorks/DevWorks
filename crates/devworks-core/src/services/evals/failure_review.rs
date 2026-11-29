@@ -322,11 +322,12 @@ pub fn record_assessment(
     Ok(review)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CandidateDraft {
     pub subject: EvalSubjectRef,
-    pub source_id: Id,
-    pub candidate: SubjectRevision,
+    pub source_id: Option<Id>,
+    pub candidate: Option<SubjectRevision>,
     pub edit: String,
     pub rationale: String,
 }
@@ -336,6 +337,7 @@ pub struct CandidateDraft {
 pub struct CaseValidation {
     pub projects: Vec<ProjectId>,
     pub receipts: Vec<Id>,
+    pub failed_receipts: Vec<Id>,
     pub applicable_other_project: bool,
     pub unknown_case_projects: usize,
     pub status: &'static str,
@@ -350,6 +352,7 @@ pub fn case_validation(
 ) -> Result<CaseValidation, StorageError> {
     let mut projects = Vec::new();
     let mut runs = Vec::new();
+    let mut failed_receipts = Vec::new();
     let other = suites
         .iter()
         .flat_map(|s| s.case_projects.values())
@@ -362,8 +365,12 @@ pub fn case_validation(
             .case_identity
             .as_ref()
             .ok_or_else(|| invalid("trial has no frozen case identity"))?;
-        if receipt.subject != draft.source_id
-            || receipt.subject_revision != draft.candidate
+        if receipt
+            .verified_subject
+            .as_ref()
+            .is_none_or(|s| json!(s) != json!(draft.subject))
+            || Some(&receipt.subject) != draft.source_id.as_ref()
+            || Some(&receipt.subject_revision) != draft.candidate.as_ref()
             || !receipt.isolation_verified
             || receipt.unavailable.is_some()
             || receipt.score.is_none()
@@ -390,6 +397,9 @@ pub fn case_validation(
                     .map(|c| c.project.clone())
             })
             .ok_or_else(|| invalid("validation case is outside current applicable suites"))?;
+        if receipt.passed == Some(false) && !failed_receipts.contains(id) {
+            failed_receipts.push(id.clone());
+        }
         if !projects.contains(&case_project) {
             projects.push(case_project)
         }
@@ -397,7 +407,9 @@ pub fn case_validation(
             runs.push(id.clone())
         }
     }
-    let status = if projects.iter().any(|p| p != motivating) {
+    let status = if !failed_receipts.is_empty() {
+        "candidate_failed_validation"
+    } else if projects.iter().any(|p| p != motivating) {
         "validated_on_other_project"
     } else if other {
         "requires_other_project_validation"
@@ -411,6 +423,7 @@ pub fn case_validation(
     Ok(CaseValidation {
         projects,
         receipts: runs,
+        failed_receipts,
         applicable_other_project: other,
         unknown_case_projects: unknown,
         status,
@@ -443,4 +456,125 @@ pub fn proposal_input(
     }})).map_err(|e|invalid(&format!("invalid improvement draft: {e}")))?;
     input.check().map_err(StorageError::InvalidRecord)?;
     Ok(input)
+}
+
+/// Keep two distinct production sources for a recurring failed check. A notification requests
+/// inspection; no behavior classification or improvement is inferred from the failed grade.
+pub(super) fn nominate(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    suite: &EvalSuiteSnapshot,
+    binding: &Digest,
+    failures: impl IntoIterator<Item = FailureSelection>,
+) -> Result<(), StorageError> {
+    use crate::{
+        protocol::EventId,
+        protocol::support::BoundedText,
+        services::notifications::{self, NotificationDraft},
+    };
+    let mut failures = failures.into_iter().peekable();
+    if failures.peek().is_none() {
+        return Ok(());
+    }
+    let Some(item) = tx.instructions().instruction_item(&suite.id)? else {
+        return Ok(());
+    };
+    let Some(revision) = tx
+        .instructions()
+        .instruction_revision(&suite.id, suite.revision.get())?
+    else {
+        return Ok(());
+    };
+    let Some(owner) = super::measurement::resolve(&item, &revision)? else {
+        return Ok(());
+    };
+    if owner.measurement.binding()? != *binding || json!(suite) != json!(owner.snapshot) {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for failure in failures {
+        if !seen.insert(failure.check.as_str().to_owned()) {
+            continue;
+        }
+        let Some(check) = suite.checks.0.iter().find(|c| c.id == failure.check) else {
+            continue;
+        };
+        let group = canonical_digest(&json!([
+            "recurring-eval-failure",
+            project,
+            binding,
+            failure.check
+        ]))
+        .map_err(|_| invalid("failure group identity"))?;
+        let group_id = EventId(Id::new(group.clone()).map_err(invalid)?);
+        if tx.history().event(&group_id)?.is_some() {
+            continue;
+        }
+        let filter = EventFilter::Aggregate {
+            kind: "eval_failure_sample".into(),
+            id: group.clone(),
+        };
+        let before = tx.history().page(&filter, 0, 1)?.events;
+        if before
+            .first()
+            .is_some_and(|e| e.payload["source"] == json!(failure.source))
+        {
+            continue;
+        }
+        let actor = tx.store().host_actor.clone();
+        if let Some(first) = before.first() {
+            let body = json!({"project":project,"subjects":owner.measures,"suite":suite.id,"check":failure.check,"rule":check.rule_ref,"measurement":binding,"samples":[first.payload,failure]});
+            tx.history().append(NewEvent {
+                id: group_id.clone(),
+                actor,
+                project_id: Some(project.clone()),
+                root_id: None,
+                operation_id: None,
+                aggregate_kind: "eval_failure_review".into(),
+                aggregate_id: group.clone(),
+                aggregate_revision: 1,
+                kind: "RecurringEvalFailuresObserved".into(),
+                payload: body,
+            })?;
+            notifications::publish(
+                tx,
+                &NotificationDraft {
+                    source: format!("eval-failures-{group}"),
+                    category: notifications::FAILURE.into(),
+                    decision_id: None,
+                    project_id: Some(project.clone()),
+                    root_id: None,
+                    title: format!("Review recurring failures in {}", suite.name.0),
+                    body: format!(
+                        "Two production sources failed {}. Inspect the rule and both observed instances.",
+                        check.rule_ref.0
+                    ),
+                    links: vec![NotificationLink {
+                        kind: BoundedText("EvalFailures".into()),
+                        target_id: Some(group_id.0),
+                        url: None,
+                        artifact: None,
+                        project_id: Some(project.clone()),
+                    }],
+                    requires_input: true,
+                    priority: 1,
+                },
+            )?;
+        } else {
+            let sample_id = EventId(tx.new_id(crate::ports::IdKind::Event));
+            tx.history().append(NewEvent {
+                id: sample_id,
+                actor,
+                project_id: Some(project.clone()),
+                root_id: None,
+                operation_id: None,
+                aggregate_kind: "eval_failure_sample".into(),
+                aggregate_id: group,
+                aggregate_revision: 1,
+                kind: "EvalFailureSampleObserved".into(),
+                payload: json!(failure),
+            })?;
+        }
+    }
+    Ok(())
 }

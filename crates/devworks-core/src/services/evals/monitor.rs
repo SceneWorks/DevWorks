@@ -60,12 +60,19 @@ pub fn applicable_suites(
     subject: &crate::protocol::records::EvalSubjectRef,
 ) -> Result<Vec<ResolvedSuite>, StorageError> {
     let mut suites = Vec::new();
+    let mut scopes = vec![ConfigScope::Workspace];
+    if let Some(project) = scope.project_id() {
+        scopes.push(ConfigScope::Project(project.clone()));
+    }
+    if scope.repository_id().is_some() {
+        scopes.push(scope.clone());
+    }
     let mut after = None;
     loop {
         let page = snapshot.instructions().instruction_items(
             &InstructionFilter {
                 kind: Some(InstructionKind::Suite),
-                scopes: vec![ConfigScope::Workspace],
+                scopes: scopes.clone(),
                 name: None,
             },
             after.as_ref(),
@@ -166,10 +173,7 @@ pub fn rollback_proposal(
     Ok(match subject.subject.kind {
         EvalSubjectKind::Skill | EvalSubjectKind::Role => {
             if matches!(subject.subject.kind, EvalSubjectKind::Role)
-                && matches!(
-                    a.event.payload["provenance"].as_str(),
-                    Some("HumanSaved" | "HumanRestore")
-                )
+                && a.event.payload["evidence"]["owner"] == "settings"
                 && let Some(role) =
                     crate::settings::catalog::AgentRole::parse(&subject.subject.name.0)
                 && crate::services::instructions::role_item_id(role, &a.scope) == *id
@@ -221,6 +225,15 @@ pub fn rollback_proposal(
                 json!({"instructionId":id,"expectedRevision":candidate.to_string(),"targetRevision":baseline.to_string()}),
             )
         }
+        EvalSubjectKind::Routing
+            if subject.subject.name.0 == id.as_str() && a.scope == ConfigScope::Workspace =>
+        {
+            super::router_rollback::propose(
+                tx,
+                subject,
+                a.event.payload["provenance"].as_str().unwrap_or_default(),
+            )?
+        }
         EvalSubjectKind::Routing => {
             use crate::settings::catalog::{Category, descriptor};
             let key = subject.subject.name.0.as_str();
@@ -245,36 +258,9 @@ pub fn rollback_proposal(
             let Some(old) = tx.conventions().convention(id, Some(baseline), &scopes)? else {
                 return Ok(unavailable("Previous convention revision is unavailable"));
             };
-            // The owner must reconstruct resource and lifecycle changes too. Never describe a
-            // content-only edit as reverting a transition that included them.
-            if old.lifecycle != current.lifecycle
-                || old.parent_id != current.parent_id
-                || old.raw_content_ref != current.raw_content_ref
-                || old.applicability != current.applicability
-                || old.content_ref.is_none()
-                || old.scope != current.scope
-                || convention_has_resource_changes(tx, &scopes[0], id, baseline, candidate)?
-            {
-                return Ok(unavailable(
-                    "A complete convention rollback requires restoring its historical lifecycle, applicability or resources",
-                ));
-            }
-            review(
-                "conventions.edit",
-                json!({"scope":scope,"conventionId":id,"expectedRevision":candidate.to_string(),"content":old.content_ref,"title":old.title,"slug":old.slug,"sortOrder":old.sort_order.to_string()}),
-            )
+            convention_proposal(tx, &scope, subject, &old, &current)?
         }
-        EvalSubjectKind::LessonRule => {
-            let Some(claim) = tx.knowledge().knowledge_claim(id)? else {
-                return Ok(conflict("Lesson is no longer available"));
-            };
-            if claim.scope != KnowledgeScope::from(&scope) || claim.revision != candidate {
-                return Ok(conflict("Lesson was edited after adoption"));
-            }
-            unavailable(
-                "The exact revision-aware Knowledge or Dreaming reversal is unavailable for this adoption",
-            )
-        }
+        EvalSubjectKind::LessonRule => lesson_proposal(tx, &scope, subject)?,
         EvalSubjectKind::Build => unavailable(
             "No signed prior build and compatible stored migration history have been verified by the installer",
         ),
@@ -346,28 +332,192 @@ fn settings_proposal(
     Ok(review("settings.save_revision", args))
 }
 
-fn convention_has_resource_changes(
+fn convention_proposal(
     tx: &mut dyn WriteTransaction,
-    scope: &KnowledgeScope,
-    id: &Id,
-    baseline: i64,
-    candidate: i64,
-) -> Result<bool, StorageError> {
-    let list = |tx: &mut dyn WriteTransaction, revision| {
+    scope: &DataScope,
+    subject: &SubjectComparison,
+    old: &StoredConvention,
+    current: &StoredConvention,
+) -> Result<RollbackProposal, StorageError> {
+    use super::adoption::knowledge::convention_revision;
+    if convention_revision(tx.conventions(), old)? != subject.baseline
+        || convention_revision(tx.conventions(), current)? != subject.candidate
+        || old.scope != current.scope
+    {
+        return Ok(conflict(
+            "Convention revisions do not match the complete source and attachments reviewed",
+        ));
+    }
+    if current.lifecycle == "Deleted" || old.lifecycle == "Deleted" || old.content_ref.is_none() {
+        return Ok(unavailable("The selected convention content was deleted"));
+    }
+    let entries = |tx: &mut dyn WriteTransaction,
+                   revision|
+     -> Result<
+        std::collections::BTreeMap<String, StoredConventionResource>,
+        StorageError,
+    > {
         let query = ConventionResourceQuery {
-            scopes: vec![scope.clone()],
-            convention_id: Some(id.clone()),
+            scopes: vec![old.scope.clone()],
+            convention_id: Some(old.id.clone()),
             convention_revision: Some(revision),
             lifecycles: vec![],
         };
-        tx.conventions()
-            .convention_resources(&query, None, MAX_PAGE)
+        let mut after = None;
+        let mut all = std::collections::BTreeMap::new();
+        loop {
+            let rows = tx
+                .conventions()
+                .convention_resources(&query, after.as_ref(), MAX_PAGE)?;
+            after = rows.last().map(|r| r.id.clone());
+            let done = rows.len() < MAX_PAGE as usize;
+            all.extend(rows.into_iter().map(|r| (r.id.as_str().to_owned(), r)));
+            if done {
+                return Ok(all);
+            }
+        }
     };
-    let old = list(tx, baseline)?;
-    let current = list(tx, candidate)?;
-    Ok(old.len() == usize::from(MAX_PAGE)
-        || current.len() == usize::from(MAX_PAGE)
-        || old != current)
+    let before = entries(tx, old.revision)?;
+    let now = entries(tx, current.revision)?;
+    let mut resources = Vec::new();
+    for (id, r) in &now {
+        if let Some(b) = before.get(id) {
+            if (b.lifecycle.as_str(), &b.name, &b.media_type, &b.content_ref)
+                == (r.lifecycle.as_str(), &r.name, &r.media_type, &r.content_ref)
+            {
+                continue;
+            }
+            if r.lifecycle == "Deleted" || b.lifecycle == "Deleted" {
+                return Ok(unavailable(
+                    "Deleted attachment bytes cannot be restored by the convention owner",
+                ));
+            }
+            resources.push(json!({"kind":"Update","resourceId":id,"expectedRevision":r.revision.to_string(),"name":b.name,"mediaType":b.media_type,"content":b.content_ref,"lifecycle":b.lifecycle}));
+        } else if r.lifecycle == "Active" {
+            resources.push(json!({"kind":"Update","resourceId":id,"expectedRevision":r.revision.to_string(),"lifecycle":"Retired"}));
+        }
+    }
+    if before
+        .iter()
+        .any(|(id, r)| r.lifecycle == "Active" && !now.contains_key(id))
+    {
+        return Ok(unavailable(
+            "An attachment from the prior revision is unavailable",
+        ));
+    }
+    let mut args = json!({"scope":scope,"conventionId":old.id,"expectedRevision":current.revision.to_string()});
+    if old.applicability != current.applicability || old.lifecycle != current.lifecycle {
+        if old.slug != current.slug
+            || old.title != current.title
+            || old.parent_id != current.parent_id
+            || old.sort_order != current.sort_order
+            || old.raw_content_ref != current.raw_content_ref
+            || old.content_ref != current.content_ref
+            || !resources.is_empty()
+        {
+            return Ok(conflict(
+                "These changes require multiple convention operations and cannot be restored atomically",
+            ));
+        }
+        args["applicability"] = json!(old.applicability);
+        args["lifecycle"] = json!(old.lifecycle);
+        return Ok(review("conventions.applicability", args));
+    }
+    args["content"] = json!(old.content_ref);
+    args["title"] = json!(old.title);
+    args["slug"] = json!(old.slug);
+    args["sortOrder"] = json!(old.sort_order.to_string());
+    if old.parent_id != current.parent_id {
+        args["parent"] = old.parent_id.as_ref().map_or_else(
+            || json!({"kind":"Root"}),
+            |p| json!({"kind":"Child","parentId":p}),
+        );
+    }
+    if old.raw_content_ref != current.raw_content_ref {
+        args["rawContent"] = old.raw_content_ref.as_ref().map_or_else(
+            || json!({"kind":"Remove"}),
+            |r| json!({"kind":"Set","content":r}),
+        );
+    }
+    if !resources.is_empty() {
+        args["resources"] = json!(resources);
+    }
+    Ok(review("conventions.edit", args))
+}
+
+fn lesson_proposal(
+    tx: &mut dyn WriteTransaction,
+    scope: &DataScope,
+    subject: &SubjectComparison,
+) -> Result<RollbackProposal, StorageError> {
+    let id = &subject.source_id;
+    let Some(claim) = tx.knowledge().knowledge_claim(id)? else {
+        return Ok(conflict("Lesson is no longer available"));
+    };
+    if claim.revision != subject.candidate.revision.get()
+        || claim.scope != KnowledgeScope::from(scope)
+    {
+        return Ok(conflict("Lesson was edited after adoption"));
+    }
+    let Some(old) = tx
+        .knowledge()
+        .knowledge_history_at(id, subject.baseline.revision.get())?
+    else {
+        return Ok(unavailable("Previous Knowledge revision was not retained"));
+    };
+    let Some(now) = tx
+        .knowledge()
+        .knowledge_history_at(id, subject.candidate.revision.get())?
+    else {
+        return Ok(unavailable("Adopted Knowledge revision was not retained"));
+    };
+    if super::adoption::knowledge::rule_content(&old.snapshot) != subject.baseline.content.as_str()
+        || super::adoption::knowledge::rule_content(&now.snapshot)
+            != subject.candidate.content.as_str()
+    {
+        return Ok(conflict(
+            "Stored rule content no longer matches the adoption",
+        ));
+    }
+    if old.snapshot["lifecycle"] != now.snapshot["lifecycle"]
+        || old.snapshot["lesson"]["ruleState"] != now.snapshot["lesson"]["ruleState"]
+    {
+        return Ok(unavailable(
+            "This rule changed lifecycle. Its original Knowledge or Dreaming journal must authorize an exact reversal",
+        ));
+    }
+    let mut draft = json!({});
+    for key in [
+        "kind",
+        "subjectId",
+        "predicate",
+        "objectId",
+        "value",
+        "confidence",
+        "evidenceIds",
+        "tags",
+        "valueJson",
+        "normalizedText",
+        "effectiveAtMs",
+        "source",
+        "entryKind",
+        "sourceRevision",
+    ] {
+        if let Some(val) = old.snapshot.get(key) {
+            draft[key] = val.clone();
+        }
+    }
+    let mut lesson = json!({});
+    for key in ["source", "sourceRef", "quotedWords", "applicability"] {
+        if let Some(val) = old.snapshot["lesson"].get(key) {
+            lesson[key] = val.clone();
+        }
+    }
+    draft["lesson"] = lesson;
+    Ok(review(
+        "knowledge.revise",
+        json!({"scope":scope,"claimId":id,"expectedRevision":claim.revision.to_string(),"replacement":draft}),
+    ))
 }
 
 pub struct MonitorCohorts {

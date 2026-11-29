@@ -541,7 +541,9 @@ pub struct ComparisonEvidence {
 }
 
 impl ComparisonEvidence {
-    pub fn definition(&self) -> &ComparisonDefinition { &self.definition }
+    pub fn definition(&self) -> &ComparisonDefinition {
+        &self.definition
+    }
 
     pub fn label_for(&self, current: &ComparisonDefinition) -> Result<EvidenceLabel, StorageError> {
         Ok(if self.binding == current.binding()? {

@@ -150,6 +150,9 @@ pub(super) fn configure_model(
         routing::model_revision(&saved)?,
         "RouteModelConfigured",
     )?;
+    if let Some(prior) = &current {
+        crate::services::evals::router_rollback::model(tx, prior, &saved)?;
+    }
     // A configuration change ends the model's cooldown (its cause may be gone).
     if current.as_ref().is_some_and(|c| {
         c.endpoint_profile != saved.endpoint_profile
@@ -316,6 +319,9 @@ pub(super) fn configure_decision_model(
         routing::decision_revision(&saved)?,
         "DecisionModelConfigured",
     )?;
+    if let Some(prior) = &current {
+        crate::services::evals::router_rollback::decision(tx, prior, &saved)?;
+    }
     tx.router().clear_cooldown(&saved.id)?;
     event(
         tx,

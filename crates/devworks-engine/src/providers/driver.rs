@@ -1256,6 +1256,14 @@ impl NativeProviders {
             model_id: attempt.catalog_model_id.clone(),
             context_epoch,
         };
+        use devworks_core::services::evals::adoption::routing as eval_routing;
+        let mut persistent_routes = vec![(
+            connection.id.clone(),
+            eval_routing::connection_revision(&connection)?,
+        )];
+        if let Some(model) = model.as_ref() {
+            persistent_routes.push((model.id.clone(), eval_routing::model_revision(model)?));
+        }
         let model_revision = model.as_ref().map(|model| model.revision);
         let upstream =
             super::wire_model::registered_upstream(&connection, model.as_ref(), &bound.query)?;
@@ -1395,6 +1403,8 @@ impl NativeProviders {
                         skill_eligibility.as_ref(),
                         &route,
                         &tools_digest,
+                        &persistent_routes,
+                        &bound.selection,
                     )
                 })?;
             let app_revision = option_env!("DEVWORKS_RELEASE_BUILD")

@@ -1,5 +1,5 @@
 use super::*;
-use devworks_core::protocol::EventId;
+use devworks_core::protocol::{EventId, Id};
 use devworks_core::services::evals::failure_review::{Assessment, FailureSelection};
 use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
 use serde_json::Value;
@@ -246,10 +246,10 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         }
         let make=|ids:Vec<Id>|ImprovementDrafts{
             project:project.clone(),reviews:ids,
-            general:CandidateDraft{subject:subject().subject,source_id:id("skill"),candidate:subject().candidate,
+            general:CandidateDraft{subject:subject().subject,source_id:Some(id("skill")),candidate:Some(subject().candidate),
                 edit:"Verify the greeting agreement before accepting it.".into(),rationale:"Checking agreements applies across projects.".into()},
             local:CandidateDraft{subject:EvalSubjectRef{kind:EvalSubjectKind::Convention,name:BoundedText("greeting".into())},
-                source_id:id("convention"),candidate:subject().candidate,edit:"This project accepts hello.".into(),rationale:"The literal is a local convention.".into()},
+                source_id:Some(id("convention")),candidate:Some(subject().candidate),edit:"This project accepts hello.".into(),rationale:"The literal is a local convention.".into()},
             general_validation:vec![],local_validation:vec![]};
         assert!(app.draft_eval_improvements(&ctx,make(vec![reviews[0].clone(),reviews[0].clone()])).is_err());
         assert!(app.draft_eval_improvements(&ctx,make(vec![reviews[0].clone(),reviews[2].clone()])).is_err());

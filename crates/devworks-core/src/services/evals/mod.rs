@@ -1,16 +1,18 @@
 //! Deterministic, read-only grading of durable work. Evaluation persists only its own reports;
 //! the evaluator receives read ports, never work, Git, Knowledge or external-service writers.
 //! Supplied suite snapshots are measurements for this run, not activated or gating suites.
+pub mod adoption;
 pub mod attribution;
 pub mod automatic;
-pub mod adoption;
 pub mod comparison;
 pub mod failure_review;
 mod mcp;
 pub mod measurement;
 pub mod monitor;
 pub mod production;
+pub mod production_tools;
 pub mod records;
+pub(crate) mod router_rollback;
 pub mod rubric;
 pub mod skill_delivery;
 pub mod trial;
@@ -976,6 +978,29 @@ fn persist(
         source_watermark: report.source_watermark.get(),
         report: encode_report(report, binding)?,
     })?;
+    if let (Some(binding), Some(project)) = (binding, report.project_id.as_ref()) {
+        let source = comparison::WorkSource::Session {
+            session_id: report.session_id.clone(),
+        };
+        failure_review::nominate(
+            tx,
+            project,
+            &report.suite,
+            binding,
+            report
+                .runs
+                .0
+                .iter()
+                .flat_map(|r| &r.instances.0)
+                .filter(|i| matches!(i.outcome, EvalOutcome::Failed) && i.source.is_some())
+                .map(|i| failure_review::FailureSelection {
+                    source: source.clone(),
+                    report: report.id.clone(),
+                    check: i.check_id.clone(),
+                    step: i.source.clone(),
+                }),
+        )?;
+    }
     Ok(report.clone())
 }
 

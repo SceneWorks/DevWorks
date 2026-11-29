@@ -1,4 +1,5 @@
 //! Approval and notification view state. All eligibility, promotion, and wakeups are server-owned.
+mod eval_failures;
 use crate::paged::Paged;
 use crate::theme;
 use devworks_core::protocol::records::{
@@ -30,6 +31,7 @@ pub struct DecisionsUi {
     pub notification_error: Option<String>,
     pub(crate) regression: Option<(String, serde_json::Value)>,
     pub(crate) regression_id: Option<String>,
+    pub(crate) failure_editor: eval_failures::ReviewEditor,
     pub notification_project: Option<String>,
     pub unread_only: bool,
     pub unacknowledged_only: bool,
@@ -63,6 +65,7 @@ impl DecisionsUi {
         }
         self.approvals.reset();
         self.reviews.reset();
+        self.failure_editor = Default::default();
         self.regression = None;
         self.regression_id = None;
         self.notifications.reset();
@@ -310,6 +313,17 @@ pub(crate) fn required_approval_text(
 }
 #[derive(Clone)]
 pub(crate) enum Action {
+    AssessFailure(
+        String,
+        usize,
+        devworks_core::protocol::provider::Digest,
+        devworks_core::services::evals::failure_review::Assessment,
+        String,
+    ),
+    DraftImprovements(
+        String,
+        Box<devworks_engine::evals::failures::ImprovementDrafts>,
+    ),
     ConfirmEvalRollback(String),
     Reload,
     Inspect(String),

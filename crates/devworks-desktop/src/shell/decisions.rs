@@ -618,6 +618,30 @@ impl DecisionsCtl<'_, '_> {
             (DecisionsSlot::OsNotificationPermission, Reply::OsNotificationPermission(value)) => {
                 self.decisions.permission = Some(value);
             }
+            (DecisionsSlot::AssessEvalFailure(id, index, observed), Reply::Task(result)) => {
+                if self.decisions.regression_id.as_ref() == Some(&id) {
+                    match result {
+                        Ok(crate::backend::TaskOutput::EvalRegression(v)) => {
+                            self.decisions.failure_editor.confirmed[index] = if observed {
+                                serde_json::from_value(v).ok()
+                            } else {
+                                None
+                            };
+                            self.decisions.notification_error = Some("Assessment recorded.".into());
+                        }
+                        Err(e) => self.decisions.notification_error = Some(e),
+                        _ => {}
+                    }
+                }
+            }
+            (DecisionsSlot::DraftEvalImprovements(id), Reply::Task(result)) => {
+                if self.decisions.regression_id.as_ref() == Some(&id) {
+                    self.decisions.notification_error = Some(match result {
+                        Ok(_) => "Knowledge recorded both improvement proposals.".into(),
+                        Err(e) => e,
+                    });
+                }
+            }
             (DecisionsSlot::EvalRegression(id), Reply::Task(result)) => {
                 if self.decisions.regression_id.as_ref() == Some(&id) {
                     match result {
@@ -645,8 +669,29 @@ impl DecisionsCtl<'_, '_> {
     fn decision_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
         for a in actions {
             match a {
+                Action::AssessFailure(id, index, digest, assessment, reason) => {
+                    if let Ok(group) = devworks_core::protocol::Id::new(id.clone())
+                        && let Some(c) = &mut self.client
+                    {
+                        c.task(DecisionsSlot::AssessEvalFailure(id,index,assessment==devworks_core::services::evals::failure_review::Assessment::ObservedBehavior).into(),"Recording failure assessment",move|b|{
+                            b.assess_eval_failure(&group,index,digest,assessment,reason).map(|id|crate::backend::TaskOutput::EvalRegression(json!(id)))
+                        });
+                    }
+                }
+                Action::DraftImprovements(id, drafts) => {
+                    if let Some(c) = &mut self.client {
+                        c.task(
+                            DecisionsSlot::DraftEvalImprovements(id).into(),
+                            "Creating scoped Knowledge proposals",
+                            move |b| {
+                                b.draft_eval_improvements(*drafts)?;
+                                Ok(crate::backend::TaskOutput::Refreshed)
+                            },
+                        );
+                    }
+                }
                 Action::ConfirmEvalRollback(id) => {
-                    if let Ok(target) = Id::new(id.clone())
+                    if let Ok(target) = devworks_core::protocol::Id::new(id.clone())
                         && let Some(c) = &mut self.client
                     {
                         c.task(
@@ -762,7 +807,8 @@ impl DecisionsCtl<'_, '_> {
         }
         if let Some(id) = link.target_id {
             match link.kind.0.to_ascii_lowercase().as_str() {
-                "historyevent" => {
+                "historyevent" | "evalfailures" => {
+                    self.decisions.failure_editor = Default::default();
                     self.decisions.notifications_open = true;
                     self.decisions.regression = None;
                     self.decisions.regression_id = Some(id.as_str().into());
@@ -1082,7 +1128,8 @@ impl DecisionsCtl<'_, '_> {
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, TOOLBAR + 4.0))
             .show(ctx, |ui| {
                 let d = &mut self.decisions;
-                if let Some((id,evidence))=&d.regression {
+                if let Some((id,evidence))=&d.regression && evidence.get("inspected").is_some(){d.failure_editor.draw(ui,id,evidence,&mut actions);}
+                if let Some((id,evidence))=&d.regression && evidence.get("comparison").is_some() {
                     ui.heading("Evaluation regression");
                     let comparison=&evidence["comparison"];
                     if let Some(name)=comparison.pointer("/definition/subject/subject/name").and_then(|v|v.as_str()){ui.label(name);}

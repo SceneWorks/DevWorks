@@ -948,6 +948,7 @@ impl InferenceRouter {
         let stored = tx
             .router()
             .put_session_pin(&pin, current.map(|p| p.revision))?;
+        crate::services::evals::production::record_pin(tx, session, &stored, intent)?;
         let event = EventId(tx.new_id(IdKind::Event));
         tx.history().append(NewEvent {
             id: event,

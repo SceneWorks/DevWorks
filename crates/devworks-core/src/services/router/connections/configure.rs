@@ -333,6 +333,9 @@ impl ConnectionService {
             routing::connection_revision(&saved)?,
             "ConnectionConfigured",
         )?;
+        if let Some(prior) = &current {
+            crate::services::evals::router_rollback::connection(tx, prior, &saved)?;
+        }
         if credential_changed || profile_changed || endpoint_changed {
             self.cancel_flows(&saved.id);
             clear_profile_cooldowns(tx, &saved)?;

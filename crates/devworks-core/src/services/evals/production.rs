@@ -51,6 +51,8 @@ pub fn prepared_sources(
     eligibility: Option<&SkillEligibility>,
     route: &str,
     tools: &str,
+    persistent_routes: &[(Id, super::comparison::SubjectRevision)],
+    selection: &crate::services::router::accounting::AttemptSelection,
 ) -> Result<Option<Vec<ContextSourceInput>>, StorageError> {
     let Some(qualified) = eligibility.filter(|e| e.project_id == attempt.project_id) else {
         return Ok(None);
@@ -125,10 +127,92 @@ pub fn prepared_sources(
     if delivery.repository_revisions.is_empty() {
         out.push(absent("eval.override"));
     }
-    // The closed ProviderContext has only the verified role, skill catalog and repository
-    // guidance in its instruction blocks. Tool-sourced input is excluded above.
-    out.push(absent("eval.convention"));
-    out.push(absent("eval.rule"));
+    if delivery.tool_results.len() > 64 {
+        return Ok(None);
+    }
+    for (call, digest) in &delivery.tool_results {
+        let Some(session) = &attempt.session_id else {
+            return Ok(None);
+        };
+        let Some(witness) = read
+            .history()
+            .event(&super::production_tools::event_id(session, call, digest))?
+        else {
+            return Ok(None);
+        };
+        if witness.aggregate_kind != "eval_tool_source"
+            || witness.aggregate_id != session.as_str()
+            || witness.project_id != attempt.project_id
+        {
+            return Ok(None);
+        }
+        let material: Vec<super::production_tools::LoadedRevision> =
+            serde_json::from_value(witness.payload["sources"].clone())
+                .map_err(|_| super::invalid("tool revision receipt"))?;
+        for revision in material {
+            if !out.iter().any(|s| {
+                s.kind == revision.category
+                    && s.source_id == revision.id
+                    && s.source_revision == revision.revision.revision.get()
+            }) {
+                add(
+                    &mut out,
+                    &revision.category,
+                    revision.id,
+                    revision.revision.revision.get(),
+                    revision.revision.content.as_str(),
+                );
+            }
+        }
+    }
+    for kind in ["eval.convention", "eval.rule"] {
+        if !out.iter().any(|s| s.kind == kind) {
+            out.push(absent(kind));
+        }
+    }
+    for (id, revision) in persistent_routes {
+        add(
+            &mut out,
+            "eval.routing",
+            id.clone(),
+            revision.revision.get(),
+            revision.content.as_str(),
+        );
+    }
+    use crate::services::router::accounting::AttemptSelection;
+    let inner = match selection {
+        AttemptSelection::NativeGeneration { route, .. } => route.as_ref(),
+        s => s,
+    };
+    if let AttemptSelection::Conversation { intent, pin, .. } = inner
+        && matches!(
+            intent,
+            crate::protocol::records::RouteIntent::Tier { .. }
+                | crate::protocol::records::RouteIntent::DevWorksAuto {}
+        )
+    {
+        let (Some(session), Some(pin)) = (&attempt.session_id, pin) else {
+            return Ok(None);
+        };
+        let Some(entry) = read
+            .history()
+            .event(&pin_event(session, &pin.id, pin.revision))?
+        else {
+            return Ok(None);
+        };
+        let material: Vec<super::production_tools::LoadedRevision> =
+            serde_json::from_value(entry.payload["sources"].clone())
+                .map_err(|_| super::invalid("pinned routing setting"))?;
+        for row in material {
+            add(
+                &mut out,
+                "eval.routing",
+                row.id,
+                row.revision.revision.get(),
+                row.revision.content.as_str(),
+            );
+        }
+    }
     add(
         &mut out,
         "eval.routing",
@@ -144,6 +228,81 @@ pub fn prepared_sources(
         tools,
     );
     Ok(Some(out))
+}
+
+fn pin_event(session: &Id, pin: &Id, revision: i64) -> crate::protocol::EventId {
+    crate::protocol::EventId(
+        Id::new(
+            canonical_digest(&serde_json::json!([
+                "eval-selected-routing",
+                session,
+                pin,
+                revision
+            ]))
+            .expect("pin locator"),
+        )
+        .expect("digest id"),
+    )
+}
+/// The router, in the transaction that selected the concrete pin, attests only the setting
+/// it actually consulted. A legacy pin has no retrospective settings witness.
+pub fn record_pin(
+    tx: &mut dyn crate::ports::storage::WriteTransaction,
+    session: &crate::ports::storage::StoredSession,
+    pin: &crate::ports::storage::StoredPin,
+    intent: &crate::protocol::records::RouteIntent,
+) -> Result<(), StorageError> {
+    use crate::{
+        protocol::records::RouteIntent,
+        services::router::{TIERS, auto_routing},
+        settings::{catalog::descriptor, model},
+    };
+    let Some(RouteIntent::Tier { tier }) =
+        auto_routing::effective_intent(tx.router(), Some(&session.id), intent)?
+    else {
+        return Ok(());
+    };
+    let Some((_, key)) = TIERS
+        .into_iter()
+        .find(|(name, _)| serde_json::json!(tier) == *name)
+    else {
+        return Ok(());
+    };
+    let layers = model::current_chain(tx.configuration(), &ConfigScope::Workspace)?;
+    let value = model::chain(descriptor(key).expect("tier setting"), &layers)
+        .map_err(|_| super::invalid("tier settings schema"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| super::invalid("tier setting"))?;
+    let digest = canonical_digest(&value.value.value.0)
+        .map_err(|_| super::invalid("tier settings digest"))?;
+    let id = Id::new(
+        canonical_digest(&serde_json::json!([ConfigScope::Workspace.key(), key]))
+            .expect("tier setting key"),
+    )
+    .expect("digest id");
+    let row = super::production_tools::LoadedRevision {
+        category: "eval.routing".into(),
+        id,
+        revision: super::comparison::SubjectRevision {
+            revision: value.revision,
+            content: Digest(digest),
+        },
+    };
+    let actor = tx.store().host_actor.clone();
+    tx.history().append(crate::ports::storage::NewEvent {
+        id: pin_event(&session.id, &pin.pin_id, pin.revision),
+        actor,
+        project_id: session.project_id.clone(),
+        root_id: session.root_id.clone(),
+        operation_id: None,
+        aggregate_kind: "eval_route_pin".into(),
+        aggregate_id: session.id.as_str().into(),
+        aggregate_revision: pin.revision,
+        kind: "EvaluationRoutePinned".into(),
+        payload: serde_json::json!({"sources":[row]}),
+    })?;
+    Ok(())
 }
 
 pub fn boundary(

@@ -560,6 +560,31 @@ pub(super) fn persist(
         source_final: current.source_final,
         report: super::encode_report(report, binding)?,
     })?;
+    if let Some(binding) = binding.filter(|_| current.source_final) {
+        let project = &report.source.project_id;
+        let source = super::comparison::WorkSource::McpCommand {
+            project_id: project.clone(),
+            command_id: report.source.command_id.clone(),
+        };
+        super::failure_review::nominate(
+            tx,
+            project,
+            &report.suite,
+            binding,
+            report
+                .run
+                .instances
+                .0
+                .iter()
+                .filter(|i| matches!(i.outcome, EvalOutcome::Failed))
+                .map(|i| super::failure_review::FailureSelection {
+                    source: source.clone(),
+                    report: report.id.clone(),
+                    check: i.check_id.clone(),
+                    step: None,
+                }),
+        )?;
+    }
     Ok(report.clone())
 }
 

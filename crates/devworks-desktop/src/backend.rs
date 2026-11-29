@@ -28,6 +28,22 @@ pub type Waker = Box<dyn Fn() + Send + Sync>;
 
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
+    fn assess_eval_failure(
+        &self,
+        _group: &Id,
+        _index: usize,
+        _fingerprint: devworks_core::protocol::provider::Digest,
+        _assessment: devworks_core::services::evals::failure_review::Assessment,
+        _reason: String,
+    ) -> Result<Id, String> {
+        Err("Failure review unavailable".into())
+    }
+    fn draft_eval_improvements(
+        &self,
+        _drafts: devworks_engine::evals::failures::ImprovementDrafts,
+    ) -> Result<(), String> {
+        Err("Failure review unavailable".into())
+    }
     fn eval_regression(&self, _id: &Id) -> Result<serde_json::Value, String> {
         Err("Evaluation monitor unavailable".into())
     }

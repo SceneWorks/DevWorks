@@ -138,7 +138,9 @@ impl crate::Runtime {
                 .history()
                 .event(&EventId(id.clone()))?
                 .filter(|e| {
-                    e.kind == "EvalRegressionObserved" && e.aggregate_kind == "eval_regression"
+                    (e.kind == "EvalRegressionObserved" && e.aggregate_kind == "eval_regression")
+                        || (e.kind == "RecurringEvalFailuresObserved"
+                            && e.aggregate_kind == "eval_failure_review")
                 })
                 .ok_or(StorageError::ScopeDenied)?;
             if ctx.root_id().is_some()
@@ -151,17 +153,36 @@ impl crate::Runtime {
             if let Some(p) = &event.project_id {
                 super::scope::project(read, ctx, p)?;
             }
+            let prefix = if event.kind == "RecurringEvalFailuresObserved" {
+                "eval-failures"
+            } else {
+                "eval-regression"
+            };
             if read
                 .decisions()
-                .notification_by_source(
-                    ctx.principal(),
-                    &format!("eval-regression-{}", id.as_str()),
-                )?
+                .notification_by_source(ctx.principal(), &format!("{prefix}-{}", id.as_str()))?
                 .is_none()
             {
                 return Err(StorageError::ScopeDenied);
             }
-            Ok(event.payload)
+            let mut payload = event.payload;
+            if event.kind == "RecurringEvalFailuresObserved" {
+                let project = event.project_id.ok_or(StorageError::ScopeDenied)?;
+                let subject = serde_json::from_value(payload["subjects"][0].clone())
+                    .map_err(|_| StorageError::ScopeDenied)?;
+                let selections: Vec<
+                    devworks_core::services::evals::failure_review::FailureSelection,
+                > = serde_json::from_value(payload["samples"].clone())
+                    .map_err(|_| StorageError::ScopeDenied)?;
+                let mut inspected = Vec::new();
+                for selection in selections {
+                    inspected.push(devworks_core::services::evals::failure_review::inspect(
+                        read, &project, &selection, &subject,
+                    )?);
+                }
+                payload["inspected"] = serde_json::json!(inspected);
+            }
+            Ok(payload)
         })
     }
 

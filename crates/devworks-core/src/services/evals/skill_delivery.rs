@@ -116,6 +116,8 @@ pub struct RecordedProviderContext {
     pub repository_revisions: Vec<(Id, String)>,
     #[serde(default)]
     pub instruction_sources_complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_results: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -173,14 +175,45 @@ impl RecordedProviderContext {
                 .sum(),
             role_instruction_digest,
             instruction_sources_complete: context.messages.iter().flat_map(|m| &m.content).all(
-                |c| {
-                    !matches!(
-                        c,
-                        crate::providers::context::ContentBlock::ToolResult { .. }
-                            | crate::providers::context::ContentBlock::Native { .. }
-                    )
+                |c| match c {
+                    crate::providers::context::ContentBlock::Native { .. } => false,
+                    crate::providers::context::ContentBlock::ToolResult {
+                        operation_id,
+                        content,
+                        is_error,
+                        ..
+                    } => {
+                        !*is_error
+                            && operation_id.is_none()
+                            && matches!(
+                                content.as_slice(),
+                                [crate::providers::context::ResultBlock::Text { .. }]
+                            )
+                    }
+                    _ => true,
                 },
             ),
+            tool_results: context
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|c| {
+                    if let crate::providers::context::ContentBlock::ToolResult {
+                        call_id,
+                        content,
+                        ..
+                    } = c
+                        && let [crate::providers::context::ResultBlock::Text { text }] =
+                            content.as_slice()
+                    {
+                        return Some((
+                            call_id.clone(),
+                            crate::fingerprint::sha256_hex(text.as_bytes()),
+                        ));
+                    }
+                    None
+                })
+                .collect(),
             repository_revisions: context
                 .instruction_stamps
                 .iter()

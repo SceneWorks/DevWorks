@@ -2223,6 +2223,14 @@ fn record_response(
                     owner: ctx_for_write.principal().clone(),
                 },
             )?;
+            if let Some(bytes) = &bytes {
+                devworks_core::services::evals::production_tools::record(
+                    tx,
+                    &session_for_write,
+                    &key_for_write,
+                    bytes,
+                )?;
+            }
             match &mut outcome {
                 ToolOutcome::Completed { artifacts }
                 | ToolOutcome::OperationAccepted { artifacts, .. } => {

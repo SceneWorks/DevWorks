@@ -31,6 +31,8 @@ pub enum DecisionsSlot {
     NotificationSettingsSave,
     OsNotificationPermission,
     EvalRegression(String),
+    AssessEvalFailure(String, usize, bool),
+    DraftEvalImprovements(String),
     ConfirmEvalRollback(String),
 }
 screen_slot!(DecisionsSlot, Decisions);

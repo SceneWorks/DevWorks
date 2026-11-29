@@ -396,6 +396,7 @@ mod tests {
             | TaskOutput::Instruction(_)
             | TaskOutput::McpContent(_)
             | TaskOutput::SystemOneCompletion(_)
+            | TaskOutput::EvalRegression(_)
             | TaskOutput::AnalysisEvidence(_)
             | TaskOutput::RepositoryDeletionPreview(_)
             | TaskOutput::RepositoryDeleted(_) => {
