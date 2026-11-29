@@ -442,6 +442,7 @@ pub fn attach_comparison(
         "binding":definition.binding()?,"evidenceDigest":evidence.evidence_digest(),"measurement": definition.measurement,
         "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label});
     if let Some(proof) = managed {
+        body["managedTrialProvenance"] = proof.displayed_provenance();
         body["managedProof"] = json!(proof);
     }
     save(tx, scope, &namespace(change, Some(&item.id)), body)

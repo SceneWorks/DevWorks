@@ -1,5 +1,7 @@
 #[path = "managed_execution.rs"]
 mod execution;
+#[path = "managed_pair.rs"]
+mod managed_pair;
 use super::auto_routing::{AutoWire, seed_auto, systemone_ports};
 use super::*;
 use devworks_adapters::storage::sqlite::{

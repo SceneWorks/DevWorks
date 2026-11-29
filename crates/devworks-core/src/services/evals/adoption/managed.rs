@@ -1,15 +1,17 @@
 use super::{ComparisonEvidence, Reader};
 use crate::context::InvocationContext;
 use crate::ports::storage::{StorageError, WriteTransaction};
-use crate::protocol::{ActorId, AssignmentId, Id, provider::Digest};
+use crate::protocol::{ActorId, AssignmentId, Id, ProjectId, provider::Digest};
 use crate::services::evals::{managed_profile::evidence::task_is_current, trial::BuildEvidence};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 /// The private dependencies to recheck when settings owner displays or applies this review.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Proof {
     proposal: Id,
+    project: ProjectId,
     owner: ActorId,
     evaluator: Digest,
     task: BuildEvidence,
@@ -17,6 +19,17 @@ pub(super) struct Proof {
 }
 
 impl Proof {
+    pub(super) fn displayed_provenance(&self) -> Value {
+        json!({
+            "assignmentProducer": self.evaluator,
+            "evaluationProducer": self.evaluator,
+            "taskExecutable": self.task.artifact.sha256,
+            "taskSourceCommit": self.task.source_commit,
+            "taskAuthorization": self.task.authorization,
+            "assignmentSources": self.sources.iter().map(|(_, digest)| digest).collect::<Vec<_>>(),
+        })
+    }
+
     pub(super) fn from_comparison(
         tx: &mut dyn WriteTransaction,
         owner: &InvocationContext,
@@ -38,12 +51,14 @@ impl Proof {
             };
             let current = proof.get_or_insert_with(|| Self {
                 proposal: native.profile.proposal.clone(),
+                project: native.profile.project.clone(),
                 owner: owner.principal().clone(),
                 evaluator: native.evaluation_producer.clone(),
                 task: native.task.clone(),
                 sources: Vec::new(),
             });
             if current.proposal != native.profile.proposal
+                || current.project != native.profile.project
                 || current.evaluator != native.evaluation_producer
                 || current.task != native.task
                 || native.assignment_producer != current.evaluator
@@ -75,7 +90,7 @@ impl Proof {
         if &self.proposal != proposal
             || &self.owner != owner.principal()
             || read.running_image().as_ref() != Some(&self.evaluator)
-            || !task_is_current(read.artifacts(), &self.task)?
+            || !task_is_current(read.artifacts(), &self.project, &self.task)?
             || self.sources.is_empty()
         {
             return Ok(false);

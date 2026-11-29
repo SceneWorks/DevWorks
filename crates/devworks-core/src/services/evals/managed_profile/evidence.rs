@@ -1,22 +1,33 @@
 use super::{Arm, ManagedEffectRef};
 use crate::fingerprint::canonical_digest;
-use crate::ports::storage::{ArtifactRead, ReadSnapshot, StorageError};
-use crate::protocol::{provider::Digest, records::TierName};
+use crate::ports::storage::{ArtifactRead, ArtifactState, ReadSnapshot, StorageError};
+use crate::protocol::{ProjectId, provider::Digest, records::TierName};
 use crate::services::evals::trial::{BuildEvidence, ManagedTrialEvidence, TrialReceipt};
 use serde_json::json;
 use std::collections::HashSet;
 
 pub(crate) fn task_is_current(
     artifacts: &dyn ArtifactRead,
+    project: &ProjectId,
     task: &BuildEvidence,
 ) -> Result<bool, StorageError> {
     let reference = &task.artifact;
     Ok(task.worker_protocol == 1
         && crate::fingerprint::is_lower_hex(&task.source_commit, 40)
         && artifacts
-            .version(&reference.version_id)?
+            .artifact(&reference.artifact_id)?
+            .is_some_and(|artifact| {
+                artifact.state == ArtifactState::Live
+                    && artifact.current_version_id.as_ref() == Some(&reference.version_id)
+            })
+        && artifacts
+            .build_trial_version(
+                project,
+                reference.sha256.as_str(),
+                task.authorization.as_str(),
+            )?
             .is_some_and(|version| {
-                version.live()
+                version.id == reference.version_id
                     && version.artifact_id == reference.artifact_id
                     && version.blob_digest == reference.sha256.as_str()
                     && version.byte_count == reference.byte_length.get()
@@ -51,9 +62,11 @@ pub(crate) fn matched_pair(
         return Ok(false);
     }
     let image = read.running_image();
-    Ok(task_is_current(read.artifacts(), &base.task)?
-        && paid_trial(read, baseline, base, image.as_ref())?
-        && paid_trial(read, candidate, cand, image.as_ref())?)
+    Ok(
+        task_is_current(read.artifacts(), &baseline.project, &base.task)?
+            && paid_trial(read, baseline, base, image.as_ref())?
+            && paid_trial(read, candidate, cand, image.as_ref())?,
+    )
 }
 
 fn paid_trial(
@@ -66,6 +79,7 @@ fn paid_trial(
     if !receipt.isolation_verified
         || image != Some(&managed.evaluation_producer)
         || image != Some(&managed.assignment_producer)
+        || managed.task.artifact.sha256 == managed.evaluation_producer
         || key.parent_store != read.stamp().store_id
         || key.restore_epoch.get() != read.stamp().restore_epoch
         || key.project != receipt.project
@@ -114,7 +128,9 @@ fn paid_trial(
             || result["producer"] != json!(managed.assignment_producer)
             || result["child"] != json!(managed.child_store)
             || result["monetaryComplete"] != true
-            || !result["pricedMicroUsd"].as_i64().is_some_and(|amount| amount >= 0)
+            || !result["pricedMicroUsd"]
+                .as_i64()
+                .is_some_and(|amount| amount >= 0)
         {
             return Ok(false);
         }

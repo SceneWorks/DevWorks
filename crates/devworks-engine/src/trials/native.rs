@@ -1,11 +1,15 @@
 //! The explicitly invoked, accounted live trial owner. Sealed snapshots and transcripts
 //! use private immutable evaluation evidence; agent tools have no read/write path to it.
+#[path = "native/managed.rs"]
+pub(super) mod managed;
 #[path = "managed_assignment.rs"]
 pub mod managed_assignment;
 #[path = "managed_code_review.rs"]
 pub(crate) mod managed_code_review;
 #[path = "managed_effect.rs"]
 pub mod managed_effect;
+#[path = "native/managed_pair.rs"]
+mod managed_pair;
 use super::*;
 use crate::{
     mcp_sampling::McpSampling, package_host::inference::person_grant,
@@ -156,6 +160,7 @@ impl Repetitions {
     }
 }
 
+#[derive(Clone)]
 pub struct NativeTrials {
     builds: Option<build::BuildTrials>,
     managed_assignments: Option<managed_assignment::ManagedAssignments>,
@@ -1084,6 +1089,12 @@ impl NativeTrials {
         .await?
         {
             return Ok(old);
+        }
+        if let Some(binding) = &m.managed_trial {
+            return Box::pin(
+                self.execute_managed_repetition(ctx, m, binding, case, repetition, id, cancel),
+            )
+            .await;
         }
         let mut workspace = self.workspace.clone();
         if let Some(bound) = &m.instruction

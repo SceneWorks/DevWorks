@@ -1,0 +1,553 @@
+//! Runs the paired policy and approval owners with an actual confined build worker.
+use super::*;
+use devworks_core::{
+    protocol::Counter,
+    protocol::provider::{ArtifactRef, Digest},
+    protocol::support::{BoundedList, BoundedText},
+    services::evals::{
+        adoption,
+        builds::{AuthorizedPair, ReleaseImage, ReleasePair},
+        comparison::*,
+        measurement,
+        trial::{BuildArm, SubjectRevision, TrialReceipt, load_receipt},
+    },
+};
+use devworks_engine::trials::{FrozenTrial, build::BuildTrials};
+use std::path::Path;
+
+fn sha256(bytes: &[u8]) -> Digest {
+    Digest::try_from(devworks_core::fingerprint::sha256_hex(bytes)).unwrap()
+}
+
+fn native_task(
+    runtime: &devworks_engine::Runtime,
+    owner: &InvocationContext,
+    project: &ProjectId,
+    directory: &Path,
+    cases: &[FrozenTrial],
+) -> (BuildTrials, ArtifactRef) {
+    let baseline = std::fs::read(directory.join("baseline")).unwrap();
+    let candidate = std::fs::read(directory.join("candidate")).unwrap();
+    let image = |name: &str, bytes: &[u8]| ReleaseImage {
+        source_commit: std::fs::read_to_string(directory.join(format!("{name}.commit"))).unwrap(),
+        revision: SubjectRevision {
+            revision: Revision::new(1).unwrap(),
+            content: sha256(bytes),
+        },
+        byte_length: bytes.len() as u64,
+        media_type: "application/octet-stream".into(),
+    };
+    let pair = ReleasePair {
+        schema: "devworks-build-trial-pair/v1".into(),
+        repository: "SceneWorks/DevWorks".into(),
+        project: project.clone(),
+        subject: id("devworks-app"),
+        operating_system: std::env::consts::OS.into(),
+        architecture: std::env::consts::ARCH.into(),
+        worker_protocol: 1,
+        public_cases: cases.iter().map(FrozenTrial::case_identity).collect(),
+        baseline: image("baseline", &baseline),
+        candidate: image("candidate", &candidate),
+    };
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let signed = serde_json::to_vec(&pair).unwrap();
+    let signature = ed25519_dalek::Signer::sign(&key, &signed).to_bytes();
+    let authority = AuthorizedPair::verify(
+        key.verifying_key().as_bytes(),
+        &sha256(&signed),
+        &signed,
+        &signature,
+    )
+    .unwrap();
+    let task = runtime
+        .artifacts()
+        .publish_build_image(
+            runtime.store().as_ref(),
+            owner,
+            &authority,
+            BuildArm::Candidate,
+            &mut candidate.as_slice(),
+        )
+        .unwrap();
+    let builds = BuildTrials::native(
+        authority,
+        Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
+    );
+    (builds, task)
+}
+
+fn preview(
+    f: &Fx,
+    app: &devworks_engine::Runtime,
+    owner: &InvocationContext,
+    proposal: &Id,
+) -> Value {
+    let frame = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":3,"queryId":f.key(),
+        "body":{"kind":"approvals.inspect","proposalId":proposal}});
+    let DomainQueryReply::Result {
+        result: devworks_core::protocol::results::OperationResult::ApprovalsInspect { value },
+        ..
+    } = app
+        .query(owner, "approvals.inspect", frame.to_string().as_bytes())
+        .unwrap()
+    else {
+        panic!("pending managed approvals must be visible to their Human owner");
+    };
+    json!(value)
+}
+
+async fn attach(
+    app: &devworks_engine::Runtime,
+    owner: &InvocationContext,
+    proposal: &Id,
+    project: &ProjectId,
+    case: &FrozenTrial,
+    baseline: &TrialReceipt,
+    candidate: &TrialReceipt,
+) {
+    let (scope, change, suite) = read(app.store().as_ref(), |snapshot| {
+        let key = devworks_core::settings::catalog::MANAGED_AUTO_KEY;
+        let (scope, change, _) =
+            adoption::settings::trial_value(snapshot, owner, proposal, key, true)?;
+        let item = snapshot
+            .instructions()
+            .instruction_item(&id("managed-suite"))?
+            .unwrap();
+        let revision = snapshot
+            .instructions()
+            .instruction_revision(&item.id, item.active_revision.unwrap())?
+            .unwrap();
+        let measured = measurement::resolve(&item, &revision)?.unwrap();
+        Ok((scope, change, measured))
+    });
+    let case_id = id("managed-case");
+    let definition = ComparisonDefinition {
+        subject: SubjectComparison {
+            subject: change.subject.clone(),
+            source_id: change.source_id.clone(),
+            baseline: change.baseline.clone().unwrap(),
+            candidate: change.candidate.clone(),
+        },
+        measurement: suite.measurement,
+        target_metric: suite.target_metric,
+        metrics: suite.metrics,
+        design: ComparisonDesign::MatchedTrials {
+            settings: baseline.settings.clone(),
+            cases: vec![FrozenCase {
+                id: case_id.clone(),
+                snapshot: Digest::try_from(case.identity().to_owned()).unwrap(),
+                fixture: case.fixture_digest(),
+                origin: CaseOrigin::Independent,
+                trial_measurement: Some(case.measurement_digest(&id("check"))),
+                case_identity: Some(case.case_identity()),
+            }],
+        },
+    };
+    let prepared = app
+        .evals()
+        .proposal_preparation(owner, scope.clone(), change.clone())
+        .await
+        .unwrap();
+    app.evals()
+        .record_proposal_comparison(
+            owner,
+            scope,
+            change,
+            prepared,
+            project.clone(),
+            definition,
+            vec![NativeTrialPair {
+                case_id,
+                baseline_run: baseline.id.clone(),
+                candidate_run: candidate.id.clone(),
+            }],
+            vec![],
+        )
+        .await
+        .unwrap();
+}
+
+struct NativeWire(Arc<AutoWire>);
+
+impl StreamingHttp for NativeWire {
+    fn open(
+        &self,
+        request: &HttpRequest,
+        limits: &StreamLimits,
+        cancel: &Cancellation,
+    ) -> Result<Box<dyn HttpStream>, TransportError> {
+        let classifier = self.0.open(request, limits, cancel)?;
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        let classifying = body
+            .to_string()
+            .contains("Return exactly one of Low, Mid, High, Max.");
+        let text = match (body["model"].as_str().unwrap(), classifying) {
+            ("gpt-6-luna", true) => "Low",
+            ("fixture-model" | "low-a-upstream" | "gpt-6-luna", false) => {
+                assert!(!body.to_string().contains("private expected answer"));
+                r#"{"answer":"observed result"}"#
+            }
+            _ => return Ok(classifier),
+        };
+        let frame = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":15,"completion_tokens":6}});
+        Ok(Box::new(AgentStream {
+            head: ResponseHead {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+            },
+            body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
+        }))
+    }
+}
+
+fn stage(f: &Fx, app: &devworks_engine::Runtime, agent: &InvocationContext) -> Id {
+    let scope = ConfigScope::Workspace;
+    let base = read(&*f.store, |s| s.configuration().current(&scope, "settings"))
+        .unwrap()
+        .revision;
+    let key = devworks_core::settings::catalog::MANAGED_AUTO_KEY;
+    let entries = json!([{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key)
+        .unwrap().schema_ref(),"value":true}}]);
+    let content = devworks_core::fingerprint::canonical_digest(&entries).unwrap();
+    let frame = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),
+        "body":{"kind":"approvals.propose","scope":{"kind":"Workspace"},"operationKind":"settings.configure",
+            "target":{"id":scope.target_id(),"revision":base.to_string()},"contentDigest":content,
+            "summary":"Evaluate the managed Auto policy","payload":{"kind":"Settings","entries":entries}}});
+    serde_json::from_value(
+        applied(
+            &app.command(agent, "approvals.propose", frame.to_string().as_bytes())
+                .unwrap(),
+        )["id"]
+            .clone(),
+    )
+    .unwrap()
+}
+
+fn decide(
+    f: &Fx,
+    app: &devworks_engine::Runtime,
+    owner: &InvocationContext,
+    detail: &Value,
+    rationale: &str,
+) -> DomainCommandReply {
+    let frame = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),
+        "body":{"kind":"approvals.record_human_decision","proposalId":detail["id"],
+            "expectedRevision":detail["revision"],"contentDigest":detail["contentDigest"],
+            "decision":"Approve","rationale":rationale}});
+    app.record_human_decision(owner, frame.to_string().as_bytes())
+        .unwrap()
+}
+
+/// Uses the two actual source-built Linux programs created by the native build qualification.
+#[test]
+#[ignore = "requires the signed native build fixture and an unprivileged Ubuntu process boundary"]
+fn native_managed_policy_pair_reaches_the_current_settings_approval() {
+    let path = std::env::var_os("DEVWORKS_TRIAL_QUALIFICATION").unwrap();
+    let _serial = native_runtime_case();
+    runtime().block_on(Box::pin(async {
+        for worker in [false, true] {
+            qualify(Path::new(&path), worker).await;
+        }
+    }));
+    println!("native managed primary and delegated pairs reached settings approval");
+}
+
+async fn qualify(directory: &Path, worker: bool) {
+    use devworks_engine::trials::native::{SubjectField, TrialArm};
+    let h = Harness::new();
+    let evaluator = sha256(&std::fs::read("/proc/self/exe").unwrap()); // dev-host: allow-path kernel identity of the running test executable
+    let sqlite_config = |h: &Harness| {
+        let mut config = SqliteConfig::new(
+            h.root.clone(),
+            h.clock(),
+            h.ids.clone(),
+            ActorId(id("host")),
+        );
+        config.running_image = Some(evaluator.clone());
+        config
+    };
+    let store = Arc::new(SqliteStore::open(sqlite_config(&h)).unwrap());
+    seed(&h);
+    let f = Fx::over(h, store);
+    seed_auto(&f, false);
+    super::super::auto_routing::seed_systemone(&f);
+    super::super::auto_routing::price_decisions(&f);
+    let wire = Arc::new(AutoWire::default());
+    let mut ports = systemone_ports(&f, Arc::new(NativeWire(wire.clone())));
+    ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
+    ports.config.managed_profiles = Some(Arc::new(SqliteManagedProfiles::new(
+        f.h.root.clone(),
+        f.h.clock(),
+        f.h.ids.clone(),
+    )));
+    let app = Arc::new(boot(ports).await.unwrap());
+    let project = ProjectId(id("project-a"));
+    let owner = f
+        .user
+        .clone()
+        .with_lineage(Some(project.clone()), None, None);
+    applied(&f.start(&owner, "root-i", 1, 1));
+    let activation = f.launch("managed-source");
+    let agents = Arc::new(AgentService::new(f.h.ids.clone(), f.service.clone()));
+    let host = principal(&*f.store, "host", PrincipalKind::Host);
+    let primary = f.tx({
+        let (agents, host, activation) = (agents.clone(), host.clone(), activation.clone());
+        move |_, tx| {
+            Ok(agents
+                .materialize_primary(tx, &host, &activation.id, activation.owner_epoch)
+                .unwrap())
+        }
+    });
+    let parent_session = read(&*f.store, |s| {
+        let row = s.runs().assignment(&primary.assignment_id)?.unwrap();
+        s.sessions().session(&row.session_id)
+    })
+    .unwrap();
+    let agent = devworks_core::context::HostIngress::new(&*f.store)
+        .context(
+            parent_session.agent_id,
+            PrincipalKind::Agent,
+            id("proposal-turn"),
+            id("agent-turn"),
+            Counter::new(f.store.info().restore_epoch).unwrap(),
+            Revision::new(1).unwrap(),
+        )
+        .with_session(parent_session.id)
+        .with_lineage(
+            Some(project.clone()),
+            Some(rid("root-i")),
+            Some(primary.assignment_id.clone()),
+        )
+        .with_activation(activation.id.clone(), activation.owner_epoch);
+    let assignment = if worker {
+        f.tx({
+            let agent = agent.clone();
+            move |_, tx| {
+                let control = devworks_core::services::runs::control_of(tx.runs(), &rid("root-i"))?;
+                let child = agents
+                    .delegate(
+                        tx,
+                        &agent,
+                        &devworks_core::operations::agents::DelegateInput {
+                            root_id: rid("root-i"),
+                            expected_control_revision: Revision::new(control.revision).unwrap(),
+                            task_ids: BoundedList(vec![id("root-i")]),
+                            role_id: id("worker"),
+                            instruction: BoundedText(
+                                "Exercise the fallback policy on the recorded task.".into(),
+                            ),
+                            source_checkpoint_id: None,
+                        },
+                    )
+                    .unwrap();
+                Ok(agents
+                    .activate_child(
+                        tx,
+                        &host,
+                        &child.assignment_id,
+                        &activation.id,
+                        activation.owner_epoch,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .assignment_id)
+            }
+        })
+    } else {
+        primary.assignment_id
+    };
+    let source = read(&*f.store, |s| {
+        s.runs().agent_assignment_context(&assignment)
+    })
+    .unwrap();
+    let case = FrozenTrial::freeze(TrialCase {
+        source: "recorded native assignment".into(),
+        captured_at_ms: 1,
+        task: source.brief,
+        files: Default::default(),
+        source_files: Default::default(),
+        new_paths: Default::default(),
+        read_only: true,
+        checks_pass: true,
+        review_approved: false,
+        grade: Grade {
+            expected_answer: "private expected answer".into(),
+            accepted_answers: vec!["observed result".into()],
+            expected_files: Default::default(),
+            require_delivery: false,
+            private_resources: Default::default(),
+        },
+    })
+    .unwrap();
+    let measurement = approved_suite(&f, &case);
+    let proposal = stage(&f, &app, &agent);
+    let untested = preview(&f, &app, &owner, &proposal);
+    assert_eq!(
+        untested["reviewedContent"]["evaluation"]["overrideRequired"],
+        true
+    );
+    let (builds, task) = native_task(
+        &app,
+        &owner,
+        &project,
+        directory,
+        std::slice::from_ref(&case),
+    );
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let trials = app
+        .managed_trial_executor(
+            git,
+            Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
+        )
+        .unwrap()
+        .with_builds(builds);
+    let arms = trials
+        .begin_managed_pair(
+            &owner,
+            TrialArm {
+                id: id("managed-policy-pair"),
+                subject: proposal.clone(),
+                revision: Revision::new(1).unwrap(),
+                subject_field: SubjectField::Model,
+                instructions: String::new(),
+                model: id("watch-model"),
+                max_tokens: 8192,
+                temperature: None,
+                check_id: id("check"),
+                measurement_binding: Some(measurement),
+            },
+            assignment.clone(),
+            (BuildArm::Candidate, task.clone()),
+            &case,
+            1,
+        )
+        .await
+        .unwrap();
+    let baseline = trials
+        .repetition(&owner, &arms[0], 1, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(wire.requests.lock().unwrap().len(), 1);
+    let candidate_run = || trials.repetition(&owner, &arms[1], 1, Cancellation::new());
+    let (candidate, duplicate) = tokio::join!(candidate_run(), candidate_run());
+    let candidate = candidate.unwrap();
+    assert_eq!(json!(duplicate.unwrap()), json!(candidate));
+    for receipt in [&baseline, &candidate] {
+        assert!(receipt.isolation_verified, "{receipt:?}");
+        assert_eq!(receipt.passed, Some(true));
+        let evidence = receipt.managed.as_ref().unwrap();
+        assert_eq!(evidence.source_assignment, assignment);
+        assert_eq!(evidence.task.artifact, task);
+        assert_eq!(evidence.evaluation_producer, evaluator);
+        assert_eq!(evidence.assignment_producer, evaluator);
+        assert_ne!(evidence.evaluation_producer, task.sha256);
+    }
+    assert_eq!(baseline.fixture, candidate.fixture);
+    assert_eq!(
+        baseline.managed.as_ref().unwrap().routing,
+        candidate.managed.as_ref().unwrap().routing
+    );
+    let candidate_evidence = candidate.managed.as_ref().unwrap();
+    assert_eq!(
+        json!(candidate_evidence.tier),
+        if worker { "Low" } else { "High" }
+    );
+    let requests = wire
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r["model"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(candidate_evidence.effects.len(), requests.len() - 1);
+    let amounts = read(&*f.store, |s| {
+        candidate_evidence
+            .effects
+            .iter()
+            .map(|stage| {
+                let result = s
+                    .evals()
+                    .eval_evidence(
+                        &project,
+                        &candidate_evidence.profile.campaign,
+                        &format!("managed/effect/{}/result", stage.request.as_str()),
+                    )?
+                    .unwrap();
+                assert_eq!(result["attempt"], json!(stage.attempt));
+                Ok(result["pricedMicroUsd"].as_i64().unwrap())
+            })
+            .collect::<Result<Vec<_>, _>>()
+    });
+    assert!(amounts.iter().sum::<i64>() > 0);
+    assert!(
+        requests.iter().any(|model| model == "decision-b-upstream"),
+        "{requests:?}"
+    );
+    assert_eq!(
+        requests.iter().any(|model| model == "low-a-upstream"),
+        worker,
+        "{requests:?}"
+    );
+    let replay = trials
+        .repetition(&owner, &arms[1], 1, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(json!(replay), json!(candidate));
+    assert_eq!(wire.requests.lock().unwrap().len(), requests.len());
+    attach(
+        &app, &owner, &proposal, &project, &case, &baseline, &candidate,
+    )
+    .await;
+    let reviewed = preview(&f, &app, &owner, &proposal);
+    let review = &reviewed["reviewedContent"]["evaluation"];
+    assert_eq!(review["subjects"][0]["label"], "inconclusive", "{reviewed}");
+    assert_eq!(review["overrideRequired"], false);
+    let provenance = &review["subjects"][0]["suites"][0]["comparison"]["managedTrialProvenance"];
+    assert_eq!(provenance["taskExecutable"], json!(task.sha256));
+    assert_eq!(provenance["evaluationProducer"], json!(evaluator));
+    assert!(!reviewed.to_string().contains("managedProof"));
+    let rationale =
+        adoption::decision_reason(review, "Approve the observed matched results.", false).unwrap();
+    if worker {
+        f.tx(|_, tx| {
+            let mut suite = tx
+                .instructions()
+                .instruction_item(&id("managed-suite"))?
+                .unwrap();
+            suite.version += 1;
+            suite.enabled = false;
+            tx.instructions().update_instruction_item(&suite)
+        });
+        assert!(matches!(
+            decide(&f, &app, &owner, &reviewed, &rationale),
+            DomainCommandReply::Rejected { .. }
+        ));
+        let refreshed = preview(&f, &app, &owner, &proposal);
+        let review = &refreshed["reviewedContent"]["evaluation"];
+        assert_eq!(review["overrideRequired"], true);
+        let override_reason =
+            adoption::decision_reason(review, "Explicitly override the stale trial.", true)
+                .unwrap();
+        applied(&decide(&f, &app, &owner, &refreshed, &override_reason));
+    } else {
+        applied(&decide(&f, &app, &owner, &reviewed, &rationale));
+    }
+    assert_eq!(preview(&f, &app, &owner, &proposal)["state"], "Approved");
+    app.shutdown().await;
+    drop(trials);
+    drop(app);
+    let into_harness = |f: Fx| f.h;
+    let h = into_harness(f);
+    h.wait_released();
+    let config = sqlite_config(&h);
+    let store = SqliteStore::open(config).unwrap();
+    let reopened = read(&store, |snapshot| {
+        load_receipt(snapshot.evals(), &project, &candidate.id)
+    })
+    .unwrap();
+    assert_eq!(json!(reopened), json!(candidate));
+}
