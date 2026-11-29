@@ -370,8 +370,13 @@ async fn exercise_pair(native: Option<&std::path::Path>, release_fixture: bool) 
         kind: EvalSubjectKind::Build,
         name: BoundedText("DevWorks".into()),
     };
-    let suite =
-        build_update_stage::approved_suite(&f, subject.clone(), &case, release_fixture, artifact);
+    let suite = build_suite::approved_suite(
+        f.store.as_ref(),
+        subject.clone(),
+        &case,
+        release_fixture,
+        artifact,
+    );
     let measurement = suite.measurement;
     let arm = TrialArm {
         id: id("experiment-a"),

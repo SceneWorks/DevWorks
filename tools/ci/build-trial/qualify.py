@@ -86,6 +86,26 @@ def host_preflight():
             raise RuntimeError("native host failed preflight: " + ", ".join(failures))
 
 
+def checkout(root, role, commit, cleanup):
+    source = root / (role + "-source")
+    subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "worktree", "add",
+                    "--quiet", "--detach", str(source), commit], check=True)
+    cleanup.callback(subprocess.run, ["git", "worktree", "remove", "--force", str(source)], check=True)
+    return source
+
+
+def build_desktop(source, target, image, env):
+    subprocess.run(["cargo", "build", "-p", "devworks-desktop", "--locked",
+                    "--target-dir", target], cwd=source, env=env, check=True)
+    shutil.copy2(target / "debug/devworks-desktop", image)
+    with image.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    print(json.dumps({"role": image.name, "source": commit, "bytes": image.stat().st_size,
+                      "sha256": digest}), flush=True)
+    return digest
+
+
 def main():
     if sys.argv[1:] == ["--host-preflight"]:
         host_preflight()
@@ -108,19 +128,10 @@ def main():
         common_test = Path.cwd() / "crates/devworks-desktop/tests/production_build_identity.rs"
         sources = []
         for role, commit in [("baseline", BASELINE), ("candidate", current)]:
-            source = root / (role + "-source")
-            subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "worktree", "add",
-                            "--quiet", "--detach", str(source), commit], check=True)
-            cleanup.callback(subprocess.run, ["git", "worktree", "remove", "--force", str(source)], check=True)
+            source = checkout(root, role, commit, cleanup)
             sources.append(source)
             if not sessions_only:
-                subprocess.run(["cargo", "build", "-p", "devworks-desktop", "--locked",
-                                "--target-dir", target], cwd=source, check=True)
-                shutil.copyfile(target / "debug/devworks-desktop", root / role)
-                with (root / role).open("rb") as image:
-                    print(json.dumps({"role": role, "source": commit,
-                                      "bytes": (root / role).stat().st_size,
-                                      "sha256": hashlib.file_digest(image, "sha256").hexdigest()}), flush=True)
+                build_desktop(source, target, root / role, os.environ)
                 (root / (role + ".commit")).write_text(commit)
         if not sessions_only:
             subprocess.run(["cargo", "test", "--locked", "-p", "devworks-engine",

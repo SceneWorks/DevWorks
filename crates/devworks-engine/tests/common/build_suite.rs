@@ -1,0 +1,122 @@
+use devworks_core::{
+    ports::storage::*,
+    protocol::{Id, provider::ArtifactRef},
+};
+use serde_json::json;
+
+fn id(s: &str) -> Id {
+    Id::new(s).unwrap()
+}
+
+/// Persist a fully parsed, versioned suite and its exact resources as the test's
+/// already-approved measurement. The trial cannot select alternative subjects or cases.
+pub(super) fn approved_suite(
+    store: &dyn ApplicationStore,
+    subject: devworks_core::protocol::records::EvalSubjectRef,
+    case: &devworks_engine::trials::FrozenTrial,
+    share_with_build_workers: bool,
+    publish: impl Fn(&[u8]) -> ArtifactRef,
+) -> devworks_core::services::evals::measurement::ResolvedSuite {
+    use devworks_core::protocol::support::Probability;
+    use devworks_core::services::{
+        evals::{comparison::*, measurement},
+        instructions::suite,
+    };
+    let c = id("completion");
+    let definition=suite::Definition{measures:vec![subject],checks:vec![serde_json::from_value(json!({"id":"completion","ruleRef":"development fixture","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"public"}})).unwrap()]};
+    let path = "cases/disposable.json";
+    let criteria = measurement::SuiteCriteria {
+        target_metric: c.clone(),
+        metrics: vec![MetricDefinition {
+            check_id: c,
+            source: MetricSource::RecordedCheck,
+            direction: MetricDirection::HigherIsBetter,
+            method: MetricMethod::DifferenceInMeanRunPassRates,
+            uncertainty: UncertaintyMethod::Hoeffding,
+            confidence: Probability::new(0.95).unwrap(),
+            minimum_effect: Probability::new(0.1).unwrap(),
+            minimum_sample: 2,
+            minimum_coverage: Probability::new(1.).unwrap(),
+            provisional: false,
+            require_held_out_cases: false,
+        }],
+        case_projects: [(
+            path.into(),
+            measurement::SuiteCaseProject {
+                share_with_build_workers,
+                project: devworks_core::protocol::ProjectId(id("held-out-origin")),
+                case_identity: case.case_identity(),
+                snapshot: Some(case.identity().to_owned().try_into().unwrap()),
+                fixture: Some(case.fixture_digest()),
+                check_id: Some(id("completion")),
+                scorer_digest: Some(case.measurement_digest(&id("completion"))),
+            },
+        )]
+        .into(),
+    };
+    let docs = "# Build evaluation\n## What it measures\nA disposable task.\n## Graders\n### completion\nChecks: final response.\nCannot check: broader performance.\n## How to run\nRun both arms.\n## Reading results\nCompare the receipts.\n";
+    let files = [
+        ("suite.json", suite::definition_bytes(&definition)),
+        ("comparison.json", serde_json::to_vec(&criteria).unwrap()),
+        (path, serde_json::to_vec(case.private_snapshot()).unwrap()),
+    ];
+    let borrowed: Vec<_> = files
+        .iter()
+        .map(|(name, data)| (*name, data.as_slice()))
+        .collect();
+    let parsed = suite::parse(docs, &borrowed).unwrap();
+    let source = publish(docs.as_bytes());
+    let mut resources = vec![];
+    let mut digests = vec![];
+    for (path, data) in files {
+        let reference = publish(&data);
+        digests.push((path.into(), reference.sha256.as_str().into(), false));
+        resources.push(json!({"path":path,"artifact":reference,"sha256":reference.sha256,"byteCount":data.len(),"executable":false}));
+    }
+    let digest = suite::revision_digest(docs.as_bytes(), &digests);
+    let (item, revision) = run_write(store, WriteOptions::fixture(), move |tx| {
+        let mut item = StoredInstructionItem {
+            id: id("development-suite"),
+            kind: InstructionKind::Suite,
+            name: "Development evaluation".into(),
+            scope: ConfigScope::Workspace,
+            origin: InstructionOrigin::Harness,
+            root_path: Some("evals".into()),
+            source_path: Some("evals/development".into()),
+            latest_revision: 0,
+            active_revision: None,
+            enabled: true,
+            materialized_digest: None,
+            observed_digest: None,
+            present: true,
+            version: 1,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            confined_project: None,
+        };
+        tx.instructions().insert_instruction_item(&item)?;
+        let revision = StoredInstructionRevision {
+            instruction_id: item.id.clone(),
+            revision: 1,
+            content: json!(source),
+            content_digest: digest,
+            state: InstructionRevisionState::Approved,
+            author: tx.store().host_actor.clone(),
+            origin: json!({"suite":parsed}),
+            resources: json!(resources),
+            applicability: vec![],
+            approval_id: None,
+            created_at_ms: 0,
+            decided_at_ms: Some(0),
+            confined_project: None,
+        };
+        tx.instructions().insert_instruction_revision(&revision)?;
+        item.active_revision = Some(1);
+        item.latest_revision = 1;
+        item.version = 2;
+        tx.instructions().update_instruction_item(&item)?;
+        Ok((item, revision))
+    })
+    .unwrap();
+    measurement::resolve(&item, &revision).unwrap().unwrap()
+}

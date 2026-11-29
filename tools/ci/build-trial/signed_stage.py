@@ -1,0 +1,251 @@
+"""Native signed Update review. Run from the combined source on an unprivileged Ubuntu x64 host."""
+from contextlib import ExitStack, closing
+from hashlib import file_digest, sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+
+BASE = "968a81a5d83804c6270093272b3914c6cc3c7f46"
+HERE = Path(__file__).resolve().parent
+qualify = runpy.run_path(str(HERE / "qualify.py"))
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return file_digest(file, "sha256").hexdigest()
+
+
+def release_revision(source, base_version):
+    """Make the minimum marked package change in a detached temporary worktree."""
+    major, minor, patch = map(int, base_version.split("."))
+    version = f"{major}.{minor}.{patch + 1}"
+    cargo = source / "crates/devworks-desktop/Cargo.toml"
+    lock = source / "Cargo.lock"
+    for path, before, after in [
+        (cargo, "version.workspace = true", f'version = "{version}"'),
+        (lock, f'name = "devworks-desktop"\nversion = "{base_version}"',
+         f'name = "devworks-desktop"\nversion = "{version}"'),
+    ]:
+        text = path.read_text()
+        if text.count(before) != 1:
+            raise ValueError(f"unexpected desktop version declaration in {path.name}")
+        path.write_text(text.replace(before, after))
+    run("git", "-c", "core.hooksPath=" + os.devnull, "add", "--", cargo, lock, cwd=source)
+    # No refs, hooks, signatures or user config participate in the test packaging identity.
+    parent = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    tree = subprocess.check_output(["git", "write-tree"], cwd=source, text=True).strip()
+    timestamp = subprocess.check_output(["git", "log", "-1", "--format=%cI", parent], cwd=source,
+                                        text=True).strip()
+    names = {f"GIT_{role}_{field}": value for role in ["AUTHOR", "COMMITTER"]
+             for field, value in [("NAME", "Development Qualification"), ("EMAIL", "fixture@invalid"),
+                                  ("DATE", timestamp)]}
+    commit = subprocess.check_output(["git", "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", parent, "-m",
+                                      "Mark the disposable desktop qualification release"], cwd=source,
+                                     env={**os.environ, **names}, text=True).strip()
+    run("git", "-c", "core.hooksPath=" + os.devnull, "checkout", "--quiet", "--detach", commit, cwd=source)
+    print(f"Candidate source {parent}, marked package source {commit}, version {version}", flush=True)
+    return commit, version
+
+
+def stage(directory, image, release, key, replacement):
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = b"Replacement public development package\n" if replacement else b"Public development package\n"
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        temp = Path(temp)
+        archive = temp / "app.bundle"
+        with archive.open("xb") as output, image.open("rb") as stream:
+            output.write(marker)
+            shutil.copyfileobj(stream, output, 2**20)
+        name = "QUALIFICATION.txt"
+        manifest = {
+            "format": 1, "product": "SceneWorks/DevWorks", "releaseId": 488,
+            "tag": "v" + release["version"], "target": release["target"], "owner": "linux_standalone",
+            "build": release["build"], "helpDigest": release["helpDigest"], "migrations": release["migrations"],
+            "archiveAsset": f"DevWorks-{release['target']}.bundle",
+            "archive": {"bytes": archive.stat().st_size, "sha256": digest(archive)},
+            "files": [{"path": name, "content": {"bytes": len(marker), "sha256": sha256(marker).hexdigest()},
+                       "executable": False},
+                      {"path": "devworks-desktop", "content": {"bytes": image.stat().st_size, "sha256": digest(image)},
+                       "executable": True}], "destructiveMigration": False,
+        }
+        document = temp / "manifest.json"
+        document.write_bytes(json.dumps(manifest, separators=(",", ":")).encode())
+        run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", document,
+            "-out", temp / "manifest.sig")
+        commitment = digest(document)
+        temp.rename(directory / commitment)
+    return {"manifest": manifest, "manifest_digest": commitment}
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def send(self, content_type, body):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            self.send_error(404)
+            return
+        self.send("application/json", b'{"object":"list","data":[{"id":"qualification","object":"model"}]}')
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if self.path != "/v1/chat/completions" or not (0 < length <= 2**20):
+            self.send_error(400)
+            return
+        request = json.loads(self.rfile.read(length))
+        if request["model"] != "qualification" or not request.get("stream") or self.headers.get("Authorization"):
+            self.send_error(400)
+            return
+        with self.server.lock:
+            index = len(self.server.requests)
+            self.server.requests.append(request)
+        action = {"describe": "process.execute"} if index % 2 == 0 else {"answer": "example.txt"}
+        message = {"choices": [{"index": 0, "delta": {"content": json.dumps(action)}, "finish_reason": "stop"}]}
+        self.send("text/event-stream", f"data: {json.dumps(message)}\n\ndata: [DONE]\n\n".encode())
+
+
+def check_receipts(root, images, commits, selection):
+    project = (root / "project-id").read_text()
+    with closing(sqlite3.connect((root / "profile/workspace.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        state = json.loads(db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()[0])
+        assert state["approval"] is None and state["update"]["stage"] == selection
+        rows = db.execute("SELECT body FROM eval_evidence WHERE project_id=? AND evidence_key='trial/receipt'",
+                          (project,)).fetchall()
+        receipts = [json.loads(row[0]) for row in rows]
+        assert len(receipts) == 2
+        assert {r["build"]["role"] for r in receipts} == {"baseline", "candidate"}
+        assert len({r["snapshot"] for r in receipts}) == len({r["proposalPreparation"] for r in receipts}) == 1
+        assert len({r["measurementBinding"] for r in receipts}) == 1
+        attempts = set()
+        for receipt in receipts:
+            build = receipt["build"]
+            role = build["role"]
+            assert receipt["passed"] is True and receipt["score"] == 1.0 and receipt["isolationVerified"]
+            assert receipt["unavailable"] is None and receipt["verifiedSubject"]["name"] == "DevWorks"
+            assert build["sourceCommit"] == commits[role]
+            assert build["artifact"]["sha256"] == receipt["subjectRevision"]["content"] == images[role]
+            assert build["stagedRelease"] == {"manifest": selection["manifest_digest"],
+                "archive": selection["manifest"]["archive"]["sha256"], "executable": images["candidate"]}
+            assert len(receipt["steps"]) == 2
+            steps = [json.loads(db.execute("SELECT body FROM eval_evidence WHERE project_id=? AND run_id=? AND evidence_key=?",
+                            (project, receipt["id"], "trial/step/" + step)).fetchone()[0]) for step in receipt["steps"]]
+            assert [s["action"] for s in steps] == [{"describe":"process.execute"},{"answer":"example.txt"}]
+            for s in steps:
+                assert s["inference"]["model"] == "build-qualification-model"
+                attempts.add(s["inference"]["attempt"])
+            print("Signed desktop native receipt", json.dumps(receipt), flush=True)
+        assert len(attempts) == 4
+        summaries = db.execute("SELECT body_json FROM configuration_revisions WHERE namespace LIKE 'eval.proposal.%'").fetchall()
+        reports = [report for row in summaries if "evidenceDigest" in (report := json.loads(row[0]))]
+        assert len(reports) == 1
+        report = reports[0]
+        assert report["preparation"] == receipts[0]["proposalPreparation"]
+        assert len(bytes.fromhex(report["evidenceDigest"])) == 32 and report["targetMetric"] == "completion"
+        metric, = report["metrics"]
+        for arm in ["baseline", "candidate"]:
+            assert metric[arm + "Runs"] == 1 and metric[arm + "Rate"] == 1.0
+            assert metric[arm + "Coverage"]["graded"] == metric[arm + "Coverage"]["passed"] == "1"
+        print("DW-75 report used by the signed-stage approval", json.dumps(report), flush=True)
+
+
+def main():
+    qualify["host_preflight"]()
+    missing = [name for name in ["dbus-run-session", "xvfb-run", "xauth", "openbox", "xdotool",
+                                  "gsettings", "openssl"] if not shutil.which(name)]
+    if missing:
+        raise RuntimeError("Missing native GUI or signing tools: " + ", ".join(missing))
+    run("/usr/bin/python3", "-I", "-c", 'import gi; gi.require_version("Atspi","2.0"); from gi.repository import Atspi')  # dev-host: allow-path Ubuntu system introspection runtime
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], check=True)
+    current = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    run("git", "merge-base", "--is-ancestor", BASE, current)
+    target = Path(json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--locked",
+                                                      "--format-version", "1"]))["target_directory"])
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+        root = Path(directory).resolve()
+        public_key = root / "fixture-public.key"
+        secret = root / "fixture-signing.pem"
+        run("openssl", "genpkey", "-algorithm", "ed25519", "-out", secret)
+        encoded = subprocess.check_output(["openssl", "pkey", "-in", secret, "-pubout", "-outform", "DER"])
+        assert encoded[:-32].hex() == "302a300506032b6570032100"
+        public_key.write_bytes(encoded[-32:])
+        env = {**os.environ, "DEVWORKS_RELEASE_PUBLIC_KEYS": encoded[-32:].hex()}
+        sources = {role: qualify["checkout"](root, role, commit, cleanup)
+                   for role, commit in [("baseline", BASE), ("candidate", current)]}
+        baseline_version = tomllib.loads((sources["baseline"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        marked, version = release_revision(sources["candidate"], baseline_version)
+        commits = {"baseline": BASE, "candidate": marked}
+        images = {role: qualify["build_desktop"](sources[role], target, root / role,
+                      {**env, "DEVWORKS_RELEASE_BUILD": commit}) for role, commit in commits.items()}
+        assert images["baseline"] != images["candidate"]
+        artifact_env = {**env, "DEVWORKS_RELEASE_BUILD": marked, "DEVWORKS_STAGE_SETUP": str(root),
+                        "DEVWORKS_STAGE_METADATA": str(root / "release.json")}
+        def fixture(name):
+            run("cargo", "test", "--locked", "--target-dir", target, "-p", "devworks-desktop", "--test", "app_updates",
+                "signed_stage::" + name, "--", "--exact", "--ignored", "--nocapture", env=artifact_env, cwd=sources["candidate"])
+        fixture("export_signed_build_release_metadata")
+        release = json.loads((root / "release.json").read_text())
+        assert release["build"] == marked and release["version"] == version and release["target"] == "x86_64-unknown-linux-gnu"
+        (root / "profile/app-update-stages").mkdir(parents=True)
+        selections = {mode: stage(root / "signed", root / "candidate", release, secret, mode == "replacement")
+                      for mode in ["evaluate", "replacement"]}
+        secret.unlink()  # both packages are sealed before launching the desktop or any worker
+        temp = root / "desktop-tmp"
+        temp.mkdir(mode=0o700)
+        home = root / "home"
+        installed = home / ".local/opt/devworks/devworks-desktop"
+        installed.parent.mkdir(parents=True)
+        shutil.copy2(root / "baseline", installed)
+        assert digest(installed) == images["baseline"]
+        runtime = root / "desktop-runtime"
+        runtime.mkdir(mode=0o700)
+        desktop_env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(runtime),
+                       "TMPDIR": str(temp), "NO_AT_BRIDGE": "0", "LANG": "C.UTF-8",
+                       "GSETTINGS_BACKEND": "dconf", "WGPU_BACKEND": "vulkan",
+                       "NO_PROXY": "127.0.0.1,localhost", "HTTP_PROXY": "http://127.0.0.1:9",
+                       "HTTPS_PROXY": "http://127.0.0.1:9"}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        server.requests, server.lock = [], threading.Lock()
+        (root / "port").write_text(str(server.server_port))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        cleanup.callback(server.server_close)
+        cleanup.callback(server.shutdown)
+        initial = selections["evaluate"]
+        for mode, selection in selections.items():
+            commitment = selection["manifest_digest"]
+            (root / "signed" / commitment).rename(root / "profile/app-update-stages" / commitment)
+            (root / "selection.json").write_text(json.dumps(selection))
+            fixture("seed_signed_desktop_stage")
+            run("dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 1600x1200x24", "sh", "-c",
+                'openbox >/dev/null 2>&1 & exec /usr/bin/python3 -I "$@"', "qualification-ui",  # dev-host: allow-path distro Python and X session output
+                HERE / "signed_stage_ui.py", installed, root, mode, env=desktop_env, timeout=300)
+            assert digest(installed) == images["baseline"] and len(server.requests) == 4
+            if mode == "evaluate":
+                check_receipts(root, images, commits, selection)
+            else:
+                assert initial["manifest_digest"] != selection["manifest_digest"]
+                assert initial["manifest"]["files"][-1] == selection["manifest"]["files"][-1]
+                with closing(sqlite3.connect((root / "profile/workspace.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
+                    assert json.loads(db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()[0])["approval"] is None
+
+
+if __name__ == "__main__":
+    if sys.argv[1:]:
+        raise SystemExit("signed_stage.py accepts no arguments")
+    main()

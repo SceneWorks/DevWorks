@@ -1,5 +1,7 @@
 //! Update controls and receipts through the native desktop composition and SQLite owner.
 mod common;
+#[path = "app_updates/signed_stage.rs"]
+mod signed_stage;
 use common::*;
 use devworks_core::ports::storage::{Cancellation, FileDigest};
 use devworks_core::ports::update::{
