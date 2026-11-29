@@ -175,6 +175,22 @@ macro_rules! eval_reads {
                 .next())
             }
 
+            fn mcp_command_count(
+                &self,
+                project: Option<&ProjectId>,
+                start_ms: i64,
+                end_ms: i64,
+            ) -> Result<u64, StorageError> {
+                let count: i64 = db(db(self.conn.prepare_cached(
+                    "SELECT COUNT(*) FROM (SELECT id AS mcp_actor FROM actors WHERE kind='mcp_client')
+                     CROSS JOIN events INDEXED BY event_external_eval_candidates
+                     WHERE actor_id=mcp_actor AND aggregate_kind='command' AND kind='CommandDecided'
+                       AND project_id IS NOT NULL AND (?1 IS NULL OR project_id=?1)
+                       AND created_at>=?2 AND created_at<?3",
+                ))?.query_row(params![project.map(|p| p.0.as_str()), start_ms, end_ms], |row| row.get(0)))?;
+                Ok(count as u64)
+            }
+
             fn mcp_command_events(
                 &self,
                 after: i64,

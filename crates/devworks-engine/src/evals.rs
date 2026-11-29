@@ -9,7 +9,10 @@ use devworks_core::ports::storage::{
 };
 use devworks_core::protocol::records::EvalSuiteSnapshot;
 use devworks_core::protocol::{Id, ProjectId};
-use devworks_core::services::evals::EvalService;
+use devworks_core::services::evals::{
+    EvalService,
+    skill_delivery::{SkillDeliveryPeriod, SkillDeliveryReport, SkillDeliveryScope},
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -58,6 +61,27 @@ impl EvalSupervisor {
             status,
         })
     }
+    /// Native host entry point for a retrospective skill and context report.
+    pub async fn skill_delivery_report(
+        &self,
+        scope: SkillDeliveryScope,
+        period: SkillDeliveryPeriod,
+        options: devworks_core::ports::storage::ReadOptions,
+    ) -> Result<SkillDeliveryReport, StorageError> {
+        let store = self.store.clone();
+        let service = self.service.clone();
+        tokio::task::spawn_blocking(move || {
+            service.skill_delivery_report(store.as_ref(), &scope, period, &options)
+        })
+        .await
+        .map_err(|_| {
+            StorageError::unavailable(
+                devworks_core::ports::storage::Unavailable::HandlerPanicked,
+                "skill delivery report task failed",
+            )
+        })?
+    }
+
     pub fn watch(&self) -> watch::Receiver<Option<EvalPass>> {
         self.status.subscribe()
     }

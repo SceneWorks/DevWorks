@@ -1072,6 +1072,14 @@ impl EvalRead for Unmodelled {
     ) -> Result<Option<EventRecord>, StorageError> {
         unmodelled()
     }
+    fn mcp_command_count(
+        &self,
+        _: Option<&ProjectId>,
+        _: i64,
+        _: i64,
+    ) -> Result<u64, StorageError> {
+        unmodelled()
+    }
     fn mcp_command_events(
         &self,
         _: i64,

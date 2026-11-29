@@ -2949,3 +2949,66 @@ mod package_inference;
 
 #[path = "providers/mcp_end_to_end.rs"]
 mod mcp_end_to_end;
+
+#[test]
+fn native_skill_delivery_records_the_sent_catalog_and_exact_read_target() {
+    use devworks_core::providers::instructions::{SkillStamp, SkillStampEntry, bind_skills};
+    use devworks_core::registry::{Mode, SchemaRevision};
+    use devworks_core::services::evals::{
+        EvalService,
+        skill_delivery::{SkillDeliveryPeriod, SkillDeliveryScope},
+    };
+
+    runtime().block_on(async {
+        let arguments = r#"{"instructionId":"skill-a","revision":"2"}"#;
+        let event = json!({"choices":[{"index":0,"delta":{"content":"Opening the skill.","tool_calls":[
+            {"index":0,"id":"skill-call","type":"function","function":{"name":"read_skill","arguments":arguments}}
+        ]},"finish_reason":null}]});
+        let wire = format!(
+            "data: {event}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let f = Fx::new("CompatibleChat", Script::sse(&wire), false);
+        let tool = f.driver.schemas().builtin("skills.read", Mode::Query, SchemaRevision(1), "read_skill").unwrap();
+        let mut request = f.generation(vec![tool]);
+        let InferenceInput::Generation { context, .. } = &mut request.input else {
+            panic!("expected generation");
+        };
+        let base: ProviderContext = serde_json::from_slice(&f.artifacts
+            .read_exact(f.store.as_ref(), &f.context, context, 8192).unwrap().0).unwrap();
+        let bound = bind_skills(base, SkillStamp {
+            digest: "a".repeat(64),
+            skills: vec![SkillStampEntry {
+                name: "Prepared skill".into(),
+                instruction_id: id("skill-a"),
+                root_id: "harness".into(),
+                revision: 2,
+                content_digest: "b".repeat(64),
+            }],
+            conflicts: vec![],
+        }).unwrap();
+        let expected_instructions: Vec<_> = bound.instructions.iter().map(|block| block.text.as_str()).collect();
+        *context = f.bytes(&serde_json::to_vec(&bound).unwrap());
+        let result = f.produce(request).await.unwrap();
+        assert_eq!(result.result.outcome, Some(AttemptEnd::ToolCallsReady));
+        let outbound = f.http.lock().unwrap().requests.lock().unwrap()[0].body.clone().unwrap();
+        let outbound: Value = serde_json::from_slice(&outbound).unwrap();
+        assert_eq!(outbound["messages"][0]["role"], "system");
+        assert_eq!(outbound["messages"][0]["content"], expected_instructions.join("\n\n"));
+        assert!(outbound.get("evalContext").is_none());
+        let grader = EvalService::new(f.h.ids.clone(), f.h.clock());
+        let report = grader.skill_delivery_report(
+            f.store.as_ref(),
+            &SkillDeliveryScope::Workspace,
+            SkillDeliveryPeriod { start_ms: T0, end_ms: T0 + 1 },
+            &ReadOptions::default(),
+        ).unwrap();
+        assert_eq!(report.native_sessions, 1);
+        assert_eq!(report.delivery_evidence_unavailable, 0);
+        assert_eq!(report.opening_evidence_unavailable, 0);
+        assert_eq!(report.skills.len(), 1);
+        let skill = &report.skills[0];
+        assert_eq!(skill.skill.instruction_id, id("skill-a"));
+        assert_eq!(skill.skill.revision.get(), 2);
+        assert_eq!((skill.eligible_sessions, skill.delivered_sessions, skill.opened_sessions), (1, 1, 1));
+    });
+}

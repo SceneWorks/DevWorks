@@ -167,7 +167,18 @@ pub fn revision_context(
     evaluate(&rows, step.context_epoch)
 }
 
-fn evaluate(rows: &[StoredContextSource], epoch: i64) -> Result<EvalRevisionContext, StorageError> {
+/// Reuse the verified boundary's manifest identity without including recording positions.
+pub(super) fn identity(rows: &[StoredContextSource]) -> Result<String, StorageError> {
+    rows.iter()
+        .find(|row| row.kind == MANIFEST_KIND)
+        .map(|row| row.source_id.as_str().to_owned())
+        .ok_or_else(|| invalid("missing evaluation revision manifest"))
+}
+
+pub(super) fn evaluate(
+    rows: &[StoredContextSource],
+    epoch: i64,
+) -> Result<EvalRevisionContext, StorageError> {
     let context_epoch = Counter::new(epoch).map_err(invalid)?;
     let marker = rows.iter().rev().find(|s| s.kind == MANIFEST_KIND);
     let mut reason = "missing complete historical evaluation revision manifest";

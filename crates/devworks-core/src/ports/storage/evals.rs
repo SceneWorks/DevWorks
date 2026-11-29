@@ -46,6 +46,14 @@ pub trait EvalRead {
         project: &ProjectId,
         command: &Id,
     ) -> Result<Option<EventRecord>, StorageError>;
+    /// Count durable external work records within a half-open UTC period. DevWorks does not
+    /// record an external conversation ID, so the denominator is command records, not sessions.
+    fn mcp_command_count(
+        &self,
+        project: Option<&ProjectId>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<u64, StorageError>;
     /// Keyset page of external commands lacking final evidence for this measurement.
     fn mcp_command_events(
         &self,
