@@ -234,54 +234,69 @@ def extraction(case, full, native):
     adopted = (500, 10_000)
     scales = adopted if full else (100,)
     counts = {}
+    dotnet_sdk = "crates/devworks-dotnet-pack/global.json"
     for size in scales:
         dest = case / str(size)
         changes = {"edit": [], "rename": [], "delete": []}
-        rust_modules = []
+        source_paths = []
         lines = Counter()
         languages = list(LANGUAGES)
+        declarations = [f"pub mod entry_{i};" for i in range(len(languages), size, len(languages))]
+        rust_modules = [" ".join(declarations[i:i + 20]) for i in range(0, len(declarations), 20)]
+        swift_package = [
+            "// swift-tools-version: 6.0",
+            "import PackageDescription",
+            'let package = Package(name: "Workload", products: [.library(name: "Workload", targets: ["Workload"])], targets: [.target(name: "Workload")])',
+        ]
         for n in range(size):
             lang = languages[n % len(languages)]
             directory, comment, definition = LANGUAGES[lang]
             rel = f"{directory}/entry_{n}.{lang}"
             head = definition.format(n=n).splitlines()
+            head.extend(definition.format(n=n + size * extra).splitlines()[-1] for extra in range(1, 8))
+            if n == 0:
+                rel, head = "rust/src/lib.rs", rust_modules
+            if n == 3:
+                rel, head = "swift/Package.swift", swift_package
             pad = [f"{comment} workload {SEED}, file {n}, line {i}" for i in range(len(head), 100)]
             path = dest / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(("\n".join(head + pad) + "\n").encode())
+            source_paths.append(path)
             lines[lang] += path.read_bytes().count(b"\n")
-            if lang == "rs":
-                rust_modules.append(f"pub mod entry_{n};\n")
-            if n < size // 100:
-                changes["edit"].append({"path": rel, "line": 100, "replacement": f"{comment} revised {n}"})
-            if n < max(1, size // 500):
+            if n > 3 and len(changes["edit"]) < size // 100:
+                changes["edit"].append({"path": rel, "line": 100,
+                                        "replacement": definition.format(n=n + size * 8).splitlines()[-1]})
+            # These files have independent definitions. Renaming or deleting a Rust module
+            # would require changing its parent declaration as a second source mutation.
+            if n > 3 and lang in ("ts", "cs", "swift") and len(changes["rename"]) < max(1, size // 500):
                 changes["rename"].append({"from": rel, "to": f"{directory}/renamed_{n}.{lang}"})
                 changes["delete"].append(rel)
 
         configs = {
             "rust/Cargo.toml": '[package]\nname = "workload"\nversion = "0.1.0"\nedition = "2024"\n[lib]\npath = "src/lib.rs"\n',
-            "rust/src/lib.rs": "".join(rust_modules),
             "typescript/tsconfig.json": '{"compilerOptions":{"strict":true,"target":"ES2022"},"include":["src/**/*.ts"]}\n',
             "dotnet/Workload.csproj": '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n',
-            "swift/Package.swift": '// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: "Workload", products: [.library(name: "Workload", targets: ["Workload"])], targets: [.target(name: "Workload")])\n',
         }
         for relative, content in configs.items():
             (dest / relative).write_bytes(content.encode())
+        shutil.copyfile(ROOT / dotnet_sdk, dest / "dotnet/global.json")
         put(dest / "incremental.json", changes)
-        counts[size] = dict(sourceFiles=sum(1 for directory, _, _ in LANGUAGES.values()
-                                               for _ in (dest / directory).glob("entry_*")),
-                            sourceLines=sum(lines.values()), edits=len(changes["edit"]),
-                            renames=len(changes["rename"]), deletes=len(changes["delete"]))
+        counts[str(size)] = dict(sourceFiles=sum(path.is_file() for path in source_paths),
+                                 sourceLines=sum(lines.values()), edits=len(changes["edit"]),
+                                 renames=len(changes["rename"]), deletes=len(changes["delete"]))
         put(dest / "source-lines.json", lines)
 
     def sizes(values):
         return {str(size): dict(sourceFiles=size, sourceLines=size * 100, edits=size // 100,
                                 renames=max(1, size // 500), deletes=max(1, size // 500)) for size in values}
-    return result(sizes(adopted), sizes(scales), {str(size): value for size, value in counts.items()},
+    return result(sizes(adopted), sizes(scales), counts,
                   ["Run structural extraction and each configured semantic pack through the installed app. Apply edits, renames and deletes as separate variants."],
-                  [f"{ENGINE_TESTS}/packages/{pack}_pack.rs" for pack in ("rust", "typescript", "dotnet", "swift")],
+                  [dotnet_sdk, *(f"{ENGINE_TESTS}/packages/{pack}_pack.rs"
+                                 for pack in ("rust", "typescript", "dotnet", "swift"))],
                   semanticPacks=["Rust", "TypeScript", ".NET", "Swift"],
-                  sourceFileCounting="Additional semantic project descriptors and the Rust module root are excluded from the prescribed fixture file/line counts.")
+                  sourceFileCounting="Counts include the Rust module root and Swift package source. Non-source project descriptors are separate.",
+                  incrementalTargets="Renames and deletes target standalone translation units without breaking Rust module declarations.")
 
 
 GRAPH_STRUCT = struct.Struct("<III")
