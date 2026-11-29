@@ -227,13 +227,26 @@ def start_worker():
     image, image_digest = read_sealed("authorized-build", MAX_IMAGE)
     libraries = runtime_files(image)
     # The canary gets exactly the same dependency mounts and policy as the actual worker.
-    with control(b"test") as public:
-        if execute(canary, public, b"", 8, libraries=libraries) != b"isolated":
-            raise RuntimeError("kernel isolation canary failed")
-    canary.seek(0)
-    with control(b"wait") as public:
-        if execute(canary, public, b"", 7, cancel_on=b"waiting", libraries=libraries) != b"waiting":
-            raise RuntimeError("process termination canary failed")
+    # Give the actual launcher an inheritable harmless descriptor and environment
+    # marker. Probing absent values without first defining them tests nothing.
+    if not os.access("/etc/passwd", os.R_OK):  # dev-host: allow-path public host system file for the absence probe
+        raise RuntimeError("host filesystem control unavailable")
+    with control(b"private fixture") as private:
+        if private.fileno() == 80:
+            raise RuntimeError("private descriptor control unavailable")
+        os.dup2(private.fileno(), 80, inheritable=True)
+        os.environ["DW_TRIAL_PRIVATE_CANARY"] = "host-only-test"
+        try:
+            with control(b"test") as public:
+                if execute(canary, public, b"", 8, libraries=libraries) != b"isolated":
+                    raise RuntimeError("kernel isolation canary failed")
+            canary.seek(0)
+            with control(b"wait") as public:
+                if execute(canary, public, b"", 7, cancel_on=b"waiting", libraries=libraries) != b"waiting":
+                    raise RuntimeError("process termination canary failed")
+        finally:
+            os.close(80)
+            del os.environ["DW_TRIAL_PRIVATE_CANARY"]
     enforced = hashlib.sha256(json.dumps([canary_digest, platform.release(),
         file_digest(BWRAP), file_digest(sys.executable),
         sorted((name, file_digest(path)) for name, path in libraries.items())],

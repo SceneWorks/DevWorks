@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
     if (argc != 2 || getenv("DW_TRIAL_PRIVATE_CANARY") ||
         strcmp(argv[1], "--devworks-build-trial-worker-v1")) return 1;
     // Validate both a readable public control and the absence of the host-only canary.
-    if (access("/public", R_OK) || access("/private", F_OK) == 0 ||
+    if (access("/public", R_OK) || access("/etc/passwd", F_OK) == 0 || // dev-host: allow-path public host file excluded from the worker
         access("/proc", F_OK) == 0 || access("/run", F_OK) == 0) return 2;
     if (open("/public", O_WRONLY) >= 0 || open("/outside", O_WRONLY | O_CREAT, 0600) >= 0) return 3;
     if (socket(AF_INET, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 4;
