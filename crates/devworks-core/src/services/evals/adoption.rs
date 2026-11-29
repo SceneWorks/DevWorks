@@ -71,6 +71,14 @@ fn namespace(change: &Change, suite: Option<&Id>) -> String {
 
 // Only public active measurement revisions can contribute to approval. A draft or a
 // project-confined grade must never become readable through a workspace proposal.
+/// Resolve the current workspace-approved measurement resources for a staged build.
+pub fn build_trial_suites(
+    read: &dyn ReadSnapshot,
+    change: &Change,
+) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
+    applicable(&mut Reader::Snapshot(read), &ConfigScope::Workspace, change)
+}
+
 fn applicable(
     read: &mut Reader<'_>,
     scope: &ConfigScope,

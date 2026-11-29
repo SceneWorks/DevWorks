@@ -374,7 +374,7 @@ async fn execute(
     let mut public = worker::PublicScenario::from_case(&case);
     public
         .files
-        .extend(world.instruction_resource_names().cloned());
+        .extend(sandbox.instruction_resource_names().cloned());
     let mut conversation = build::Conversation::new(public, channel);
     for turn in 1..=MAX_TURNS {
         if cancel.is_cancelled() {

@@ -40,6 +40,7 @@ pub struct ReleasePair {
 pub struct AuthorizedPair {
     pair: ReleasePair,
     identity: Digest,
+    pub(super) preparation: Option<String>,
 }
 impl AuthorizedPair {
     pub fn verify(
@@ -61,26 +62,61 @@ impl AuthorizedPair {
         Self::checked(pair, expected.clone())
     }
 
-    /// This in-process constructor is for the trusted UpdateService caller after it
-    /// revalidates the staged signed release and the running installation. It does
-    /// not ask the publisher to sign a project-specific experiment.
+    /// Bind a verified, current stage to the kernel-measured baseline and the two
+    /// exact project-visible artifact references selected for this evaluation.
     pub fn from_verified_update(
-        pair: ReleasePair,
+        update: &devworks_core::services::update::BuildEvaluationCandidate,
+        running_image: &Digest,
         proposal: &Id,
-        prepared: &str,
-        staged_manifest: &Digest,
+        project: ProjectId,
+        images: &[ArtifactRef; 2],
     ) -> Result<Self, &'static str> {
-        if !devworks_core::fingerprint::is_sha256_hex(prepared) {
-            return Err("invalid update preparation");
+        let old = update
+            .change
+            .baseline
+            .as_ref()
+            .ok_or("installed build unavailable")?;
+        let stage = &update.stage.manifest;
+        if &old.content != running_image
+            || images[0].sha256 != old.content
+            || images[1].sha256 != update.change.candidate.content
+            || images[1].byte_length.get() as u64 != stage.entrypoint().content.bytes
+            || stage.entrypoint().content.sha256 != update.change.candidate.content.as_str()
+        {
+            return Err("selected images differ from the running app or signed stage");
         }
+        let pin =
+            |reference: &ArtifactRef, revision: SubjectRevision, source: String| ReleaseImage {
+                source_commit: source,
+                revision,
+                byte_length: reference.byte_length.get() as u64,
+                media_type: reference.media_type.clone(),
+            };
+        let pair = ReleasePair {
+            schema: "devworks-build-trial-pair/v1".into(),
+            repository: stage.product.clone(),
+            project,
+            subject: update.change.source_id.clone(),
+            operating_system: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            worker_protocol: 1,
+            baseline: pin(&images[0], old.clone(), update.baseline_build.clone()),
+            candidate: pin(
+                &images[1],
+                update.change.candidate.clone(),
+                stage.build.clone(),
+            ),
+        };
         let identity = digest(&(
             "verified-update-build-trial-v1",
             proposal,
-            prepared,
-            staged_manifest,
+            &update.preparation,
+            &update.stage.manifest_digest,
             &pair,
         ));
-        Self::checked(pair, identity)
+        let mut selection = Self::checked(pair, identity)?;
+        selection.preparation = Some(update.preparation.clone());
+        Ok(selection)
     }
 
     fn checked(pair: ReleasePair, identity: Digest) -> Result<Self, &'static str> {
@@ -101,7 +137,11 @@ impl AuthorizedPair {
         {
             return Err("incompatible build authorization");
         }
-        Ok(Self { pair, identity })
+        Ok(Self {
+            pair,
+            identity,
+            preparation: None,
+        })
     }
 
     fn image(&self, role: BuildArm) -> &ReleaseImage {

@@ -59,6 +59,7 @@ pub struct UpdateStatus {
 }
 
 /// Scoped native input for a trial of an already verified release.
+#[non_exhaustive]
 pub struct BuildEvaluationCandidate {
     pub change: adoption::Change,
     pub preparation: String,

@@ -41,6 +41,7 @@ pub mod app_updates;
 pub mod artifacts_screen;
 pub mod attachments;
 pub mod backend;
+mod build_evaluation;
 pub mod chat;
 pub mod connections_screen;
 pub mod conventions_ops;

@@ -287,6 +287,7 @@ impl std::fmt::Display for StartError {
 
 /// The booted host: the runtime handle and the host-bound user identity.
 pub struct Host {
+    running_image: Option<devworks_core::protocol::provider::Digest>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
     async_runtime: tokio::runtime::Handle,
@@ -856,6 +857,7 @@ async fn compose(
     }
     runtime.notification_wakeup();
     Ok(Host {
+        running_image: config.running_image.clone(),
         runtime,
         navigation,
         async_runtime: tokio::runtime::Handle::current(),
@@ -1261,6 +1263,44 @@ impl Backend for DesktopBackend {
             .updates
             .status(&self.host.ctx)
             .map_err(|error| error.to_string())
+    }
+
+    fn evaluate_app_update(
+        &self,
+        proposal: &Id,
+        project: devworks_core::protocol::ProjectId,
+        experiment: &Id,
+        received: ControlEpoch,
+    ) -> Result<UpdateStatus, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Starting an evaluation requires direct desktop input.".into());
+        }
+        let selected = self
+            .host
+            .updates
+            .evaluation_candidate(&self.host.ctx, proposal)
+            .map_err(|e| e.to_string())?;
+        let image = self
+            .host
+            .running_image
+            .as_ref()
+            .ok_or("The running executable could not be measured.")?;
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(project.clone()), None, None);
+        crate::build_evaluation::run(
+            &self.host.runtime,
+            &self.host.async_runtime,
+            &self.host.ctx,
+            &ctx,
+            proposal,
+            experiment,
+            selected,
+            image,
+        )?;
+        self.review_app_update(proposal)
     }
 
     fn review_app_update(&self, proposal: &Id) -> Result<UpdateStatus, String> {

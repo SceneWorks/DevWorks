@@ -183,7 +183,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     let (candidate, candidate_source) = input("candidate", b"candidate bytes");
     let images = [artifact(&baseline), artifact(&candidate)];
     assert_ne!(images[0].sha256, images[1].sha256);
-    drop((baseline, candidate));
+    drop(baseline);
     let pin = |image: &ArtifactRef, commit: &str| ReleaseImage {
         source_commit: commit.to_owned(),
         revision: SubjectRevision {
@@ -268,9 +268,33 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         check_id: id("completion"),
         measurement_binding: Some(measurement.binding().unwrap()),
     };
+    let workspace = owner.clone().with_lineage(None, None, None);
+    let proposal = id("selected-build-proposal");
+    let (updater, selected) =
+        build_update_stage::select(&f, &workspace, &candidate, &grant, &proposal);
+    let update_authority = AuthorizedPair::from_verified_update(
+        &selected,
+        &images[0].sha256,
+        &proposal,
+        project.clone(),
+        &images,
+    )
+    .unwrap();
+    assert!(
+        AuthorizedPair::from_verified_update(
+            &selected,
+            &images[1].sha256,
+            &proposal,
+            project.clone(),
+            &images
+        )
+        .is_err()
+    );
+    assert!(updater.pending_approval().unwrap().is_none());
+    drop(candidate);
     let srv = if native.is_some() {
         executor().with_builds(BuildTrials::native(
-            auth.clone(),
+            update_authority,
             Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
         ))
     } else {
@@ -307,7 +331,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         .unwrap();
     let mut substituted_controls = arm.clone();
     substituted_controls.id = id("substitution-test");
-    let substituted = srv
+    let substituted = service(false)
         .begin_build_pair(&owner, substituted_controls, images.clone(), &case, 1)
         .await
         .unwrap();
@@ -350,7 +374,9 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         assert_eq!(receipt.subject_revision.content, images[i].sha256);
         let recorded = receipt.build.as_ref().unwrap();
         assert_eq!(recorded.role, role);
-        assert_eq!(recorded.authorization, sum(&signed));
+        if native.is_none() {
+            assert_eq!(recorded.authorization, sum(&signed));
+        }
         if native.is_some() {
             assert!(receipt.isolation_verified, "{:?}", receipt.unavailable);
             assert_eq!(receipt.passed, Some(false));
@@ -446,6 +472,56 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
             assert_eq!(arm.coverage.graded.get(), 1);
             assert_eq!(arm.coverage.passed.get(), 0);
         }
+        let fields = &receipts[0];
+        for arm in &receipts {
+            assert_eq!(
+                arm.proposal_preparation.as_ref(),
+                Some(&selected.preparation)
+            );
+            assert_eq!(arm.verified_subject.as_ref().unwrap().name.0, "DevWorks");
+        }
+        let subject = SubjectComparison {
+            subject: selected.change.subject.clone(),
+            source_id: selected.change.source_id.clone(),
+            baseline: selected.change.baseline.clone().unwrap(),
+            candidate: selected.change.candidate.clone(),
+        };
+        let definition = PairedContrastDefinition {
+            subject,
+            snapshot: fields.snapshot.clone(),
+            fixture: Some(fields.fixture.clone()),
+            settings: fields.settings.clone(),
+        };
+        let supervisor = devworks_engine::evals::EvalSupervisor::new(
+            f.store.clone(),
+            Arc::new(devworks_core::services::evals::EvalService::new(
+                f.h.ids.clone(),
+                f.h.clock(),
+            )),
+            vec![],
+        );
+        supervisor
+            .record_proposal_contrast(
+                &workspace,
+                ConfigScope::Workspace,
+                selected.change.clone(),
+                selected.preparation.clone(),
+                project.clone(),
+                definition,
+                vec![receipts[0].id.clone()],
+                vec![receipts[1].id.clone()],
+                vec![],
+            )
+            .await
+            .unwrap();
+        let review = updater
+            .review(&workspace, &proposal)
+            .unwrap()
+            .evaluation
+            .unwrap();
+        assert_eq!(review["subjects"][0]["label"], "unvalidated");
+        assert!(review["subjects"][0]["pairedContrast"]["evidenceDigest"].is_string());
+        assert!(updater.pending_approval().unwrap().is_none());
         for arm in &receipts {
             println!(
                 "native build receipt {}",

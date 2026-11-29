@@ -14,6 +14,7 @@ pub enum UpdateSlot {
     DiscoverAppUpdate,
     SetAppReleaseChannel,
     ReviewAppUpdate,
+    EvaluateAppUpdate,
     ApproveAppRestart,
 }
 crate::backend::screen_slot!(UpdateSlot, Updates);
@@ -24,6 +25,8 @@ pub(super) struct Panel {
     status: Option<UpdateStatus>,
     confirm: Option<(DownloadedUpdate, serde_json::Value)>,
     rationale: String,
+    evaluation_project: String,
+    experiment: String,
     next_check: Option<Instant>,
     next_status: Option<Instant>,
     error: Option<String>,
@@ -96,7 +99,10 @@ impl Panel {
     pub fn apply(&mut self, slot: UpdateSlot, reply: Reply) -> bool {
         match reply {
             Reply::Task(Ok(TaskOutput::AppUpdateStatus(status)))
-                if slot == UpdateSlot::ReviewAppUpdate =>
+                if matches!(
+                    slot,
+                    UpdateSlot::ReviewAppUpdate | UpdateSlot::EvaluateAppUpdate
+                ) =>
             {
                 self.confirm = status.current.zip(status.evaluation);
                 self.rationale.clear();
@@ -155,6 +161,23 @@ impl Panel {
                                 Ok(TaskOutput::Refreshed)
                             },
                         );
+                    }
+
+                    if let Some(update) = &status.current {
+                        ui.collapsing("Evaluate the staged build",|ui|{
+                            ui.label("Use an immutable project experiment with disposable fixtures. Both builds use its selected model.");
+                            ui.label("Trial project ID"); ui.text_edit_singleline(&mut self.evaluation_project);
+                            ui.label("Experiment artifact version ID"); ui.text_edit_singleline(&mut self.experiment);
+                            let project=devworks_core::protocol::Id::new(self.evaluation_project.trim());
+                            let experiment=devworks_core::protocol::Id::new(self.experiment.trim());
+                            if let (Ok(project),Ok(experiment),Some(client))=(project,experiment,client.as_deref_mut())
+                                && ui.add_enabled(!client.is_pending(&Slot::Updates(UpdateSlot::EvaluateAppUpdate)),egui::Button::new("Run paired evaluation")).clicked() {
+                                let proposal=update.proposal_id.clone(); let epoch=client.control_epoch();
+                                client.network_task(UpdateSlot::EvaluateAppUpdate.into(),"Evaluating the staged DevWorks build", move |backend|
+                                    backend.evaluate_app_update(&proposal,devworks_core::protocol::ProjectId(project),&experiment,epoch)
+                                        .map(|status|TaskOutput::AppUpdateStatus(Box::new(status))));
+                            }
+                        });
                     }
 
                     if let Some(update) = &status.current

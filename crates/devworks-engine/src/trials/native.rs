@@ -54,6 +54,8 @@ struct Manifest {
     instruction: Option<InstructionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build: Option<BuildEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_preparation: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct InstructionBinding {
@@ -415,10 +417,8 @@ impl NativeTrials {
         case: &FrozenTrial,
         repetitions: u16,
     ) -> Result<[Id; 2], StorageError> {
-        if controls.subject_field != SubjectField::Build || controls.measurement_binding.is_none() {
-            return Err(invalid(
-                "build trials require build controls and a frozen suite measurement",
-            ));
+        if controls.subject_field != SubjectField::Build {
+            return Err(invalid("build trials require build controls"));
         }
         let host = self
             .builds
@@ -501,6 +501,9 @@ impl NativeTrials {
                         owner: ctx.principal().clone(),
                         project: project.clone(),
                         arm,
+                        build_preparation: build
+                            .as_ref()
+                            .and_then(|_| self.builds.as_ref()?.authority.preparation.clone()),
                         build,
                         instruction: instruction.clone(),
                         snapshot: case.identity.clone().try_into().expect("snapshot digest"),
@@ -763,7 +766,13 @@ impl NativeTrials {
                 && enforced.is_some()
                 && run.git_version.is_some()
                 && run.unavailable.is_none();
-            if !receipt.isolation_verified {
+            if receipt.isolation_verified {
+                receipt.verified_subject = Some(devworks_core::protocol::records::EvalSubjectRef {
+                    kind: devworks_core::protocol::records::EvalSubjectKind::Build,
+                    name: devworks_core::protocol::support::BoundedText("DevWorks".into()),
+                });
+                receipt.proposal_preparation = m.build_preparation.clone();
+            } else {
                 receipt.passed = None;
                 receipt.score = None;
                 if receipt.unavailable.is_none() {

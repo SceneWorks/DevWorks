@@ -17,7 +17,7 @@ pub const ARG: &str = "--devworks-build-trial-worker-v1";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicScenario {
     task: String,
-    files: Vec<String>,
+    pub(super) files: Vec<String>,
     new_paths: Vec<String>,
     read_only: bool,
 }
