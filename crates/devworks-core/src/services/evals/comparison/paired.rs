@@ -139,6 +139,8 @@ pub struct PairedContrast<S = EvalStepSource, R = TranscriptBoundary> {
 }
 
 impl<S, R> PairedContrast<S, R> {
+    pub fn definition(&self) -> &PairedContrastDefinition { &self.definition }
+
     pub fn is_stale(&self, current: &PairedContrastDefinition) -> Result<bool, StorageError> {
         Ok(self.binding != current.binding()?)
     }
