@@ -52,6 +52,14 @@ pub(crate) struct SystemOne {
     pub runtime: tokio::runtime::Handle,
 }
 
+pub(crate) struct ManagedDelivery {
+    pub profile: Arc<crate::trials::native::managed_assignment::ManagedProfile>,
+    pub grant: devworks_core::services::mcp::SamplingGrant,
+    pub candidate: devworks_core::services::router::decisions::Candidate,
+    pub request: Id,
+    pub custody: Arc<dyn devworks_core::services::usage::host::AttemptCustody>,
+}
+
 impl SystemOne {
     pub fn consumer(self: &Arc<Self>) -> Consumer {
         effect_consumer(
@@ -71,12 +79,26 @@ impl SystemOne {
         operation: &OperationRecord,
         cancel: &Cancellation,
     ) -> Result<EffectOutcome, StorageError> {
+        self.execute_selected(operation, cancel, None)
+    }
+
+    pub(crate) fn execute_selected(
+        &self,
+        operation: &OperationRecord,
+        cancel: &Cancellation,
+        managed: Option<&ManagedDelivery>,
+    ) -> Result<EffectOutcome, StorageError> {
         let intent = intent(operation)?;
         let info = self.store.info();
-        let context = intent.source_context(&info)?;
+        let context = match managed {
+            Some(m) => m.grant.context.clone(),
+            None => intent.source_context(&info)?,
+        };
+        let fences = managed
+            .map(|m| m.grant.fences.clone())
+            .unwrap_or_else(|| intent.authority_fences.clone());
         let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
-        let author = devworks_core::ports::Authorization::direct()
-            .fenced_by(intent.authority_fences.clone());
+        let author = devworks_core::ports::Authorization::direct().fenced_by(fences.clone());
         let owned = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
             if !devworks_core::authority::service::authorization_holds(read, &author)? {
                 return Err(StorageError::ScopeDenied);
@@ -87,12 +109,13 @@ impl SystemOne {
             })
         })?;
         if cancel.is_cancelled()
-            || read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-                Ok(read
-                    .queue()
-                    .entry(&intent.delivery_id)?
-                    .is_none_or(|entry| entry.cancel_requested))
-            })?
+            || (managed.is_none()
+                && read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+                    Ok(read
+                        .queue()
+                        .entry(&intent.delivery_id)?
+                        .is_none_or(|entry| entry.cancel_requested))
+                })?)
         {
             return Ok(EffectOutcome::Failed(
                 "SystemOne decision cancelled before dispatch".into(),
@@ -108,14 +131,17 @@ impl SystemOne {
                     .map_err(|_| StorageError::ScopeDenied)?,
             );
         let material = OwnedMaterials {
-            store: &*self.store,
-            artifacts: &*self.artifacts,
-            context: &context,
+            store: managed.map_or(&*self.store, |m| m.profile.store().as_ref()),
+            artifacts: managed.map_or(&*self.artifacts, |m| m.profile.artifacts().as_ref()),
+            context: managed.map_or(&context, |m| m.profile.actor()),
             schemas: &**schemas,
         };
         let mut reason = "No saved decision model still meets the request requirements";
         let pooled = intent.input.use_pool == Some(true);
         let mut remote = |url: &str, video, declared: Option<&str>, remaining_bytes| {
+            if managed.is_some() {
+                return Err(devworks_core::providers::ProviderError::MaterialUnavailable);
+            }
             self.web
                 .as_ref()
                 .ok_or(devworks_core::providers::ProviderError::MaterialUnavailable)?
@@ -146,42 +172,18 @@ impl SystemOne {
                     ));
                 }
             };
-        let models = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-            intent
-                .candidates
-                .iter()
-                .map(|candidate| {
-                    self.decisions
-                        .current_candidate(
-                            read.router(),
-                            candidate,
-                            &intent.requirements,
-                            pooled,
-                            read.stamp().now_ms,
-                        )
-                        .map(|model| model.map(|model| (candidate.clone(), model)))
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        let mut verified = Vec::new();
-        for (candidate, model) in models.into_iter().flatten() {
-            let schema: SchemaRef = serde_json::from_str(&model.result_schema).map_err(invalid)?;
-            let upstream_bytes = serde_json::to_vec(&model.upstream_model_id)
-                .map_err(invalid)?
-                .len();
-            let input_bytes = materialized
-                .len()
-                .saturating_sub(2)
-                .saturating_add(upstream_bytes);
-            if check_body_size(&model, &intent, input_bytes)?
-                && input_bytes <= systemone::MAX_REQUEST_BYTES
-                && schema_document(schemas.as_ref(), &context, &schema).is_ok()
-                && self.connections.access(&model.connection_id, None).is_ok()
-            {
-                verified.push(candidate);
+        let verified = self.verified_candidates(
+            &intent,
+            &context,
+            materialized.len(),
+            managed.map(|m| &m.candidate),
+        )?;
+        let candidates = if let Some(m) = managed {
+            if !verified.contains(&m.candidate) {
+                return Err(StorageError::ScopeDenied);
             }
-        }
-        let candidates = {
+            vec![m.candidate.clone()]
+        } else {
             let service = self.decisions.clone();
             let operation = operation.clone();
             let intent = intent.clone();
@@ -293,7 +295,10 @@ impl SystemOne {
                     "SystemOne decision deadline expired before dispatch".into(),
                 ));
             }
-            let request_id = candidate_request(operation, &model.id)?;
+            let request_id = match managed {
+                Some(m) => m.request.clone(),
+                None => candidate_request(operation, &model.id)?,
+            };
             let admission_key = request_id.clone();
             let logical = RequestAdmission {
                 request_id: request_id.clone(),
@@ -307,12 +312,40 @@ impl SystemOne {
                 args_digest: devworks_core::fingerprint::sha256_hex(&body),
             };
             let reply = Arc::new(Mutex::new(None));
-            let source = Source::new(
+            let mut source = Source::new(
                 self.http.clone(),
                 request(&access.endpoint, token, body),
                 timeout,
                 reply.clone(),
             );
+            if let Some(managed) = managed {
+                let access_owner = self.connections.clone();
+                let store = self.store.clone();
+                let fence = self.usage.accounting_fence();
+                let custody = managed.custody.clone();
+                let ctx = context.clone();
+                let connection = connection.clone();
+                let expected = fences.clone();
+                source.before_open = Some(Box::new(move |attempt| {
+                    let access = access_owner
+                        .access(&attempt.connection_id, None)
+                        .map_err(|_| StorageError::ScopeDenied)?;
+                    if access.profile != "SystemOne"
+                        || access.endpoint != connection.endpoint
+                        || access.credential_revision != connection.credential_revision
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    let attempt = attempt.clone();
+                    fence.write(store.as_ref(), move |tx| {
+                        super::super::sink::validate(tx, &ctx, &attempt)?;
+                        if !devworks_core::authority::fences_hold(tx, &expected)? {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                        custody.before_send(tx, &attempt)
+                    })
+                }));
+            }
             let attempt = AttemptRequest {
                 admission_key,
                 request_id: request_id.clone(),
@@ -356,11 +389,12 @@ impl SystemOne {
             let outcome =
                 self.runtime
                     .block_on(self.usage.produce_decision(DecisionProduction {
+                        custody: managed.map(|m| m.custody.clone()),
                         context: context.clone(),
                         logical,
                         request: attempt,
                         category,
-                        source_fences: intent.authority_fences.clone(),
+                        source_fences: fences.clone(),
                         source: Box::new(source),
                         cancellation: cancel.clone(),
                     }))?;
@@ -382,6 +416,11 @@ impl SystemOne {
                     if self.validator.validate(&schema, &value.0).is_err()
                         || !matches_questions(&intent, &value.0)
                     {
+                        if managed.is_some() {
+                            return Ok(EffectOutcome::Failed(
+                                "SystemOne classifier result failed native validation".into(),
+                            ));
+                        }
                         let operation = operation.id.clone();
                         let model_id = model.id.clone();
                         let digest = devworks_core::fingerprint::sha256_hex(&raw);
@@ -394,6 +433,9 @@ impl SystemOne {
                         })?;
                         reason = "Decision endpoint returned a result that does not match the requested questions or schema";
                         continue;
+                    }
+                    if managed.is_some() {
+                        return Ok(EffectOutcome::Completed(value.0));
                     }
                     let result = self.publish(
                         operation,
@@ -417,6 +459,11 @@ impl SystemOne {
                         retry_after_seconds,
                     }),
                 ) if !balance.unknown_tail => {
+                    if managed.is_some() {
+                        return Ok(EffectOutcome::Failed(format!(
+                            "SystemOne classifier refused the request ({status})"
+                        )));
+                    }
                     self.note_refusal(model, connection, status, retry_after_seconds)?;
                     reason = match status {
                         401 | 403 => "Decision endpoint refused authentication",
@@ -465,6 +512,92 @@ impl SystemOne {
             }
         }
         Ok(EffectOutcome::Failed(reason.into()))
+    }
+
+    fn verified_candidates(
+        &self,
+        intent: &DecisionIntent,
+        context: &InvocationContext,
+        size: usize,
+        selected: Option<&devworks_core::services::router::decisions::Candidate>,
+    ) -> Result<Vec<devworks_core::services::router::decisions::Candidate>, StorageError> {
+        let pooled = intent.input.use_pool == Some(true);
+        let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
+        let models = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            intent
+                .candidates
+                .iter()
+                .filter(|candidate| selected.is_none_or(|m| m == *candidate))
+                .map(|candidate| {
+                    self.decisions
+                        .current_candidate(
+                            read.router(),
+                            candidate,
+                            &intent.requirements,
+                            pooled,
+                            read.stamp().now_ms,
+                        )
+                        .map(|model| model.map(|model| (candidate.clone(), model)))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let mut verified = Vec::new();
+        for (candidate, model) in models.into_iter().flatten() {
+            let schema: SchemaRef = serde_json::from_str(&model.result_schema).map_err(invalid)?;
+            let upstream_bytes = serde_json::to_vec(&model.upstream_model_id)
+                .map_err(invalid)?
+                .len();
+            let input_bytes = size.saturating_sub(2).saturating_add(upstream_bytes);
+            if check_body_size(&model, intent, input_bytes)?
+                && input_bytes <= systemone::MAX_REQUEST_BYTES
+                && schema_document(schemas.as_ref(), context, &schema).is_ok()
+                && self.connections.access(&model.connection_id, None).is_ok()
+            {
+                verified.push(candidate);
+            }
+        }
+        Ok(verified)
+    }
+
+    /// Verify current parent schema and connectivity before rotating the private decision pool.
+    /// The caller has rebuilt and checked the typed question against the original assignment.
+    pub(crate) fn allocate_managed(
+        &self,
+        profile: &crate::trials::native::managed_assignment::ManagedProfile,
+        operation: OperationRecord,
+        ctx: &InvocationContext,
+    ) -> Result<Vec<devworks_core::services::router::decisions::Candidate>, StorageError> {
+        let intent = intent(&operation)?;
+        let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
+        let source = OwnedMaterials {
+            store: profile.store().as_ref(),
+            artifacts: profile.artifacts().as_ref(),
+            context: profile.actor(),
+            schemas: schemas.as_ref(),
+        };
+        let body = systemone::encode(
+            &intent.input,
+            "",
+            &source,
+            self.validator.as_ref(),
+            &mut |_, _, _, _| Err(devworks_core::providers::ProviderError::MaterialUnavailable),
+        )
+        .map_err(|_| StorageError::ScopeDenied)?;
+        let verified = self.verified_candidates(&intent, ctx, body.len(), None)?;
+        let router = DecisionService::new(Arc::new(profile.local_router()));
+        run_write(
+            profile.store().as_ref(),
+            WriteOptions::observed(),
+            move |tx| {
+                router.allocate(
+                    tx,
+                    &operation,
+                    &intent,
+                    verified,
+                    &devworks_core::fingerprint::sha256_hex(&body),
+                )
+            },
+        )
     }
 
     fn note_refusal(

@@ -35,6 +35,16 @@ impl ConnectionDirectory for FrozenRouting {
     }
 }
 impl InferenceRouter {
+    /// Private assignments own their own IDs and every mutable selection row. The only
+    /// connection directory available in that store is the frozen eligibility image.
+    pub fn for_managed_assignment(
+        &self,
+        ids: std::sync::Arc<dyn crate::ports::IdSource>,
+        routing: FrozenRouting,
+    ) -> Self {
+        Self::new(ids, self.clock.clone(), std::sync::Arc::new(routing))
+    }
+
     /// Never advance a production cursor while preparing an experiment. Each pristine case
     /// explicitly models the fresh host's zero cursor for SystemOne, Low and all four tiers.
     pub fn freeze_managed_routing(

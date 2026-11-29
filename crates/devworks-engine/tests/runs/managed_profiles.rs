@@ -501,6 +501,7 @@ fn check_managed_assignment(probe: AssignmentProbe) {
 
 #[path = "managed_review_witness.rs"]
 mod managed_review_witness;
+pub(super) use managed_review_witness::{pin as pin_reviewer, record_report};
 
 fn request_source(
     tx: &mut dyn WriteTransaction,
@@ -561,16 +562,24 @@ enum PlanChange {
     ParentComplete,
     AccountDrift,
 }
-fn check_plan_profile(change: PlanChange) {
+pub(super) fn plan_source_case(
+    f: &Fx,
+    files: &ArtifactService,
+    host: &InvocationContext,
+    person: &InvocationContext,
+    app: &devworks_engine::Runtime,
+    approve: bool,
+) -> (
+    devworks_core::protocol::records::AgentRecord,
+    FrozenTrial,
+    String,
+    Id,
+) {
     use devworks_core::services::work::{
         model::{PendingPlan, plan_digest},
         plan_review::next_target,
     };
-    let _native = native_runtime_case();
-    let (f, files, host, person) = profile_fixture();
-    let run = runtime();
-    let app = Arc::new(run.block_on(super::plan_review_tests::source_runtime(&f)));
-    super::plan_review_tests::seed_source(&f, &app);
+    super::plan_review_tests::seed_source(f, app);
     // Native review permits a partial set of published views across a multi-repository plan.
     f.tx(|_, tx| {
         let first = id("review-repository");
@@ -628,7 +637,7 @@ fn check_plan_profile(change: PlanChange) {
             None,
         )
     });
-    if matches!(change, PlanChange::AccountDrift) {
+    if approve {
         let proposal=applied(&app.command(&person,"features.request_plan_approval",json!({"mode":"Command","protocol":PROTOCOL,"requestKey":f.key(),"body":{"kind":"features.request_plan_approval","featureId":"root-f","expectedRevision":"1","planRevision":"1","planDigest":digest}}).to_string().as_bytes()).unwrap());
         applied(&app.record_human_decision(&person,json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),"body":{"kind":"approvals.record_human_decision","proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],"decision":"Approve","rationale":"Approve the exact retained invoice plan."}}).to_string().as_bytes()).unwrap());
     }
@@ -704,6 +713,22 @@ fn check_plan_profile(change: PlanChange) {
         },
     })
     .unwrap();
+    (child, case, digest, plan_artifact)
+}
+fn check_plan_profile(change: PlanChange) {
+    let _native = native_runtime_case();
+    let (f, files, host, person) = profile_fixture();
+    let run = runtime();
+    let app = Arc::new(run.block_on(super::plan_review_tests::source_runtime(&f)));
+    let agents = Arc::new(AgentService::new(f.h.ids.clone(), f.service.clone()));
+    let (child, case, digest, plan_artifact) = plan_source_case(
+        &f,
+        &files,
+        &host,
+        &person,
+        &app,
+        matches!(change, PlanChange::AccountDrift),
+    );
     let owner = profile_owner(&f, &files);
     let mut profiles = Vec::new();
     for arm in [Arm::Baseline, Arm::Candidate] {
@@ -828,60 +853,8 @@ fn check_plan_profile(change: PlanChange) {
     assert_eq!(profiles[0].agent_input(), profiles[1].agent_input());
     let original = profiles[0].clone();
     f.tx(move |_, tx| original.authorize_parent(tx));
-    let reviewer = read(&*f.store, |s| {
-        let row = s.runs().assignment(&child.assignment_id)?.unwrap();
-        let session = s.sessions().session(&row.session_id)?.unwrap();
-        let act = s
-            .runs()
-            .activation(row.execution_id.as_ref().unwrap())?
-            .unwrap();
-        Ok(devworks_core::context::HostIngress::new(&*f.store)
-            .context(
-                session.agent_id,
-                PrincipalKind::Agent,
-                id("review-source-turn"),
-                id("agent-turn"),
-                Counter::new(f.store.info().restore_epoch).unwrap(),
-                Revision::new(1).unwrap(),
-            )
-            .with_session(session.id)
-            .with_lineage(
-                Some(ProjectId(id("project-a"))),
-                Some(row.root_id),
-                Some(row.id),
-            )
-            .with_activation(act.id, act.owner_epoch))
-    });
     assert!(run.block_on(profiles[0].enable_plan_sources()).is_err());
-    let info = f.store.info();
-    let host = devworks_core::context::HostIngress::new(&*f.store).context(
-        info.host_actor,
-        PrincipalKind::Host,
-        id("source-phase"),
-        id("plan-review"),
-        Counter::new(info.restore_epoch).unwrap(),
-        Revision::new(1).unwrap(),
-    );
-    let source_reviewer = reviewer.clone();
-    f.tx(move |_, tx| {
-        request_source(tx, &reviewer).expect("native reviewer report");
-        assert_eq!(host.principal(), &tx.store().host_actor);
-        let (review, _) = devworks_core::services::work::plan_review::target_for_assignment(
-            tx.work(),
-            &reviewer.root_id().unwrap().0,
-            reviewer.assignment_id().unwrap(),
-        )?
-        .unwrap();
-        assert_eq!(review.source_views, vec![id("review-view-1")]);
-        assert_eq!(review.session, *reviewer.session_id().unwrap());
-        assert!(
-            devworks_core::services::work::plan_review::report_in(tx.sessions(), &reviewer)?
-                .needs_source
-        );
-        devworks_core::services::work::plan_review::enable_sources_in(tx, &host, &reviewer)
-            .expect("source-phase transition");
-        Ok(())
-    });
+    let source_reviewer = allow_plan_source(&f, &child.assignment_id);
     for p in &profiles {
         assert!(run.block_on(p.enable_plan_sources()).is_err());
         managed_review_witness::pin(p);
@@ -1149,4 +1122,61 @@ fn check_plan_profile(change: PlanChange) {
         });
     }
     run.block_on(app.shutdown());
+}
+
+pub(super) fn allow_plan_source(f: &Fx, assignment: &AssignmentId) -> InvocationContext {
+    let reviewer = read(&*f.store, |s| {
+        let row = s.runs().assignment(assignment)?.unwrap();
+        let session = s.sessions().session(&row.session_id)?.unwrap();
+        let act = s
+            .runs()
+            .activation(row.execution_id.as_ref().unwrap())?
+            .unwrap();
+        Ok(devworks_core::context::HostIngress::new(&*f.store)
+            .context(
+                session.agent_id,
+                PrincipalKind::Agent,
+                id("review-source-turn"),
+                id("agent-turn"),
+                Counter::new(f.store.info().restore_epoch).unwrap(),
+                Revision::new(1).unwrap(),
+            )
+            .with_session(session.id)
+            .with_lineage(
+                Some(ProjectId(id("project-a"))),
+                Some(row.root_id),
+                Some(row.id),
+            )
+            .with_activation(act.id, act.owner_epoch))
+    });
+    let info = f.store.info();
+    let host = devworks_core::context::HostIngress::new(&*f.store).context(
+        info.host_actor,
+        PrincipalKind::Host,
+        id("source-phase"),
+        id("plan-review"),
+        Counter::new(info.restore_epoch).unwrap(),
+        Revision::new(1).unwrap(),
+    );
+    let source_reviewer = reviewer.clone();
+    f.tx(move |_, tx| {
+        request_source(tx, &reviewer).expect("native reviewer report");
+        assert_eq!(host.principal(), &tx.store().host_actor);
+        let (review, _) = devworks_core::services::work::plan_review::target_for_assignment(
+            tx.work(),
+            &reviewer.root_id().unwrap().0,
+            reviewer.assignment_id().unwrap(),
+        )?
+        .unwrap();
+        assert_eq!(review.source_views, vec![id("review-view-1")]);
+        assert_eq!(review.session, *reviewer.session_id().unwrap());
+        assert!(
+            devworks_core::services::work::plan_review::report_in(tx.sessions(), &reviewer)?
+                .needs_source
+        );
+        devworks_core::services::work::plan_review::enable_sources_in(tx, &host, &reviewer)
+            .expect("source-phase transition");
+        Ok(())
+    });
+    source_reviewer
 }

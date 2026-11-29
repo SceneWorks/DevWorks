@@ -126,7 +126,14 @@ pub(crate) async fn assign(
             .map(|_| ())
     })?;
     let material = classifier_material(engine.store().as_ref(), ctx, material)?;
-    let source = capture_source(engine, ctx, origin, material, cancel)?;
+    let source = capture_source(
+        engine.store().as_ref(),
+        engine.artifacts(),
+        ctx,
+        origin,
+        material,
+        cancel,
+    )?;
     let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
         read.router()
             .auto_route(session)?
@@ -297,7 +304,92 @@ fn failure(detail: String, retry: RetryAdvice) -> TurnError {
     TurnError::Command { detail, retry }
 }
 
-/// The native classifier render uses the actual assignment owner and bound display context.
+pub(crate) fn capture_source(
+    store: &dyn ApplicationStore,
+    service: &std::sync::Arc<devworks_core::services::artifacts::ArtifactService>,
+    ctx: &InvocationContext,
+    origin: String,
+    material: ProviderContext,
+    cancel: &Cancellation,
+) -> Result<Source, StorageError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    if let Some(current) = read_snapshot(store, &ReadOptions::default(), |read| {
+        read.router().auto_route(session)
+    })? {
+        return serde_json::from_value(current.source).map_err(invalid);
+    }
+    material
+        .validate()
+        .map_err(|_| invalid("invalid initial assignment"))?;
+    let bytes = serde_json::to_vec(&material).map_err(invalid)?;
+    let provenance =
+        json!({"kind":"AutoTierInput","sessionId":session,"rubricVersion":RUBRIC_VERSION});
+    let staged = service
+        .stage_host_bytes(store, &bytes, provenance.clone())
+        .map_err(|_| StorageError::ScopeDenied)?
+        .map_err(|_| StorageError::ScopeDenied)?;
+    let (artifacts, pending, ctx, session, cancel) = (
+        service.clone(),
+        staged.clone(),
+        ctx.clone(),
+        session.clone(),
+        cancel.clone(),
+    );
+    let committed = run_write(store, WriteOptions::observed(), move |tx| {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        if let Some(current) = tx.router().auto_route(&session)? {
+            return Ok((
+                serde_json::from_value(current.source).map_err(invalid)?,
+                false,
+            ));
+        }
+        let fences = auto_routing::current_authority(tx, &ctx)?;
+        if tx.router().session_pin(&session)?.is_some() {
+            return Err(StorageError::ScopeDenied);
+        }
+        let policy_digest = fences
+            .into_iter()
+            .find_map(|fence| match fence {
+                devworks_core::ports::AuthorityFence::Policy { digest, .. } => Some(digest),
+                _ => None,
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        let version = artifacts.commit_host_bytes_in_scope(
+            tx,
+            &pending,
+            HostArtifactPublication {
+                title: "DevWorks Auto initial assignment",
+                media_type: "application/vnd.devworks.provider-context+json",
+                provenance,
+                scope: ctx
+                    .project_id()
+                    .cloned()
+                    .map_or(ArtifactScope::Workspace, ArtifactScope::Project),
+                owner: ctx.principal().clone(),
+            },
+        )?;
+        let source = Source {
+            material: version_ref(&version),
+            origin,
+            rubric_version: RUBRIC_VERSION,
+            authority_digest: policy_digest,
+            criteria: RUBRIC
+                .iter()
+                .map(|(name, description)| (name.to_string(), description.to_string()))
+                .collect(),
+            classifier_instructions: CLASSIFIER_INSTRUCTIONS.into(),
+        };
+        tx.router()
+            .begin_auto_route(&session, &serde_json::to_value(&source).map_err(invalid)?)?;
+        Ok((source, true))
+    });
+    service.settle_host_bytes(store, &staged, matches!(committed, Ok((_, true))));
+    committed.map(|(source, _)| source)
+}
+
+/// The exact initial assignment that the native typed and Low classifiers consume.
 pub(crate) fn classifier_material(
     store: &dyn ApplicationStore,
     ctx: &InvocationContext,
@@ -399,102 +491,7 @@ pub(crate) fn render_classifier_prompt(
     Ok(material)
 }
 
-fn capture_source(
-    engine: &TurnEngine,
-    ctx: &InvocationContext,
-    origin: String,
-    material: ProviderContext,
-    cancel: &Cancellation,
-) -> Result<Source, StorageError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
-    if let Some(current) =
-        read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-            read.router().auto_route(session)
-        })?
-    {
-        return serde_json::from_value(current.source).map_err(invalid);
-    }
-    material
-        .validate()
-        .map_err(|_| invalid("invalid initial assignment"))?;
-    let bytes = serde_json::to_vec(&material).map_err(invalid)?;
-    let provenance =
-        json!({"kind":"AutoTierInput","sessionId":session,"rubricVersion":RUBRIC_VERSION});
-    let staged = engine
-        .artifacts()
-        .stage_host_bytes(engine.store().as_ref(), &bytes, provenance.clone())
-        .map_err(|_| StorageError::ScopeDenied)?
-        .map_err(|_| StorageError::ScopeDenied)?;
-    let (artifacts, pending, ctx, session, cancel) = (
-        engine.artifacts().clone(),
-        staged.clone(),
-        ctx.clone(),
-        session.clone(),
-        cancel.clone(),
-    );
-    let committed = run_write(
-        engine.store().as_ref(),
-        WriteOptions::observed(),
-        move |tx| {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled);
-            }
-            if let Some(current) = tx.router().auto_route(&session)? {
-                return Ok((
-                    serde_json::from_value(current.source).map_err(invalid)?,
-                    false,
-                ));
-            }
-            let fences = auto_routing::current_authority(tx, &ctx)?;
-            if tx.router().session_pin(&session)?.is_some() {
-                return Err(StorageError::ScopeDenied);
-            }
-            let policy_digest = fences
-                .into_iter()
-                .find_map(|fence| match fence {
-                    devworks_core::ports::AuthorityFence::Policy { digest, .. } => Some(digest),
-                    _ => None,
-                })
-                .ok_or(StorageError::ScopeDenied)?;
-            let version = artifacts.commit_host_bytes_in_scope(
-                tx,
-                &pending,
-                HostArtifactPublication {
-                    title: "DevWorks Auto initial assignment",
-                    media_type: "application/vnd.devworks.provider-context+json",
-                    provenance,
-                    scope: ctx
-                        .project_id()
-                        .cloned()
-                        .map_or(ArtifactScope::Workspace, ArtifactScope::Project),
-                    owner: ctx.principal().clone(),
-                },
-            )?;
-            let source = Source {
-                material: version_ref(&version),
-                origin,
-                rubric_version: RUBRIC_VERSION,
-                authority_digest: policy_digest,
-                criteria: RUBRIC
-                    .iter()
-                    .map(|(name, description)| (name.to_string(), description.to_string()))
-                    .collect(),
-                classifier_instructions: CLASSIFIER_INSTRUCTIONS.into(),
-            };
-            tx.router()
-                .begin_auto_route(&session, &serde_json::to_value(&source).map_err(invalid)?)?;
-            Ok((source, true))
-        },
-    );
-    engine.artifacts().settle_host_bytes(
-        engine.store().as_ref(),
-        &staged,
-        matches!(committed, Ok((_, true))),
-    );
-    committed.map(|(source, _)| source)
-}
-
-fn material_for_decision(
+pub(crate) fn material_for_decision(
     material: &ProviderContext,
 ) -> Result<(Vec<String>, Vec<MediaRef>), StorageError> {
     let mut text = Vec::new();
@@ -515,19 +512,12 @@ fn material_for_decision(
     Ok((text, media))
 }
 
-async fn classify_systemone(
-    engine: &TurnEngine,
-    ctx: &InvocationContext,
+pub(crate) fn auto_decision_input(
     source: &Source,
     text: &[String],
     media: &[MediaRef],
-    cancel: &Cancellation,
-    capacity: Option<&mut EffectCapacity<'_>>,
-) -> Result<Option<Assignment>, TurnError> {
-    let Some(service) = &engine.auto_decisions else {
-        return Ok(None);
-    };
-    let request = DecideInput {
+) -> DecideInput {
+    DecideInput {
         model_id: None,
         expected_model_revision: None,
         state: DynamicJson(
@@ -554,7 +544,22 @@ async fn classify_systemone(
         videos: BoundedList(Vec::new()),
         timeout_ms: PositiveCounter("30000".into()),
         use_pool: Some(true),
+    }
+}
+
+async fn classify_systemone(
+    engine: &TurnEngine,
+    ctx: &InvocationContext,
+    source: &Source,
+    text: &[String],
+    media: &[MediaRef],
+    cancel: &Cancellation,
+    capacity: Option<&mut EffectCapacity<'_>>,
+) -> Result<Option<Assignment>, TurnError> {
+    let Some(service) = &engine.auto_decisions else {
+        return Ok(None);
     };
+    let request = auto_decision_input(source, text, media);
     let operation = {
         let (service, ctx, cancel) = (service.clone(), ctx.clone(), cancel.clone());
         crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
@@ -638,7 +643,7 @@ async fn wait_for_systemone(
     }
 }
 
-fn tier_at(value: &Value) -> Option<TierName> {
+pub(crate) fn tier_at(value: &Value) -> Option<TierName> {
     value
         .pointer("/answers/tier/choice")
         .and_then(Value::as_str)

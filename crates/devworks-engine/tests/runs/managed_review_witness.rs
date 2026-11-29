@@ -13,14 +13,15 @@ use devworks_core::{
 };
 use devworks_engine::trials::native::managed_assignment::{ManagedOutbound, ManagedProfile};
 
-pub(super) fn pin(profile: &ManagedProfile) {
+pub(crate) fn pin(profile: &ManagedProfile) {
     let session = profile.actor().session_id().unwrap().clone();
     write(&**profile.store(), move |tx| {
         let now = tx.now_ms();
+        let pin_id = tx.new_id(IdKind::RoutePin);
         tx.router().put_session_pin(
             &StoredPin {
                 session_id: session,
-                pin_id: id("scripted-review-pin"),
+                pin_id,
                 revision: 1,
                 model_id: id("watch-model"),
                 connection_id: id("watch-connection"),
@@ -42,7 +43,7 @@ pub(super) fn pin(profile: &ManagedProfile) {
     .unwrap();
 }
 
-pub(super) fn record_report(
+pub(crate) fn record_report(
     profile: &ManagedProfile,
     outbound: &ManagedOutbound,
     needs_source: bool,
@@ -118,6 +119,7 @@ fn record_exchange(
         .unwrap();
     let commit_stage = staged.clone();
     let service = files.clone();
+    let pin_id = outbound.pin.clone();
     let binding = outbound.binding.clone();
     let schema = outbound.tools.first().cloned();
     write(&**profile.store(), move |tx| {
@@ -147,7 +149,7 @@ fn record_exchange(
             project_id: Some(project.clone()),
             model_id: binding.model_id.clone(),
             connection_id: binding.connection_id.clone(),
-            pin_id: Some(id("scripted-review-pin")),
+            pin_id: Some(pin_id),
             created_at_ms: now,
         })?;
         let connection = tx.router().connection(&binding.connection_id)?.unwrap();

@@ -239,12 +239,14 @@ pub struct TrialReport {
 
 /// The inference adapter receives only this projection. The request ID binds the caller's
 /// campaign/arm identity, frozen snapshot, repetition and turn for accounted replay.
-struct TrialTurn {
-    pub request_id: Id,
-    #[cfg(test)]
-    pub repetition: u16,
-    pub turn: u8,
-    pub prompt: String,
+pub struct TrialTurn {
+    pub(super) request_id: Id,
+    campaign: Id,
+    snapshot: Digest,
+    case_identity: Digest,
+    pub(super) repetition: u16,
+    pub(super) turn: u8,
+    pub(super) prompt: String,
 }
 struct TrialResponse {
     terminal: Option<&'static str>,
@@ -424,7 +426,13 @@ async fn execute(
             .generate(
                 TrialTurn {
                     request_id: request_id.clone(),
-                    #[cfg(test)]
+                    campaign: campaign.clone(),
+                    snapshot: snapshot
+                        .identity()
+                        .to_owned()
+                        .try_into()
+                        .map_err(|_| "invalid frozen snapshot")?,
+                    case_identity: snapshot.case_identity(),
                     repetition: run.repetition,
                     turn,
                     prompt,

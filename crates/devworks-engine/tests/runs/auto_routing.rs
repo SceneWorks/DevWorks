@@ -5,8 +5,8 @@ use devworks_core::ports::secrets::{Secret, SecretKey};
 use devworks_core::services::router::auto_routing::Assignment;
 
 #[derive(Default)]
-struct AutoWire {
-    requests: Mutex<Vec<Value>>,
+pub(super) struct AutoWire {
+    pub(super) requests: Mutex<Vec<Value>>,
 }
 impl StreamingHttp for AutoWire {
     fn open(
@@ -66,7 +66,7 @@ impl StreamingHttp for AutoWire {
     }
 }
 
-fn seed_auto(f: &Fx, managed: bool) {
+pub(super) fn seed_auto(f: &Fx, managed: bool) {
     seed_local_route(f);
     f.tx(move |_, tx| {
         let template = tx.router().route_model(&id("watch-model"))?.unwrap();

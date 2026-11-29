@@ -1349,3 +1349,62 @@ async fn provision(
     }
     result
 }
+
+impl ManagedProfile {
+    pub fn local_router(&self) -> InferenceRouter {
+        self.owner
+            .router
+            .for_managed_assignment(self.opened.ids.clone(), self.routing.clone())
+    }
+
+    pub(super) fn parent_artifacts(&self) -> &ArtifactService {
+        &self.owner.artifacts
+    }
+    pub(super) fn parent_store(&self) -> &Arc<dyn ApplicationStore> {
+        &self.owner.parent
+    }
+    pub(super) fn parent_person(&self) -> &InvocationContext {
+        &self.request.person
+    }
+}
+
+impl ManagedProfile {
+    pub(super) fn authorize_effect(
+        &self,
+        tx: &mut dyn WriteTransaction,
+    ) -> Result<(), StorageError> {
+        self.authorize_parent(tx)?;
+        self.authorize_measurement(tx)
+    }
+    pub(super) fn authorize_measurement(
+        &self,
+        tx: &mut dyn WriteTransaction,
+    ) -> Result<(), StorageError> {
+        let k = self.key();
+        let manifest = super::saved_manifest(tx.evals(), &k.project, &k.campaign)?
+            .ok_or(StorageError::ScopeDenied)?;
+        if manifest.owner != *self.parent_person().principal()
+            || manifest.snapshot != k.snapshot
+            || manifest.project != k.project
+            || k.repetition > manifest.repetitions
+            || manifest.managed != Some(k.arm)
+            || manifest.arm.subject != k.proposal
+            || manifest.arm.check_id != self.request.check
+            || !(1..=crate::agent_turns::output_headroom(None) as u32)
+                .contains(&manifest.arm.max_tokens)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        adoption::settings::validate_managed_measurement(
+            tx,
+            manifest
+                .arm
+                .measurement_binding
+                .as_ref()
+                .ok_or(StorageError::ScopeDenied)?,
+            &self.request.check,
+            k,
+            &self.request.case.fixture_digest(),
+        )
+    }
+}

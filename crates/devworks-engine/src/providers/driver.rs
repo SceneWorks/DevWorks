@@ -120,6 +120,7 @@ impl EmbeddingRegistration {
     }
 }
 pub struct NativeProviders {
+    pub(crate) managed_decisions: std::sync::OnceLock<std::sync::Weak<super::systemone::SystemOne>>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     connections: Arc<ConnectionService>,
@@ -159,6 +160,7 @@ pub struct ProviderInvocation {
     pub result: ProviderResult,
 }
 pub(crate) struct NativeProduction {
+    pub custody: Option<std::sync::Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     pub source_fences: Vec<devworks_core::ports::AuthorityFence>,
     pub context: InvocationContext,
     pub logical: RequestAdmission,
@@ -360,6 +362,7 @@ impl NativeProviders {
             composition,
             live: Arc::new(super::live::LiveTurns::default()),
             package_codecs: Default::default(),
+            managed_decisions: Default::default(),
         })
     }
     pub(crate) fn verify_instruction_material(
@@ -479,6 +482,16 @@ impl NativeProviders {
         invocation: NativeInvocation,
         cancellation: Option<Cancellation>,
     ) -> Result<ProviderInvocation, StorageError> {
+        self.produce_with_custody(invocation, cancellation, None)
+            .await
+    }
+
+    pub(crate) async fn produce_with_custody(
+        self: &Arc<Self>,
+        invocation: NativeInvocation,
+        cancellation: Option<Cancellation>,
+        custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+    ) -> Result<ProviderInvocation, StorageError> {
         let NativeInvocation {
             source_fences,
             instruction_targets,
@@ -565,14 +578,20 @@ impl NativeProviders {
             logical.purpose,
             devworks_core::services::router::Purpose::TierClassification
         );
+        let managed_tools = custody.is_some()
+            && nested.is_some()
+            && !classification
+            && !compaction
+            && matches!(&request.input,InferenceInput::Generation{tools,..} if !tools.is_empty());
         let detached = compaction || classification || nested.is_some();
         if compaction != (logical.purpose == devworks_core::services::router::Purpose::Compaction)
             || (detached
+                && !managed_tools
                 && !matches!(&request.input, InferenceInput::Generation { tools, .. } if tools.is_empty()))
             || (compaction && nested.is_some())
             || (classification
                 && (!matches!(request.purpose, InferencePurpose::Semantic)
-                    || nested.is_some()
+                    || (nested.is_some() && custody.is_none())
                     || logical.pin_id.is_some()))
         {
             return Err(StorageError::ScopeDenied);
@@ -783,6 +802,7 @@ impl NativeProviders {
         let shared = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(ProviderResult::default()));
         let source = LazySource {
+            custody: custody.clone(),
             owner: self.clone(),
             context: context.clone(),
             request: request.clone(),
@@ -800,6 +820,8 @@ impl NativeProviders {
             shared,
             result: result.clone(),
             turn_start_sequence,
+            managed_tools,
+            private_route_health: custody.is_some(),
             detached,
             inner: None,
         };
@@ -808,6 +830,7 @@ impl NativeProviders {
         let accounting = self
             .usage
             .produce_native(NativeProduction {
+                custody,
                 source_fences,
                 cancellation,
                 context,
@@ -905,50 +928,56 @@ impl NativeProviders {
                 {
                     continue;
                 }
-                let page = s.history().page(
-                    &EventFilter::Aggregate {
-                        kind: "provider_result".into(),
-                        id: attempt.attempt_id.as_str().into(),
-                    },
-                    0,
-                    1,
-                )?;
-                if let Some(event) = page.events.first() {
-                    let body = &event.payload;
-                    let outcome = match body["outcome"].as_str() {
-                        Some("Completed") => Some(AttemptEnd::Completed),
-                        Some("ToolCallsReady") => Some(AttemptEnd::ToolCallsReady),
-                        Some("Incomplete") => Some(AttemptEnd::Incomplete),
-                        Some("Failed") => Some(AttemptEnd::Failed),
-                        Some("Cancelled") => Some(AttemptEnd::Cancelled),
-                        Some("UnknownTail") => Some(AttemptEnd::UnknownTail),
-                        _ => None,
-                    };
-                    return Ok(ProviderResult {
-                        attempt_id: serde_json::from_value(body["attemptId"].clone())
-                            .map_err(|_| invalid("stored provider attempt identity"))?,
-                        binding: serde_json::from_value(body["binding"].clone())
-                            .map_err(|_| invalid("stored provider binding"))?,
-                        turn_start_sequence: body["turnStartSequence"].as_i64(),
-                        source_context: serde_json::from_value(body["sourceContext"].clone())
-                            .map_err(|_| invalid("stored provider source context"))?,
-                        instruction_targets: serde_json::from_value(
-                            body["instructionTargets"].clone(),
-                        )
-                        .map_err(|_| invalid("stored provider instruction targets"))?,
-                        vector_artifacts: serde_json::from_value(body["vectorArtifacts"].clone())
-                            .map_err(|_| invalid("stored provider vectors"))?,
-                        result_artifact: serde_json::from_value(body["resultArtifact"].clone())
-                            .map_err(|_| invalid("stored provider result"))?,
-                        outcome,
-                        faults: serde_json::from_value(body["faults"].clone())
-                            .map_err(|_| invalid("stored provider fault"))?,
-                        retry_at_ms: body["retryAtMs"].as_i64(),
-                    });
-                }
+                return Self::attempt_result(s.history(), &attempt);
             }
             Ok(ProviderResult::default())
         })
+    }
+    pub(crate) fn attempt_result(
+        history: &dyn devworks_core::ports::storage::HistoryRead,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<ProviderResult, StorageError> {
+        let page = history.page(
+            &EventFilter::Aggregate {
+                kind: "provider_result".into(),
+                id: attempt.attempt_id.as_str().into(),
+            },
+            0,
+            1,
+        )?;
+        if let Some(event) = page.events.first() {
+            let body = &event.payload;
+            let outcome = match body["outcome"].as_str() {
+                Some("Completed") => Some(AttemptEnd::Completed),
+                Some("ToolCallsReady") => Some(AttemptEnd::ToolCallsReady),
+                Some("Incomplete") => Some(AttemptEnd::Incomplete),
+                Some("Failed") => Some(AttemptEnd::Failed),
+                Some("Cancelled") => Some(AttemptEnd::Cancelled),
+                Some("UnknownTail") => Some(AttemptEnd::UnknownTail),
+                _ => None,
+            };
+            return Ok(ProviderResult {
+                attempt_id: serde_json::from_value(body["attemptId"].clone())
+                    .map_err(|_| invalid("stored provider attempt identity"))?,
+                binding: serde_json::from_value(body["binding"].clone())
+                    .map_err(|_| invalid("stored provider binding"))?,
+                turn_start_sequence: body["turnStartSequence"].as_i64(),
+                source_context: serde_json::from_value(body["sourceContext"].clone())
+                    .map_err(|_| invalid("stored provider source context"))?,
+                instruction_targets: serde_json::from_value(body["instructionTargets"].clone())
+                    .map_err(|_| invalid("stored provider instruction targets"))?,
+                vector_artifacts: serde_json::from_value(body["vectorArtifacts"].clone())
+                    .map_err(|_| invalid("stored provider vectors"))?,
+                result_artifact: serde_json::from_value(body["resultArtifact"].clone())
+                    .map_err(|_| invalid("stored provider result"))?,
+                outcome,
+                faults: serde_json::from_value(body["faults"].clone())
+                    .map_err(|_| invalid("stored provider fault"))?,
+                retry_at_ms: body["retryAtMs"].as_i64(),
+            });
+        }
+
+        Ok(ProviderResult::default())
     }
     /// Only closed core metadata can scope an ephemeral producer registration. The actual
     /// connection/access/current-route/accounting gates still run for every native attempt.
@@ -1419,6 +1448,7 @@ impl NativeProviders {
 }
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
+    custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     owner: Arc<NativeProviders>,
     context: InvocationContext,
     request: InferenceRequest,
@@ -1478,6 +1508,7 @@ impl OwnedInferenceSource for LazySource {
         let publication = prepared.clone();
         let expected_revision = connection.revision;
         let source_fences = self.source_fences.clone();
+        let custody = self.custody.clone();
         let context_head_fence = self.context_head_fence.clone();
         let instruction_request = self.request.clone();
         let instruction_targets = self.instruction_targets.clone();
@@ -1505,12 +1536,16 @@ impl OwnedInferenceSource for LazySource {
             let captured = captured.clone();
             let publication = publication.clone();
             let source_fences = source_fences.clone();
+            let custody = custody.clone();
             let context_head_fence = context_head_fence.clone();
             owner
                 .usage
                 .accounting_fence()
                 .write(owner.store.as_ref(), move |tx| {
                     super::sink::validate(tx, &context, &captured)?;
+                    if let Some(custody) = &custody {
+                        custody.before_send(tx, &captured)?;
+                    }
                     if let Some(fence) = &context_head_fence {
                         fence.check(tx)?;
                     }
@@ -1613,6 +1648,8 @@ struct LazySink {
     result: ResultChannel,
     turn_start_sequence: Option<i64>,
     detached: bool,
+    managed_tools: bool,
+    private_route_health: bool,
     inner: Option<ProviderSink>,
 }
 impl LazySink {
@@ -1652,10 +1689,13 @@ impl LazySink {
                 embedding,
                 self.result.clone(),
             )
+            .with_private_route_health(self.private_route_health)
             .with_turn_start_sequence(self.turn_start_sequence);
             self.inner = Some(
                 if matches!(self.request.purpose, InferencePurpose::Compaction) {
                     sink.with_compaction()
+                } else if self.managed_tools {
+                    sink.with_managed_turn()
                 } else if self.detached {
                     sink.with_sampled_text()
                 } else {

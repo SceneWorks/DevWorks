@@ -193,3 +193,35 @@ pub(crate) fn plan_review(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(review(evidence, !human))
 }
+
+/// Resolve the same active, openly applicable suite revisions used by settings approval
+/// inside the transaction that is about to spend, dispatch or publish for a trial.
+pub fn validate_managed_measurement(
+    tx: &mut dyn WriteTransaction,
+    expected: &Digest,
+    check: &Id,
+    key: &crate::services::evals::managed_profile::ProfileKey,
+    fixture: &Digest,
+) -> Result<(), StorageError> {
+    let subject = EvalSubjectRef {
+        kind: EvalSubjectKind::Routing,
+        name: BoundedText(crate::settings::catalog::MANAGED_AUTO_KEY.into()),
+    };
+    for (item, revision) in applicable(&mut Reader::Write(tx), &ConfigScope::Workspace, &subject)? {
+        let Some(suite) = crate::services::evals::measurement::resolve(&item, &revision)? else {
+            continue;
+        };
+        if suite.measurement.binding()? == *expected
+            && suite.metrics.iter().any(|m| m.check_id == *check)
+            && suite.case_projects.values().any(|c| {
+                c.project == key.project
+                    && c.case_identity == key.case_identity
+                    && c.snapshot.as_ref() == Some(&key.snapshot)
+                    && c.fixture.as_ref() == Some(fixture)
+            })
+        {
+            return Ok(());
+        }
+    }
+    Err(StorageError::ScopeDenied)
+}

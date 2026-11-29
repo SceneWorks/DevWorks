@@ -1361,14 +1361,18 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             if let Some(systemone) = &systemone {
                 let _ = systemone.schemas.set(schemas.clone());
             }
-            Some(crate::providers::driver::NativeProviders::new(
+            let native = crate::providers::driver::NativeProviders::new(
                 store.clone(),
                 artifacts.clone(),
                 connections,
                 usage.clone(),
                 schemas,
                 provider,
-            ))
+            );
+            if let Some(decision) = &systemone {
+                let _ = native.managed_decisions.set(Arc::downgrade(decision));
+            }
+            Some(native)
         }
         None => None,
     };
