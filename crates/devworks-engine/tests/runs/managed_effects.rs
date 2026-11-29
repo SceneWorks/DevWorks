@@ -199,10 +199,12 @@ impl StreamingHttp for ObservedWire {
         }
         if matches!(
             self.scenario,
-            Scenario::ExecutePlan | Scenario::ExecutePlanDenied
+            Scenario::ExecutePlan | Scenario::ExecutePlanAuto | Scenario::ExecutePlanDenied
         ) {
             let request: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
-            let frame = if request.to_string().contains("captured_rebuild_contract") {
+            let frame = if request["model"] == "low-a-upstream" {
+                json!({"choices":[{"index":0,"delta":{"content":"High"},"finish_reason":"stop"}]})
+            } else if request.to_string().contains("captured_rebuild_contract") {
                 json!({"choices":[{"index":0,"delta":{"content":r#"{"needsSource":false,"findings":[]}"#},"finish_reason":"stop"}]})
             } else if request["tools"].as_array().is_some_and(|t| !t.is_empty()) {
                 let args = json!({"scope":{"kind":"Project","projectId":"project-a"},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":if self.scenario==Scenario::ExecutePlanDenied{"internal.rs"}else{"lib.rs"},"startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}});
@@ -286,6 +288,7 @@ impl StreamingHttp for ObservedWire {
 enum Scenario {
     ExecuteHigh,
     ExecutePlan,
+    ExecutePlanAuto,
     ExecutePlanDenied,
     ExecuteLow,
     ExecuteTyped,
@@ -331,6 +334,10 @@ fn managed_execution_retains_unpriced_systemone_charge() {
 #[test]
 fn managed_execution_plan_reviewer_consumes_real_source_and_exact_tool_reply() {
     exercise(Scenario::ExecutePlan)
+}
+#[test]
+fn managed_execution_enabled_plan_reviewer_keeps_one_classifier_across_the_source_redirect() {
+    exercise(Scenario::ExecutePlanAuto)
 }
 #[test]
 fn managed_execution_denied_reviewer_source_records_the_actual_failed_call() {
@@ -395,6 +402,7 @@ fn exercise(scenario: Scenario) {
         Scenario::ToolReply
             | Scenario::PlanRestart
             | Scenario::ExecutePlan
+            | Scenario::ExecutePlanAuto
             | Scenario::ExecutePlanDenied
     ) {
         super::plan_review_tests::enable_source_index(&mut ports);
@@ -461,6 +469,7 @@ async fn run_case(
         Scenario::ToolReply
             | Scenario::PlanRestart
             | Scenario::ExecutePlan
+            | Scenario::ExecutePlanAuto
             | Scenario::ExecutePlanDenied
     ) {
         let host = principal(&*f.store, "host", PrincipalKind::Host);
@@ -595,11 +604,12 @@ async fn run_case(
             | Scenario::ExecuteTyped
             | Scenario::ExecuteTypedUnpriced
             | Scenario::ExecutePlan
+            | Scenario::ExecutePlanAuto
             | Scenario::ExecutePlanDenied
     ) {
         if matches!(
             scenario,
-            Scenario::ExecutePlan | Scenario::ExecutePlanDenied
+            Scenario::ExecutePlan | Scenario::ExecutePlanAuto | Scenario::ExecutePlanDenied
         ) {
             super::managed_profiles::allow_plan_source(&f, &primary.assignment_id);
         }

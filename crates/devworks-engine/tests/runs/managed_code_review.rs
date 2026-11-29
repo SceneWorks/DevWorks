@@ -19,7 +19,12 @@ use devworks_engine::trials::{
 
 #[test]
 fn managed_execution_code_reviewer_grades_the_real_report_over_both_repositories() {
-    local_review_case(false, Some((false, Some(ProjectionChange::Execute))));
+    for pull_fallback in [false, true] {
+        local_review_case(
+            false,
+            Some((pull_fallback, Some(ProjectionChange::Execute))),
+        );
+    }
 }
 
 #[test]

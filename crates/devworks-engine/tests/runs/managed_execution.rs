@@ -201,20 +201,10 @@ pub(super) async fn verify(
         app.shutdown().await;
         return;
     }
-    assert_eq!(
-        run.passed,
-        Some(scenario != Scenario::ExecutePlan),
-        "{run:?}, {route}, {stages:?}"
-    );
-    assert_eq!(
-        run.steps.len(),
-        if scenario == Scenario::ExecutePlan {
-            1
-        } else {
-            2
-        }
-    );
-    if scenario == Scenario::ExecutePlan {
+    let plan = matches!(scenario, Scenario::ExecutePlan | Scenario::ExecutePlanAuto);
+    assert_eq!(run.passed, Some(!plan), "{run:?}, {route}, {stages:?}");
+    assert_eq!(run.steps.len(), if plan { 1 } else { 2 });
+    if plan {
         assert_eq!(
             run.steps[0].action,
             json!({"needsSource":false,"findings":[]})
@@ -234,11 +224,7 @@ pub(super) async fn verify(
             .iter()
             .filter(|r| matches!(r.effect, ManagedEffectRef::Conversation { .. }))
             .count(),
-        if scenario == Scenario::ExecutePlan {
-            3
-        } else {
-            2
-        }
+        if plan { 3 } else { 2 }
     );
     if scenario == Scenario::ExecuteTypedUnpriced {
         assert!(
@@ -257,9 +243,15 @@ pub(super) async fn verify(
         );
     }
     match scenario {
-        Scenario::ExecutePlan => {
-            assert!(route["decision"].is_null());
-            assert_eq!(receipts.len(), 3);
+        Scenario::ExecutePlan | Scenario::ExecutePlanAuto => {
+            if scenario == Scenario::ExecutePlanAuto {
+                assert_eq!(route["decision"]["classifier"], "Low");
+                assert!(matches!(receipts[0].effect, ManagedEffectRef::Low { .. }));
+                assert_eq!(receipts.len(), 4);
+            } else {
+                assert!(route["decision"].is_null());
+                assert_eq!(receipts.len(), 3);
+            }
             let turns = wire.requests.lock().unwrap();
             assert!(
                 turns
@@ -350,63 +342,82 @@ pub(crate) async fn execute_code_reviewer(
         )
         .unwrap()
         .with_builds(builds);
-    let arm = TrialArm {
-        id: id("code-review-policy-arm"),
-        subject: proposal.clone(),
-        revision: Revision::new(1).unwrap(),
-        subject_field: SubjectField::Model,
-        instructions: String::new(),
-        model: id("watch-model"),
-        max_tokens: 8192,
-        temperature: None,
-        check_id: id("check"),
-        measurement_binding: Some(approved_suite(f, case)),
-    };
-    let campaign_id = campaign(human, &arm.id);
-    native
-        .begin_managed(human, arm, case, 1, Arm::Baseline)
-        .await
-        .unwrap();
-    let profiles = native.managed_assignments(
-        Arc::new(SqliteManagedProfiles::new(
-            f.h.root.clone(),
-            f.h.clock(),
-            f.h.ids.clone(),
-        )),
-        f.h.ids.clone(),
-    );
-    let profile = Arc::new(
-        profiles
-            .open(
-                human,
-                campaign_id,
-                proposal,
-                assignment,
-                case,
-                id("check"),
-                Arm::Baseline,
-                1,
-            )
+    let measurement = approved_suite(f, case);
+    for policy in [Arm::Baseline, Arm::Candidate] {
+        let arm = TrialArm {
+            id: id(match policy {
+                Arm::Baseline => "code-review-policy-baseline",
+                Arm::Candidate => "code-review-policy-candidate",
+            }),
+            subject: proposal.clone(),
+            revision: Revision::new(1).unwrap(),
+            subject_field: SubjectField::Model,
+            instructions: String::new(),
+            model: id("watch-model"),
+            max_tokens: 8192,
+            temperature: None,
+            check_id: id("check"),
+            measurement_binding: Some(measurement.clone()),
+        };
+        let campaign_id = campaign(human, &arm.id);
+        native
+            .begin_managed(human, arm, case, 1, policy)
             .await
-            .unwrap(),
-    );
-    let (run, ledger, route) = native
-        .scripted_managed_execution(app, profile.clone(), case, &task)
-        .await
-        .unwrap();
-    assert_eq!(run.passed, Some(false), "{run:?} {ledger:?}");
-    assert_eq!(run.steps.len(), 1);
-    assert_eq!(run.steps[0].action, json!({"findings":[]}));
-    assert_eq!(route["tier"], "High");
-    let [ManagedRecovery::ReceiptOnly { result, .. }] = ledger.as_slice() else {
-        panic!("expected one charged reviewer turn: {ledger:?}")
-    };
-    assert!(matches!(
-        result.effect,
-        ManagedEffectRef::Conversation { .. }
-    ));
-    assert_eq!(
-        run.steps[0].inference.as_ref().unwrap().attempt,
-        result.attempt
-    );
+            .unwrap();
+        let profiles = native.managed_assignments(
+            Arc::new(SqliteManagedProfiles::new(
+                f.h.root.clone(),
+                f.h.clock(),
+                f.h.ids.clone(),
+            )),
+            f.h.ids.clone(),
+        );
+        let profile = Arc::new(
+            profiles
+                .open(
+                    human,
+                    campaign_id,
+                    proposal.clone(),
+                    assignment.clone(),
+                    case,
+                    id("check"),
+                    policy,
+                    1,
+                )
+                .await
+                .unwrap(),
+        );
+        let (run, ledger, route) = native
+            .scripted_managed_execution(app.clone(), profile.clone(), case, &task)
+            .await
+            .unwrap();
+        assert_eq!(run.passed, Some(false), "{run:?} {ledger:?}");
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].action, json!({"findings":[]}));
+        assert_eq!(route["tier"], "High");
+        let mut rows = ledger.iter().map(|entry| match entry {
+            ManagedRecovery::ReceiptOnly { result, .. } => result,
+            other => panic!("expected a settled review effect: {other:?}"),
+        });
+        match policy {
+            Arm::Baseline => assert!(route["decision"].is_null()),
+            Arm::Candidate => {
+                assert_eq!(route["decision"]["classifier"], "Low");
+                assert!(matches!(
+                    rows.next().unwrap().effect,
+                    ManagedEffectRef::Low { .. }
+                ));
+            }
+        }
+        let result = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        assert!(matches!(
+            result.effect,
+            ManagedEffectRef::Conversation { .. }
+        ));
+        assert_eq!(
+            run.steps[0].inference.as_ref().unwrap().attempt,
+            result.attempt
+        );
+    }
 }

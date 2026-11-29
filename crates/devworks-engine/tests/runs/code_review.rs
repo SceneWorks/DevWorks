@@ -261,6 +261,9 @@ fn local_review_routing(
             Arc::new(NativeAgentTurnExecutor::new(&app)),
         ))).unwrap();
         }
+        if projection.is_some_and(|(_,change)| matches!(change, Some(ProjectionChange::Execute))) {
+            super::auto_routing::seed_auto(&fx, false);
+        } else {
         seed_local_route(&fx);
         applied(&app.command(&fx.user, "router.configure", json!({
             "mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":"code-review-routing",
@@ -268,6 +271,7 @@ fn local_review_routing(
                 "kind":"Tier","tier":"High","expectedRevision":"1","memberIds":["watch-model"]
             }},
         }).to_string().as_bytes()).unwrap());
+        }
         if managed_auto {
             super::plan_review_tests::configure_managed_review(&fx);
         }
@@ -301,9 +305,9 @@ fn local_review_routing(
             managed_code_review::prove_projection(&fx, &app, fallback, change).await;
             if matches!(change, Some(ProjectionChange::Execute)) {
                 let requests = wire.reviews.lock().unwrap();
-                assert_eq!(requests.len(), 1);
-                assert!(requests[0].to_string().contains("+fn second_review_source() {}"));
-                assert_eq!(wire.requests.lock().unwrap().len(), 1);
+                assert_eq!(requests.len(), 2);
+                assert!(requests.iter().all(|r| r.to_string().contains("+fn second_review_source() {}")));
+                assert_eq!(wire.requests.lock().unwrap().len(), 3);
             } else {
                 assert!(wire.requests.lock().unwrap().is_empty(), "profile preparation sends no effects");
             }
