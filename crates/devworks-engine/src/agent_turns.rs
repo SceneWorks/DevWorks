@@ -198,7 +198,7 @@ async fn drive_agent_turn_once(
     };
     let activation_id = activation_id.clone();
     if !is_plan_reviewer(coordinator)
-        && let Err(error) = acknowledge_native_instructions(engine, ctx, coordinator).await
+        && let Err(error) = acknowledge_native_instructions(engine, ctx).await
     {
         return turn_failure(error);
     }
@@ -488,32 +488,16 @@ pub(crate) fn is_plan_reviewer(agent: &AgentRecord) -> bool {
 async fn acknowledge_native_instructions(
     engine: &TurnEngine,
     ctx: &InvocationContext,
-    coordinator: &AgentRecord,
 ) -> Result<(), StorageError> {
     let (activation_id, epoch) = ctx.activation().ok_or(StorageError::ScopeDenied)?;
     let control = engine.runs().service().clone();
-    let root_id = coordinator.root_id.clone();
     let coordinator_assignment = ctx
         .assignment_id()
         .ok_or(StorageError::ScopeDenied)?
         .clone();
     let execution = activation_id.clone();
     let ack = store::write(engine.store(), WriteOptions::observed(), move |tx| {
-        let assignment = tx
-            .runs()
-            .assignment(&coordinator_assignment)?
-            .ok_or(StorageError::ScopeDenied)?;
-        if assignment.parent_id.is_some() {
-            return Ok(Ok(()));
-        }
-        let revision = tx
-            .runs()
-            .root_control(&root_id)?
-            .ok_or(StorageError::ScopeDenied)?
-            .instruction_revision;
-        control
-            .acknowledge_instructions(tx, &execution, epoch, revision)
-            .map(|result| result.map(|_| ()))
+        control.acknowledge_assignment_instructions(tx, &coordinator_assignment, &execution, epoch)
     })
     .await;
     match ack {
@@ -1063,7 +1047,11 @@ pub(crate) fn recover_generation_context(
         tool_turn::recover_context_head(store, artifacts, ctx, session)?
             .ok_or(StorageError::ScopeDenied)?;
     if let Some(turn) = unpublished_turn(store, ctx, session, sequence)? {
-        let UnpublishedTurn::Settled { attempt_id, has_tools } = turn else {
+        let UnpublishedTurn::Settled {
+            attempt_id,
+            has_tools,
+        } = turn
+        else {
             return Err(StorageError::ScopeDenied);
         };
         let material = tool_turn::continuation_context(
@@ -1080,14 +1068,21 @@ pub(crate) fn recover_generation_context(
             &head,
         )?;
         head = tool_turn::publish_continuation(
-            store, artifacts, ctx, session, &attempt_id, &binding, material,
+            store,
+            artifacts,
+            ctx,
+            session,
+            &attempt_id,
+            &binding,
+            material,
         )?;
     }
     let head = tool_turn::append_operation_updates(store, artifacts, ctx, session, &head)?;
     let (current, actual_binding, observed) =
         tool_turn::recover_context_head(store, artifacts, ctx, session)?
             .ok_or(StorageError::ScopeDenied)?;
-    if current != head || actual_binding != binding
+    if current != head
+        || actual_binding != binding
         || observed != transcript_position(store, session)?
     {
         return Err(StorageError::ScopeDenied);
@@ -2801,7 +2796,12 @@ fn publish_first_context_until(
         .schemas()
         .selected_agent_tools(ctx)?
         .len();
-    prepare_first_generation(&mut prompt, &binding.endpoint_profile, headroom, selected_count);
+    prepare_first_generation(
+        &mut prompt,
+        &binding.endpoint_profile,
+        headroom,
+        selected_count,
+    );
     let code_review = if agent.role_id.as_str() == AgentRole::CodeReviewer.as_str() {
         crate::code_review::bound(engine, ctx)?
     } else {

@@ -7,7 +7,6 @@ mod managed_plan_source;
 mod managed_render;
 #[path = "managed_restart.rs"]
 mod managed_restart;
-pub(crate) use managed_render::ManagedSandboxInput;
 use super::*;
 use crate::agent_supervisor::AgentLauncher;
 use devworks_core::protocol::provider::ArtifactRef;
@@ -31,6 +30,7 @@ use devworks_core::{
     settings::catalog::MANAGED_AUTO_KEY,
 };
 pub use managed_render::ManagedOutbound;
+pub(crate) use managed_render::ManagedSandboxInput;
 
 #[derive(Clone)]
 pub struct ManagedAssignments {
@@ -1124,14 +1124,7 @@ fn check_child_dispatch(
         || !authority.active
         || authority.kind != PrincipalKind::Agent
         || authority.project_id.as_ref() != Some(&local.project)
-        || !runs
-            .evaluate(
-                s.runs(),
-                &root,
-                &devworks_core::services::runs::Target::Assignment(row.id),
-                act.purpose,
-            )?
-            .eligible
+        || !runs.turn_eligibility(s.runs(), &root, &row.id)?.eligible
     {
         return Err(StorageError::ScopeDenied);
     }

@@ -909,6 +909,13 @@ pub fn start_local(
             Some(primary_brief.as_str()),
         )
         .map_err(mapped)?;
+    runs.acknowledge_assignment_instructions(
+        tx,
+        &coordinator.assignment_id,
+        &started.id,
+        started.owner_epoch,
+    )?
+    .map_err(|_| StorageError::ScopeDenied)?;
     let agent = if source.delegated {
         let mut local_parent = coordinator;
         let mut source_checkpoint = None;
