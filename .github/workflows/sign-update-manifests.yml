@@ -48,7 +48,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: read
+      # GitHub restricts draft release visibility to identities with push access.
+      # The inspection command only issues GET requests and never sees the signing key.
+      contents: write
     outputs:
       verified_id: ${{ steps.verified.outputs.artifact-id }}
     steps:
