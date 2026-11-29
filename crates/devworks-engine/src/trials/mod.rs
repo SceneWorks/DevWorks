@@ -361,12 +361,18 @@ fn summarize(snapshot: &FrozenTrial, runs: Vec<TrialRun>) -> TrialReport {
 async fn execute(
     campaign: &Id,
     snapshot: &FrozenTrial,
-    workspace: Workspace,
+    mut workspace: Workspace,
     inference: &impl TrialInference,
     cancel: &Cancellation,
     run: &mut TrialRun,
     channel: Option<Box<dyn build::BuildWorker>>,
 ) -> Result<(usize, usize), &'static str> {
+    if channel.is_some() {
+        // Executable trials receive only the public case fixture; the instruction trial
+        // material belongs to the in-process instruction executor.
+        workspace.instruction_resources = Default::default();
+        workspace.skills = None;
+    }
     let case = snapshot.case.clone();
     let opening = case.clone();
     let stopping = cancel.clone();
