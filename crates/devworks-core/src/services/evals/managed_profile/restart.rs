@@ -51,6 +51,7 @@ impl AuthorizedRestart {
         person: &InvocationContext,
         key: &ProfileKey,
         request: &RestartRequest,
+        journal: &Digest,
     ) -> Result<Self, StorageError> {
         if person.principal_kind() != PrincipalKind::Human
             || person.store_id() != &key.parent_store
@@ -69,7 +70,7 @@ impl AuthorizedRestart {
         {
             return Err(StorageError::ScopeDenied);
         }
-        let body = json!({"profile":key,"person":person.principal(),"invocation":person.invocation_id(),"request":request});
+        let body = json!({"profile":key,"person":person.principal(),"invocation":person.invocation_id(),"request":request,"journal":journal});
         let decision = Digest(
             crate::fingerprint::canonical_digest(&body).map_err(|_| StorageError::ScopeDenied)?,
         );

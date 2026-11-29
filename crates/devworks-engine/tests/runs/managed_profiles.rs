@@ -369,6 +369,27 @@ fn check_managed_assignment(probe: AssignmentProbe) {
                     hold.state,
                     devworks_core::ports::storage::BlockerState::Cleared
                 );
+                let authority = &hold.clearance["clearedWith"];
+                assert_eq!(authority["principalKind"], "Host");
+                let grant_id = Id::new(authority["resumeGrant"].as_str().unwrap()).unwrap();
+                let grant = read(&**resumed.store(), |s| s.grants().grant(&grant_id)).unwrap();
+                assert_eq!(grant.uses_remaining, Some(0));
+                assert!(!grant.active);
+                assert!(grant.authority_source.starts_with("managed-restart:"));
+                let resumed = Arc::new(resumed);
+                let check = resumed.clone();
+                f.tx(move |_, tx| {
+                    let handoff = check.restart_lineage(tx)?.unwrap();
+                    assert_eq!(handoff.previous_assignment, handoff.assignment);
+                    assert_eq!(handoff.previous_session, handoff.session);
+                    assert_ne!(handoff.previous_activation, handoff.activation);
+                    assert_eq!(
+                        grant.authority_source,
+                        format!("managed-restart:{}", handoff.authorization.as_str())
+                    );
+                    Ok(())
+                });
+                let resumed = Arc::try_unwrap(resumed).ok().expect("sole profile owner");
                 resumed
             } else {
                 profile
