@@ -12,6 +12,7 @@
 Cargo.lock linguist-generated
 **/Cargo.lock linguist-generated
 docs/architecture/contracts/*.schema.json linguist-generated
+crates/devworks-core/src/services/artifacts/receipt_reply_schema_archive.tsv text eol=lf linguist-generated
 docs/architecture/contracts/*fixtures.json linguist-generated
 docs/architecture/contracts/fixture*.json linguist-generated
 docs/architecture/contracts/manifest.json linguist-generated

@@ -33,7 +33,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const MAX_GIT_COMMITS: usize = 10_000;
@@ -282,8 +282,8 @@ pub(in crate::services::graph::repository_analysis) fn history_reads(
         .map_err(|_| selection::unavailable())?
         .timestamp()
         .as_second();
-    let started = Instant::now();
-    let stop = || stopped() || started.elapsed() >= Duration::from_secs(30);
+    let started = index.clock.monotonic_now();
+    let stop = || stopped() || index.clock.elapsed_since(started) >= Duration::from_secs(30);
     let mut git = worker::git_for(index, &claim.context, &stop);
     git.deadline = git.deadline.min(Duration::from_secs(30));
     let mut observed = BTreeMap::new();

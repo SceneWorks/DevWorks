@@ -204,6 +204,7 @@ impl AnalysisService {
                             phases: &self.phases,
                             model: model.as_ref(),
                             cancellation,
+                            clock: &env.clock,
                         }
                         .phase(&claim, phase)
                     } else {

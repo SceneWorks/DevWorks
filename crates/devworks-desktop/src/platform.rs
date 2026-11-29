@@ -7,16 +7,25 @@ use devworks_core::ports::storage::ApplicationStore;
 use devworks_core::ports::{
     AuthorityDenial, AuthorityPort, AuthorityRequest, Authorization, Clock, IdKind, IdSource,
 };
+use devworks_core::ports::{MonotonicClock, SystemMonotonicClock};
 use devworks_core::protocol::{Counter, Id};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The operating system wall clock in Unix milliseconds. The engine detects sleep/wake by
 /// comparing it with Tokio's monotonic clock, so it is read, never adjusted, here.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
+impl MonotonicClock for SystemClock {
+    fn monotonic_now(&self) -> Instant {
+        SystemMonotonicClock.monotonic_now()
+    }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        SystemMonotonicClock.native_deadline(deadline)
+    }
+}
 impl Clock for SystemClock {
     fn now_ms(&self) -> Counter {
         let ms = SystemTime::now()

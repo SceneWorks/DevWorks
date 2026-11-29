@@ -209,7 +209,7 @@ impl WebService {
             offset,
             count,
             credential: credential.as_ref(),
-            deadline,
+            deadline: deadline.native(self.clock.as_ref()),
             cancel: self.cancels(env),
         });
         let page = match answered {

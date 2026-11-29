@@ -125,17 +125,40 @@ impl GitService {
         ) {
             return self.request_documentation_review(authority, entry, event, cancellation);
         }
-        let (ctx, input, run_id) = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-            Ok(synthesis_request(read, entry, event))
-        })??;
+        let key = crate::protocol::RequestKey(
+            Id::new(crate::fingerprint::sha256_hex(
+                format!("repository-docs:{}", event.id.0.as_str()).as_bytes(),
+            ))
+            .expect("SHA-256 is a valid request key"),
+        );
+        let (ctx, input, run_id, revision) =
+            read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+                let (ctx, input, run_id) = match synthesis_request(read, entry, event) {
+                    Ok(request) => request,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let identity = crate::context::ReceiptIdentity::bind(&ctx, key.clone());
+                // A crash after the signed installer's r14 command can leave its event unacknowledged.
+                let revision = match read.receipts().lookup(&identity)? {
+                    Some(LedgerEntry::Current(r)) if r.operation == "repository_docs.generate" => {
+                        r.schema_revision.0
+                    }
+                    Some(LedgerEntry::Purged(r)) if r.operation == "repository_docs.generate" => {
+                        r.schema_revision.0
+                    }
+                    _ => 35,
+                };
+                Ok(Ok((ctx, input, run_id, revision)))
+            })??;
         let mut body = serde_json::to_value(&input)
             .map_err(|error| StorageError::InvalidRecord(error.to_string()))?;
         body["kind"] = json!("repository_docs.generate");
         let frame = serde_json::to_vec(&json!({
-            "mode": "Command", "protocol": "1.0-draft.1", "schemaRevision": 14,
-            "requestKey": crate::fingerprint::sha256_hex(format!("repository-docs:{}", event.id.0.as_str()).as_bytes()),
+            "mode": "Command", "protocol": "1.0-draft.1", "schemaRevision": revision,
+            "requestKey": key,
             "body": body
-        })).map_err(|error| StorageError::InvalidRecord(error.to_string()))?;
+        }))
+        .map_err(|error| StorageError::InvalidRecord(error.to_string()))?;
         crate::gateway::Gateway {
             store: &*self.store,
             authority,

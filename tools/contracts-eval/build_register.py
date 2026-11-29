@@ -4,7 +4,7 @@ import datetime
 import hashlib
 import json
 from pathlib import Path
-from domain_spec import OPS, LEGACY_RESULTS, FAMILY_RULES, REVISIONS
+from domain_spec import OPS, LEGACY_RESULTS, FAMILY_RULES, ALIASES, all_revisions, alias_entry
 ROOT=Path(__file__).resolve().parents[2]
 p=argparse.ArgumentParser();p.add_argument('--date',default=datetime.date.today().isoformat(),help='Report date (default: the run date)');DATE=p.parse_args().date
 D=ROOT/'docs/architecture'
@@ -62,11 +62,26 @@ def revision_doc(base,revision):
         if (D/'contracts'/f'{base}.r{k}.schema.json').exists(): return f'{base}.r{k}.schema.json'
     return base+'.schema.json'
 def revisions(name,schema,modes):
-    return [{'revision':r,'inputSchema':revision_doc(schema,r),'resultSchema':revision_doc('operation-result',r),
-             'queryReplySchema':revision_doc('domain-query-reply',r) if 'Query' in modes else None,
-             'commandReplySchema':revision_doc('domain-command-reply',r) if 'Command' in modes else None,
-             'completionSchema':revision_doc('operation-completion',r) if 'Command' in modes else None}
-            for r in REVISIONS.get(name,[1])]
+    def documents(wire):
+        shape = ALIASES.get(name, {}).get(wire)
+        def binding(base):
+            if shape is not None and (base == 'domain-request' or base in {
+                'operation-result', 'domain-query-reply', 'domain-command-reply', 'operation-completion',
+            }):
+                file = alias_entry(base, wire, shape) + '.schema.json'
+                assert (D/'contracts'/file).exists(), file
+                return file
+            return revision_doc(base, wire)
+        return {
+            'revision': wire,
+            **({'shapeRevision': shape} if shape is not None else {}),
+            'inputSchema': binding(schema),
+            'resultSchema': binding('operation-result'),
+            'queryReplySchema': binding('domain-query-reply') if 'Query' in modes else None,
+            'commandReplySchema': binding('domain-command-reply') if 'Command' in modes else None,
+            'completionSchema': binding('operation-completion') if 'Command' in modes else None,
+        }
+    return [documents(wire) for wire in all_revisions(name)]
 entries=[]
 for f in CATALOG['families']:
     ops=[]

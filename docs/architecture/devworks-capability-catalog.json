@@ -127,7 +127,8 @@
         "events",
         "inbox",
         "acknowledge",
-        "checkpoint"
+        "checkpoint",
+        "list"
       ],
       "effectAndAuthority": "Read and scoped control; parent ownership and root subagent allowance",
       "status": "Proposed; exact command/tool schemas require review"
@@ -143,7 +144,8 @@
         "append_message",
         "context_sources",
         "start",
-        "end"
+        "end",
+        "append_screen_context"
       ],
       "effectAndAuthority": "Read and host-attributed append; conversation and provider state distinct",
       "status": "Proposed; exact command/tool schemas require review"
@@ -334,7 +336,10 @@
         "retry",
         "disable_retrieval",
         "remove_index",
-        "resolve_citation"
+        "resolve_citation",
+        "transfer_propose",
+        "transfer_respond",
+        "transfer_status"
       ],
       "effectAndAuthority": "Managed artifact ownership/sharing, revision-bound citations and no implicit file deletion",
       "status": "Proposed; exact command/tool schemas require review"

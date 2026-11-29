@@ -108,6 +108,10 @@ impl AdmittedQuery {
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
     }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
+    }
 }
 
 /// A new command that passed admission, authority and the in-transaction receipt lookup.
@@ -146,6 +150,20 @@ impl AdmittedCommand {
     /// The schema revision the command negotiated; its receipt is recorded under it.
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
+    }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
+    }
+    /// Previous main builds moved F8's stored wire revision up by 15 while retaining the
+    /// original revision-bound fingerprint. A matching original request can recover that
+    /// receipt. A genuine request at the newer revision always has a different fingerprint.
+    fn matches_receipt(&self, stored_revision: SchemaRevision, fingerprint: &Fingerprint) -> bool {
+        self.fingerprint == *fingerprint
+            && (self.revision == stored_revision
+                || ((9..=14).contains(&self.revision.0)
+                    && stored_revision.0 == self.revision.0 + 15
+                    && self.shape_revision() == stored_revision))
     }
     /// Effective effect class (action-dependent bindings already classified).
     pub fn effect(&self) -> EffectClass {
@@ -527,27 +545,27 @@ impl Gateway<'_> {
         });
         // Publication point: authority that was revoked or narrowed while the answer was being
         // prepared denies the output. Checked on a fresh snapshot, after the answer exists.
+        let recheck = handler.publication_check(&admitted);
         let scoped_worktree = ctx.worktree().is_some()
             && checkout::applies(ctx)
             && (graph_request::is_graph_read(&admitted.input) || operation == "indexing.status");
-        let recheck = handler.publication_check(&admitted);
         if let Ok(Some((Ok(answer), _))) = &answered
-            && (scoped_worktree
-                || recheck.is_some()
+            && (recheck.is_some()
+                || scoped_worktree
                 || !authorization.fences().is_empty()
                 || !authorization.authority_grants().is_empty())
         {
             let fresh = if recheck.is_some() {
                 read_options.clone()
             } else {
-                ReadOptions::default()
+                options.clone()
             };
             let holds = read_snapshot(self.store, &fresh, |s| {
-                if !crate::authority::authorization_holds_with(
+                if !(crate::authority::authorization_holds_with(
                     s,
                     &authorization,
                     &crate::authority::AuthorityFencesOnly,
-                )? || scoped_worktree && !checkout::live_custody(s, ctx)?
+                )? && (!scoped_worktree || checkout::live_custody(s, ctx)?))
                 {
                     return Ok((false, None));
                 }
@@ -1223,8 +1241,7 @@ fn unit_of_work(
     // operation is a different intent. The stored contract and schema revision are checked before
     // the fingerprint because the fingerprint embeds the schema revision: a receipt under a
     // revision the operation no longer registers would otherwise be misreported as a changed
-    // intent instead of an incompatible record. A receipt under another *registered* revision is
-    // a different intent of the same key (its fingerprint differs), never a replay.
+    // intent instead of an incompatible record. The fingerprint always binds the original wire revision.
     match tx.receipts().lookup(&command.identity)? {
         Some(LedgerEntry::Purged(stored)) => {
             if stored.operation != command.descriptor.name {
@@ -1234,9 +1251,7 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             return Ok(if command.revision.0 >= 6 {
@@ -1253,15 +1268,13 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             // Replayed under the projection of the revision it was recorded under (the
             // negotiated one): an older receipt is never widened, a newer one never narrowed.
             let mut receipt = stored.receipt;
-            if let Err(error) = project_decision(&mut receipt.decision, stored.schema_revision) {
+            if let Err(error) = project_decision(&mut receipt.decision, command.revision) {
                 return Ok(Unit::Contract(error));
             }
             return Ok(Unit::Replayed(receipt));
@@ -1694,6 +1707,12 @@ impl ArtifactRead for HandlerTx<'_> {
     }
     fn project_exists(&self, project: &ProjectId) -> Result<bool, StorageError> {
         self.inner.borrow_mut().artifacts().project_exists(project)
+    }
+    fn live_claim_text_digest(&self, claim: &Id) -> Result<Option<String>, StorageError> {
+        self.inner
+            .borrow_mut()
+            .artifacts()
+            .live_claim_text_digest(claim)
     }
     fn subject_exists(
         &self,

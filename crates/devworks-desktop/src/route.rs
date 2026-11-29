@@ -5,6 +5,8 @@
 use crate::screen::ScreenId;
 use serde::{Deserialize, Serialize};
 
+pub(crate) const REPOSITORY_TABS: &[&str] = &["Overview", "Nodes", "Graph", "Health", "Reviews"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Route {
     Chat,
@@ -82,10 +84,6 @@ pub struct Screen {
 pub struct Pending {
     pub what: &'static str,
     pub owner: &'static str,
-}
-
-const fn pending(what: &'static str, owner: &'static str) -> Option<Pending> {
-    Some(Pending { what, owner })
 }
 
 pub static SCREENS: [Screen; 21] = [
@@ -180,11 +178,9 @@ pub static SCREENS: [Screen; 21] = [
         summary: "Source, structure, health and review history.",
         group: NavGroup::Project,
         help_topic: "repositories",
-        subviews: &["Overview", "Nodes", "Graph", "Health", "Reviews"],
+        subviews: REPOSITORY_TABS,
         inner_sidebar: Some("Repository"),
         summary_strip: &[],
-        // Registrations, texts and index removal are bound (DW-11); the Nodes, Graph, Health and
-        // Reviews subviews show their owners (DW-28, DW-29).
         pending: None,
         link: Some(("Indexing logs", Route::Indexing)),
         owner: ScreenId::Projects,
@@ -199,12 +195,9 @@ pub static SCREENS: [Screen; 21] = [
         subviews: &["Active", "Finished"],
         inner_sidebar: None,
         summary_strip: &[],
-        pending: pending(
-            "assignments, agent transcripts and run controls",
-            "DW-15, DW-9",
-        ),
+        pending: None,
         link: Some(("Resource reservations", Route::Resources)),
-        owner: ScreenId::Placeholder,
+        owner: ScreenId::Agents,
     },
     Screen {
         route: Route::Artifacts,
@@ -266,10 +259,10 @@ pub static SCREENS: [Screen; 21] = [
         route: Route::Jobs,
         id: "jobs",
         title: "Scheduled jobs",
-        summary: "Durable schedules and manual jobs.",
+        summary: "Durable schedules, manual jobs and background deliveries.",
         group: NavGroup::Bottom,
         help_topic: "jobs",
-        subviews: &["Schedules", "Runs"],
+        subviews: &["Schedules", "Runs", "Deliveries"],
         inner_sidebar: None,
         summary_strip: &[],
         pending: None,

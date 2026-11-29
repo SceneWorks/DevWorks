@@ -900,3 +900,47 @@ fn allowing_install_scripts_is_an_explicit_revision_8_member_bound_into_the_requ
     // An approval of the request without scripts cannot cover the one that runs them.
     assert_ne!(default.fingerprint.as_str(), allowed.fingerprint.as_str());
 }
+
+#[test]
+fn signed_import_alias_has_its_own_digest_and_intent_revision() {
+    let legacy = serde_json::json!({
+        "protocol": CONTRACT,
+        "mode": "Command",
+        "requestKey": "installer-import",
+        "schemaRevision": 2,
+        "body": {
+            "kind": "imports.configure",
+            "config": {
+                "source": {"rootId": "source-a", "relative": "exports/work.json"},
+                "projectIds": ["project-a"],
+                "workIds": [],
+                "includeHistory": true,
+                "includeGitLinks": false,
+                "allowScheduledDelta": true
+            },
+            "approve": true
+        }
+    });
+    let operation = "imports.configure";
+    let binding = registry::find(operation)
+        .unwrap()
+        .binding(Mode::Command)
+        .unwrap();
+    let legacy_schema = binding.input_schema(SchemaRevision(2)).to_value();
+    let current_schema = binding.input_schema(SchemaRevision(34)).to_value();
+    assert_eq!(legacy_schema["properties"]["approve"]["x-since"], 2);
+    assert_eq!(current_schema["properties"]["approve"]["x-since"], 34);
+
+    let original = decode(operation, Mode::Command, &legacy.to_string()).unwrap();
+    let mut current = legacy;
+    current["schemaRevision"] = serde_json::json!(34);
+    let revised = decode(operation, Mode::Command, &current.to_string()).unwrap();
+    assert_eq!(original.revision, SchemaRevision(2));
+    assert_eq!(original.normalized, revised.normalized);
+    assert_ne!(original.fingerprint, revised.fingerprint);
+    current["schemaRevision"] = serde_json::json!(3);
+    assert!(matches!(
+        decode(operation, Mode::Command, &current.to_string()).unwrap_err(),
+        AdmissionError::UnsupportedSchemaRevision { .. }
+    ));
+}

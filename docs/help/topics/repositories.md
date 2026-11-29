@@ -2,7 +2,7 @@
 
 Register a repository in the selected project, inspect its actual location and remote, and choose whether the registration uses existing files or a supported clone flow. The base-directory preference affects new clones only; it never moves existing repositories. A project association is not permission to modify arbitrary directories.
 
-Repository tabs separate registrations and source text from Nodes, Graph, Health, and Reviews. A tab can be present before its service is available. Use only actions the current build offers as supported. Indexing records show actual structural/semantic producers and diagnostics; an empty graph is not evidence that indexing succeeded.
+Open a repository's code view to see its Overview, Nodes, Graph, Health, and Reviews. Health shows saved analysis for the repository. Reviews lists recorded pull request reviews with their reviewed commit, reviewer, findings, and outcome. Indexing records show structural and semantic producers and their diagnostics.
 
 ## Source and worktrees
 

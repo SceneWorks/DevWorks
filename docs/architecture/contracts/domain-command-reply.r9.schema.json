@@ -6825,39 +6825,11 @@
         "batchLimit": {
           "$ref": "#/$defs/Limit"
         },
-        "effort": {
-          "$ref": "#/$defs/EffortName",
-          "x-since": 9
-        },
         "enabled": {
           "type": "boolean"
         },
         "instructions": {
           "$ref": "#/$defs/ArtifactRef"
-        },
-        "maxElapsedMs": {
-          "$ref": "#/$defs/PositiveCounter",
-          "x-since": 9
-        },
-        "maxMicroUsd": {
-          "$ref": "#/$defs/Counter",
-          "x-since": 9
-        },
-        "maxTokens": {
-          "$ref": "#/$defs/PositiveCounter",
-          "x-since": 9
-        },
-        "maxTurns": {
-          "$ref": "#/$defs/PositiveCounter",
-          "x-since": 9
-        },
-        "minimumIntervalMs": {
-          "$ref": "#/$defs/Counter",
-          "x-since": 9
-        },
-        "modelId": {
-          "$ref": "#/$defs/Id",
-          "x-since": 9
         },
         "scheduleId": {
           "anyOf": [
@@ -6877,64 +6849,6 @@
       ],
       "type": "object"
     },
-    "DreamRevertConflict": {
-      "additionalProperties": false,
-      "properties": {
-        "actionId": {
-          "$ref": "#/$defs/Id"
-        },
-        "currentRevision": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Revision"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "expectedRevision": {
-          "$ref": "#/$defs/Revision"
-        },
-        "targetId": {
-          "$ref": "#/$defs/Id"
-        }
-      },
-      "required": [
-        "actionId",
-        "targetId",
-        "expectedRevision"
-      ],
-      "type": "object"
-    },
-    "DreamRevertOutcome": {
-      "additionalProperties": false,
-      "properties": {
-        "applied": {
-          "$ref": "#/$defs/List_Id_0_500"
-        },
-        "conflicts": {
-          "$ref": "#/$defs/List_DreamRevertConflict_0_500"
-        },
-        "remaining": {
-          "$ref": "#/$defs/Counter"
-        },
-        "runId": {
-          "$ref": "#/$defs/Id"
-        }
-      },
-      "required": [
-        "runId",
-        "applied",
-        "conflicts",
-        "remaining"
-      ],
-      "type": "object"
-    },
-    "DreamRevertResult": {
-      "$ref": "#/$defs/DreamRevertOutcome",
-      "x-since": 9
-    },
     "DreamRun": {
       "additionalProperties": false,
       "properties": {
@@ -6947,10 +6861,6 @@
               "type": "null"
             }
           ]
-        },
-        "detail": {
-          "$ref": "#/$defs/DreamRunDetail",
-          "x-since": 9
         },
         "id": {
           "$ref": "#/$defs/Id"
@@ -6986,171 +6896,6 @@
         "proposalIds"
       ],
       "type": "object"
-    },
-    "DreamRunDetail": {
-      "additionalProperties": false,
-      "properties": {
-        "baseInstructionRevision": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Revision"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "canContinue": {
-          "type": "boolean"
-        },
-        "connectionId": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "continuedFrom": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "costMicroUsd": {
-          "$ref": "#/$defs/Counter"
-        },
-        "endedAtMs": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Counter"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "evidence": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ArtifactRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "initiator": {
-          "$ref": "#/$defs/Id"
-        },
-        "inputTokens": {
-          "$ref": "#/$defs/Counter"
-        },
-        "journalDigest": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Digest"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "modelId": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "outputTokens": {
-          "$ref": "#/$defs/Counter"
-        },
-        "projectInstructionRevision": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Revision"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "reason": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text1To256"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "settingsRevision": {
-          "$ref": "#/$defs/Revision"
-        },
-        "startedAtMs": {
-          "$ref": "#/$defs/Counter"
-        },
-        "status": {
-          "$ref": "#/$defs/DreamRunStatus"
-        },
-        "trigger": {
-          "$ref": "#/$defs/DreamRunTrigger"
-        },
-        "usageUncertain": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "status",
-        "trigger",
-        "initiator",
-        "startedAtMs",
-        "settingsRevision",
-        "inputTokens",
-        "outputTokens",
-        "costMicroUsd",
-        "usageUncertain",
-        "canContinue"
-      ],
-      "type": "object"
-    },
-    "DreamRunStatus": {
-      "enum": [
-        "Queued",
-        "Running",
-        "Disabled",
-        "Busy",
-        "TooSoon",
-        "NoSignal",
-        "Blocked",
-        "BudgetExhausted",
-        "Partial",
-        "Failed",
-        "Cancelled",
-        "OutcomeUnknown",
-        "ScheduledFanout",
-        "Completed"
-      ],
-      "type": "string"
-    },
-    "DreamRunTrigger": {
-      "enum": [
-        "Manual",
-        "Scheduled",
-        "Resume"
-      ],
-      "type": "string"
     },
     "DreamSettingsRecord": {
       "additionalProperties": false,
@@ -8694,6 +8439,10 @@
             }
           ]
         },
+        "apiHost": {
+          "$ref": "#/$defs/Text1To256",
+          "x-since": 3
+        },
         "authFlowId": {
           "anyOf": [
             {
@@ -8704,12 +8453,54 @@
             }
           ]
         },
+        "authorizationState": {
+          "$ref": "#/$defs/Text1To256",
+          "x-since": 3
+        },
+        "failure": {
+          "$ref": "#/$defs/Text1To4096",
+          "x-since": 3
+        },
+        "grantedScopes": {
+          "$ref": "#/$defs/List_Text1To256_0_128",
+          "x-since": 3
+        },
+        "permissionRevision": {
+          "$ref": "#/$defs/Revision",
+          "x-since": 3
+        },
         "state": {
           "$ref": "#/$defs/ItemState"
         }
       },
       "required": [
         "state"
+      ],
+      "type": "object"
+    },
+    "GithubIssueIntakePage": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_GithubIssueIntakeView_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "hasMore"
       ],
       "type": "object"
     },
@@ -8723,6 +8514,100 @@
         "Closed"
       ],
       "type": "string"
+    },
+    "GithubIssueIntakeView": {
+      "additionalProperties": false,
+      "properties": {
+        "closeState": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commentState": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remoteIssueNumber": {
+          "$ref": "#/$defs/PositiveCounter"
+        },
+        "sourceRevision": {
+          "$ref": "#/$defs/Text1To4096"
+        },
+        "state": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "url": {
+          "$ref": "#/$defs/Url"
+        },
+        "workId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "remoteIssueNumber",
+        "sourceRevision",
+        "state",
+        "url"
+      ],
+      "type": "object"
+    },
+    "GithubIssueLink": {
+      "additionalProperties": false,
+      "properties": {
+        "remoteIssueId": {
+          "$ref": "#/$defs/Text1To4096"
+        },
+        "remoteIssueNumber": {
+          "$ref": "#/$defs/PositiveCounter"
+        },
+        "remoteRepositoryId": {
+          "$ref": "#/$defs/Text1To4096"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceRevision": {
+          "$ref": "#/$defs/Text1To4096"
+        },
+        "url": {
+          "$ref": "#/$defs/Url"
+        },
+        "workId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "repositoryId",
+        "workId",
+        "remoteRepositoryId",
+        "remoteIssueId",
+        "remoteIssueNumber",
+        "url",
+        "sourceRevision"
+      ],
+      "type": "object"
+    },
+    "GithubIssueLinkResult": {
+      "$ref": "#/$defs/GithubIssueLink",
+      "x-since": 3
     },
     "GithubIssueTracking": {
       "additionalProperties": false,
@@ -8821,6 +8706,88 @@
         "kind",
         "state",
         "revision"
+      ],
+      "type": "object"
+    },
+    "GithubPollEndpoint": {
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastPolledAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nextPollAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "state": {
+          "$ref": "#/$defs/Text1To256"
+        }
+      },
+      "required": [
+        "endpoint",
+        "state",
+        "nextPollAtMs"
+      ],
+      "type": "object"
+    },
+    "GithubPollStatusResult": {
+      "$ref": "#/$defs/GithubPollStatusView",
+      "x-since": 3
+    },
+    "GithubPollStatusView": {
+      "additionalProperties": false,
+      "properties": {
+        "endpoints": {
+          "$ref": "#/$defs/List_GithubPollEndpoint_0_128"
+        },
+        "intake": {
+          "$ref": "#/$defs/GithubIssueIntakePage"
+        },
+        "intervalSeconds": {
+          "$ref": "#/$defs/PositiveCounter"
+        },
+        "lastAdmittedAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nextAdmissionAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "repositoryId",
+        "endpoints",
+        "intake",
+        "intervalSeconds",
+        "nextAdmissionAtMs"
       ],
       "type": "object"
     },
@@ -11891,14 +11858,6 @@
       "minItems": 0,
       "type": "array"
     },
-    "List_DreamRevertConflict_0_500": {
-      "items": {
-        "$ref": "#/$defs/DreamRevertConflict"
-      },
-      "maxItems": 500,
-      "minItems": 0,
-      "type": "array"
-    },
     "List_DreamRun_0_500": {
       "items": {
         "$ref": "#/$defs/DreamRun"
@@ -12011,11 +11970,27 @@
       "minItems": 0,
       "type": "array"
     },
+    "List_GithubIssueIntakeView_0_500": {
+      "items": {
+        "$ref": "#/$defs/GithubIssueIntakeView"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
     "List_GithubObservation_0_500": {
       "items": {
         "$ref": "#/$defs/GithubObservation"
       },
       "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_GithubPollEndpoint_0_128": {
+      "items": {
+        "$ref": "#/$defs/GithubPollEndpoint"
+      },
+      "maxItems": 128,
       "minItems": 0,
       "type": "array"
     },
@@ -14501,7 +14476,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/GitLink"
+              "$ref": "#/$defs/GithubIssueLinkResult"
             }
           },
           "required": [
@@ -14518,7 +14493,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/GitLink"
+              "$ref": "#/$defs/GithubIssueLinkResult"
             }
           },
           "required": [
@@ -16345,7 +16320,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/DreamRevertResult"
+              "$ref": "#/$defs/KnowledgeWriteReceipt"
             }
           },
           "required": [
@@ -17247,7 +17222,7 @@
               "type": "string"
             },
             "value": {
-              "$ref": "#/$defs/Page28"
+              "$ref": "#/$defs/GithubPollStatusResult"
             }
           },
           "required": [
@@ -28842,6 +28817,38 @@
       ],
       "type": "object"
     },
+    "WatchGithubTarget": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "repositoryId",
+            "workflowRunId"
+          ]
+        },
+        {
+          "required": [
+            "repositoryId",
+            "pullRequestNumber"
+          ]
+        }
+      ],
+      "properties": {
+        "pullRequestNumber": {
+          "$ref": "#/$defs/Counter"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "workflowRunId": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "repositoryId"
+      ],
+      "type": "object"
+    },
     "WatchOutcome": {
       "additionalProperties": false,
       "properties": {
@@ -28995,13 +29002,22 @@
       "type": "object"
     },
     "WatchSourceKind": {
-      "enum": [
-        "Process",
-        "Probe",
-        "Timer",
-        "File"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "Process",
+            "Probe",
+            "Timer",
+            "File"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "GitHub",
+          "type": "string",
+          "x-since": 9
+        }
+      ]
     },
     "WatcherPage": {
       "additionalProperties": false,
@@ -29073,6 +29089,10 @@
               "type": "null"
             }
           ]
+        },
+        "github": {
+          "$ref": "#/$defs/WatchGithubTarget",
+          "x-since": 9
         },
         "id": {
           "$ref": "#/$defs/Id"

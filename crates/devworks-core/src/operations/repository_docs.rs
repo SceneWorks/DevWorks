@@ -32,14 +32,14 @@ pub struct GenerateInput {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "gated_member"
     )]
-    #[schemars(with = "Id", extend("x-since" = 14))]
+    #[schemars(with = "Id", extend("x-since" = 35))]
     pub analysis_run_id: Option<Id>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "gated_member"
     )]
-    #[schemars(with = "RepositoryDocsDelivery", extend("x-since" = 14))]
+    #[schemars(with = "RepositoryDocsDelivery", extend("x-since" = 35))]
     pub delivery: Option<RepositoryDocsDelivery>,
 }
 impl Check for GenerateInput {
@@ -56,10 +56,10 @@ impl Check for GenerateInput {
 }
 impl Revisioned for GenerateInput {
     fn retain_revision(&mut self, revision: u32) {
-        if revision < 14 {
+        if revision < 35 {
             self.analysis_run_id = None;
         }
-        if revision < 14 {
+        if revision < 35 {
             self.delivery = None;
         }
     }

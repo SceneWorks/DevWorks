@@ -43,7 +43,7 @@ macro_rules! policy_document {
             shape: Shape::$shape,
             text: include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../docs/architecture/validation/project-purge/",
+                "/src/storage/sqlite/project_purge/policy/",
                 $file
             )),
         }
@@ -88,25 +88,11 @@ const POLICY_DOCUMENTS: &[PolicyDocument] = &[
         Tables,
         "schema66-routing-extension.json"
     ),
+    policy_document!("analysisRunExtension", Tables, "schema67-extension.json"),
     policy_document!(
-        "workImportExtension",
+        "databaseSensitivePolicyExtension",
         Tables,
-        "schema67-work-import-extension.json"
-    ),
-    policy_document!(
-        "operationalRetentionExtension",
-        Tables,
-        "schema68-operational-retention-extension.json"
-    ),
-    policy_document!(
-        "workspaceArchiveExtension",
-        Tables,
-        "schema69-workspace-archive-extension.json"
-    ),
-    policy_document!(
-        "appUpdateExtension",
-        Tables,
-        "schema70-app-update-extension.json"
+        "schema68-extension.json"
     ),
     policy_document!("documentIndexExtension", Tables, "schema71-extension.json"),
     policy_document!(
@@ -117,16 +103,35 @@ const POLICY_DOCUMENTS: &[PolicyDocument] = &[
     policy_document!("documentVectorExtension", Tables, "schema73-extension.json"),
     policy_document!("documentVisionExtension", Tables, "schema74-extension.json"),
     policy_document!("dreamingExtension", Tables, "schema76-extension.json"),
-    policy_document!("analysisRunExtension", Tables, "schema67-extension.json"),
-    policy_document!(
-        "databaseSensitivePolicyExtension",
-        Tables,
-        "schema68-extension.json"
-    ),
     policy_document!(
         "documentTransferExtension",
         Tables,
         "schema77-document-transfers-extension.json"
+    ),
+    policy_document!(
+        "knowledgeClaimVectorExtension",
+        Tables,
+        "schema78-extension.json"
+    ),
+    policy_document!(
+        "workImportExtension",
+        Tables,
+        "schema79-work-import-extension.json"
+    ),
+    policy_document!(
+        "operationalRetentionExtension",
+        Tables,
+        "schema80-operational-retention-extension.json"
+    ),
+    policy_document!(
+        "workspaceArchiveExtension",
+        Tables,
+        "schema81-workspace-archive-extension.json"
+    ),
+    policy_document!(
+        "appUpdateExtension",
+        Tables,
+        "schema82-app-update-extension.json"
     ),
 ];
 /// The SHA-256 of each policy document, by its digest key.
@@ -434,6 +439,12 @@ fn content_partitions(
         (
             "artifacts",
             "id IN(SELECT id FROM ownedDocumentInferenceArtifacts)",
+            Action::Delete,
+            Reason::OwnedLineage,
+        ),
+        (
+            "artifacts",
+            "id IN(SELECT id FROM ownedKnowledgeInferenceArtifacts)",
             Action::Delete,
             Reason::OwnedLineage,
         ),
@@ -771,7 +782,7 @@ mod tests {
     fn assessment_digest_covers_every_policy_document_in_the_directory() {
         let directory = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/architecture/validation/project-purge"
+            "/src/storage/sqlite/project_purge/policy"
         );
         let mut on_disk = std::fs::read_dir(directory)
             .unwrap()

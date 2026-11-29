@@ -74,9 +74,9 @@ pub enum OperationResult {
     #[serde(rename = "issues.prioritize")]
     IssuesPrioritize { value: MutationSummary },
     #[serde(rename = "issues.publish")]
-    IssuesPublish { value: GitLink },
+    IssuesPublish { value: GithubIssueLinkResult },
     #[serde(rename = "issues.link")]
-    IssuesLink { value: GitLink },
+    IssuesLink { value: GithubIssueLinkResult },
     #[serde(rename = "tasks.list")]
     TasksList { value: Page<WorkRecord> },
     #[serde(rename = "tasks.get")]
@@ -161,6 +161,9 @@ pub enum OperationResult {
     AgentsAcknowledge { value: AgentMessage },
     #[serde(rename = "agents.checkpoint")]
     AgentsCheckpoint { value: CheckpointRecord },
+    #[schemars(extend("x-since" = 21))]
+    #[serde(rename = "agents.list")]
+    AgentsList { value: AgentPage },
     #[serde(rename = "sessions.list")]
     SessionsList { value: Page<SessionRecord> },
     #[serde(rename = "sessions.get")]
@@ -177,6 +180,9 @@ pub enum OperationResult {
     SessionsStart { value: SessionRecord },
     #[serde(rename = "sessions.end")]
     SessionsEnd { value: SessionRecord },
+    #[schemars(extend("x-since" = 23))]
+    #[serde(rename = "sessions.append_screen_context")]
+    SessionsAppendScreenContext { value: SessionRecord },
     #[serde(rename = "ui.current_screen")]
     UiCurrentScreen { value: ScreenContext },
     #[serde(rename = "history.events")]
@@ -320,7 +326,7 @@ pub enum OperationResult {
     #[serde(rename = "database.edit_sensitive_column_rules")]
     DatabaseEditSensitiveColumnRules { value: DatabaseSensitiveRuleSet },
     #[serde(rename = "knowledge.search")]
-    KnowledgeSearch { value: Page<KnowledgeClaim> },
+    KnowledgeSearch { value: KnowledgeSearchResult },
     #[serde(rename = "knowledge.read")]
     KnowledgeRead { value: KnowledgeBundle },
     #[serde(rename = "knowledge.record")]
@@ -403,9 +409,18 @@ pub enum OperationResult {
     DocumentsDisableRetrieval { value: DocumentResult },
     #[serde(rename = "documents.remove_index")]
     DocumentsRemoveIndex { value: DocumentResult },
-    #[schemars(extend("x-since" = 11))]
+    #[schemars(extend("x-since" = 26))]
     #[serde(rename = "documents.resolve_citation")]
     DocumentsResolveCitation { value: ResolvedDocumentCitation },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_propose")]
+    DocumentsTransferPropose { value: DocumentTransferRecord },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_respond")]
+    DocumentsTransferRespond { value: DocumentTransferRecord },
+    #[schemars(extend("x-since" = 29))]
+    #[serde(rename = "documents.transfer_status")]
+    DocumentsTransferStatus { value: DocumentTransferRecord },
     #[serde(rename = "artifacts.save")]
     ArtifactsSave { value: ArtifactRecord },
     #[serde(rename = "artifacts.list")]
@@ -540,7 +555,7 @@ pub enum OperationResult {
     #[serde(rename = "github.repositories")]
     GithubRepositories { value: Page<RepositoryRecord> },
     #[serde(rename = "github.poll_status")]
-    GithubPollStatus { value: Page<GithubObservation> },
+    GithubPollStatus { value: GithubPollStatusResult },
     #[serde(rename = "github.issue_sync")]
     GithubIssueSync { value: OperationRef },
     #[serde(rename = "github.checks")]
@@ -789,16 +804,16 @@ pub enum OperationResult {
     ImportsRuns { value: Page<ImportRun> },
     #[serde(rename = "imports.inspect")]
     ImportsInspect { value: ImportRun },
-    #[schemars(extend("x-since" = 19))]
+    #[schemars(extend("x-since" = 34))]
     #[serde(rename = "imports.settings")]
     ImportsSettings { value: ImportSettingsView },
-    #[schemars(extend("x-since" = 19))]
+    #[schemars(extend("x-since" = 34))]
     #[serde(rename = "imports.history")]
     ImportsHistory { value: ImportedWorkEvidencePage },
-    #[schemars(extend("x-since" = 19))]
+    #[schemars(extend("x-since" = 34))]
     #[serde(rename = "imports.cancel")]
     ImportsCancel { value: MutationSummary },
-    #[schemars(extend("x-since" = 19))]
+    #[schemars(extend("x-since" = 34))]
     #[serde(rename = "imports.sync")]
     ImportsSync { value: ImportRun },
     #[serde(rename = "maintenance.prune_diagnostics")]
@@ -809,13 +824,13 @@ pub enum OperationResult {
     MaintenancePruneMessages { value: PrunePreview },
     #[serde(rename = "maintenance.prune_sessions")]
     MaintenancePruneSessions { value: PrunePreview },
-    #[schemars(extend("x-since" = 19))]
+    #[schemars(extend("x-since" = 34))]
     #[serde(rename = "maintenance.inspect")]
     MaintenanceInspect { value: PruneInspection },
-    #[schemars(extend("x-since" = 19))]
+    #[schemars(extend("x-since" = 34))]
     #[serde(rename = "maintenance.scheduled_prune")]
     MaintenanceScheduledPrune { value: PruneInspection },
-    #[schemars(extend("x-since" = 19))]
+    #[schemars(extend("x-since" = 34))]
     #[serde(rename = "maintenance.cancel")]
     MaintenanceCancel { value: PruneInspection },
     #[serde(rename = "repository_docs.generate")]
@@ -914,6 +929,7 @@ impl OperationResult {
             Self::AgentsInbox { .. } => "agents.inbox",
             Self::AgentsAcknowledge { .. } => "agents.acknowledge",
             Self::AgentsCheckpoint { .. } => "agents.checkpoint",
+            Self::AgentsList { .. } => "agents.list",
             Self::SessionsList { .. } => "sessions.list",
             Self::SessionsGet { .. } => "sessions.get",
             Self::SessionsTranscript { .. } => "sessions.transcript",
@@ -922,6 +938,7 @@ impl OperationResult {
             Self::SessionsContextSources { .. } => "sessions.context_sources",
             Self::SessionsStart { .. } => "sessions.start",
             Self::SessionsEnd { .. } => "sessions.end",
+            Self::SessionsAppendScreenContext { .. } => "sessions.append_screen_context",
             Self::UiCurrentScreen { .. } => "ui.current_screen",
             Self::HistoryEvents { .. } => "history.events",
             Self::HistoryWorkLineage { .. } => "history.work_lineage",
@@ -1035,6 +1052,9 @@ impl OperationResult {
             Self::DocumentsDisableRetrieval { .. } => "documents.disable_retrieval",
             Self::DocumentsRemoveIndex { .. } => "documents.remove_index",
             Self::DocumentsResolveCitation { .. } => "documents.resolve_citation",
+            Self::DocumentsTransferPropose { .. } => "documents.transfer_propose",
+            Self::DocumentsTransferRespond { .. } => "documents.transfer_respond",
+            Self::DocumentsTransferStatus { .. } => "documents.transfer_status",
             Self::ArtifactsSave { .. } => "artifacts.save",
             Self::ArtifactsList { .. } => "artifacts.list",
             Self::ArtifactsRead { .. } => "artifacts.read",
@@ -1317,6 +1337,7 @@ impl Check for OperationResult {
             Self::AgentsInbox { value } => value.check()?,
             Self::AgentsAcknowledge { value } => value.check()?,
             Self::AgentsCheckpoint { value } => value.check()?,
+            Self::AgentsList { value } => value.check()?,
             Self::SessionsList { value } => value.check()?,
             Self::SessionsGet { value } => value.check()?,
             Self::SessionsTranscript { value } => value.check()?,
@@ -1325,6 +1346,7 @@ impl Check for OperationResult {
             Self::SessionsContextSources { value } => value.check()?,
             Self::SessionsStart { value } => value.check()?,
             Self::SessionsEnd { value } => value.check()?,
+            Self::SessionsAppendScreenContext { value } => value.check()?,
             Self::UiCurrentScreen { value } => value.check()?,
             Self::HistoryEvents { value } => value.check()?,
             Self::HistoryWorkLineage { value } => value.check()?,
@@ -1436,6 +1458,9 @@ impl Check for OperationResult {
             Self::DocumentsDisableRetrieval { value } => value.check()?,
             Self::DocumentsRemoveIndex { value } => value.check()?,
             Self::DocumentsResolveCitation { value } => value.check()?,
+            Self::DocumentsTransferPropose { value } => value.check()?,
+            Self::DocumentsTransferRespond { value } => value.check()?,
+            Self::DocumentsTransferStatus { value } => value.check()?,
             Self::ArtifactsSave { value } => value.check()?,
             Self::ArtifactsList { value } => value.check()?,
             Self::ArtifactsRead { value } => value.check()?,
@@ -1654,6 +1679,8 @@ impl Check for OperationResult {
 /// Projects a result onto a negotiated schema revision: members introduced after it are removed.
 impl Revisioned for OperationResult {
     fn retain_revision(&mut self, revision: u32) {
+        let revision = crate::registry::aliased_schema_revision(self.operation(), revision)
+            .unwrap_or(revision);
         match self {
             Self::FeaturesList { value } => value.retain_revision(revision),
             Self::FeaturesGet { value } => value.retain_revision(revision),
@@ -1665,6 +1692,8 @@ impl Revisioned for OperationResult {
             Self::IssuesGet { value } => value.retain_revision(revision),
             Self::IssuesCreate { value } => value.retain_revision(revision),
             Self::IssuesEdit { value } => value.retain_revision(revision),
+            Self::IssuesPublish { value } => value.retain_revision(revision),
+            Self::IssuesLink { value } => value.retain_revision(revision),
             Self::TasksList { value } => value.retain_revision(revision),
             Self::TasksGet { value } => value.retain_revision(revision),
             Self::TasksCreate { value } => value.retain_revision(revision),
@@ -1683,12 +1712,18 @@ impl Revisioned for OperationResult {
             Self::NextWorkClaimFeatureTask { value } => value.retain_revision(revision),
             Self::NextWorkInspectClaim { value } => value.retain_revision(revision),
             Self::NextWorkReleaseClaim { value } => value.retain_revision(revision),
+            Self::RunsStart { value } => value.retain_revision(revision),
+            Self::RunsPause { value } => value.retain_revision(revision),
+            Self::RunsContinue { value } => value.retain_revision(revision),
+            Self::RunsInspect { value } => value.retain_revision(revision),
+            Self::RunsEligibility { value } => value.retain_revision(revision),
             Self::SessionsList { value } => value.retain_revision(revision),
             Self::SessionsGet { value } => value.retain_revision(revision),
             Self::SessionsTranscript { value } => value.retain_revision(revision),
             Self::SessionsAppendMessage { value } => value.retain_revision(revision),
             Self::SessionsStart { value } => value.retain_revision(revision),
             Self::SessionsEnd { value } => value.retain_revision(revision),
+            Self::SessionsAppendScreenContext { value } => value.retain_revision(revision),
             Self::HistoryEvents { value } => value.retain_revision(revision),
             Self::HistoryWorkLineage { value } => value.retain_revision(revision),
             Self::HistoryGitLinks { value } => value.retain_revision(revision),
@@ -1805,6 +1840,15 @@ impl Revisioned for OperationResult {
             Self::NotificationsRead { value } => value.retain_revision(revision),
             Self::NotificationsAcknowledge { value } => value.retain_revision(revision),
             Self::NotificationsMarkRead { value } => value.retain_revision(revision),
+            Self::ReviewsList { value } => value.retain_revision(revision),
+            Self::ReviewsInspect { value } => value.retain_revision(revision),
+            Self::ReviewsRequest { value } => value.retain_revision(revision),
+            Self::ReviewsFindings { value } => value.retain_revision(revision),
+            Self::ReviewsRespond { value } => value.retain_revision(revision),
+            Self::ReviewsAdjudicate { value } => value.retain_revision(revision),
+            Self::ReviewsReadiness { value } => value.retain_revision(revision),
+            Self::GithubAccount { value } => value.retain_revision(revision),
+            Self::GithubPollStatus { value } => value.retain_revision(revision),
             Self::ResourcesList { value } => value.retain_revision(revision),
             Self::ResourcesAcquire { value } => value.retain_revision(revision),
             Self::ResourcesRenew { value } => value.retain_revision(revision),
@@ -1876,122 +1920,145 @@ impl Revisioned for OperationResult {
             Self::ImportsInspect { value } => value.retain_revision(revision),
             Self::ImportsSettings { value } => value.retain_revision(revision),
             Self::ImportsSync { value } => value.retain_revision(revision),
+            Self::WatchCreate { value } => value.retain_revision(revision),
+            Self::WatchList { value } => value.retain_revision(revision),
+            Self::WatchInspect { value } => value.retain_revision(revision),
+            Self::WatchCancel { value } => value.retain_revision(revision),
             _ => {}
         }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
+        let alias = crate::registry::aliased_schema_revision(self.operation(), revision);
+        let revision = alias.unwrap_or(revision);
         match self {
-            Self::ProjectsPreparePurge { .. } if revision < 6 => {
+            Self::ProjectsPreparePurge { .. } if revision < 6 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ProjectsPurgeManifest { .. } if revision < 6 => {
+            Self::ProjectsPurgeManifest { .. } if revision < 6 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ProjectsPurge { .. } if revision < 6 => {
+            Self::ProjectsPurge { .. } if revision < 6 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ProjectsPurgeStatus { .. } if revision < 6 => {
+            Self::ProjectsPurgeStatus { .. } if revision < 6 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::NextWorkInspectQueue { .. } if revision < 3 => {
+            Self::NextWorkInspectQueue { .. } if revision < 3 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsPost { .. } if revision < 7 => {
+            Self::AgentsPost { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsReceive { .. } if revision < 7 => {
+            Self::AgentsReceive { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsAck { .. } if revision < 7 => {
+            Self::AgentsAck { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsHistory { .. } if revision < 7 => {
+            Self::AgentsHistory { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AgentsEvents { .. } if revision < 7 => {
+            Self::AgentsEvents { .. } if revision < 7 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::SchemasCodeReferences { .. } if revision < 8 => {
+            Self::AgentsList { .. } if revision < 21 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::DatabaseMysqlReadonlyQuery { .. } if revision < 9 => {
+            Self::SessionsAppendScreenContext { .. } if revision < 23 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::DatabaseSensitiveColumns { .. } if revision < 9 => {
+            Self::SchemasCodeReferences { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::DatabaseEditSensitiveColumnRules { .. } if revision < 9 => {
+            Self::DatabaseMysqlReadonlyQuery { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::DocumentsResolveCitation { .. } if revision < 11 => {
+            Self::DatabaseSensitiveColumns { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::SkillsSetEnabled { .. } if revision < 8 => {
+            Self::DatabaseEditSensitiveColumnRules { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ApprovalsReviewQueue { .. } if revision < 3 => {
+            Self::DocumentsResolveCitation { .. } if revision < 26 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::NotificationsMarkRead { .. } if revision < 3 => {
+            Self::DocumentsTransferPropose { .. } if revision < 29 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::RouterEmbeddingSpaces { .. } if revision < 3 => {
+            Self::DocumentsTransferRespond { .. } if revision < 29 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::McpDisable { .. } if revision < 8 => {
+            Self::DocumentsTransferStatus { .. } if revision < 29 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::McpRemove { .. } if revision < 8 => {
+            Self::SkillsSetEnabled { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::McpClassifyTool { .. } if revision < 8 => {
+            Self::ApprovalsReviewQueue { .. } if revision < 3 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsInvoke { .. } if revision < 8 => {
+            Self::NotificationsMarkRead { .. } if revision < 3 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsRunWorkflow { .. } if revision < 9 => {
+            Self::RouterEmbeddingSpaces { .. } if revision < 3 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsReadContent { .. } if revision < 9 => {
+            Self::McpDisable { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::AddonsInvocation { .. } if revision < 8 => {
+            Self::McpRemove { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ImportsSettings { .. } if revision < 19 => {
+            Self::McpClassifyTool { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ImportsHistory { .. } if revision < 19 => {
+            Self::AddonsInvoke { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ImportsCancel { .. } if revision < 19 => {
+            Self::AddonsRunWorkflow { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::ImportsSync { .. } if revision < 19 => {
+            Self::AddonsReadContent { .. } if revision < 9 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::MaintenanceInspect { .. } if revision < 19 => {
+            Self::AddonsInvocation { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::MaintenanceScheduledPrune { .. } if revision < 19 => {
+            Self::ImportsSettings { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::MaintenanceCancel { .. } if revision < 19 => {
+            Self::ImportsHistory { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchCreate { .. } if revision < 8 => {
+            Self::ImportsCancel { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchList { .. } if revision < 8 => {
+            Self::ImportsSync { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchInspect { .. } if revision < 8 => {
+            Self::MaintenanceInspect { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::WatchCancel { .. } if revision < 8 => {
+            Self::MaintenanceScheduledPrune { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
+            Self::MaintenanceCancel { .. } if revision < 34 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchCreate { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchList { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchInspect { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::WatchCancel { .. } if revision < 8 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::IssuesPublish { value } => value.check_revision(revision),
+            Self::IssuesLink { value } => value.check_revision(revision),
             Self::NextWorkClaimProjectQueue { value } => value.check_revision(revision),
             Self::NextWorkClaimFeatureTask { value } => value.check_revision(revision),
             Self::CodeSearch { value } => value.check_revision(revision),
@@ -2019,6 +2086,7 @@ impl Revisioned for OperationResult {
             Self::AnalysisFleetHealth { value } => value.check_revision(revision),
             Self::AnalysisArchivalCandidates { value } => value.check_revision(revision),
             Self::AnalysisFileHotspot { value } => value.check_revision(revision),
+            Self::KnowledgeSearch { value } => value.check_revision(revision),
             Self::DreamingRevert { value } => value.check_revision(revision),
             Self::DocumentsImport { value } => value.check_revision(revision),
             Self::DocumentsList { value } => value.check_revision(revision),
@@ -2041,6 +2109,7 @@ impl Revisioned for OperationResult {
             Self::ConventionsDeleteResource { value } => value.check_revision(revision),
             Self::ConventionsSearch { value } => value.check_revision(revision),
             Self::SkillsResources { value } => value.check_revision(revision),
+            Self::GithubPollStatus { value } => value.check_revision(revision),
             Self::JobsList { value } => value.check_revision(revision),
             Self::JobsCreate { value } => value.check_revision(revision),
             Self::JobsEdit { value } => value.check_revision(revision),
@@ -2059,6 +2128,10 @@ impl Revisioned for OperationResult {
             Self::HelpTopicForScreen { value } => value.check_revision(revision),
             Self::HelpPackageGuides { value } => value.check_revision(revision),
             Self::RepositoriesNodes { value } => value.check_revision(revision),
+            Self::WatchCreate { value } => value.check_revision(revision),
+            Self::WatchList { value } => value.check_revision(revision),
+            Self::WatchInspect { value } => value.check_revision(revision),
+            Self::WatchCancel { value } => value.check_revision(revision),
             _ => Ok(()),
         }
     }

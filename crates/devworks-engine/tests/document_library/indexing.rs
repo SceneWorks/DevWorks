@@ -255,6 +255,7 @@ fn receipt_replay_and_explicit_retry_preserve_one_exact_checkpoint() {
                 bytes: b"# Project notes\nAn exact passage.",
             },
             &ExtractionControl {
+                clock: &devworks_core::ports::SystemMonotonicClock,
                 cancelled: &|| false,
                 deadline: std::time::Instant::now() + Duration::from_secs(2),
             },
@@ -274,6 +275,101 @@ fn receipt_replay_and_explicit_retry_preserve_one_exact_checkpoint() {
     drive(&f, indexer);
     assert_eq!(state(&f, &exact.version_id).published.unwrap().0, second.id);
     assert_eq!(processor.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_composed_document_indexer_uses_the_injected_clock_at_its_cutoff() {
+    use devworks_adapters::{power::NativePower, process::NativeProcessHost};
+    use devworks_core::ports::MonotonicClock;
+    use devworks_core::services::documents::extraction::ExtractionError;
+    use devworks_engine::documents::indexing::DocumentComposition;
+    use devworks_engine::{ArtifactComposition, Composition, RuntimeConfig, boot};
+
+    struct DeadlineProbe(Arc<SimulatedClock>);
+    impl DocumentProcessor for DeadlineProbe {
+        fn revision(&self) -> Revision {
+            Revision::new(1).unwrap()
+        }
+        fn extract(
+            &self,
+            _: ExtractionInput<'_>,
+            control: &ExtractionControl<'_>,
+        ) -> Result<DocumentExtraction, Id> {
+            let limit = Duration::from_secs(30);
+            let last_tick = Duration::from_nanos(1);
+            assert_eq!(control.deadline, self.0.monotonic_now() + limit);
+            self.0.wall.advance(31_000);
+            assert_eq!(control.check(), Ok(()));
+            self.0.monotonic.advance(limit - last_tick);
+            assert_eq!(control.check(), Ok(()));
+            self.0.monotonic.advance(last_tick);
+            assert_eq!(control.check(), Err(ExtractionError::Deadline));
+            Err(id("ManualDeadline"))
+        }
+    }
+
+    let _case = native_runtime_case();
+    let h = Harness::new();
+    let f = Fixture::open(&h);
+    let note = imported(&f, b"# Evidence\nText.");
+    let clock = Arc::new(SimulatedClock::over(Arc::new(TestClock::at_start())));
+    let mut config = RuntimeConfig::new(id("document-clock-test"));
+    config.documents = Some(DocumentComposition {
+        processor: Arc::new(DeadlineProbe(clock.clone())),
+    });
+    let composition = Composition {
+        store: f.store.clone(),
+        clock,
+        ids: h.ids.clone(),
+        authority: Arc::new(Authority),
+        artifacts: ArtifactComposition::new(
+            Arc::new(NativeArtifactFiles::new(
+                h.root.clone(),
+                h.root.with_extension("documents-cache"),
+            )),
+            Arc::new(HostArtifactSources::new(h.clock(), h.ids.clone())),
+            Arc::new(NativeFilesystem::new()),
+        ),
+        process_host: Arc::new(NativeProcessHost),
+        power: Arc::new(NativePower),
+        runs: Default::default(),
+        knowledge: Default::default(),
+        application: Default::default(),
+        web: None,
+        diagnostics: Default::default(),
+        browser: None,
+        git: None,
+        packages: None,
+        use_cases: UseCases::new(),
+        test_overrides: Default::default(),
+        consumers: vec![],
+        indexing: None,
+        config,
+    };
+    runtime().block_on(async {
+        let app = boot(composition).await.unwrap();
+        let operation = "documents.index";
+        let input = index_frame(operation, "clock-index", &note);
+        run_id(
+            app.command(
+                &f.scoped("document-a"),
+                operation,
+                input.to_string().as_bytes(),
+            )
+            .unwrap(),
+        );
+        within(
+            "composed document deadline",
+            app.dispatcher().run_until_idle(),
+        )
+        .await
+        .unwrap();
+        let status = state(&f, &note.current_version.unwrap().version_id);
+        assert_eq!(status.stage, DocumentIndexStage::Failed);
+        assert_eq!(status.diagnostic, Some(id("ManualDeadline")));
+        assert!(status.published.is_none());
+        app.shutdown().await;
+    });
 }
 
 #[test]
@@ -297,7 +393,7 @@ fn invalid_native_text_reports_a_terminal_failure_without_an_index() {
     assert_eq!(status.stage, DocumentIndexStage::Failed);
     assert_eq!(status.diagnostic, Some(id("TextInvalidEncoding")));
     assert!(status.published.is_none());
-    let detail = result(f.read_ref(&a, "documents.read", exact, 10));
+    let detail = result(f.read_ref(&a, "documents.read", exact, 25));
     assert!(
         matches!(detail, OperationResult::DocumentsRead { value: DocumentResult::Current(detail) }
         if matches!(detail.extraction_state, ItemState::Failed)
@@ -505,13 +601,13 @@ fn check_stale_source(change: StaleSource) {
             }
             StaleSource::Move => {
                 let moved = applied(f.command(&f.human, "documents.move", json!({
-                "protocol":"1.0-draft.1","schemaRevision":10,"requestKey":"move-index-source",
+                "protocol":"1.0-draft.1","schemaRevision":25,"requestKey":"move-index-source",
                 "command":{"kind":"Move","artifactId":one.id,"targetProjectId":"document-b",
                     "expectedScopeRevision":one.scope_revision}
             })));
                 assert!(matches!(moved, OperationResult::DocumentsMove { .. }));
                 assert!(matches!(
-                    f.read_ref(&a, "documents.read", exact, 10),
+                    f.read_ref(&a, "documents.read", exact, 25),
                     DomainQueryReply::Rejected { .. }
                 ));
                 None
@@ -556,7 +652,7 @@ fn check_stale_source(change: StaleSource) {
 }
 
 pub(super) fn management_frame(kind: &str, request: &str, doc: &DocumentDetail) -> Value {
-    json!({"protocol":"1.0-draft.1","schemaRevision":10,"requestKey":request,
+    json!({"protocol":"1.0-draft.1","schemaRevision":25,"requestKey":request,
         "command":{"kind":kind,"artifactId":doc.id,"expectedRevision":doc.revision}})
 }
 
@@ -605,7 +701,7 @@ fn disable_and_remove_preserve_extraction_until_explicit_version_deletion() {
         devworks_core::protocol::records::ItemState::Healthy
     ));
     assert!(matches!(removed.coverage.state, CoverageState::Complete));
-    let detail = result(f.read_ref(&a, "documents.read", exact, 10));
+    let detail = result(f.read_ref(&a, "documents.read", exact, 25));
     assert!(
         matches!(detail, OperationResult::DocumentsRead { value: DocumentResult::Current(detail) }
         if matches!(detail.extraction_state, devworks_core::protocol::records::ItemState::Healthy)
@@ -677,7 +773,7 @@ fn purge_planning_preserves_a_shared_documents_extraction_and_index() {
         &f.human,
         "documents.share",
         json!({
-            "protocol":"1.0-draft.1","schemaRevision":10,"requestKey":"share-indexed",
+            "protocol":"1.0-draft.1","schemaRevision":25,"requestKey":"share-indexed",
             "command":{"kind":"Share","artifactId":note.id,"targetProjectId":"document-b",
                 "expectedScopeRevision":note.scope_revision}
         }),

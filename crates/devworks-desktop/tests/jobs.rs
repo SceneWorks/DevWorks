@@ -1,7 +1,7 @@
 //! Scheduled jobs over the real runtime, headless (DW-50): a scheduled inference task is listed on
-//! the Scheduled jobs screen with its schedule and state; Run now records a run whose truthful
-//! outcome (no inference pipeline in this build: failed before dispatch, nothing sent) is shown
-//! on Runs; Disable and Enable change it through the same commands an agent submits; Delete asks
+//! the Scheduled jobs screen with its schedule and state; Run now hands the run to the native
+//! scheduled-inference pipeline the desktop installs, and its truthful outcome (no provider route
+//! is configured: failed before anything was sent) is shown on Runs; Disable and Enable change it through the same commands an agent submits; Delete asks
 //! for confirmation first. The project sidebar on All projects shows the project's job status.
 //! The create form refuses incomplete input locally. No inference.
 mod common;
@@ -124,7 +124,8 @@ fn a_job_is_run_disabled_enabled_and_deleted_from_the_schedules_screen() {
     settle(&mut h);
     assert!(has_text(&h, "Next run:"));
     assert!(has_text(&h, "Enabled"));
-    // Run now: this build has no inference pipeline, so the run fails before dispatch and says so.
+    // Run now: the desktop's native pipeline takes the run; with no provider route configured it
+    // fails before anything is sent and says so.
     click(&mut h, Role::Button, "Run now");
     let job = listed(&*backend, "Issue triage");
     assert!(
@@ -146,6 +147,28 @@ fn a_job_is_run_disabled_enabled_and_deleted_from_the_schedules_screen() {
     settle(&mut h);
     assert!(has_text(&h, "Failed"));
     assert!(has_text(&h, "Nothing was sent to a model"));
+    // The real pipeline ran it: not the reason of a composition without one.
+    assert!(!has_text(&h, "not available in this composition"));
+    let run_id = listed(&*backend, "Issue triage").last_run_id.unwrap();
+    let run = read_snapshot(
+        &**engine.host().runtime().store(),
+        &ReadOptions::default(),
+        |r| r.jobs().job_run(&run_id),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(run.status, "Failed");
+    assert!(
+        run.agent_actor.is_some(),
+        "the pipeline bound the job's agent: {run:?}"
+    );
+    assert!(
+        !run.reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains(devworks_core::services::jobs::runner::NO_PIPELINE),
+        "{run:?}"
+    );
     click(&mut h, Role::Button, "Schedules");
     click(&mut h, Role::Button, "Disable");
     assert!(!listed(&*backend, "Issue triage").enabled);
@@ -1021,4 +1044,179 @@ fn prompt_picker_loads_and_selects_beyond_the_first_page_in_each_scope() {
         assert_eq!(definition["prompt"]["versionId"], "paged-version-000");
         assert!(!selected.enabled);
     }
+}
+
+/// A consumer the runtime does not dispatch, so only the test and the screen move its delivery.
+const SEEDED_CONSUMER: &str = "seeded-consumer";
+
+/// Claims the seeded consumer's ready delivery and fails it terminally with `cause`.
+fn fail_seeded(engine: &devworks_desktop::host::Engine, cause: &'static str) {
+    run_write(
+        &**engine.host().runtime().store(),
+        WriteOptions::fixture(),
+        move |tx| {
+            let owner = tx.new_id(devworks_core::ports::IdKind::QueueEntry);
+            let claimed = tx.queue().claim_ready(&ClaimRequest {
+                consumer: SEEDED_CONSUMER.into(),
+                owner: owner.clone(),
+                lease_ms: 600_000,
+                limit: 1,
+            })?;
+            let entry = claimed.into_iter().next().expect("the ready delivery");
+            tx.queue().fail(
+                &entry.id,
+                &QueueFence {
+                    owner,
+                    generation: entry.generation,
+                },
+                cause,
+                FailureDisposition::Terminal,
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+fn seeded_entry(engine: &devworks_desktop::host::Engine, delivery: &Id) -> QueueEntry {
+    let id = delivery.clone();
+    read_snapshot(
+        &**engine.host().runtime().store(),
+        &ReadOptions::default(),
+        move |s| s.queue().entry(&id),
+    )
+    .unwrap()
+    .expect("the delivery")
+}
+
+#[test]
+fn a_failed_delivery_is_listed_retried_and_dismissed_from_the_deliveries_view() {
+    let root = Root::new("jobs-deliveries");
+    let engine = start(&root);
+    let delivery = run_write(
+        &**engine.host().runtime().store(),
+        WriteOptions::fixture(),
+        |tx| {
+            let event =
+                devworks_core::protocol::EventId(tx.new_id(devworks_core::ports::IdKind::Event));
+            let actor = tx.store().host_actor.clone();
+            tx.history().append(NewEvent {
+                id: event.clone(),
+                actor,
+                project_id: None,
+                root_id: None,
+                operation_id: None,
+                aggregate_kind: "fixture".into(),
+                aggregate_id: "seeded".into(),
+                aggregate_revision: 1,
+                kind: "Changed".into(),
+                payload: json!({}),
+            })?;
+            let id = tx.new_id(devworks_core::ports::IdKind::QueueEntry);
+            tx.queue().enqueue(NewQueueEntry {
+                id,
+                consumer: SEEDED_CONSUMER.into(),
+                event_id: event,
+                root_id: None,
+                operation_id: None,
+                partition: None,
+                priority: 0,
+                ready_at_ms: 0,
+                payload: json!({}),
+            })
+        },
+    )
+    .unwrap()
+    .id;
+    fail_seeded(&engine, "payload schema is not supported");
+    assert_eq!(seeded_entry(&engine, &delivery).state, QueueState::Failed);
+
+    // The reads of the list can be held, to look at the rows between a resolution's reply and
+    // the list's next page.
+    let gate = Gate::new("queue.inspect");
+    struct Release(Gate);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let _release = Release(gate.clone());
+    let mut h = harness(
+        shell_with(
+            Ok(gate.over(engine.backend())),
+            &root,
+            Script::default(),
+            None,
+        ),
+        1440.0,
+        900.0,
+    );
+    settle(&mut h);
+    click_nav(&mut h, "Scheduled jobs");
+    click(&mut h, Role::Button, "Deliveries");
+    settle(&mut h);
+    // queue.inspect lists it with its consumer, state, attempt and last error.
+    assert!(has_text(&h, SEEDED_CONSUMER));
+    assert!(has_text(&h, "Failed"));
+    assert!(has_text(&h, "attempt 1"));
+    assert!(has_text(&h, "Last error: payload schema is not supported"));
+
+    // Retry (queue.retry) makes it ready again with a fresh budget. Until the list is read
+    // again its row still shows the failure, and its actions stay disabled.
+    gate.close();
+    h.get_by_role_and_label(Role::Button, "Retry").click();
+    step_until(&mut h, "the retry's reply and the held re-read", |s| {
+        s.jobs.delivery_notice.is_some() && gate.has_waiter()
+    });
+    h.step();
+    assert!(has_text(&h, "Last error: payload schema is not supported"));
+    for button in ["Retry", "Dismiss…"] {
+        assert!(
+            h.get_by_role_and_label(Role::Button, button)
+                .accesskit_node()
+                .is_disabled(),
+            "{button} is disabled before the list is read again"
+        );
+    }
+    gate.open();
+    settle(&mut h);
+    assert!(h.state().jobs.resolved_deliveries.is_empty());
+    let retried = seeded_entry(&engine, &delivery);
+    assert_eq!(retried.state, QueueState::Ready);
+    assert_eq!(retried.attempt_count, 0);
+    assert!(has_text(&h, "Queued"), "the list was read again");
+
+    // Its next attempt fails again; Dismiss (queue.resolve) asks first, then settles it.
+    fail_seeded(&engine, "payload schema is still not supported");
+    assert!(has_text(&h, "The seeded-consumer delivery is now queued."));
+    // A manual reload clears the last resolution's outcome.
+    click(&mut h, Role::Button, "Refresh");
+    settle(&mut h);
+    assert!(h.state().jobs.delivery_notice.is_none());
+    assert!(has_text(
+        &h,
+        "Last error: payload schema is still not supported"
+    ));
+    click(&mut h, Role::Button, "Dismiss…");
+    assert!(has_text(&h, "It is never delivered again"));
+    click(&mut h, Role::Button, "Keep");
+    assert_eq!(seeded_entry(&engine, &delivery).state, QueueState::Failed);
+    click(&mut h, Role::Button, "Dismiss…");
+    h.get_by_role_and_label(Role::TextInput, "Reason").focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, "Reason")
+        .type_text("the producer no longer exists");
+    h.step();
+    click(&mut h, Role::Button, "Dismiss");
+    settle(&mut h);
+    assert_eq!(
+        seeded_entry(&engine, &delivery).state,
+        QueueState::Dismissed
+    );
+    assert!(has_text(&h, "The seeded-consumer delivery was dismissed."));
+    // A dismissed delivery is no longer listed.
+    assert!(!has_text(&h, &format!("Delivery {}", delivery.as_str())));
+    // Leaving the subview clears the outcome too.
+    click(&mut h, Role::Button, "Runs");
+    assert!(h.state().jobs.delivery_notice.is_none());
 }

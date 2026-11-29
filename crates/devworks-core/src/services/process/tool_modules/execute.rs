@@ -295,6 +295,9 @@ impl ProcessToolService {
                     probe: None,
                     timer: None,
                     file: None,
+                    github: None,
+                    attached_process: None,
+                    assignment_id: None,
                     matching: None,
                     max_lifetime_ms: None,
                     tail_bytes: origin
@@ -347,7 +350,15 @@ impl ProcessToolService {
             .filter_map(|entry| entry.value.as_ref().map(|value| value.0.clone()))
             .chain(secret_values)
             .collect();
-        self.run_owned(
+        let check_root = &job.spec.working_directory.root_id;
+        let directory = spec.cwd.clone();
+        let git = self.git.as_ref().filter(|_| job.watch.is_none());
+        let subject = || {
+            git.zip(directory.as_deref())
+                .and_then(|(git, cwd)| git.check_subject(&ctx, check_root, cwd))
+        };
+        let before = subject();
+        let mut outcome = self.run_owned(
             operation,
             &ctx,
             spec,
@@ -359,7 +370,13 @@ impl ProcessToolService {
             None,
             launched,
             job.watch.as_ref().and_then(|w| w.pattern.as_deref()),
-        )
+        );
+        if let (Some(before), EffectOutcome::Completed(observed)) = (before, &mut outcome)
+            && subject().as_ref() == Some(&before)
+        {
+            observed["verifiedWorktree"] = before;
+        }
+        outcome
     }
 
     pub(super) fn execute_install(&self, operation: &OperationRecord) -> EffectOutcome {
@@ -483,7 +500,7 @@ impl ProcessToolService {
                 return EffectOutcome::Failed(format!("process launch refused: {reason:?}"));
             }
         };
-        let started = Instant::now();
+        let started = self.processes.monotonic_clock().monotonic_now();
         let output = Arc::new(Mutex::new(BoundedOutput::new(output_limit)));
         self.live_output
             .locked()
@@ -539,7 +556,11 @@ impl ProcessToolService {
             (stdout, stderr),
             streams,
             CapturePolicy {
-                stop_at: Instant::now() + Duration::from_millis(timeout_ms as u64),
+                stop_at: crate::ports::MonotonicDeadline::new(
+                    self.processes.monotonic_clock(),
+                    self.processes.monotonic_clock().monotonic_now()
+                        + Duration::from_millis(timeout_ms as u64),
+                ),
                 term_grace: Duration::from_secs(1),
                 stop_wait: CaptureWait::For(Duration::from_secs(5)),
                 drain_wait: CaptureWait::For(Duration::from_secs(5)),
@@ -619,7 +640,8 @@ impl ProcessToolService {
         if operation.capability == "process.cancel" {
             return self.observe_cancel(operation);
         }
-        if operation.capability != "process.execute" {
+        let install = operation.capability == "process.install_project_dependencies";
+        if operation.capability != "process.execute" && !install {
             return EffectOutcome::Failed("unsupported process effect".into());
         }
         let found = read_snapshot(&*self.store, &ReadOptions::default(), |snapshot| {
@@ -632,20 +654,21 @@ impl ProcessToolService {
         match found {
             Ok(ref records) if records.len() == 1 && records[0].phase == ProcessPhase::Reaped => {
                 let process = &records[0];
+                let value = ProcessRecord {
+                    id: process.id.clone(),
+                    revision: rev(process.revision),
+                    state: OperationState::ObservedComplete,
+                    owner_id: process.actor.0.clone(),
+                    exit_code: process.exit_code.and_then(|code| i32::try_from(code).ok()),
+                    output: None,
+                    truncated: true,
+                };
                 EffectOutcome::Completed(json!({
-                    "result": if operation.capability == "process.install_project_dependencies" {
-                        OperationResult::ProcessInstallProjectDependencies { value: ProcessRecord {
-                            id: process.id.clone(), revision: rev(process.revision),
-                            state: OperationState::ObservedComplete, owner_id: process.actor.0.clone(),
-                            exit_code: process.exit_code.and_then(|code| i32::try_from(code).ok()),
-                            output: None, truncated: true,
-                        } }
-                    } else { OperationResult::ProcessExecute { value: ProcessRecord {
-                        id: process.id.clone(), revision: rev(process.revision),
-                        state: OperationState::ObservedComplete, owner_id: process.actor.0.clone(),
-                        exit_code: process.exit_code.and_then(|code| i32::try_from(code).ok()),
-                        output: None, truncated: true,
-                    } } },
+                    "result": if install {
+                        OperationResult::ProcessInstallProjectDependencies { value }
+                    } else {
+                        OperationResult::ProcessExecute { value }
+                    },
                     "outputLost": true,
                     "truncated": true,
                 }))

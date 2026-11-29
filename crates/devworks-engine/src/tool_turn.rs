@@ -11,10 +11,10 @@ use devworks_core::{
     fingerprint::sha256_hex,
     gateway::CommandOutcome,
     operations::{OperationInput, documents},
-    ports::{IdKind, storage::*},
+    ports::{Clock, IdKind, storage::*},
     protocol::{
-        ActorId, AttemptId, CONTRACT, CommandReply, Id, OperationId, OperationState, RetryAdvice,
-        Revision, StoreId,
+        ActorId, AttemptId, CONTRACT, CommandReply, Counter, Id, OperationId, OperationState,
+        RetryAdvice, Revision, StoreId,
         data::Citation,
         provider::{
             ArtifactRef, CompleteToolCall, NativeBinding, ToolCallKey, ToolOutcome, TranscriptBody,
@@ -38,6 +38,7 @@ use devworks_core::{
         },
     },
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -67,6 +68,8 @@ pub(crate) struct ContextHeadFence {
     pub epoch: i64,
     pub sequence: i64,
     pub head: Option<StoredProviderContextHead>,
+    /// The cursor of the exact source artifact, when it is still the current head.
+    pub input_sequence: Option<i64>,
     workspace_reply: bool,
 }
 
@@ -80,7 +83,7 @@ impl ContextHeadFence {
             || session.context_epoch != self.epoch
             || (session.last_durable_sequence() != self.sequence
                 && !(self.workspace_reply
-                    && workspace_input_tail(tx.sessions(), &session, self.sequence)?))
+                    && workspace_input_tail(tx.sessions(), &session, self.sequence, true)?))
             || tx.sessions().provider_context_head(&self.session_id)? != self.head
         {
             return Err(StorageError::ScopeDenied);
@@ -95,6 +98,7 @@ pub(crate) fn workspace_input_tail(
     sessions: &dyn devworks_core::ports::storage::SessionRead,
     session: &devworks_core::ports::storage::StoredSession,
     after: i64,
+    allow_watchers: bool,
 ) -> Result<bool, StorageError> {
     if session.project_id.is_some() || session.root_id.is_some() {
         return Ok(false);
@@ -109,6 +113,10 @@ pub(crate) fn workspace_input_tail(
             entry.sequence == sequence
                 && entry.context_epoch == session.context_epoch
                 && matches!(entry.kind.as_str(), "UserMessage" | "HostNotice")
+                && (allow_watchers
+                    || entry.kind != "HostNotice"
+                    || !serde_json::from_value::<TranscriptBody>(entry.body.clone())
+                        .is_ok_and(|body| crate::watch::is_notice(&body)))
         }))
 }
 
@@ -323,6 +331,7 @@ pub(crate) fn publish_initial_context(
     let ctx = ctx.clone();
     let session_id = session_id.clone();
     let binding = binding.clone();
+    let lessons = context.lesson_stamp.clone();
     let committed = run_write(store, WriteOptions::observed(), move |tx| {
         let session = tx
             .sessions()
@@ -396,6 +405,7 @@ pub(crate) fn publish_initial_context(
             },
         )?;
         let artifact = version_ref(&version);
+        crate::context_epoch::record_lesson_delivery(tx, &session_id, lessons.as_ref())?;
         tx.sessions().put_provider_context_head(
             &StoredProviderContextHead {
                 session_id,
@@ -427,25 +437,39 @@ pub(crate) fn require_current_head_for_new_request(
 ) -> Result<ContextHeadFence, StorageError> {
     read_snapshot(store, &ReadOptions::default(), |read| {
         let session = authorized_session(read, ctx, session_id, SessionActors::AgentsAndHosts)?;
+        let head = read.sessions().provider_context_head(session_id)?;
+        let source_json = json!(source);
+        let active_head = head
+            .as_ref()
+            .filter(|head| head.context_epoch == session.context_epoch);
+        let input_sequence = match active_head {
+            Some(head) => (head.artifact == source_json).then_some(head.observed_sequence),
+            None if session.context_epoch > 0 => read
+                .sessions()
+                .epoch(session_id, session.context_epoch)?
+                .filter(|epoch| epoch.context == source_json)
+                .map(|epoch| epoch.sequence),
+            None => None,
+        };
         if read.router().route_request(request_id)?.is_some() {
             return Ok(ContextHeadFence {
                 session_id: session_id.clone(),
                 epoch: session.context_epoch,
                 sequence: session.last_durable_sequence(),
-                head: read.sessions().provider_context_head(session_id)?,
+                head,
+                input_sequence,
                 workspace_reply: ctx.workspace_reply().is_some(),
             });
         }
-        let head = read.sessions().provider_context_head(session_id)?;
-        if let Some(head) = &head
-            && head.context_epoch == session.context_epoch
-            && (head.artifact != json!(source)
-                || (head.observed_sequence != session.last_durable_sequence()
+        if (active_head.is_some() || session.context_epoch > 0)
+            && (input_sequence.is_none()
+                || (input_sequence != Some(session.last_durable_sequence())
                     && !(ctx.workspace_reply().is_some()
                         && workspace_input_tail(
                             read.sessions(),
                             &session,
-                            head.observed_sequence,
+                            input_sequence.unwrap_or_default(),
+                            true,
                         )?)))
         {
             return Err(StorageError::ScopeDenied);
@@ -455,6 +479,7 @@ pub(crate) fn require_current_head_for_new_request(
             epoch: session.context_epoch,
             sequence: session.last_durable_sequence(),
             head,
+            input_sequence,
             workspace_reply: ctx.workspace_reply().is_some(),
         })
     })
@@ -890,6 +915,7 @@ fn continuation_context_at_epoch(
                         if ctx
                             .workspace_reply()
                             .is_none_or(|scope| position <= scope.user_sequence)
+                            || crate::watch::is_notice(&body)
                         {
                             after_turn.push(body);
                         }
@@ -996,13 +1022,24 @@ fn continuation_context_at_epoch(
                     } else if reference.media_type.starts_with("text/")
                         || reference.media_type == "application/json"
                     {
-                        let bytes = artifacts
+                        let (bytes, provenance) = artifacts
                             .read_exact(store, ctx, &reference, 8 * 1024 * 1024)
-                            .map_err(artifact_read_fault)?
-                            .0;
-                        blocks.push(ResultBlock::Text {
-                            text: String::from_utf8(bytes).map_err(invalid)?,
-                        });
+                            .map_err(artifact_read_fault)?;
+                        let text = String::from_utf8(bytes).map_err(invalid)?;
+                        let text = if ctx.workspace_reply().is_some() {
+                            coordinator_tool_result(
+                                text,
+                                &provenance,
+                                session_id,
+                                item.call.capability_id.as_str(),
+                                &item.call.call,
+                                item.response_sequence,
+                                &reference,
+                            )?
+                        } else {
+                            text
+                        };
+                        blocks.push(ResultBlock::Text { text });
                     } else {
                         return Err(invalid("unsupported tool result artifact media type"));
                     }
@@ -1105,7 +1142,7 @@ pub(crate) fn publish_continuation(
             || session.context_epoch != binding.context_epoch.get()
             || (session.last_durable_sequence() != observed_sequence
                 && !(ctx.workspace_reply().is_some()
-                    && workspace_input_tail(tx.sessions(), &session, observed_sequence)?))
+                    && workspace_input_tail(tx.sessions(), &session, observed_sequence, true)?))
             || attempt.session_id.as_ref() != Some(&session_id)
             || attempt.connection_id != binding.connection_id
             || attempt.catalog_model_id != binding.model_id
@@ -1136,7 +1173,6 @@ pub(crate) fn publish_continuation(
                 return Err(StorageError::ScopeDenied);
             }
         }
-        let observed_sequence = session.last_durable_sequence();
         let previous_head = tx.sessions().provider_context_head(&session_id)?;
         if let Some(head) = &previous_head {
             if head.context_epoch > binding.context_epoch.get()
@@ -1378,7 +1414,12 @@ pub(crate) fn append_context_fact(
         TranscriptBody::HostNotice { artifact, .. } => vec![ContentBlock::Text {
             text: String::from_utf8(
                 artifacts
-                    .read_exact(store, ctx, &artifact, 8_000)
+                    .read_exact(
+                        store,
+                        ctx,
+                        &artifact,
+                        devworks_core::services::sessions::MAX_HOST_NOTICE_BYTES,
+                    )
                     .map_err(artifact_read_fault)?
                     .0,
             )
@@ -1477,6 +1518,7 @@ pub(crate) fn append_operation_updates(
         };
         let mut position = scan_after;
         let mut updates = Vec::new();
+        let mut ordinary_updates = 0;
         while position < session.last_durable_sequence() {
             if position - scan_after >= 10_000 {
                 return Err(invalid(
@@ -1493,13 +1535,28 @@ pub(crate) fn append_operation_updates(
                 }
                 position = entry.sequence;
                 let body: TranscriptBody = serde_json::from_value(entry.body).map_err(invalid)?;
+                // A scheduled run's initial context already holds its prompt notice, the
+                // session's first entry.
+                if derived["kind"] == "ProviderInitialContext"
+                    && position == 1
+                    && ctx.job_run_id().is_some_and(|run| {
+                        matches!(&body, TranscriptBody::HostNotice { source, .. } if source == run)
+                    })
+                {
+                    continue;
+                }
                 if let Some(reply) = ctx.workspace_reply() {
-                    let user_input = matches!(
-                        &body,
-                        TranscriptBody::UserMessage { .. } | TranscriptBody::HostNotice { .. }
-                    );
-                    if (user_input
-                        && (position <= workspace_user_after || position > reply.user_sequence))
+                    let watcher_notice = crate::watch::is_notice(&body);
+                    let user_input = !watcher_notice
+                        && matches!(
+                            &body,
+                            TranscriptBody::UserMessage { .. } | TranscriptBody::HostNotice { .. }
+                        );
+                    if (watcher_notice
+                        && derived["kind"] == "ProviderInitialContext"
+                        && position <= workspace_user_after)
+                        || (user_input
+                            && (position <= workspace_user_after || position > reply.user_sequence))
                         || (!user_input && position <= after)
                     {
                         continue;
@@ -1516,17 +1573,22 @@ pub(crate) fn append_operation_updates(
                         "tool context needs a settled transcript turn",
                     ));
                 }
-                updates.push(body);
-                if updates.len() > 128 {
-                    return Err(invalid(
-                        "too many operation updates for one context revision",
-                    ));
+                if !crate::watch::is_notice(&body) {
+                    ordinary_updates += 1;
+                    if ordinary_updates > 128 {
+                        return Err(invalid(
+                            "too many operation updates for one context revision",
+                        ));
+                    }
                 }
+                updates.push(body);
             }
         }
         Ok((updates, position))
     })?;
-    if updates.is_empty() && (ctx.workspace_reply().is_none() || observed == after) {
+    // Skipped inputs (a workspace reply's, a scheduled run's preloaded prompt) still move the
+    // cursor; an ordinary scan with nothing to add has not moved it.
+    if updates.is_empty() && observed == after {
         return Ok(source.clone());
     }
     let linked = linked_operations(store, ctx, session_id)?;
@@ -1577,7 +1639,7 @@ pub(crate) fn append_operation_updates(
         if session.context_epoch != binding_for_write.context_epoch.get()
             || (session.last_durable_sequence() != observed
                 && !(ctx_for_write.workspace_reply().is_some()
-                    && workspace_input_tail(tx.sessions(), &session, observed)?))
+                    && workspace_input_tail(tx.sessions(), &session, observed, true)?))
             || ctx_for_write.session_id() != Some(&session_for_write)
             || tx.store().store_id != *ctx_for_write.store_id()
             || tx.store().restore_epoch != ctx_for_write.restore_epoch().get()
@@ -1606,7 +1668,6 @@ pub(crate) fn append_operation_updates(
                 return Err(StorageError::ScopeDenied);
             }
         }
-        let observed = session.last_durable_sequence();
         let previous_head = tx.sessions().provider_context_head(&session_for_write)?;
         if let Some(head) = &previous_head {
             if head.context_epoch > binding_for_write.context_epoch.get() {
@@ -1798,6 +1859,8 @@ impl ParkedReceive {
             key,
         } = self;
         let reply = engine.finish_receive(wait).await;
+        let coordinator =
+            CoordinatorObservation::new(&ctx, descriptor, Mode::Command, engine.clock.as_ref());
         let (store, artifacts, approvals) = (
             engine.store().clone(),
             engine.artifacts().clone(),
@@ -1816,6 +1879,7 @@ impl ParkedReceive {
                 ResponsePayload {
                     bytes,
                     document: None,
+                    coordinator,
                 },
             )
         })
@@ -1951,6 +2015,7 @@ pub(crate) fn dispatch_step(
         return Err(StorageError::Cancelled);
     }
     let mut document = None;
+    let mut coordinator = None;
     let (outcome, bytes) = if call.capability_id.as_str().starts_with("mcp/") {
         let alias = schemas
             .selected_mcp_tools(ctx)?
@@ -2088,6 +2153,14 @@ pub(crate) fn dispatch_step(
                 ) {
                     Ok(reply @ DomainQueryReply::Result { .. }) => {
                         document = DocumentToolOutput::from_query(descriptor, search, &reply)?;
+                        if document.is_none() {
+                            coordinator = CoordinatorObservation::new(
+                                ctx,
+                                descriptor,
+                                Mode::Query,
+                                engine.clock.as_ref(),
+                            );
+                        }
                         completed(serde_json::to_vec(&reply).map_err(invalid)?)
                     }
                     Ok(DomainQueryReply::Rejected { fault, .. }) => {
@@ -2147,6 +2220,12 @@ pub(crate) fn dispatch_step(
                 } else {
                     engine.command(ctx, descriptor.name, &raw)
                 };
+                coordinator = CoordinatorObservation::new(
+                    ctx,
+                    descriptor,
+                    Mode::Command,
+                    engine.clock.as_ref(),
+                );
                 command_response(engine.approvals(), store, ctx, descriptor, &raw, reply)?
             }
             Err(_) => failed("tool_invalid_arguments"),
@@ -2159,7 +2238,11 @@ pub(crate) fn dispatch_step(
         session_id,
         key,
         outcome,
-        ResponsePayload { bytes, document },
+        ResponsePayload {
+            bytes,
+            document,
+            coordinator,
+        },
     )
     .map(DispatchStep::Answered)
 }
@@ -2167,6 +2250,102 @@ pub(crate) fn dispatch_step(
 struct ResponsePayload {
     bytes: Option<Vec<u8>>,
     document: Option<DocumentToolOutput>,
+    coordinator: Option<CoordinatorObservation>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum CoordinatorOutcomeKind {
+    ObservedResult,
+    ToolAttempt,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CoordinatorObservation {
+    operation: String,
+    outcome_kind: CoordinatorOutcomeKind,
+    observed_at_ms: Counter,
+}
+
+impl CoordinatorObservation {
+    fn new(
+        ctx: &InvocationContext,
+        descriptor: &OperationDescriptor,
+        mode: Mode,
+        clock: &dyn Clock,
+    ) -> Option<Self> {
+        ctx.workspace_reply().map(|_| Self {
+            operation: descriptor.name.into(),
+            outcome_kind: match mode {
+                Mode::Query => CoordinatorOutcomeKind::ObservedResult,
+                Mode::Command => CoordinatorOutcomeKind::ToolAttempt,
+            },
+            observed_at_ms: clock.now_ms(),
+        })
+    }
+}
+
+/// Supply host evidence alongside the provider-facing result. The result artifact remains the
+/// canonical gateway reply, and replay never invents a new observation time for saved bytes.
+fn coordinator_tool_result(
+    text: String,
+    provenance: &Value,
+    session: &Id,
+    capability: &str,
+    call: &ToolCallKey,
+    response_sequence: i64,
+    artifact: &ArtifactRef,
+) -> Result<String, StorageError> {
+    let derived = &provenance["derived"];
+    if provenance["principalKind"] != "Host"
+        || derived["kind"] != "ToolResult"
+        || derived["sessionId"] != session.as_str()
+        || artifact.media_type != "application/json"
+    {
+        return Ok(text);
+    }
+    let Ok(observation) =
+        serde_json::from_value::<CoordinatorObservation>(derived["coordinatorObservation"].clone())
+    else {
+        return Ok(text);
+    };
+    let Some((operation, selected_mode)) = crate::providers::schemas::builtin_operation(capability)
+    else {
+        return Ok(text);
+    };
+    if observation.operation != operation
+        || derived["call"] != serde_json::to_value(call).map_err(invalid)?
+    {
+        return Ok(text);
+    }
+    let Ok(mut reply) = serde_json::from_str::<Value>(&text) else {
+        return Ok(text);
+    };
+    let confirmed = match observation.outcome_kind {
+        CoordinatorOutcomeKind::ObservedResult => {
+            selected_mode != Some(Mode::Command)
+                && reply["kind"] == "Result"
+                && reply["result"]["kind"] == operation
+        }
+        CoordinatorOutcomeKind::ToolAttempt => {
+            selected_mode != Some(Mode::Query)
+                && reply["kind"] == "Recorded"
+                && matches!(
+                    reply["receipt"]["decision"]["kind"].as_str(),
+                    Some("Applied" | "NoChange" | "Accepted")
+                )
+        }
+    };
+    if !confirmed {
+        return Ok(text);
+    }
+    reply["coordinatorEvidence"] = json!({
+        "observation": observation,
+        "sessionId": session,
+        "transcriptSequence": response_sequence.to_string(),
+        "resultArtifact": artifact,
+    });
+    serde_json::to_string(&reply).map_err(invalid)
 }
 
 fn capture_document_search(
@@ -2342,6 +2521,10 @@ fn record_response(
         };
         let published = can_publish && staged_for_write.is_some();
         if let Some(staged) = staged_for_write.as_ref().filter(|_| can_publish) {
+            if let Some(observation) = &payload.coordinator {
+                provenance["coordinatorObservation"] =
+                    serde_json::to_value(observation).map_err(invalid)?;
+            }
             let scope = session
                 .project_id
                 .clone()
@@ -3006,6 +3189,7 @@ mod tests {
             instructions: vec![],
             instruction_stamps: vec![],
             skill_stamp: None,
+            lesson_stamp: None,
             messages: vec![Message {
                 role: MessageRole::User,
                 content: vec![result(Some(first.clone())), result(Some(second.clone()))],
@@ -3045,6 +3229,74 @@ mod tests {
             native_call_id: native.into(),
             ordinal: Counter::new(0).unwrap(),
         }
+    }
+
+    #[test]
+    fn coordinator_evidence_requires_original_tool_provenance() {
+        let session = static_id("test-session");
+        let key = key("provider-call");
+        let artifact: ArtifactRef = serde_json::from_value(json!({
+            "artifactId": "result", "versionId": "version", "sha256": "a".repeat(64),
+            "byteLength": "100", "mediaType": "application/json"
+        }))
+        .unwrap();
+        let raw =
+            r#"{ "kind": "Result", "result": { "kind": "issues.get", "value": {"id":"issue"} } }"#;
+        let original = json!({
+            "principalKind":"Host",
+            "derived":{
+                "kind":"ToolResult", "sessionId":session, "call":key,
+                "coordinatorObservation":{
+                    "operation":"issues.get", "outcomeKind":"ObservedResult", "observedAtMs":"30"
+                }
+            }
+        });
+        let project = |provenance: &Value, capability: &str| {
+            coordinator_tool_result(
+                raw.into(),
+                provenance,
+                &session,
+                capability,
+                &key,
+                23,
+                &artifact,
+            )
+            .unwrap()
+        };
+        let capability = "devworks-query/issues.get";
+        let projected: Value = serde_json::from_str(&project(&original, capability)).unwrap();
+        assert_eq!(
+            projected["coordinatorEvidence"]["observation"]["observedAtMs"],
+            "30"
+        );
+        assert_eq!(projected["coordinatorEvidence"]["transcriptSequence"], "23");
+        assert_eq!(
+            projected["coordinatorEvidence"]["resultArtifact"],
+            json!(artifact)
+        );
+        for (path, replacement) in [
+            ("/principalKind", json!("Agent")),
+            ("/derived/coordinatorObservation", Value::Null),
+            ("/derived/kind", json!("ProviderTurnContinuation")),
+            ("/derived/sessionId", json!("other-session")),
+            ("/derived/call/attemptId", json!("other-attempt")),
+            ("/derived/call/nativeCallId", json!("other-call")),
+            ("/derived/call/ordinal", json!("1")),
+            (
+                "/derived/coordinatorObservation/operation",
+                json!("projects.get"),
+            ),
+            (
+                "/derived/coordinatorObservation/outcomeKind",
+                json!("ToolAttempt"),
+            ),
+        ] {
+            let mut provenance = original.clone();
+            *provenance.pointer_mut(path).unwrap() = replacement;
+            assert_eq!(project(&provenance, capability), raw, "{path}");
+        }
+        assert_eq!(project(&original, "devworks-command/issues.get"), raw);
+        assert_eq!(project(&original, "mcp/issues.get"), raw);
     }
 
     #[test]

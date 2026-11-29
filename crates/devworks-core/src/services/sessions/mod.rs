@@ -1,6 +1,7 @@
 //! `ConversationService`: sessions, transcripts, briefings and context sources behind
 //! `sessions.list`, `.get`, `.transcript`, `.briefing`, `.append_message`, `.context_sources`,
-//! `.start` and `.end`, registered through [`crate::services::UseCases::with_sessions`]. The
+//! `.start`, `.end` and `.append_screen_context` (the host's screen-context notice, [`notice`]),
+//! registered through [`crate::services::UseCases::with_sessions`]. The
 //! native UI and agent tools reach the same use cases through the gateway; the host runtime
 //! appends assistant turns, tool calls/results, notices, epochs and checkpoints through the same
 //! session writer ([`transcript::SessionWriter`], [`transcript::append_session_batch`]).
@@ -50,6 +51,9 @@ pub mod transcript;
 pub mod turn;
 pub mod workspace_reply;
 
+/// The session revision exposing and enforcing conversational input availability.
+pub const INTERACTIVE_SESSION_REVISION: u32 = 33;
+
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::{OperationInput, sessions as ops};
@@ -73,13 +77,13 @@ use crate::protocol::{
     RetryAdvice, RevisionDimension,
 };
 use crate::services::cursor::{self, CursorBinding};
-use crate::services::knowledge::rules_for;
+use crate::services::knowledge::{applies_to_repositories, rules_for};
 use serde_json::json;
 use std::sync::Arc;
 use transcript::{AppendPath, BatchOutcome, BatchRefusal, SESSION_AGGREGATE, SessionBatch};
 
 /// The operations [`SessionService`] is registered for.
-pub const OPERATIONS: [&str; 8] = [
+pub const OPERATIONS: [&str; 9] = [
     "sessions.list",
     "sessions.get",
     "sessions.transcript",
@@ -88,6 +92,7 @@ pub const OPERATIONS: [&str; 8] = [
     "sessions.context_sources",
     "sessions.start",
     "sessions.end",
+    "sessions.append_screen_context",
 ];
 /// Most context sources a briefing composes; the rest page through `sessions.context_sources`.
 pub const BRIEFING_LIMIT: usize = 32;
@@ -95,6 +100,15 @@ pub const BRIEFING_LIMIT: usize = 32;
 pub const BRIEFING_OPEN_ITEMS: u16 = 8;
 /// Fault target kind of an append to an ended session.
 pub const SESSION_CLOSED: &str = "SessionClosed";
+/// The most bytes any host notice artifact holds, and so the limit every reader of one uses: a
+/// watcher reminder carries an output tail of up to 64 KiB
+/// ([`crate::ports::storage::MAX_WATCH_TAIL_BYTES`]) plus its framing, and a screen-context
+/// notice up to [`notice::MAX_NOTICE_BYTES`].
+pub const MAX_HOST_NOTICE_BYTES: u64 = 96_000;
+const _: () = assert!(
+    notice::MAX_NOTICE_BYTES <= MAX_HOST_NOTICE_BYTES
+        && crate::ports::storage::MAX_WATCH_TAIL_BYTES as u64 <= MAX_HOST_NOTICE_BYTES
+);
 /// Fault target kind of a briefing or source listing for a superseded context epoch.
 pub const EPOCH_CHANGED: &str = "context_epoch";
 
@@ -106,6 +120,7 @@ use super::kernel::{
     query_fault, require_project, rev, visible_root, visible_session,
 };
 /// Tokens of `bytes` by the conservative attributed estimate (4 bytes per token, rounded up).
+/// Bytes on purpose; `knowledge.search` budgets count characters instead (owner-approved).
 pub fn token_estimate(bytes: i64) -> i64 {
     (bytes.max(0) + 3) / 4
 }
@@ -139,10 +154,24 @@ pub fn session_record(s: &StoredSession, last_entry_ms: Option<i64>) -> SessionR
         closed: s.closed(),
         created_at_ms: Some(counter(s.created_at_ms)),
         last_activity_ms: Some(counter(last)),
+        project_id: s.project_id.clone(),
+        accepts_input: None,
     }
 }
 
 /// [`session_record`] with the last entry time read from `read`.
+fn assignment_accepts_input(
+    read: &dyn crate::ports::storage::RunRead,
+    session: &StoredSession,
+) -> Result<bool, StorageError> {
+    match &session.root_id {
+        Some(root) => Ok(read
+            .session_assignment_live(root, &session.id)?
+            .unwrap_or(true)),
+        None => Ok(true),
+    }
+}
+
 fn record_from(read: &dyn SessionRead, s: &StoredSession) -> Result<SessionRecord, StorageError> {
     Ok(session_record(s, read.last_entry_at_ms(&s.id)?))
 }
@@ -250,6 +279,8 @@ pub struct SessionService {
     audit: Arc<dyn ApplicationStore>,
     /// The workspace coordinator agent a human's Home session is bound to, when configured.
     coordinator: Option<ActorId>,
+    /// Publishes host notice texts (`sessions.append_screen_context`), when composed.
+    artifacts: Option<Arc<crate::services::artifacts::ArtifactService>>,
 }
 
 /// History kind of a transcript read that served restricted native material.
@@ -263,7 +294,16 @@ impl SessionService {
             ids,
             audit,
             coordinator: None,
+            artifacts: None,
         }
+    }
+    /// Publishes host notice texts through `artifacts` (`sessions.append_screen_context`).
+    pub fn with_artifacts(
+        mut self,
+        artifacts: Arc<crate::services::artifacts::ArtifactService>,
+    ) -> Self {
+        self.artifacts = Some(artifacts);
+        self
     }
     /// Binds every Home (workspace, no work root) session a human starts to `coordinator`, the
     /// agent that conducts it, so the host runtime may append its turns.
@@ -570,6 +610,7 @@ impl SessionService {
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,
         input: &SessionCommandRequest,
+        revision: u32,
     ) -> Result<(DomainDecision, Option<crate::protocol::OperationId>), Failure> {
         let session = project_session(tx.sessions(), ctx, &input.session_id)?;
         Self::may_act(tx, ctx, &session)?;
@@ -590,6 +631,17 @@ impl SessionService {
             return Err(Refusal::new(
                 DomainErrorCode::Conflict,
                 SESSION_CLOSED,
+                Some(session.id.clone()),
+            )
+            .into());
+        }
+        if revision >= INTERACTIVE_SESSION_REVISION
+            && ctx.principal_kind() == PrincipalKind::Human
+            && !assignment_accepts_input(tx.runs(), &session)?
+        {
+            return Err(Refusal::new(
+                DomainErrorCode::Conflict,
+                "assignment_retired",
                 Some(session.id.clone()),
             )
             .into());
@@ -997,8 +1049,7 @@ impl SessionService {
             for rule in rules_for(snapshot, session.project_id.as_ref(), None)? {
                 let scoped = rule.lesson.as_ref().is_some_and(|l| {
                     let a = &l.applicability;
-                    (a.repository_ids.0.is_empty()
-                        || a.repository_ids.0.iter().any(|r| repositories.contains(r)))
+                    applies_to_repositories(a, &repositories)
                         && a.paths
                             .0
                             .iter()
@@ -1118,9 +1169,22 @@ impl QueryHandler for SessionService {
             ops::Input::List(i) => self.list(snapshot, ctx, i),
             ops::Input::Get(i) => visible_session(snapshot.sessions(), ctx, &i.session_id)
                 .and_then(|s| {
-                    Ok(OperationResult::SessionsGet {
-                        value: record_from(snapshot.sessions(), &s)?,
-                    })
+                    let mut value = record_from(snapshot.sessions(), &s)?;
+                    if query.schema_revision().0 >= INTERACTIVE_SESSION_REVISION {
+                        let workspace_owner = s.project_id.is_some()
+                            || ctx.principal_kind() != PrincipalKind::Human
+                            || ctx.principal() == &s.created_by;
+                        value.accepts_input = Some(
+                            !s.closed()
+                                && workspace_owner
+                                && assignment_accepts_input(snapshot.runs(), &s)?
+                                && !transcript::isolated_plan_review(
+                                    snapshot.authority(),
+                                    &s.agent_id,
+                                )?,
+                        );
+                    }
+                    Ok(OperationResult::SessionsGet { value })
                 }),
             ops::Input::Transcript(i) => self.transcript(snapshot, ctx, query, i),
             ops::Input::Briefing(i) => self.briefing(snapshot, ctx, i),
@@ -1140,6 +1204,30 @@ impl QueryHandler for SessionService {
 }
 
 impl CommandHandler for SessionService {
+    fn prepare(
+        &self,
+        ctx: &InvocationContext,
+        command: &AdmittedCommand,
+        _env: &crate::ports::Preparation<'_>,
+    ) -> Result<Option<crate::ports::Prepared>, StorageError> {
+        match command.input() {
+            OperationInput::Sessions(ops::Input::AppendScreenContext(i)) => {
+                self.prepare_screen_context(ctx, i)
+            }
+            _ => Ok(None),
+        }
+    }
+    fn settle(
+        &self,
+        _ctx: &InvocationContext,
+        prepared: Option<&crate::ports::Prepared>,
+        _reply: Option<&crate::protocol::results::DomainCommandReply>,
+        env: &crate::ports::Preparation<'_>,
+    ) {
+        if let Some(prepared) = prepared {
+            self.settle_screen_context(prepared, env);
+        }
+    }
     fn decide(
         &self,
         ctx: &InvocationContext,
@@ -1149,8 +1237,11 @@ impl CommandHandler for SessionService {
         let outcome = match command.input() {
             OperationInput::Sessions(ops::Input::Start(i)) => self.start(tx, ctx, i),
             OperationInput::Sessions(ops::Input::End(i)) => self.end(tx, ctx, i),
+            OperationInput::Sessions(ops::Input::AppendScreenContext(i)) => {
+                self.append_screen_context(tx, ctx, command, i)
+            }
             OperationInput::Sessions(ops::Input::AppendMessage(i)) => {
-                return match self.append_message(tx, ctx, i) {
+                return match self.append_message(tx, ctx, i, command.schema_revision().0) {
                     Ok((decision, operation_id)) => Ok(Decided {
                         decision,
                         operation_id,

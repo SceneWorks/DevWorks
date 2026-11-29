@@ -36,7 +36,7 @@ fn run(
     project: &str,
     expected: i64,
 ) -> DomainCommandReply {
-    let frame = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":9,"requestKey":fx.key(),
+    let frame = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":24,"requestKey":fx.key(),
         "body":{"kind":"dreaming.run","scope":{"kind":"Project","projectId":project},
                 "expectedSettingsRevision":expected.to_string()}});
     app.command(&fx.user, "dreaming.run", frame.to_string().as_bytes())
@@ -305,7 +305,7 @@ fn scheduled_and_manual_resume_keep_scoped_receipts_and_get_fresh_budgets() {
             }
         }).unwrap();
         artifacts.settle_host_bytes(fx.store.as_ref(), &staged, true);
-        let save = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":9,"requestKey":fx.key(),
+        let save = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":24,"requestKey":fx.key(),
             "body":{"kind":"dreaming.instructions","scope":{"kind":"Workspace"},"expectedRevision":"1",
                     "content":new_text}});
         applied(&app.command(&fx.user, "dreaming.instructions", save.to_string().as_bytes()).unwrap());
@@ -336,7 +336,7 @@ fn scheduled_and_manual_resume_keep_scoped_receipts_and_get_fresh_budgets() {
         assert_eq!(second_actions.len(), 1);
         assert_eq!(second_actions[0].action["tool"], "dream_read_prior");
         assert!(receipts(&third).is_empty());
-        let stale = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":9,"requestKey":fx.key(),
+        let stale = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":24,"requestKey":fx.key(),
             "body":{"kind":"dreaming.run","scope":{"kind":"Project","projectId":"project-a"},
                 "expectedSettingsRevision":"2","resumeRunId":first.id}});
         let stale = app.command(&fx.user, "dreaming.run", stale.to_string().as_bytes()).unwrap();
@@ -504,6 +504,15 @@ impl StreamingHttp for ActionWire {
 
 #[test]
 fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit() {
+    verify_consolidation_and_revert(24);
+}
+
+#[test]
+fn signed_installer_can_review_consolidation_and_revert_it_at_revision_9() {
+    verify_consolidation_and_revert(9);
+}
+
+fn verify_consolidation_and_revert(wire_revision: u32) {
     let _native_case = native_runtime_case();
     let fx = Fx::new();
     seed_local_route(&fx);
@@ -587,7 +596,7 @@ fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit(
         let approval = read(&*fx.store, |r| r.decisions().approval(&approval_id)).unwrap();
         assert!(approval.payload["reviewed"]["evidence"].as_array().unwrap().iter()
             .any(|evidence| evidence["kind"] == "Review" && evidence["reference"] == "proposal-review-witness"));
-        for revision in [1, 9] {
+        for revision in [1, wire_revision] {
             let stage = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":revision,"requestKey":fx.key(),
                 "body":{"kind":"dreaming.propose","runId":completed.id,"expectedRevision":completed.revision.to_string(),
                     "claimIds":[{"id":proposal["targetId"],"revision":proposal["targetRevision"]}],"content":proposal["artifact"]}});
@@ -597,7 +606,7 @@ fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit(
         }
         assert_eq!(proposal["state"], "Pending");
         assert_eq!(completed.report.as_ref().unwrap()["proposalIds"][0], proposal["id"]);
-        let mut review = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":9,"requestKey":fx.key(),
+        let mut review = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":wire_revision,"requestKey":fx.key(),
             "body":{"kind":"dreaming.review","proposalId":proposal["id"],"expectedRevision":proposal["revision"],
                 "decision":"Approve","rationale":"Approve the scoped fixture retraction."}});
         let unauthorized = app.command(&fx.user, "dreaming.review", review.to_string().as_bytes()).unwrap();
@@ -622,12 +631,12 @@ fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit(
         applied(&app.command(&fx.user, "knowledge.tag", edit.to_string().as_bytes()).unwrap());
         let edited = read(&*fx.store, |r| r.knowledge().knowledge_claim(&edited_id)).unwrap();
         assert_eq!(edited.revision, 2);
-        let report = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":9,"queryId":"read-revert-witness",
+        let report = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":wire_revision,"queryId":"read-revert-witness",
             "body":{"kind":"dreaming.report","runId":completed.id}});
         let report = serde_json::to_value(app.query(&fx.user, "dreaming.report", report.to_string().as_bytes()).unwrap()).unwrap();
         assert!(report["result"]["value"]["report"].is_object(), "{report}");
         let digest = &report["result"]["value"]["detail"]["journalDigest"];
-        let undo = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":9,"requestKey":fx.key(),
+        let undo = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":wire_revision,"requestKey":fx.key(),
             "body":{"kind":"dreaming.revert","runId":completed.id,"expectedRevision":completed.revision.to_string(),
                 "expectedChangeDigest":digest,"allChanges":true}});
         let undo = applied(&app.command(&fx.user, "dreaming.revert", undo.to_string().as_bytes()).unwrap());
@@ -639,6 +648,23 @@ fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit(
         assert_eq!(after.lifecycle, "Retracted");
         assert_eq!(after.body.evidence_ids, saved.body.evidence_ids);
         assert_eq!(after.revision, saved.revision + 1);
+        // A revision-1 caller replaying that action's revert receives the legacy receipt with
+        // only revision-1 members: the counts and cursor arrived at revision 2.
+        let canonical = devworks_core::jcs::canonicalize(&json!({
+            "id": action.id, "position": action.position, "record": action.action,
+        })).unwrap();
+        let digest = devworks_core::fingerprint::sha256_hex(
+            &[&(canonical.len() as u64).to_be_bytes()[..], canonical.as_bytes()].concat(),
+        );
+        let run_revision = read(&*fx.store, |r| r.dreaming()?.dream_runs(&scope, None, 5))[0].revision;
+        let legacy = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":1,"requestKey":fx.key(),
+            "body":{"kind":"dreaming.revert","runId":completed.id,"expectedRevision":run_revision.to_string(),
+                "proposalId":action.id,"expectedChangeDigest":digest}});
+        let legacy = applied(&app.command(&fx.user, "dreaming.revert", legacy.to_string().as_bytes()).unwrap());
+        assert!(legacy["claimIds"].is_array(), "{legacy}");
+        for member in ["entityCount", "claimCount", "nextCursor"] {
+            assert!(legacy.get(member).is_none(), "revision 1 carries {member}: {legacy}");
+        }
         assert_eq!(wire.round.load(Ordering::SeqCst), 4);
         app.shutdown().await;
     });
@@ -649,12 +675,30 @@ struct ControlledWire {
     entered: tokio::sync::Notify,
     released: (Mutex<bool>, std::sync::Condvar),
     status: u16,
+    cancellation: Mutex<Option<Cancellation>>,
+    failure_close: Option<Arc<Gate>>,
 }
 
 impl ControlledWire {
     fn release(&self) {
         *self.released.0.lock().unwrap() = true;
         self.released.1.notify_all();
+    }
+
+    async fn wait_for_cancellation(&self) {
+        let cancellation = self.cancellation.lock().unwrap().clone().unwrap();
+        let wake = Wake::new();
+        cancellation.wake_on_cancel(&wake);
+        within("provider transport receives cancellation", async {
+            loop {
+                let seen = wake.generation();
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                wake.changed_after(seen).await;
+            }
+        })
+        .await;
     }
 }
 
@@ -663,8 +707,9 @@ impl StreamingHttp for ControlledWire {
         &self,
         _: &HttpRequest,
         _: &StreamLimits,
-        _: &Cancellation,
+        cancellation: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
+        *self.cancellation.lock().unwrap() = Some(cancellation.clone());
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         let (wait, wake) = &self.released;
@@ -679,13 +724,46 @@ impl StreamingHttp for ControlledWire {
         } else {
             ("application/json", b"{\"error\":{\"message\":\"fixture request rejected\",\"type\":\"invalid_request_error\"}}".as_slice())
         };
-        Ok(Box::new(AgentStream {
-            head: ResponseHead {
-                status: self.status,
-                headers: vec![("content-type".into(), content_type.into())],
+        Ok(Box::new(ControlledStream {
+            stream: AgentStream {
+                head: ResponseHead {
+                    status: self.status,
+                    headers: vec![("content-type".into(), content_type.into())],
+                },
+                body: Some(body.to_vec()),
             },
-            body: Some(body.to_vec()),
+            failure_close: self.failure_close.clone(),
         }))
+    }
+}
+
+struct ControlledStream {
+    stream: AgentStream,
+    failure_close: Option<Arc<Gate>>,
+}
+
+impl HttpStream for ControlledStream {
+    fn closer(&self) -> Arc<dyn StreamCloser> {
+        self.stream.closer()
+    }
+
+    fn head(&self) -> &ResponseHead {
+        self.stream.head()
+    }
+
+    fn read(
+        &mut self,
+        buffer: &mut [u8],
+        cancellation: &Cancellation,
+    ) -> Result<usize, TransportError> {
+        self.stream.read(buffer, cancellation)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        if let Some(gate) = &self.failure_close {
+            gate.pass();
+        }
+        self.stream.close()
     }
 }
 
@@ -703,12 +781,21 @@ fn dream_ports(fx: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
 
 #[test]
 fn settlement_releases_the_scope_after_provider_failure_settings_change_or_cancel() {
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        None,
+        SettingsDisabled,
+        CancelBeforeResponse,
+        CancelAfterFailure,
+    }
+
     let _native_case = native_runtime_case();
     runtime().block_on(async {
-        for (status, change_settings, cancel, phase) in [
-            (400, false, false, DreamPhase::Failed),
-            (200, true, false, DreamPhase::Blocked),
-            (400, false, true, DreamPhase::OutcomeUnknown),
+        for (stop, phase, stage, reason) in [
+            (Stop::None, DreamPhase::Failed, DreamRequestStage::Observed, "ProviderFailed"),
+            (Stop::SettingsDisabled, DreamPhase::Blocked, DreamRequestStage::Observed, "DreamingSettingsChanged"),
+            (Stop::CancelBeforeResponse, DreamPhase::OutcomeUnknown, DreamRequestStage::PossiblySent, "AwaitingOriginalProviderOutcome"),
+            (Stop::CancelAfterFailure, DreamPhase::Cancelled, DreamRequestStage::Observed, "CancellationRequested"),
         ] {
             let fx = Fx::new();
             let scope = KnowledgeScope::Project(ProjectId(id("project-a")));
@@ -734,16 +821,21 @@ fn settlement_releases_the_scope_after_provider_failure_settings_change_or_cance
                 })?;
                 Ok(())
             });
+            let failure_close = matches!(stop, Stop::CancelAfterFailure)
+                .then(|| Arc::new(Gate::default()));
             let wire = Arc::new(ControlledWire {
                 calls: AtomicUsize::new(0),
                 entered: tokio::sync::Notify::new(),
                 released: (Mutex::new(false), std::sync::Condvar::new()),
-                status,
+                status: if matches!(stop, Stop::SettingsDisabled) { 200 } else { 400 },
+                cancellation: Mutex::new(None),
+                failure_close: failure_close.clone(),
             });
             let app = boot(dream_ports(&fx, wire.clone())).await.unwrap();
+            let _release_close = failure_close.clone().map(Release);
             assert!(serde_json::to_value(run(&app, &fx, "project-a", 2)).unwrap().to_string().contains("Accepted"));
             within("in-flight Dreaming provider", wire.entered.notified()).await;
-            if change_settings {
+            if matches!(stop, Stop::SettingsDisabled) {
                 fx.tx(|_, tx| {
                     let scope = KnowledgeScope::Project(ProjectId(id("project-a")));
                     tx.dreaming()?.set_dream_policy(&scope, 2, &DreamPolicy {
@@ -753,33 +845,49 @@ fn settlement_releases_the_scope_after_provider_failure_settings_change_or_cance
                     Ok(())
                 });
             }
-            if cancel {
+            if let Some(gate) = &failure_close {
+                // The adapter decodes the terminal 400 before closing the stream. Hold that
+                // close so cancellation cannot race the provider failure out of the journal.
+                wire.release();
+                within("provider failure decoded before stream close", async {
+                    while !gate.entered.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+            }
+            if matches!(stop, Stop::CancelBeforeResponse | Stop::CancelAfterFailure) {
                 let live = read(&*fx.store, |r| r.dreaming()?.dream_live_run(&scope)).unwrap();
-                let request = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":9,"requestKey":fx.key(),
+                let request = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":24,"requestKey":fx.key(),
                     "body":{"kind":"dreaming.run","scope":{"kind":"Project","projectId":"project-a"},
                         "expectedSettingsRevision":"2","cancelRunId":live.id}});
                 applied(&app.command(&fx.user, "dreaming.run", request.to_string().as_bytes()).unwrap());
+                // A command receipt confirms persistence. The transport sees the cancellation
+                // only after the native dispatcher propagates it.
+                wire.wait_for_cancellation().await;
             }
-            wire.release();
+            if let Some(gate) = &failure_close {
+                gate.release();
+            } else {
+                wire.release();
+            }
             let ended = settled(&fx, &scope, 1).await;
-            assert_eq!(ended.phase, phase, "{ended:?}");
-            if change_settings {
-                assert_eq!(ended.report.as_ref().unwrap()["inputTokens"], "20");
+            assert_eq!(ended.phase, phase, "{stop:?}: {ended:?}");
+            let report = ended.report.as_ref().unwrap();
+            assert_eq!(report["reason"], reason);
+            if matches!(stop, Stop::SettingsDisabled) {
+                assert_eq!(report["inputTokens"], "20");
             }
             let checkpoint = ended.checkpoint.as_ref().unwrap();
             let request = checkpoint.request.as_ref().unwrap();
-            let stage = if cancel {
-                devworks_core::ports::storage::DreamRequestStage::PossiblySent
-            } else {
-                devworks_core::ports::storage::DreamRequestStage::Observed
-            };
-            assert_eq!(request.stage, stage);
-            assert_eq!(read(&*fx.store, |r| r.dreaming()?.dream_live_run(&scope)).is_some(), cancel);
+            assert_eq!(request.stage, stage, "{stop:?}");
+            let owns_scope = matches!(stop, Stop::CancelBeforeResponse);
+            assert_eq!(read(&*fx.store, |r| r.dreaming()?.dream_live_run(&scope)).is_some(), owns_scope);
             assert_eq!(wire.calls.load(Ordering::SeqCst), 1);
             app.shutdown().await;
             drop(app);
             let restarted = boot(dream_ports(&fx, wire.clone())).await.unwrap();
-            assert_eq!(read(&*fx.store, |r| r.dreaming()?.dream_live_run(&scope)).is_some(), cancel);
+            assert_eq!(read(&*fx.store, |r| r.dreaming()?.dream_live_run(&scope)).is_some(), owns_scope);
             assert_eq!(read(&*fx.store, |r| r.dreaming()?.dream_run(&ended.id)).unwrap().phase, phase);
             assert_eq!(wire.calls.load(Ordering::SeqCst), 1);
             restarted.shutdown().await;

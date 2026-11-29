@@ -3602,6 +3602,65 @@ fn a_stop_held_before_the_launch_records_its_tree_is_applied_at_launch() {
 /// that exited on its own before the stop keeps its own outcome.
 #[cfg(unix)]
 #[test]
+fn a_frozen_clock_cannot_prevent_escalating_a_native_process_stop() {
+    use devworks_core::ports::{ManualMonotonicClock, MonotonicClock};
+    use std::io::{BufRead, BufReader};
+    let _serial = serial();
+    let fx = Fx::new();
+    let clock = Arc::new(ManualMonotonicClock::default());
+    let started = clock.monotonic_now();
+    let sup = fx.supervisor().with_monotonic_clock(clock.clone());
+    let (fs, roots) = policy_parts();
+    let policy = LaunchPolicy {
+        fs: &fs,
+        roots: &roots,
+        protected_branches: &[],
+    };
+    let mut spec = shell("trap '' TERM; printf 'ready\\n'; sleep 6");
+    spec.capture_output = true;
+    let process = sup
+        .launch(
+            &fx.agent("agent-a", "project-a", "s-a"),
+            LaunchRequest {
+                spec,
+                operation_id: None,
+                lease: None,
+                approved_hold: false,
+            },
+            &policy,
+        )
+        .unwrap();
+    let (out, _err) = sup.take_output(&process).unwrap();
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(out).read_line(&mut line).unwrap();
+        let _ = send.send(line);
+    });
+    assert_eq!(
+        recv.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "ready\n"
+    );
+    let wall = Instant::now();
+    let outcome = sup
+        .cancel(&process, Duration::from_millis(25), Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            StopOutcome::Reaped {
+                graceful: false,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(wall.elapsed() < Duration::from_secs(5));
+    assert_eq!(clock.monotonic_now(), started);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_stop_that_ends_a_running_tree_is_recorded_on_the_process() {
     let _serial = serial();
     let fx = Fx::new();
@@ -4568,4 +4627,83 @@ fn required_child_policy_refuses_a_set_id_program_before_any_target_effect() {
         Err(devworks_core::ports::process::ProcessError::EnforcementUnavailable(_))
     ));
     assert!(!std::path::Path::new(&marker).exists());
+}
+
+#[test]
+fn an_external_process_watch_only_reports_exit_from_its_verified_registration() {
+    use devworks_core::ports::process::{ExternalProcessStatus as Status, NativeIdentity};
+    use std::io::Write;
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let _serial = serial();
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", "read gate; exit 7"]);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command.args(["/d", "/c", "set /p wait= & exit /b 7"]);
+        command
+    };
+    let mut child = ChildGuard(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let identity = NativeProcessHost::identity(child.0.id()).expect("native birth token");
+    let host = NativeProcessHost;
+    assert_eq!(host.inspect_external(&identity), Status::Running);
+    let malformed = NativeIdentity {
+        birth: "not-a-birth-token".into(),
+        ..identity.clone()
+    };
+    assert!(matches!(
+        host.watch_external(&malformed),
+        Err(Status::InvalidIdentity)
+    ));
+    let mut wrong = identity.clone();
+    let last = wrong.birth.pop().unwrap();
+    wrong.birth.push(if last == '0' { '1' } else { '0' });
+    assert_eq!(host.inspect_external(&wrong), Status::Different);
+    assert!(matches!(
+        host.watch_external(&wrong),
+        Err(Status::Different)
+    ));
+
+    let mut registration = host.watch_external(&identity).expect("native registration");
+    assert_eq!(registration.poll_exit().unwrap(), None);
+    drop(host.watch_external(&identity).expect("second registration"));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "dropping a watch does not stop its process"
+    );
+
+    child.0.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exit = loop {
+        if let Some(exit) = registration.poll_exit().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "no native exit notification");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(child.0.wait().unwrap().code(), Some(7));
+    #[cfg(unix)]
+    assert_eq!(exit.exit_code, None);
+    #[cfg(windows)]
+    assert_eq!(exit.exit_code, Some(7));
 }

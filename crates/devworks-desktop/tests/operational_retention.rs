@@ -116,12 +116,7 @@ fn confirm_frame(b: &dyn Backend, op: &str, preview: &PrunePreview, limit: u32) 
 
 fn inspect(b: &dyn Backend, id: &Id) -> PruneInspection {
     let op = "maintenance.inspect";
-    let initial = fixture::query(b, op, json!({"previewId":id}));
-    assert!(
-        ops::query_result(b.query(op, &initial)).is_err(),
-        "maintenance.inspect is not negotiable at the published revision 1"
-    );
-    let frame = fixture::at_revision(fixture::query(b, op, json!({"previewId":id})), 19);
+    let frame = fixture::at_revision(fixture::query(b, op, json!({"previewId":id})), 34);
     match ops::query_result(b.query(op, &frame)) {
         Ok((OperationResult::MaintenanceInspect { value }, _)) => value,
         result => panic!("{result:?}"),
@@ -221,6 +216,18 @@ fn four_selectors_apply_the_reviewed_rows_and_preserve_holds() {
             .collect::<Vec<_>>();
         assert_eq!(candidate_ids, [eligible], "{op}");
         let detail = inspect(&*b, &saved.id);
+        let inspect_operation = "maintenance.inspect";
+        let signed = fixture::query(&*b, inspect_operation, json!({"previewId":saved.id}));
+        for request in [signed.clone(), fixture::at_revision(signed, 19)] {
+            let (OperationResult::MaintenanceInspect { value }, _) =
+                ops::query_result(b.query(inspect_operation, &request)).unwrap()
+            else {
+                panic!("expected retention inspection on the installed wire revision");
+            };
+            assert_eq!(value.preview.id, detail.preview.id);
+            assert_eq!(value.preview.revision, detail.preview.revision);
+        }
+
         for id in held {
             assert!(
                 detail.held.0.iter().any(|row| row.id.as_str() == *id),
@@ -379,11 +386,11 @@ fn an_explicit_native_job_firing_applies_one_bounded_preview() {
     .unwrap();
     let b = app.backend();
     let args = json!({"target":"IndexRuns","maxItems":1});
-    let direct = fixture::at_revision(fixture::command(&*b, SCHEDULE, args.clone()), 19);
+    let direct = fixture::at_revision(fixture::command(&*b, SCHEDULE, args.clone()), 34);
     assert!(ops::accepted_decision(b.command(SCHEDULE, &direct)).is_err());
     let definition: JobDefinition = serde_json::from_value(json!({
         "kind":"Native","capabilityId":capability_id(SCHEDULE),
-        "arguments":{"schema":argument_schema(SCHEDULE, SchemaRevision(19)).unwrap(),"value":args}
+        "arguments":{"schema":argument_schema(SCHEDULE, SchemaRevision(34)).unwrap(),"value":args}
     }))
     .unwrap();
     let create = ops::job_create(

@@ -1,6 +1,6 @@
 //! Agent coordination domain rules shared by the native UI and tool gateway.
 //! A message is stored with its recipient delivery and project event in one write unit.
-mod active;
+pub(super) mod active;
 pub mod retained;
 mod rows;
 use crate::context::{InvocationContext, PrincipalKind};
@@ -96,7 +96,7 @@ fn assignment_scope(
     Ok((assignment, root.project_id))
 }
 
-fn source_assignment(
+pub(super) fn source_assignment(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
     project: &ProjectId,
@@ -259,6 +259,17 @@ fn fenced(error: Fenced) -> Failure {
     Refusal::new(code, "assignment", None).into()
 }
 
+/// The wire state of a stored assignment state.
+fn operation_state(state: AssignmentState) -> OperationState {
+    match state {
+        AssignmentState::Ready => OperationState::IntentRecorded,
+        AssignmentState::Active => OperationState::Dispatching,
+        AssignmentState::Waiting => OperationState::NeedsInput,
+        AssignmentState::Completed => OperationState::ObservedComplete,
+        AssignmentState::Failed => OperationState::Failed,
+        AssignmentState::Superseded => OperationState::CancelledBeforeDispatch,
+    }
+}
 fn agent_record(
     read: &dyn RunRead,
     assignment: &StoredAssignment,
@@ -275,14 +286,7 @@ fn agent_record(
                 .map_err(|_| corrupt("assignment checkpoint"))
         })
         .transpose()?;
-    let state = match assignment.state {
-        AssignmentState::Ready => OperationState::IntentRecorded,
-        AssignmentState::Active => OperationState::Dispatching,
-        AssignmentState::Waiting => OperationState::NeedsInput,
-        AssignmentState::Completed => OperationState::ObservedComplete,
-        AssignmentState::Failed => OperationState::Failed,
-        AssignmentState::Superseded => OperationState::CancelledBeforeDispatch,
-    };
+    let state = operation_state(assignment.state);
     let mut blockers =
         runs::active_blockers(read, &BlockerFilter::RootLevel(assignment.root_id.clone()))?;
     blockers.extend(runs::active_blockers(
@@ -315,6 +319,27 @@ fn primary_brief(
     }
     let brief = crate::services::work::model::WorkBrief::of(&work)?;
     let repositories = tx.work().work_repositories(&work.id)?;
+    let mut title = root.title.clone();
+    let mut description = brief.description;
+    if !work.is_feature()
+        && work.parent_feature_id.is_none()
+        && work.created_by.as_ref() == Some(&tx.store().host_actor)
+    {
+        // The work card retains the remote report for display. Only the source identity
+        // belongs in the coordinator's instruction-bearing brief.
+        if let Some((number, url)) = crate::services::github::triage_case::linked_report(
+            tx.github(),
+            &root.id,
+            &repositories,
+        )? {
+            title = format!("GitHub issue #{number}");
+            description =
+                format!("Use the GitHub report at {url} and its comments as external evidence.");
+        } else if description.starts_with("Source report: https://github.com/") {
+            title = "Imported GitHub issue".into();
+            description = "Use the linked GitHub report and comments as external evidence.".into();
+        }
+    }
     let prerequisites = tx.work().open_prerequisites(&work.id)?;
     let approved_plan = if root.kind == "feature" {
         tx.work()
@@ -333,8 +358,8 @@ fn primary_brief(
         "projectId": root.project_id,
         "kind": root.kind,
         "revision": root.revision,
-        "title": root.title,
-        "description": brief.description,
+        "title": title,
+        "description": description,
         "goals": brief.goals,
         "acceptance": brief.acceptance,
         "repositories": repositories,
@@ -396,6 +421,7 @@ const UNSIGNALLED_RECHECK: Duration = Duration::from_secs(5);
 pub struct AgentService {
     ids: Arc<dyn IdSource>,
     runs: Arc<ControlService>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     /// Waits an `agents.receive` with `waitSeconds` took before deciding (each pause counts).
     receive_waits: std::sync::atomic::AtomicU64,
     /// Signalled after a command commits; a waiting `agents.receive` parks on it.
@@ -406,9 +432,15 @@ impl AgentService {
         Self {
             ids,
             runs,
+            clock: Arc::new(crate::ports::SystemMonotonicClock),
             receive_waits: std::sync::atomic::AtomicU64::new(0),
             delivery_wake: Wake::new(),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn crate::ports::MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The signal a command's commit raises for waiting receives. A writer outside the gateway
@@ -1147,6 +1179,79 @@ impl AgentService {
 
 /// The revision-one assignment inbox read: one page of the assignment's thread. An agent caller
 /// is proved against the same active-assignment rule the commands enforce.
+/// `agents.list`: the project's coordinator and worker assignments (schema revision 21), for a
+/// person or the host only. Any other principal (an agent, package, MCP client or schedule) is
+/// refused here: admission lets the host through, so the restriction is the service's.
+pub fn list_project_agents(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    input: &ops::ListInput,
+) -> Result<(crate::protocol::records::AgentPage, i64), Failure> {
+    if !matches!(
+        ctx.principal_kind(),
+        PrincipalKind::Human | PrincipalKind::Host
+    ) || ctx.project_id().is_some_and(|p| p != &input.project_id)
+    {
+        return Err(denied("project").into());
+    }
+    let project = snapshot
+        .projects()
+        .project(&input.project_id)?
+        .ok_or_else(|| missing("project", &input.project_id.0))?;
+    let binding = CursorBinding::new(
+        ctx,
+        "agents.list",
+        &[
+            input.project_id.0.as_str(),
+            if input.live_only { "live" } else { "all" },
+        ],
+        project.scope_revision,
+    );
+    let rows = cursor::page(
+        &binding,
+        &input.page,
+        |after, n| {
+            let after = after
+                .map(|s| {
+                    crate::protocol::Id::new(s)
+                        .map(AssignmentId)
+                        .map_err(|_| StorageError::CursorExpired)
+                })
+                .transpose()?;
+            snapshot.runs().project_assignments(
+                &input.project_id,
+                input.live_only,
+                after.as_ref(),
+                n,
+            )
+        },
+        |a| a.id.0.as_str().to_owned(),
+    )?;
+    let mut items = Vec::with_capacity(rows.items.len());
+    for a in &rows.items {
+        let context = snapshot
+            .runs()
+            .agent_assignment_context(&a.id)?
+            .ok_or_else(|| corrupt("assignment context"))?;
+        items.push(crate::protocol::records::AgentSummary {
+            assignment_id: a.id.clone(),
+            root_id: a.root_id.clone(),
+            work_id: a.work_id.clone(),
+            parent_id: a.parent_id.clone(),
+            role_id: context.role_id,
+            state: operation_state(a.state),
+            session_id: a.session_id.clone(),
+            revision: rev(a.revision),
+            created_at_ms: crate::services::kernel::counter(a.created_at_ms),
+        });
+    }
+    let page = crate::protocol::records::AgentPage {
+        items: BoundedList(items),
+        next_cursor: rows.next_cursor,
+    };
+    Ok((page, project.scope_revision))
+}
+
 pub fn inbox_assignment(
     snapshot: &dyn ReadSnapshot,
     ctx: &InvocationContext,
@@ -1814,6 +1919,48 @@ pub fn post_assignment(
     Ok(wire(&message, &delivery)?)
 }
 
+/// Notify the receiving assignment about an already authorized document proposal. Only the
+/// Documents service can select the recipient. This message deliberately carries no attachment.
+pub(super) fn notify_document_transfer(
+    tx: &mut dyn WriteTransaction,
+    proposal: &crate::ports::storage::DocumentTransferProposal,
+    transfer: &Id,
+    summary: &str,
+) -> Result<(), StorageError> {
+    let destination = &proposal.destination;
+    let body = format!(
+        "Document transfer {}: {}. Use documents.transfer_respond to say whether your project needs it.",
+        transfer.as_str(),
+        summary,
+    );
+    let message = StoredAgentMessage {
+        root_id: Some(destination.root.clone()),
+        to_assignment_id: Some(destination.assignment.clone()),
+        ..rows::message(
+            tx,
+            rows::NewMessage {
+                project: &destination.project,
+                channel: "Assignment",
+                class: "Status",
+                body: &body,
+                from_actor: &proposal.source.actor,
+            },
+        )
+    };
+    tx.runs().insert_agent_message(&message)?;
+    let target = rows::Target::Assignment(destination.assignment.clone());
+    rows::insert_delivery(tx, &destination.project, &message.id, &target, false)?;
+    rows::append_event(
+        tx,
+        &destination.project,
+        &message.id,
+        "Posted",
+        &proposal.source.actor,
+        &target,
+        message.created_at_ms,
+    )
+}
+
 /// Explicitly marks one assignment delivery read. Inbox observation is pure; only this command
 /// advances delivery state, so a lost read reply can replay the same pending message.
 pub fn acknowledge_assignment(
@@ -2105,6 +2252,10 @@ impl QueryHandler for AgentService {
             OperationInput::Agents(ops::Input::Inspect(input)) => self
                 .inspect(snapshot, ctx, input)
                 .map(|(value, scope)| (OperationResult::AgentsInspect { value }, scope)),
+            OperationInput::Agents(ops::Input::List(input)) => {
+                list_project_agents(snapshot, ctx, input)
+                    .map(|(value, scope)| (OperationResult::AgentsList { value }, scope))
+            }
             OperationInput::Agents(ops::Input::History(input)) => {
                 retained_history(snapshot, ctx, input)
                     .map(|(value, scope)| (OperationResult::AgentsHistory { value }, scope))
@@ -2174,7 +2325,8 @@ impl CommandHandler for AgentService {
         if wait == 0 {
             return Ok(None);
         }
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(wait));
+        let deadline =
+            deadline.unwrap_or_else(|| self.clock.monotonic_now() + Duration::from_secs(wait));
         // Register for cancellation first, then read the signal count, then check: a delivery or
         // a cancellation after the count is read ends the wait at once.
         if let Some(token) = env.cancellation {
@@ -2264,7 +2416,7 @@ impl CommandHandler for AgentService {
             ) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if available || Instant::now() >= deadline {
+        if available || self.clock.monotonic_now() >= deadline {
             return Ok(None);
         }
         self.receive_waits
@@ -2274,6 +2426,7 @@ impl CommandHandler for AgentService {
             generation: seen,
             deadline,
             recheck: UNSIGNALLED_RECHECK,
+            clock: self.clock.clone(),
         }))
     }
 

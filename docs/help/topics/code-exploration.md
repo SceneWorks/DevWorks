@@ -10,12 +10,15 @@ Every drill-down stays on one captured repository view until you choose **Refres
 
 Partial coverage, missing indexes, unavailable source and absent analysis are shown explicitly. Internal module summaries, provenance and program totals appear only when analysis has actually been recorded. Indexed node counts remain separate observations. **Mark untrusted** lowers ranking; it does not grant permissions or erase the entry. If a trust change cannot be confirmed, use **Confirm outcomes** to check the same request before making another change.
 
-For missing or stale data, inspect [Indexing](help:indexing) runs and the [repository registration](help:repositories). Re-observe repository discovery after a branch or head change, then request indexing through its own controls. Review history is unavailable where its producer has not supplied it.
+For missing or stale data, inspect [Indexing](help:indexing) runs and the [repository registration](help:repositories). Re-observe repository discovery after a branch or head change, then request indexing through its own controls.
 
+## Read pull request reviews
+
+Open **Reviews** to see the pull request reviews DevWorks recorded for this repository. Each row shows its reviewer, exact commit, recorded finding count, and outcome. Use **Refresh reviews** to check for new records and **More reviews** to continue through the history.
 
 ## Read repository analysis
 
-Open **Analysis** from a repository's code view. **Health** shows saved measurements, the recorded commit and computation time, and older measurements from the same ref. An adjusted score requires complete security evidence for the measured view. **Security** shows severity counts and links to redacted report evidence. **Hotspots** ranks files by concern. Open a file to read the captured source used for that measurement, or open **File hotspot** from an indexed node. **Links** and **Cluster graph** show cross-repository relationships and their captured endpoints. Use **Clusters** to inspect membership, connections, and bridge repositories.
+Open **Health** from a repository's code view. The Health report shows saved measurements, the recorded commit and computation time, and older measurements from the same ref. An adjusted score requires complete security evidence for the measured view. **Security** shows severity counts and links to redacted report evidence. **Hotspots** ranks files by concern. Open a file to read the captured source used for that measurement, or open **File hotspot** from an indexed node. **Links** and **Cluster graph** show cross-repository relationships and their captured endpoints. Use **Clusters** to inspect membership, connections, and bridge repositories.
 
 A new index can make a saved report stale while analysis runs. **Runs** shows each phase and supports refreshing measurements, resolving links, detecting clusters, and checking saved model requests. **Analyze projects with a model** and **Synthesize with a model** use the configured router when current source access, policy, and a model route allow the request. Indexing runs the deterministic stages automatically. A partial report identifies its missing coverage, and a missing report has no score.
 

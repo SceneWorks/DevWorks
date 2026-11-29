@@ -570,7 +570,11 @@ impl BrowserService {
     ) -> Self {
         let assets = platform.assets();
         Self {
-            egress: Arc::new(egress::BrowserEgress::new(store.clone(), None)),
+            egress: Arc::new(egress::BrowserEgress::new(
+                store.clone(),
+                None,
+                clock.clone(),
+            )),
             store,
             platform,
             artifacts,
@@ -595,6 +599,7 @@ impl BrowserService {
         self.egress = Arc::new(egress::BrowserEgress::new(
             self.store.clone(),
             Some(resolver),
+            self.clock.clone(),
         ));
         self
     }
@@ -1018,7 +1023,9 @@ impl BrowserService {
             id.clone(),
             profile.clone(),
             process.clone(),
-            cdp::Cdp::new(transport).with_gate(self.egress.clone()),
+            cdp::Cdp::new(transport)
+                .with_monotonic_clock(self.clock.clone())
+                .with_gate(self.egress.clone()),
         );
         live.egress_proxy = Some(proxy);
         if let Err(e) = live.setup(&self.config.bounds(), self.config.launch_timeout) {

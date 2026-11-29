@@ -144,9 +144,10 @@ fn command_only(d: &OperationDescriptor) -> bool {
 }
 
 /// The recorded native-execution decisions that changed behaviour (each now needs a reviewed
-/// native grant under Project scope). `git.pull_request` was reviewed and stays non-native.
+/// native grant under Project scope). DW-382 added pull-request creation to this set.
 /// DW-53 generates repository documentation natively in an owned worktree.
-const NEWLY_NATIVE: [&str; 9] = [
+const NEWLY_NATIVE: [&str; 10] = [
+    "git.pull_request",
     "git.integrate",
     "git.cleanup",
     "desktop.input",
@@ -257,7 +258,6 @@ fn descriptor_attributes_reproduce_the_former_name_lists() {
     for op in NEWLY_NATIVE {
         assert!(registry::find(op).unwrap().native_execution, "{op}");
     }
-    assert!(!registry::find("git.pull_request").unwrap().native_execution);
 }
 
 #[test]

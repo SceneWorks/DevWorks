@@ -168,12 +168,6 @@ fn published_reply(
     let Some(descriptor) = devworks_core::registry::find(op) else {
         return Ok(vec![]);
     };
-    let Some(schema) = devworks_core::services::artifacts::replies::reply_schema(
-        descriptor,
-        SchemaRevision(revision),
-    ) else {
-        return Ok(vec![]);
-    };
     type Published = (String, String, String, String);
     let raw: Option<Published> = db(conn
         .query_row(
@@ -193,7 +187,13 @@ fn published_reply(
         return Ok(vec![]);
     };
     if command != receipt.command_id.0.as_str()
-        || serde_json::from_str::<Value>(&encoded).ok() != serde_json::to_value(schema).ok()
+        || !serde_json::from_str(&encoded).is_ok_and(|published| {
+            devworks_core::services::artifacts::replies::matches_published_reply_schema(
+                descriptor,
+                SchemaRevision(revision),
+                &published,
+            )
+        })
     {
         return Ok(vec![]);
     }

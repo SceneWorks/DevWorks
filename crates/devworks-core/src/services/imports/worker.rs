@@ -398,7 +398,7 @@ impl ImportService {
             if stopped.is_cancelled() || cancelled.get() {
                 return true;
             }
-            let now = std::time::Instant::now();
+            let now = self.clock.monotonic_now();
             if checked_at
                 .get()
                 .is_none_or(|previous| now.duration_since(previous).as_millis() >= 50)
@@ -1078,7 +1078,7 @@ fn effect_result(operation: &OperationRecord, run: &WorkImportRun) -> EffectOutc
 }
 
 impl JournaledEffect for ImportService {
-    fn resumes_after_observation(&self) -> bool {
+    fn resumes_after_observation(&self, _operation: &OperationRecord) -> bool {
         true
     }
 

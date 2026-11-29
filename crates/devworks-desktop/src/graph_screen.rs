@@ -167,6 +167,91 @@ pub struct GraphScreen {
     pub expand_containers: Option<bool>,
     pub analysis: crate::analysis_screen::AnalysisScreen,
     pub analysis_fleet: bool,
+    pub(crate) reviews: RepositoryReviews,
+}
+
+#[derive(Default)]
+pub(crate) struct RepositoryReviews {
+    pub rows: Vec<ReviewSourceEvidence>,
+    pub next_cursor: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl RepositoryReviews {
+    fn ui(&self, ui: &mut Ui, online: bool, actions: &mut Vec<Action>) {
+        if ui
+            .add_enabled(
+                online && !self.loading,
+                egui::Button::new("Refresh reviews"),
+            )
+            .clicked()
+        {
+            actions.push(Action::Reviews { more: false });
+        }
+        if self.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading repository reviews…");
+            });
+        }
+        if let Some(error) = &self.error {
+            widgets::chip(ui, error, Tone::Attention);
+        } else if !self.loading && self.rows.is_empty() {
+            ui.label("No pull request reviews for this repository.");
+        }
+        for review in &self.rows {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("PR #{}", review.pull_request_number.0));
+                ui.label(match review.source_kind {
+                    ReviewSourceKind::GitHubAutomation => {
+                        let id = review.source_id.as_str();
+                        id.strip_prefix("github-bot-")
+                            .map_or_else(|| id.to_owned(), |number| format!("GitHub bot {number}"))
+                    }
+                    ReviewSourceKind::InAppIndependent
+                        if review.source_id.as_str() == "independent-reviewer" =>
+                    {
+                        "Independent reviewer".into()
+                    }
+                    ReviewSourceKind::InAppIndependent => {
+                        format!("Independent reviewer · {}", review.source_id.as_str())
+                    }
+                    ReviewSourceKind::InAppFallback => {
+                        format!("In-app fallback reviewer · {}", review.source_id.as_str())
+                    }
+                });
+                ui.label(format!(
+                    "Findings recorded · {}",
+                    review.finding_count.get()
+                ));
+                let outcome = match review.state {
+                    ReviewObservationState::Requested => "Requested",
+                    ReviewObservationState::Running => "Running",
+                    ReviewObservationState::Completed => "Completed",
+                    ReviewObservationState::Failed => "Failed",
+                    ReviewObservationState::Unavailable => "Unavailable",
+                    ReviewObservationState::TimedOut => "Timed out",
+                    ReviewObservationState::Stale => "Stale",
+                };
+                ui.label(format!("Outcome · {outcome}"));
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Reviewed head · {}", review.head.hex)).monospace(),
+                )
+                .wrap(),
+            );
+        }
+        if self.next_cursor.is_some()
+            && ui
+                .add_enabled(online && !self.loading, egui::Button::new("More reviews"))
+                .clicked()
+        {
+            actions.push(Action::Reviews { more: true });
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -191,6 +276,9 @@ pub enum Action {
     /// Opens Databases searching for a table a node uses.
     FindTable(String),
     Analysis(crate::analysis_screen::Action),
+    Reviews {
+        more: bool,
+    },
     Registration,
     Indexing,
 }
@@ -581,7 +669,7 @@ impl GraphScreen {
                 tabs: if self.analysis_fleet {
                     &["Fleet analysis"]
                 } else {
-                    &["Overview", "Nodes", "Graph", "Analysis", "Reviews"]
+                    crate::route::REPOSITORY_TABS
                 },
                 tab: self.tab,
             },
@@ -597,96 +685,129 @@ impl GraphScreen {
                 }
             },
             |ui, (state, actions), tab| {
-                egui::ScrollArea::vertical().id_salt("repository-graph-body").show(ui, |ui| {
-
-                if state.analysis_fleet {
-                    actions.extend(state.analysis.ui(ui, online, false).into_iter().map(Action::Analysis));
-                    return;
-                }
-                if tab != state.tab {
-                    state.tab = tab;
-                    match tab {
-                        0=>actions.push(Action::Read(Read::overview(&state.repository))),
-                        1=>actions.push(Action::Read(state.nodes())),
-                        2=>actions.push(Action::Read(Read::dependencies(&state.repository))),
-                        3=>actions.push(Action::Analysis(crate::analysis_screen::Action::Read(
-                            crate::analysis_screen::Query::Health, None,
-                        ))),
-                        _=>{}
-                    }
-                }
-                state.controls(ui, online, actions);
-                if tab == 3 {
-                    actions.extend(state.analysis.ui(ui, online, true).into_iter().map(Action::Analysis));
-                    return;
-                }
-                if tab == 4 {
-                    widgets::chip(ui, "Unavailable", Tone::Attention);
-                    ui.label("Review history is not available from the current repository services.");
-                    return;
-                }
-                if let Some((tone, text)) = &state.notice {
-                    widgets::chip(ui, text, *tone);
-                }
-                if let Some(reference) = &state.trust_reference {
-                    widgets::caption(ui, format!("Trust request reference: {reference}"));
-                }
-                if let Some(error) = &state.error {
-                    widgets::chip(ui, error, Tone::Attention);
-                }
-                if state.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Reading the selected graph view…");
-                    });
-                }
-                if let Some(read) = &state.read {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.heading(&read.title);
-                        if ui
-                            .add_enabled(
-                                online && !state.loading && read.cursors.len() > 1,
-                                egui::Button::new("Previous graph page"),
-                            )
-                            .clicked()
-                        {
-                            actions.push(Action::Page(false));
+                egui::ScrollArea::vertical()
+                    .id_salt("repository-graph-body")
+                    .show(ui, |ui| {
+                        if state.analysis_fleet {
+                            actions.extend(
+                                state
+                                    .analysis
+                                    .ui(ui, online, false)
+                                    .into_iter()
+                                    .map(Action::Analysis),
+                            );
+                            return;
                         }
-                        if ui
-                            .add_enabled(
-                                online
-                                    && !state.loading
-                                    && read.page.as_ref().is_some_and(|p| p.next_cursor.is_some()),
-                                egui::Button::new("Next graph page"),
-                            )
-                            .clicked()
-                        {
-                            actions.push(Action::Page(true));
+                        if tab != state.tab {
+                            state.tab = tab;
+                            match tab {
+                                0 => actions.push(Action::Read(Read::overview(&state.repository))),
+                                1 => actions.push(Action::Read(state.nodes())),
+                                2 => actions
+                                    .push(Action::Read(Read::dependencies(&state.repository))),
+                                3 => actions.push(Action::Analysis(
+                                    crate::analysis_screen::Action::Read(
+                                        crate::analysis_screen::Query::Health,
+                                        None,
+                                    ),
+                                )),
+                                4 => {
+                                    state.reviews = RepositoryReviews {
+                                        loading: true,
+                                        ..Default::default()
+                                    };
+                                    actions.push(Action::Reviews { more: false });
+                                }
+                                _ => {}
+                            }
                         }
-                    });
-                    if let Some(page) = &read.page {
-                        coverage(ui, page);
-                        if matches!(page.result, GraphResult::CodeNodes { .. }) {
+                        if tab == 4 {
+                            state.reviews.ui(ui, online, actions);
+                            return;
+                        }
+                        state.controls(ui, online, actions);
+                        if tab == 3 {
+                            actions.extend(
+                                state
+                                    .analysis
+                                    .ui(ui, online, true)
+                                    .into_iter()
+                                    .map(Action::Analysis),
+                            );
+                            return;
+                        }
+                        if let Some((tone, text)) = &state.notice {
+                            widgets::chip(ui, text, *tone);
+                        }
+                        if let Some(reference) = &state.trust_reference {
+                            widgets::caption(ui, format!("Trust request reference: {reference}"));
+                        }
+                        if let Some(error) = &state.error {
+                            widgets::chip(ui, error, Tone::Attention);
+                        }
+                        if state.loading {
                             ui.horizontal(|ui| {
-                                if ui.button("Expand containers on this page").clicked() {
-                                    state.expand_containers = Some(true);
-                                }
-                                if ui.button("Collapse containers on this page").clicked() {
-                                    state.expand_containers = Some(false);
-                                }
+                                ui.spinner();
+                                ui.label("Reading the selected graph view…");
                             });
                         }
-                        let presentation = Presentation {
-                            enabled: online && !state.loading,
-                            trust_busy: state.trust_busy,
-                            expand: state.expand_containers.take(),
-                        };
-                        render(ui,page,&read.module_pages,&state.repository,&presentation,actions);
-                    } else if !state.loading && state.error.is_none() {
-                        ui.label("No graph view has been read. Choose a view and refresh.");
-                    }
-                }
-                });
+                        if let Some(read) = &state.read {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.heading(&read.title);
+                                if ui
+                                    .add_enabled(
+                                        online && !state.loading && read.cursors.len() > 1,
+                                        egui::Button::new("Previous graph page"),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::Page(false));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        online
+                                            && !state.loading
+                                            && read
+                                                .page
+                                                .as_ref()
+                                                .is_some_and(|p| p.next_cursor.is_some()),
+                                        egui::Button::new("Next graph page"),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::Page(true));
+                                }
+                            });
+                            if let Some(page) = &read.page {
+                                coverage(ui, page);
+                                if matches!(page.result, GraphResult::CodeNodes { .. }) {
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Expand containers on this page").clicked() {
+                                            state.expand_containers = Some(true);
+                                        }
+                                        if ui.button("Collapse containers on this page").clicked() {
+                                            state.expand_containers = Some(false);
+                                        }
+                                    });
+                                }
+                                let presentation = Presentation {
+                                    enabled: online && !state.loading,
+                                    trust_busy: state.trust_busy,
+                                    expand: state.expand_containers.take(),
+                                };
+                                render(
+                                    ui,
+                                    page,
+                                    &read.module_pages,
+                                    &state.repository,
+                                    &presentation,
+                                    actions,
+                                );
+                            } else if !state.loading && state.error.is_none() {
+                                ui.label("No graph view has been read. Choose a view and refresh.");
+                            }
+                        }
+                    });
             },
         );
     }

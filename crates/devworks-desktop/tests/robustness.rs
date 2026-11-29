@@ -306,11 +306,16 @@ fn an_artifact_list_read_before_an_attachment_was_stored_is_requeried() {
     nav(&h, "Artifacts").click();
     h.step();
     h.step();
-    // While that listing's reply is held, attach a file from the coordinator sidebar.
+    step_until(&mut h, "the stale listing reply is held", |_| {
+        gate.has_waiter()
+    });
+    // While the listing reply is held, activate the sidebar control without depending on
+    // the intermediate position of the sidebar as it lays out.
     h.get_by_role_and_label(Role::Button, "Workspace coordinator")
-        .click();
+        .click_accesskit();
     h.step();
-    h.get_by_role_and_label(Role::Button, ATTACH_LABEL).click();
+    h.get_by_role_and_label(Role::Button, ATTACH_LABEL)
+        .click_accesskit();
     step_until(&mut h, "the attachment was stored", |s| {
         s.chat.draft().is_some_and(|d| {
             d.attachments
@@ -318,10 +323,17 @@ fn an_artifact_list_read_before_an_attachment_was_stored_is_requeried() {
                 .any(|a| matches!(a.state, AttachState::Stored(_)))
         })
     });
+    // Opening the sidebar appended a screen-context notice, whose text is also a workspace
+    // artifact: let it commit before the held listing is released and re-read.
+    step_until(&mut h, "the screen-context notice was stored", |s| {
+        !in_flight(s, "Telling the coordinator about this screen")
+    });
     gate.open();
     settle(&mut h);
+    // The listing holds the attachment and the notice text (both stored after the held listing
+    // read its snapshot).
     assert!(
-        has_text(&h, "1 of 1 shown"),
+        has_text(&h, "2 of 2 shown"),
         "the stale empty listing was re-queried"
     );
 }

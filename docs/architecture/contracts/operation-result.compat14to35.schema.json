@@ -1,0 +1,63 @@
+{
+  "$comment": "Architecture candidate only. Schema validation is followed by typed range, cross-field and authority validation. Not a public v1 SDK.",
+  "$defs": {
+    "Id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "OperationRef": {
+      "additionalProperties": false,
+      "properties": {
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "$ref": "#/$defs/OperationState"
+        }
+      },
+      "required": [
+        "operationId",
+        "state"
+      ],
+      "type": "object"
+    },
+    "OperationState": {
+      "enum": [
+        "IntentRecorded",
+        "Preflighted",
+        "Dispatching",
+        "ObservedComplete",
+        "Failed",
+        "OutcomeUnknown",
+        "NeedsInput",
+        "RetryPending",
+        "CancelledBeforeDispatch"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "urn:devworks:architecture:1.0-draft.1:operation-result.compat14to35",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "repository_docs.generate",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/OperationRef"
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "OperationResult"
+}

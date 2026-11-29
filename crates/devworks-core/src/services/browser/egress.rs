@@ -178,14 +178,20 @@ fn host_addresses(
 pub struct BrowserEgress {
     store: Arc<dyn ApplicationStore>,
     resolver: Option<Arc<dyn Resolver>>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     answers: Mutex<Answers>,
 }
 
 impl BrowserEgress {
-    pub fn new(store: Arc<dyn ApplicationStore>, resolver: Option<Arc<dyn Resolver>>) -> Self {
+    pub fn new(
+        store: Arc<dyn ApplicationStore>,
+        resolver: Option<Arc<dyn Resolver>>,
+        clock: Arc<dyn crate::ports::MonotonicClock>,
+    ) -> Self {
         Self {
             store,
             resolver,
+            clock,
             answers: Mutex::new(HashMap::new()),
         }
     }
@@ -211,7 +217,7 @@ impl BrowserEgress {
 
     fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
         let key = (host.to_owned(), port);
-        let now = Instant::now();
+        let now = self.clock.monotonic_now();
         if let Some((at, addrs)) = self.answers.locked().get(&key)
             && now.duration_since(*at) < ANSWER_TTL
         {
@@ -221,7 +227,12 @@ impl BrowserEgress {
             return Err("no resolver is configured".into());
         };
         let addrs = resolver
-            .resolve(host, port, now + RESOLVE_BOUND, &[])
+            .resolve(
+                host,
+                port,
+                self.clock.native_deadline(now + RESOLVE_BOUND),
+                &[],
+            )
             .map_err(|f| f.reason().to_owned())?;
         let mut answers = self.answers.locked();
         if answers.len() >= KEPT_ANSWERS {

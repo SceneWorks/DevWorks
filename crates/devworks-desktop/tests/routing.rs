@@ -77,6 +77,15 @@ fn choose(
     combo: &str,
     option: &str,
 ) {
+    pick(h, combo, option);
+    settle(h);
+}
+
+fn pick(
+    h: &mut egui_kittest::Harness<'_, devworks_desktop::shell::Shell>,
+    combo: &str,
+    option: &str,
+) {
     h.get_by_role_and_label(Role::ComboBox, combo).click();
     h.step();
     h.step();
@@ -86,7 +95,6 @@ fn choose(
         .find(|n| n.accesskit_node().role() != Role::ComboBox)
         .unwrap_or_else(|| panic!("option {option} in {combo}"))
         .click_accesskit();
-    settle(h);
 }
 
 fn options(
@@ -786,16 +794,30 @@ fn a_waiting_first_route_of_a_conversation_beyond_the_listed_page_is_still_route
         .unwrap();
     }
     assert!(!listed_sessions(&*real).contains(&session));
+    let list = Gate::holding_replies("sessions.list");
+    list.close();
     let mut h = harness(
-        shell_with(Ok(real.clone()), &root, Script::default(), None),
+        shell_with(Ok(list.over(real.clone())), &root, Script::default(), None),
         1440.0,
         900.0,
     );
+    step_until(&mut h, "the first page is held", |_| list.has_waiter());
+    h.state_mut().chat.draft_mut().text = "Draft during workspace restoration".into();
+    list.open();
     settle(&mut h);
     assert_eq!(
         pin_of(&*real, &session).unwrap().0,
         "opus",
         "its record is read, then routed"
+    );
+    assert_eq!(
+        h.state().chat.selected.as_deref(),
+        Some(session.as_str()),
+        "a restored History selection outside the first page is still selected"
+    );
+    assert_eq!(
+        h.state().chat.draft().unwrap().text,
+        "Draft during workspace restoration"
     );
     assert!(h.state().chat.routing.first_route.is_empty());
 }
@@ -1204,5 +1226,328 @@ fn unavailable_latest_routes_are_offered_shared_and_keep_the_selected_effort() {
         combo_text(&h, EFFORT_LABEL),
         "Effort: High",
         "saved constraint is retained"
+    );
+}
+
+fn project_conversation(
+    backend: &dyn Backend,
+    project: &devworks_core::protocol::ProjectId,
+    work: Option<&Id>,
+    title: &str,
+) -> Id {
+    let mut body = json!({
+        "scope":{"kind":"Project","projectId":project},
+        "title":title,
+    });
+    if let Some(work) = work {
+        body["rootId"] = json!(work);
+    }
+    let bytes = devworks_desktop::frame::fixture::command(backend, "sessions.start", body);
+    ops::started(backend.command("sessions.start", &bytes))
+        .unwrap()
+        .id
+}
+
+#[test]
+fn the_shared_feature_composer_saves_route_effort_and_all_attachment_inputs() {
+    use devworks_core::ports::storage::{
+        ArtifactScope, LinkPurpose, ReadOptions, SubjectKey, read_snapshot,
+    };
+    use devworks_core::protocol::provider::{TranscriptBody, UserContent};
+    use devworks_core::protocol::records::ArtifactReadContent;
+    use devworks_desktop::chat::ATTACH_LABEL;
+    use devworks_desktop::memory::{Memory, SidebarTab};
+    use devworks_desktop::work_ops;
+    use eframe::egui;
+    let _native_case = native_runtime_case();
+    let root = Root::new("feature-composer");
+    let engine = start_connected(&root);
+    let backend = engine.backend();
+    let b = backend.as_ref();
+    let home = ops::started(b.command("sessions.start", &ops::session_start(b, "Workspace A")))
+        .unwrap()
+        .id;
+    let project = ops::project_changed(b.command(
+        "projects.create",
+        &ops::project_create(b, "Composer project", "", &[]),
+    ))
+    .unwrap()
+    .id;
+    let backlog = devworks_core::services::work::workflow::default_status_id(&project, "backlog");
+    let feature = work_ops::work_changed(b.command(
+        "features.create",
+        &devworks_desktop::frame::fixture::command(
+            b,
+            "features.create",
+            json!({
+                "projectId":project,"creation":{"kind":"Single","title":"Feature B",
+                    "description":"","repositoryIds":[],"statusId":backlog,"priority":1}
+            }),
+        ),
+    ))
+    .unwrap();
+    let session = project_conversation(b, &project, Some(&feature.id), "Feature B chat");
+    let picked = root.file("picked.txt", b"picked attachment");
+    let dropped = root.file("dropped.txt", b"dropped attachment");
+    let dialogs = Script::default();
+    dialogs.files.lock().unwrap().push(vec![picked]);
+    Memory {
+        selected_session: Some(home.as_str().into()),
+        linked_session: Some(session.as_str().into()),
+        sidebar_tab: SidebarTab::History,
+        ..Memory::default()
+    }
+    .save(&root.memory())
+    .unwrap();
+    let route_gate = Gate::holding_replies("router.route");
+    let mut h = harness(
+        shell_with(Ok(route_gate.over(backend.clone())), &root, dialogs, None),
+        1440.0,
+        1000.0,
+    );
+    settle(&mut h);
+    assert_eq!(h.state().chat.selected.as_deref(), Some(session.as_str()));
+    assert_eq!(combo_text(&h, ROUTE_LABEL), "Managed default");
+    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
+        .focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
+        .type_text("Feature-specific input.");
+    settle(&mut h);
+    assert!(
+        !h.get_by_role_and_label(Role::Button, SEND_LABEL)
+            .accesskit_node()
+            .is_disabled()
+    );
+    route_gate.close();
+    pick(&mut h, ROUTE_LABEL, "Opus");
+    step_until(&mut h, "the first route is saved but unconfirmed", |_| {
+        route_gate.has_waiter()
+    });
+    let blocked = h
+        .get_by_role_and_label(Role::Button, SEND_LABEL)
+        .accesskit_node()
+        .is_disabled();
+    route_gate.open();
+    assert!(blocked);
+    settle(&mut h);
+    choose(&mut h, EFFORT_LABEL, "High");
+    let (model, intent, effort) = pin_of(b, session.as_str()).unwrap();
+    assert!(matches!(intent, RouteIntent::Model { .. }));
+    assert_eq!(effort, "High");
+    assert!(pin_of(b, home.as_str()).is_none());
+
+    click(&mut h, Role::Button, ATTACH_LABEL);
+    h.input_mut().dropped_files.push(Arc::new(Dropped(dropped)));
+    settle(&mut h);
+    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
+        .focus();
+    h.step();
+    h.event(egui::Event::PasteImage(Arc::new(egui::ColorImage::filled(
+        [3, 3],
+        egui::Color32::GREEN,
+    ))));
+    settle(&mut h);
+    assert_eq!(h.state().chat.draft().unwrap().stored().len(), 3);
+    click(&mut h, Role::Button, SEND_LABEL);
+
+    let page = ops::transcript_page(b.query(
+        "sessions.transcript",
+        &ops::transcript(b, session.as_str(), None),
+    ))
+    .unwrap();
+    assert_eq!(page.session_id, session);
+    let mut messages = page.entries.iter().filter_map(|entry| match &entry.body {
+        TranscriptBody::UserMessage { content } => Some(content),
+        _ => None,
+    });
+    let content = messages.next().expect("the feature message");
+    assert!(messages.next().is_none());
+    assert!(matches!(&content[0], UserContent::Text{ text } if text == "Feature-specific input."));
+    let mut files = Vec::new();
+    for part in &content[1..] {
+        let UserContent::Attachment { artifact } = part else {
+            panic!("expected an attachment")
+        };
+        let stored = read_snapshot(
+            engine.host().runtime().store().as_ref(),
+            &ReadOptions::default(),
+            |read| {
+                let row = read.artifacts().artifact(&artifact.artifact_id)?.unwrap();
+                assert_eq!(row.scope, ArtifactScope::Project(project.clone()));
+                assert!(
+                    read.artifacts()
+                        .links(&artifact.artifact_id)?
+                        .iter()
+                        .any(|link| {
+                            link.version_id == artifact.version_id
+                                && link.subject == SubjectKey::session(&session)
+                                && link.purpose == LinkPurpose::Reference
+                        })
+                );
+                Ok(row)
+            },
+        )
+        .unwrap();
+        let read =
+            ops::read_content(b.query("artifacts.read", &ops::artifact_read(b, artifact))).unwrap();
+        let body = match read {
+            ArtifactReadContent::Text { content, .. } => content.0.into_bytes(),
+            ArtifactReadContent::Binary { stream_id, .. } => {
+                b.read_stream(&stream_id, 1024 * 1024).unwrap()
+            }
+        };
+        if artifact.media_type == "image/png" {
+            assert_eq!(
+                image::load_from_memory(&body)
+                    .unwrap()
+                    .to_rgba8()
+                    .get_pixel(0, 0)
+                    .0,
+                [0, 255, 0, 255]
+            );
+        } else {
+            files.push((stored.title, body));
+        }
+    }
+    files.sort();
+    assert_eq!(
+        files,
+        vec![
+            ("dropped.txt".into(), b"dropped attachment".to_vec()),
+            ("picked.txt".into(), b"picked attachment".to_vec()),
+        ]
+    );
+    assert!(
+        ops::transcript_page(b.query(
+            "sessions.transcript",
+            &ops::transcript(b, home.as_str(), None)
+        ))
+        .unwrap()
+        .entries
+        .is_empty()
+    );
+
+    h.state_mut().on_exit();
+    drop(h);
+    drop(backend);
+    drop(engine);
+    let engine = start_connected(&root);
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1000.0);
+    settle(&mut h);
+    assert_eq!(h.state().chat.selected.as_deref(), Some(session.as_str()));
+    assert_eq!(combo_text(&h, ROUTE_LABEL), "Opus");
+    assert_eq!(combo_text(&h, EFFORT_LABEL), "Effort: High");
+    let (restored_model, restored_intent, restored_effort) =
+        pin_of(engine.backend().as_ref(), session.as_str()).unwrap();
+    assert_eq!((restored_model, restored_effort), (model, effort));
+    assert!(devworks_desktop::routing::same_intent(
+        &restored_intent,
+        &intent
+    ));
+    click_nav(&mut h, "Settings");
+    click(&mut h, Role::Button, "Workspace coordinator");
+    assert_eq!(h.state().chat.selected.as_deref(), Some(home.as_str()));
+    click_nav(&mut h, "Chat");
+    assert_eq!(h.state().chat.selected.as_deref(), Some(home.as_str()));
+    assert_eq!(h.state().chat.tab, SidebarTab::History);
+}
+
+#[test]
+fn a_rootless_project_chat_waits_for_authoritative_scope_before_attaching() {
+    use devworks_desktop::memory::Memory;
+    let _native_case = native_runtime_case();
+    let root = Root::new("rootless-composer");
+    let engine = start_connected(&root);
+    let backend = engine.backend();
+    let b = backend.as_ref();
+    let project = ops::project_changed(b.command(
+        "projects.create",
+        &ops::project_create(b, "Rootless conversation project", "", &[]),
+    ))
+    .unwrap()
+    .id;
+    let session = project_conversation(b, &project, None, "Rootless project chat");
+    let file = root.file("rootless.txt", b"the project owns this file");
+    Memory {
+        linked_session: Some(session.as_str().into()),
+        ..Memory::default()
+    }
+    .save(&root.memory())
+    .unwrap();
+    let gate = Gate::holding_replies("sessions.get");
+    gate.close();
+    let mut h = harness(
+        shell_with(
+            Ok(gate.over(backend.clone())),
+            &root,
+            Script::default(),
+            None,
+        ),
+        1440.0,
+        1000.0,
+    );
+    step_until(&mut h, "the session record is held", |_| gate.has_waiter());
+    h.input_mut()
+        .dropped_files
+        .push(Arc::new(Dropped(file.clone())));
+    h.step();
+    assert!(
+        h.state()
+            .chat
+            .draft()
+            .is_none_or(|draft| draft.attachments.is_empty())
+    );
+    assert!(
+        ops::sessions(b.query("sessions.list", &ops::sessions_list(b, None)))
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    gate.open();
+    settle(&mut h);
+    let record = h.state().chat.selected_session().unwrap();
+    assert_eq!(record.project_id.as_ref(), Some(&project));
+    assert!(record.root_id.is_none());
+    assert_eq!(record.accepts_input, Some(true));
+    choose(&mut h, ROUTE_LABEL, "Open Router Auto");
+    assert!(pin_of(b, session.as_str()).is_none());
+    assert_eq!(
+        combo_text(&h, ROUTE_LABEL),
+        "Managed default",
+        "a refused first route restores the configured default"
+    );
+    h.input_mut().dropped_files.push(Arc::new(Dropped(file)));
+    settle(&mut h);
+    let [artifact]: [_; 1] = h.state().chat.draft().unwrap().stored().try_into().unwrap();
+    use devworks_core::ports::storage::{ArtifactScope, ReadOptions, read_snapshot};
+    let scope = read_snapshot(
+        engine.host().runtime().store().as_ref(),
+        &ReadOptions::default(),
+        |read| {
+            Ok(read
+                .artifacts()
+                .artifact(&artifact.artifact_id)?
+                .unwrap()
+                .scope)
+        },
+    )
+    .unwrap();
+    assert_eq!(scope, ArtifactScope::Project(project));
+
+    click(&mut h, Role::Button, "New Chat");
+    let workspace = h.state().chat.selected_session().unwrap();
+    assert_ne!(workspace.id, session);
+    assert!(workspace.project_id.is_none());
+    assert_eq!(h.state().chat.draft_key(), workspace.id.as_str());
+    assert!(
+        h.state()
+            .chat
+            .draft()
+            .is_none_or(|draft| draft.attachments.is_empty())
+    );
+    assert_eq!(
+        h.state().chat.drafts[session.as_str()].stored(),
+        vec![artifact]
     );
 }

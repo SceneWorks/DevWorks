@@ -19,6 +19,16 @@ usage:
       <root>/dev-host.conf is mounted. <host> is the name the OS reports (macOS
       LocalHostName, Windows computer name, else gethostname), kept to [A-Za-z0-9._-].
       Fails within 10 s, naming each missing piece.
+      On macOS, when the root's volume or a required_mount under /Volumes is hung or not
+      mounted, it first tries one recovery (at most 60 s more): it gives a listed share up to
+      25 s more to answer (an idle NAS may be waking up), force-unmounts it only if it still
+      does not answer and no other process uses it, mounts it again with this host's own
+      account (never guest) and the login keychain's password, waits for the marker, and runs
+      the whole check again. The share comes from ~/.local/share/dev-host/remount.conf
+      (<mount point> = smb://<account>@<server>/<share>, no password), else from the mount
+      table. Each step goes to stderr (and a ::notice in GitHub Actions); a failure names the
+      step, what the mount table showed and the remount error.
+      See crates/dev-host/docs/macos-shares.md.
   dev-host init-host
       Create this host's folder <root>/hosts/<host>/ and its locks/ (nothing else), once
       per host. Refuses unless the root and every required_mount pass the check.
@@ -119,7 +129,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match command {
-        "check" if rest.len() == 1 => match check::check_host(&vars) {
+        "check" if rest.len() == 1 => match check::check_host_recovering(&vars) {
             Ok(host) => {
                 println!(
                     "dev-host root ok: {} (host folder {})",

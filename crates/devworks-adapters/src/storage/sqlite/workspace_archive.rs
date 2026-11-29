@@ -64,7 +64,7 @@ pub(super) fn schema_digest(conn: &Connection) -> Result<String, StorageError> {
     Ok(devworks_core::fingerprint::sha256_hex(&encoded))
 }
 
-fn expected_digest(catalogue: &[migrations::Migration]) -> Result<String, StorageError> {
+pub(super) fn expected_digest(catalogue: &[migrations::Migration]) -> Result<String, StorageError> {
     let expected = conn::db(Connection::open_in_memory())?;
     conn::db(expected.pragma_update(None, "foreign_keys", true))?;
     conn::register_vec(&expected)?;
@@ -552,15 +552,19 @@ mod tests {
         use devworks_core::ports::storage::{ARCHIVE_FORMAT, ARCHIVE_REVISION};
 
         use crate::storage::sqlite::tests::{
-            application_test_migrations, dw62_test_migrations, feature_document_migrations,
+            application_test_migrations, combined_test_migrations, dw62_test_migrations,
+            f12_test_migrations, feature_document_migrations,
         };
 
         // DW-F8 exposed a database profile, before the archive producer shipped. Seal an
         // exact copy of that schema as a fixture alongside the application's F12 catalogue.
         for history in [
-            MIGRATIONS[..72].to_vec(),
+            MIGRATIONS[..78].to_vec(),
             application_test_migrations(10),
+            dw62_test_migrations()[..77].to_vec(),
             dw62_test_migrations(),
+            combined_test_migrations(),
+            f12_test_migrations(),
             feature_document_migrations(63, 5),
             feature_document_migrations(66, 6),
         ] {

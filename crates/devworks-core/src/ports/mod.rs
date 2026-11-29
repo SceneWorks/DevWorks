@@ -44,8 +44,14 @@ use std::fmt;
 use std::sync::Arc;
 use storage::{ApplicationStore, Cancellation, ReadSnapshot, StorageError, WriteTransaction};
 
-/// UTC wall clock in milliseconds.
-pub trait Clock: Send + Sync {
+mod clock;
+#[cfg(any(test, feature = "test-support"))]
+pub use clock::ManualMonotonicClock;
+pub use clock::{MonotonicClock, MonotonicDeadline, SystemMonotonicClock};
+
+/// The host clock supplies UTC milliseconds for records and independent monotonic time
+/// for deadlines and elapsed measurements.
+pub trait Clock: MonotonicClock {
     fn now_ms(&self) -> Counter;
 }
 
@@ -500,7 +506,7 @@ pub trait CommandHandler: Send + Sync {
 }
 
 /// What a command that must wait for something waits on ([`CommandHandler::poll_wait`]).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WaitTicket {
     /// The signal that something may have changed.
     pub wake: std::sync::Arc<storage::Wake>,
@@ -511,14 +517,22 @@ pub struct WaitTicket {
     /// The longest pause before looking again even without a signal, for a change the signal
     /// does not announce.
     pub recheck: std::time::Duration,
+    pub(crate) clock: Arc<dyn MonotonicClock>,
+}
+impl fmt::Debug for WaitTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitTicket")
+            .field("wake", &self.wake)
+            .field("generation", &self.generation)
+            .field("deadline", &self.deadline)
+            .field("recheck", &self.recheck)
+            .finish_non_exhaustive()
+    }
 }
 impl WaitTicket {
     /// How long to wait for the signal before looking again: the recheck interval, or less when
     /// the deadline is nearer.
     pub fn pause(&self) -> std::time::Duration {
-        self.recheck.min(
-            self.deadline
-                .saturating_duration_since(std::time::Instant::now()),
-        )
+        self.recheck.min(self.clock.remaining_until(self.deadline))
     }
 }

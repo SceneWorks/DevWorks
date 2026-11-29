@@ -248,6 +248,13 @@ pub fn project_sessions(
     {
         after.selected_session = None;
     }
+    if after
+        .linked_session
+        .as_deref()
+        .is_some_and(|id| sessions.contains(id))
+    {
+        after.linked_session = None;
+    }
     if after.selected_project.as_deref() == Some(scope.project_id.0.as_str()) {
         after.selected_project = None;
     }

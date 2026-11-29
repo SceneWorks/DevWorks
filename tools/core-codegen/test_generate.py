@@ -38,6 +38,9 @@ class SchemaRevisionRules(unittest.TestCase):
         self.assertEqual({n for n, s in carried.items() if s}, {
             'help.search', 'help.read', 'help.topic_for_screen', 'help.package_guides',
             'router.decision_models', 'router.decide',
+            'git.integrate', 'git.push',
+            'reviews.request', 'reviews.list', 'reviews.findings', 'reviews.readiness',
+            'reviews.respond', 'reviews.adjudicate', 'reviews.inspect',
             'repositories.nodes', 'code.search', 'code.architecture', 'code.dependency',
             'code.impact', 'code.source', 'code.traverse', 'code.graph_scope_status', 'code.overview',
             'code.nodes_by_file', 'code.node_detail', 'code.set_trust', 'code.file_impact',
@@ -81,7 +84,10 @@ class SchemaRevisionRules(unittest.TestCase):
             # A prioritization's bounded placement (one move, any bucket size).
             'features.prioritize', 'issues.prioritize', 'tasks.prioritize',
             'indexing.status', 'indexing.runs', 'indexing.refresh_overlay',
-            'artifacts.read', 'git.pull_request', 'browser.sessions', 'browser.input',
+            'artifacts.read', 'git.pull_request', 'git.push', 'git.integrate', 'browser.sessions', 'browser.input',
+            'reviews.list', 'reviews.inspect', 'reviews.request', 'reviews.findings',
+            'reviews.respond', 'reviews.adjudicate', 'reviews.readiness',
+            'github.account', 'github.poll_status', 'issues.link', 'issues.publish',
             'browser.upload', 'browser.console', 'browser.network',
             'desktop.inspect', 'desktop.capture', 'desktop.request_control',
             'desktop.input', 'desktop.release_control',
@@ -110,19 +116,29 @@ class SchemaRevisionRules(unittest.TestCase):
             'settings.explain_source', 'dreaming.instructions', 'skills.discover', 'skills.read',
             'skills.draft', 'skills.history', 'skills.rollback', 'roles.read', 'roles.draft',
             'roles.history', 'roles.rollback', 'sessions.transcript',
+            # DW-182: the hold conditions of a root at revision 20.
+            'runs.start', 'runs.pause', 'runs.continue', 'runs.inspect', 'runs.eligibility',
+            # DW-183: a project's agent assignments, introduced at revision 21.
+            'agents.list',
+            # DW-175: the host's screen-context notice, introduced at revision 23.
+            'sessions.append_screen_context',
+            # DW-423: coordinator document transfers, introduced at revision 29.
+            'documents.transfer_propose', 'documents.transfer_respond', 'documents.transfer_status',
             'imports.preview', 'imports.configure', 'imports.apply', 'imports.runs', 'imports.inspect',
             'imports.settings', 'imports.sync', 'imports.history', 'imports.cancel',
             'maintenance.inspect', 'maintenance.cancel', 'maintenance.scheduled_prune',
             'repository_docs.generate'})
-        self.assertEqual(carried['repository_docs.generate'], {14})
+        self.assertEqual(carried['repository_docs.generate'], {35})
+
         for name in MCP:
             self.assertEqual(carried[name], {8})
         for name in ('addons.read_content', 'addons.run_workflow'):
             self.assertEqual(carried[name], {9})
         for name in ('agents.post', 'agents.receive', 'agents.ack', 'agents.history', 'agents.events'):
             self.assertEqual(carried[name], {7})
-        for name in ('watch.create', 'watch.list', 'watch.inspect', 'watch.cancel',
-                     'schemas.code_references', 'settings.read_effective', 'settings.validate',
+        for name in ('watch.create', 'watch.list', 'watch.inspect', 'watch.cancel'):
+            self.assertEqual(carried[name], {8, 9, 18})
+        for name in ('schemas.code_references', 'settings.read_effective', 'settings.validate',
                      'settings.save_revision', 'settings.explain_source'):
             self.assertEqual(carried[name], {8})
         for name in ('projects.prepare_purge', 'projects.purge_manifest', 'projects.purge',
@@ -152,14 +168,15 @@ class SchemaRevisionRules(unittest.TestCase):
         # lesson at revision 8; full source labels are additive.
         self.assertEqual(carried['knowledge.subgraph'], {2, 3, 8})
         self.assertEqual(carried['knowledge.tag'], {2})
-        self.assertEqual(carried['dreaming.revert'], {2, 9})
+        self.assertEqual(carried['dreaming.revert'], {2, 24})
         self.assertEqual(carried['knowledge.delete_by_source'], {3})
         self.assertEqual(carried['jobs.run_now'], {2})
         self.assertEqual(carried['web.search'], {2})
         self.assertEqual(carried['web.fetch'], {2})
         self.assertEqual(carried['indexing.runs'], {2})
         self.assertEqual(carried['indexing.refresh_overlay'], {2})
-        self.assertEqual(carried['artifacts.save'], {2, 3, 4})
+        # Revision 19 adds the artifact, reference and live-version identities tag and delete expect.
+        self.assertEqual(carried['artifacts.save'], {2, 3, 4, 19})
         self.assertEqual(carried['artifacts.read'], {4})
         self.assertEqual(carried['git.pull_request'], {2})
         self.assertEqual(carried['browser.sessions'], {3})
@@ -167,7 +184,8 @@ class SchemaRevisionRules(unittest.TestCase):
         # runs.inspect shares the query envelope and reaches Subject (via blockers), never the
         # command aggregate or project scope of history.events.
         self.assertEqual(carried['history.events'], {2, 3})
-        self.assertEqual(carried['runs.inspect'], set())
+        # runs.inspect carries only its own hold-condition revision 20 (DW-182).
+        self.assertEqual(carried['runs.inspect'], {20})
         self.assertEqual(carried['history.operation_status'], set())
 
     def test_query_record_renames_at_its_declared_revision_without_widening_config_inputs(self):
@@ -211,6 +229,37 @@ class SchemaRevisionRules(unittest.TestCase):
         self.assertEqual(generate.DOMAIN_OPS['features.edit_plan']['since']['budget'], 3)
         self.assertEqual(generate.TYPES['PendingFeaturePlan']['since']['budget'], 3)
         self.assertEqual(generate.TYPES['PendingFeaturePlan']['since']['plan_digest'], 3)
+
+    def test_a_legacy_result_keeps_only_its_revisions_members(self):
+        # The revert receipt gained its counts at revision 2, so a revision-1 legacy reply drops them.
+        rust = generate.gen_versioned('DreamRevertResult', generate.TYPES['DreamRevertResult'], generate.TYPES)
+        self.assertIn('if let Self::Legacy(value) = self { value.retain_revision(revision); }', rust)
+        self.assertNotIn('Self::Current(value) = self', rust)
+
+    def test_every_versioned_result_with_a_gated_legacy_type_trims_its_legacy_value(self):
+        # A legacy value whose type (or page item type) has revision-gated members must be trimmed
+        # to the caller's revision, whichever versioned result carries it.
+        def gated(name):
+            name = name.strip()
+            if name.startswith('Page<') and name.endswith('>'):
+                name = name[len('Page<'):-1]
+            spec = generate.TYPES.get(name)
+            return bool(spec and spec.get('since'))
+
+        checked = 0
+        for name, spec in generate.TYPES.items():
+            if spec.get('kind') != 'versioned' or not spec.get('legacy'):
+                continue
+            if not gated(spec['legacy']):
+                continue
+            rust = generate.gen_versioned(name, spec, generate.TYPES)
+            self.assertIn(
+                'if let Self::Legacy(value) = self { value.retain_revision(revision); }',
+                rust,
+                name,
+            )
+            checked += 1
+        self.assertGreaterEqual(checked, 2, 'dreaming.revert and analysis.clusters at least')
 
     def test_skill_resources_project_each_item_to_its_artifact_below_revision_three(self):
         result = generate.DOMAIN_OPS['skills.resources']['result']
