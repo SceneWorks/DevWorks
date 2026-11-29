@@ -44,10 +44,49 @@ impl ManagedProfile {
 
     /// Advance the existing child session only after its own native report requests source
     /// and the original review's independent source permission has been authenticated.
-    pub async fn enable_plan_sources(&self) -> Result<(), StorageError> {
+    pub async fn enable_plan_sources(self: &Arc<Self>) -> Result<(), StorageError> {
         self.revalidate().await?;
         let (_, views) = self.plan_source_authority().await?;
         let ctx = self.actor.clone();
+        let reader = ctx.clone();
+        store::read(self.store(), move |s| {
+            if crate::plan_review::source_enabled(s.work(), &reader)?
+                || devworks_core::services::work::plan_review::report_in(s.sessions(), &reader)?
+                    .needs_source
+            {
+                Ok(())
+            } else {
+                Err(StorageError::ScopeDenied)
+            }
+        })
+        .await?;
+        let profile = self.clone();
+        store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
+            profile.authorize_parent(tx)?;
+            let current = FrozenAssignment::capture_in(
+                tx,
+                &profile.request.person,
+                &profile.request.assignment,
+            )?;
+            let redirect = current.source_redirect.ok_or(StorageError::ScopeDenied)?;
+            let tag = format!("managed/source-request/{}", profile.key.digest()?.as_str());
+            let binding = json!([profile.key.digest()?, redirect]);
+            match tx
+                .evals()
+                .eval_evidence(&profile.key.project, &profile.key.campaign, &tag)?
+            {
+                Some(previous) if previous != binding => Err(StorageError::ScopeDenied),
+                Some(_) => Ok(()),
+                None => put(
+                    tx,
+                    &profile.key.project,
+                    &profile.key.campaign,
+                    tag,
+                    binding,
+                ),
+            }
+        })
+        .await?;
         let host = crate::plan_review::review_host(&*self.opened.store, &ctx);
         store::write(&self.opened.store, WriteOptions::host_state(), move |tx| {
             let (review, _) = devworks_core::services::work::plan_review::target_for_assignment(
@@ -69,6 +108,63 @@ impl ManagedProfile {
         self.revalidate().await
     }
 
+    /// Material used by the parent bridge for the actual current stage of this assignment.
+    pub async fn current_task_context(
+        self: &Arc<Self>,
+    ) -> Result<(ProviderContext, Digest), StorageError> {
+        self.revalidate().await?;
+        let actor = self.actor.clone();
+        let phase = if matches!(
+            self.original_assignment.independent_review,
+            Some(IndependentReview::Plan { .. })
+        ) {
+            store::read(self.store(), move |s| {
+                crate::plan_review::source_enabled(s.work(), &actor)
+            })
+            .await?
+        } else {
+            false
+        };
+        let context = if phase {
+            self.plan_source_context().await?
+        } else {
+            self.agent_context().await?
+        };
+        let current = digest(&context);
+        Ok((context, current))
+    }
+
+    /// Check this digest in the parent transaction that claims or releases a specific
+    /// provider send. A requested continuation closes the first task stage even during recovery.
+    pub fn authorize_task_context(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        expected: &Digest,
+    ) -> Result<(), StorageError> {
+        self.authorize_parent(tx)?;
+        let id = self.key.digest()?;
+        if tx
+            .evals()
+            .eval_evidence(
+                &self.key.project,
+                &self.key.campaign,
+                &format!("managed/source-request/{}", id.as_str()),
+            )?
+            .is_none()
+        {
+            if expected == self.agent_input() {
+                return Ok(());
+            }
+        } else if let Some(record) = tx.evals().eval_evidence(
+            &self.key.project,
+            &self.key.campaign,
+            &format!("managed/source-redirect/{}", id.as_str()),
+        )? && record["task"] == json!(expected)
+        {
+            return Ok(());
+        }
+        Err(StorageError::ScopeDenied)
+    }
     /// Render the first source-enabled turn from the same session's native assistant
     /// report and host redirect. Callers retain its existing managed Auto decision and pin.
     pub async fn plan_source_context(self: &Arc<Self>) -> Result<ProviderContext, StorageError> {
@@ -136,16 +232,8 @@ impl ManagedProfile {
                 return Err(StorageError::ScopeDenied);
             }
             let key = format!("managed/source-redirect/{}", profile.key.digest()?.as_str());
-            let record = json!([
-                current.digest()?,
-                current.source_redirect,
-                views,
-                report,
-                redirect,
-                digest(&retained),
-                profile.classifier_input(),
-                profile.agent_input()
-            ]);
+            let record=json!({"source":current.digest()?,"sourceRedirect":current.source_redirect,"views":views,
+                "reportEntry":report,"redirectEntry":redirect,"task":digest(&retained),"classifier":profile.classifier_input(),"initialTask":profile.agent_input()});
             seal_render(tx, &profile.key.project, &profile.key.campaign, &retained)?;
             match tx
                 .evals()

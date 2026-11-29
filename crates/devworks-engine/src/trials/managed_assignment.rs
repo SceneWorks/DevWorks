@@ -365,7 +365,7 @@ impl ManagedAssignments {
             check,
         };
         let project = super::project(person, &*self.parent)?;
-        let input = self.inputs(&r).await?;
+        let mut input = self.inputs(&r).await?;
         let key = ProfileKey {
             parent_store: person.store_id().clone(),
             restore_epoch: person.restore_epoch().clone(),
@@ -382,6 +382,45 @@ impl ManagedAssignments {
         let identity = key.digest()?;
         let registry = format!("managed/profile/{}", identity.as_str());
         let source_key = format!("managed/case/{}", case.case_identity().as_str());
+        // A stopped repetition can resume after its original independent reviewer requested
+        // source. Only that authenticated transition may be reconstructed from the first seal.
+        let initial = store::read(&self.parent, {
+            let (p, c, k) = (project.clone(), r.campaign.clone(), source_key.clone());
+            move |s| {
+                Ok(s.evals()
+                    .eval_evidence(&p, &c, &k)?
+                    .and_then(|v| v.get("initial").cloned()))
+            }
+        })
+        .await?;
+        if let Some(stamp) = initial {
+            let expected: Digest = serde_json::from_value(stamp["digest"].clone())
+                .map_err(|_| StorageError::ScopeDenied)?;
+            if input.assignment.digest()? != expected {
+                let current = &input.assignment;
+                let mut original = current.clone();
+                let Some(IndependentReview::Plan { attempt, .. }) =
+                    &mut original.independent_review
+                else {
+                    return Err(StorageError::ScopeDenied);
+                };
+                if stamp["sourceEnabled"] != false || !attempt.source_phase {
+                    return Err(StorageError::ScopeDenied);
+                }
+                attempt.source_phase = false;
+                original.source_redirect = None;
+                original.session_revision = stamp["sessionRevision"]
+                    .as_i64()
+                    .ok_or(StorageError::ScopeDenied)?;
+                if original.digest()? != expected || !current.current_for(&original)? {
+                    return Err(StorageError::ScopeDenied);
+                }
+                input.assignment = original;
+                input.source = digest(&(expected, &input.case_material));
+            }
+        }
+        let initial = json!({"digest":input.assignment.digest()?,"sessionRevision":input.assignment.session_revision,
+            "sourceEnabled":matches!(&input.assignment.independent_review,Some(IndependentReview::Plan{attempt,..}) if attempt.source_phase)});
         let source = input.source.clone();
         let route = input.routing.digest.clone();
         let frozen_at = input.routing.captured_at;
@@ -421,7 +460,7 @@ impl ManagedAssignments {
                         &project,
                         &campaign,
                         source_key,
-                        json!({"binding":binding,"capturedAt":frozen_at}),
+                        json!({"binding":binding,"capturedAt":frozen_at,"initial":initial}),
                     )?;
                     frozen_at
                 };
@@ -719,9 +758,6 @@ fn seal_render(
     context: &ProviderContext,
 ) -> Result<(), StorageError> {
     let payload = serde_json::to_string(context).map_err(|_| invalid("managed rendered input"))?;
-    if payload.len() > 4 * 1024 * 1024 {
-        return Err(invalid("managed rendered input exceeds trial bound"));
-    }
     let key = format!("managed/render/{}", digest(context).as_str());
     let pieces = super::evidence_chunks(&payload);
     if let Some(count) = tx.evals().eval_evidence(project, campaign, &key)? {

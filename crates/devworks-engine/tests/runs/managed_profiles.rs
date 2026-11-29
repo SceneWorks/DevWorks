@@ -392,6 +392,23 @@ fn request_source(
 
 #[test]
 fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession() {
+    for change in [
+        PlanChange::Superseded,
+        PlanChange::RevokedView,
+        PlanChange::RevokedArtifact,
+        PlanChange::ParentComplete,
+    ] {
+        check_plan_profile(change);
+    }
+}
+#[derive(Clone, Copy)]
+enum PlanChange {
+    Superseded,
+    RevokedView,
+    RevokedArtifact,
+    ParentComplete,
+}
+fn check_plan_profile(change: PlanChange) {
     use devworks_core::services::work::{
         model::{PendingPlan, plan_digest},
         plan_review::next_target,
@@ -421,6 +438,7 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
         )
         .unwrap()
         .0;
+    let plan_artifact = reference.artifact_id.clone();
     let draft=serde_json::from_value(json!({"content":reference,"repositoryIds":["review-repository"],"acceptance":[],"goals":[],"acceptanceTests":[],"requirements":[{"id":"E1","statement":"Recover the invoice after restart","status":"Confirmed","coveredByTaskIds":[]}]})).unwrap();
     let digest = plan_digest(&draft);
     let pending = serde_json::to_value(PendingPlan {
@@ -448,6 +466,7 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
     let act = f.launch("source-supervisor");
     let agents = Arc::new(AgentService::new(f.h.ids.clone(), f.service.clone()));
     let child = f.tx({
+        let agents = agents.clone();
         let store = f.store.clone();
         let host = host.clone();
 
@@ -568,6 +587,7 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
         Counter::new(info.restore_epoch).unwrap(),
         Revision::new(1).unwrap(),
     );
+    let source_reviewer = reviewer.clone();
     f.tx(move |_, tx| {
         request_source(tx, &reviewer).expect("native reviewer report");
         assert_eq!(host.principal(), &tx.store().host_actor);
@@ -592,7 +612,16 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
         let actor = p.actor().clone();
         write(&**p.store(), move |tx| request_source(tx, &actor)).unwrap();
         run.block_on(p.enable_plan_sources()).unwrap();
-        let context = run.block_on(p.plan_source_context()).unwrap();
+        let (context, phase_digest) = run.block_on(p.current_task_context()).unwrap();
+        let current = p.clone();
+        f.tx(move |_, tx| {
+            assert!(
+                current
+                    .authorize_task_context(tx, current.agent_input())
+                    .is_err()
+            );
+            current.authorize_task_context(tx, &phase_digest)
+        });
         assert!(
             json!(context)
                 .to_string()
@@ -613,12 +642,102 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
                 .contains("captured_rebuild_contract")
         );
     }
-    f.tx(move |_, tx| {
-        let mut slot = tx.work().feature_plan(&id("root-f"))?.unwrap();
-        let before = slot.revision;
-        slot.pending_revision = Some(2);
-        slot.revision += 1;
-        tx.work().put_feature_plan(&slot, Some(before))
+    if matches!(change, PlanChange::Superseded) {
+        let prior = profiles.pop().unwrap();
+        let identity = prior.store().info().store_id;
+        let seal = prior.source_digest().clone();
+        drop(prior);
+        let recovered = run
+            .block_on(owner.open(
+                &person,
+                id("plan-review-test"),
+                id("managed-change"),
+                child.assignment_id.clone(),
+                &case,
+                id("check"),
+                Arm::Candidate,
+                1,
+            ))
+            .unwrap();
+        assert_eq!(recovered.store().info().store_id, identity);
+        assert_eq!(recovered.source_digest(), &seal);
+        assert!(
+            run.block_on(recovered.revalidate()).is_err(),
+            "a restarted child needs a newly authorized activation to send"
+        );
+        profiles.push(Arc::new(recovered));
+    }
+    // Normal completion in the child prevents another send. The parent still accepts its
+    // settled effect evidence until the independent source owner changes.
+    let child = profiles[0].clone();
+    let completed = child.clone();
+    let local_host = principal(
+        &**child.store(),
+        child.store().info().host_actor.0.as_str(),
+        PrincipalKind::Host,
+    );
+    let local_agents = AgentService::new(
+        f.h.ids.clone(),
+        Arc::new(ControlService::new(f.h.ids.clone())),
+    );
+    write(&**child.store(), move |tx| {
+        let (act, epoch) = completed.actor().activation().unwrap();
+        local_agents
+            .complete_child(
+                tx,
+                &local_host,
+                &completed.agent().assignment_id,
+                act,
+                epoch,
+            )
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(run.block_on(child.revalidate()).is_err());
+    f.tx(move |_, tx| child.authorize_parent(tx));
+    let parent_store = f.store.clone();
+    f.tx(move |_, tx| match change {
+        PlanChange::Superseded => {
+            let mut slot = tx.work().feature_plan(&id("root-f"))?.unwrap();
+            let before = slot.revision;
+            slot.pending_revision = Some(2);
+            slot.revision += 1;
+            tx.work().put_feature_plan(&slot, Some(before))
+        }
+        PlanChange::RevokedView => {
+            let current = tx.indexing().published(&id("review-repository"))?.unwrap();
+            tx.indexing()
+                .publish(
+                    &id("review-repository"),
+                    &id("review-view-2"),
+                    current.revision,
+                )
+                .map(|_| ())
+        }
+        PlanChange::RevokedArtifact => {
+            let mut row = tx.artifacts().artifact(&plan_artifact)?.unwrap();
+            row.scope = ArtifactScope::Project(ProjectId(id("project-b")));
+            row.scope_revision += 1;
+            row.revision += 1;
+            tx.artifacts().update_artifact(&row)
+        }
+        PlanChange::ParentComplete => {
+            let assignment = source_reviewer.assignment_id().unwrap().clone();
+            let (act, epoch) = source_reviewer.activation().unwrap();
+            let host = devworks_core::context::HostIngress::new(&*parent_store).context(
+                tx.store().host_actor.clone(),
+                PrincipalKind::Host,
+                id("finish-source"),
+                id("agent-launcher"),
+                Counter::new(tx.store().restore_epoch).unwrap(),
+                Revision::new(1).unwrap(),
+            );
+            agents
+                .complete_child(tx, &host, &assignment, act, epoch)
+                .unwrap();
+            Ok(())
+        }
     });
     for p in profiles {
         assert!(run.block_on(p.revalidate()).is_err());
