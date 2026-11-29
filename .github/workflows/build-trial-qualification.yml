@@ -10,6 +10,7 @@ on:
       - crates/devworks-desktop/tests/production_build_identity.rs
       - crates/devworks-engine/src/trials/**
       - crates/devworks-engine/tests/providers/build_trials.rs
+      - crates/devworks-engine/tests/runs/managed_*.rs
       - crates/devworks-adapters/src/build_trial/**
       - crates/devworks-adapters/build.rs
       - crates/devworks-core/src/ports/build_trials.rs
