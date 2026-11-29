@@ -33,6 +33,10 @@ pub struct SuiteCriteria {
 pub struct SuiteCaseProject {
     pub project: ProjectId,
     pub case_identity: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture: Option<Digest>,
 }
 
 pub(crate) fn parse(
@@ -56,7 +60,7 @@ pub(crate) fn parse(
     let case_ids: BTreeSet<_> = criteria
         .case_projects
         .values()
-        .map(|case| &case.case_identity.0)
+        .map(|case| case.case_identity.as_str())
         .collect();
     if case_ids.len() != criteria.case_projects.len()
         || criteria
@@ -67,6 +71,10 @@ pub(crate) fn parse(
         return Err(
             "comparison.json must name distinct case identities backed by suite case files".into(),
         );
+    }
+    if checks.iter().any(|check| !criteria.metrics.iter().any(|metric|
+        metric.check_id == check.id && matches!(metric.source, MetricSource::RecordedCheck))) {
+        return Err("comparison.json must cover every recorded check".into());
     }
     if criteria.metrics.iter().any(|metric| {
         matches!(metric.source, MetricSource::RecordedCheck)
