@@ -974,7 +974,14 @@ pub(crate) fn propose_eval_rollback(
             reason: "Another installer proposal or approval is active".into(),
         });
     }
-    let update = state.update.get_or_insert_with(|| DownloadedUpdate {
+    let review = |update: &DownloadedUpdate| RollbackProposal::Review {
+        operation: APPROVE.into(),
+        arguments: json!({"updateId":update.record.id,"expectedRevision":update.record.revision,"binaryDigest":update.record.digest,"proposalId":update.proposal_id}),
+    };
+    if let Some(update) = &state.update {
+        return Ok(review(update));
+    }
+    let update = DownloadedUpdate {
         record: UpdateRecord {
             id: tx.new_id(IdKind::Operation),
             revision: rev(1),
@@ -991,16 +998,14 @@ pub(crate) fn propose_eval_rollback(
         },
         stage: previous.clone(),
         proposal_id: tx.new_id(IdKind::Operation),
-    });
-    let args = json!({"updateId":update.record.id,"expectedRevision":update.record.revision,"binaryDigest":update.record.digest,"proposalId":update.proposal_id});
+    };
+    let proposal = review(&update);
+    state.update = Some(update);
     state.checked_at_ms = Some(tx.now_ms());
     state.issue = None;
     state.generation = state.generation.saturating_add(1);
     tx.updates()?.save_update_state(&state)?;
-    Ok(RollbackProposal::Review {
-        operation: APPROVE.into(),
-        arguments: args,
-    })
+    Ok(proposal)
 }
 
 struct PollResult {
