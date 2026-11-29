@@ -10,6 +10,7 @@ use devworks_core::{
     },
     services::{
         artifacts::{ArtifactService, version_ref},
+        evals::skill_delivery::{self, RecordedSkillRead},
         sessions::{
             transcript::{BatchOutcome, SessionBatch, SessionWriter},
             turn::{self, TurnAssembler},
@@ -57,6 +58,7 @@ const MAX_DELEGATE_CALLS_PER_TURN: usize = 16;
 
 enum ArtifactKind {
     Evidence,
+    ToolArguments(Option<RecordedSkillRead>),
     NativeContinuation,
     CompactionSummary,
     SampledText,
@@ -334,8 +336,12 @@ impl ProviderSink {
         let media_type = media_type.to_owned();
         let binding = self.prepared.identity.binding.clone();
         let source_context = self.source_context.clone();
+        let skill_read = match &kind {
+            ArtifactKind::ToolArguments(observed) => observed.clone(),
+            _ => None,
+        };
         let artifact_kind = match kind {
-            ArtifactKind::Evidence => "ProviderEvidence",
+            ArtifactKind::Evidence | ArtifactKind::ToolArguments(_) => "ProviderEvidence",
             ArtifactKind::NativeContinuation => {
                 devworks_core::services::artifacts::derivation::DerivedKind::ProviderNativeContinuation
                     .as_str()
@@ -380,6 +386,7 @@ impl ProviderSink {
                             "sessionId": attempt.session_id,
                             "sourceContext": source_context,
                             "workId": attempt.work_id,
+                            (skill_delivery::SKILL_READ_FIELD): skill_read,
                             "dispatch": accounting::snapshot(&attempt)?.dispatch
                         }),
                         scope,
@@ -435,12 +442,17 @@ impl ProviderSink {
             }
             self.delegate_calls += 1;
         }
+        let skill_read = if skill_delivery::is_skill_read(tool.capability_id.as_str()) {
+            skill_delivery::decode_skill_read(call.arguments_raw.as_bytes())
+        } else {
+            None
+        };
         let arguments = self.artifact(
             attempt,
             call.arguments_raw.as_bytes(),
             "Provider tool arguments",
             "application/json",
-            ArtifactKind::Evidence,
+            ArtifactKind::ToolArguments(skill_read),
             fence,
         )?;
         let bytes =
@@ -833,22 +845,52 @@ impl OwnedInferenceSink for ProviderSink {
         let context = self.context.clone();
         let current = attempt.clone();
         let store = self.store.clone();
+        let eval_context =
+            if self.detached == Detached::No && (200..300).contains(&self.http_status) {
+                self.prepared.recorded_context.clone()
+            } else {
+                None
+            };
+        let skill_eligibility = if self.detached == Detached::No {
+            self.prepared.skill_eligibility.clone()
+        } else {
+            None
+        };
+        let role = if eval_context.is_none() && skill_eligibility.is_none() {
+            None
+        } else if context.workspace_reply().is_some() {
+            Some(
+                devworks_core::protocol::Id::new(
+                    devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator.as_str(),
+                )
+                .expect("workspace coordinator ID"),
+            )
+        } else {
+            // Admission already bound this role to the caller's authority revision.
+            skill_delivery::provider_role(&current.role)
+        };
+        let eval_revisions = self.prepared.recorded_revisions.clone();
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &current)?;
             let event = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
-                id: event,
-                actor: current.actor_id,
-                project_id: current.project_id,
-                root_id: current.execution_root_id,
-                operation_id: Some(current.operation_id),
-                aggregate_kind: "provider_result".into(),
+                id: event.clone(),
+                actor: current.actor_id.clone(),
+                project_id: current.project_id.clone(),
+                root_id: current.execution_root_id.clone(),
+                operation_id: Some(current.operation_id.clone()),
+                aggregate_kind: skill_delivery::PROVIDER_RESULT_AGGREGATE.into(),
                 aggregate_id: current.attempt_id.as_str().into(),
                 aggregate_revision: 1,
-                kind: "ProviderResultRecorded".into(),
+                kind: skill_delivery::PROVIDER_RESULT_KIND.into(),
                 payload: json!({
                     "outcome": result.outcome.map(|o| o.label()),
                     "attemptId": result.attempt_id,
+                    "sessionId": current.session_id,
+                    "evalRole": role,
+                    (skill_delivery::CONTEXT_FIELD): eval_context,
+                    (skill_delivery::ELIGIBILITY_FIELD): skill_eligibility,
+                    (skill_delivery::REVISIONS_FIELD): eval_revisions,
                     "binding": result.binding,
                     "turnStartSequence": result.turn_start_sequence,
                     "sourceContext": result.source_context,
@@ -859,6 +901,23 @@ impl OwnedInferenceSink for ProviderSink {
                     "retryAtMs": result.retry_at_ms
                 }),
             })?;
+            if let Some(session) = current.session_id
+                && (eval_context.is_some() || skill_eligibility.is_some())
+            {
+                let observation = EventId(tx.new_id(IdKind::Event));
+                tx.history().append(NewEvent {
+                    id: observation,
+                    actor: current.actor_id,
+                    project_id: current.project_id,
+                    root_id: current.execution_root_id,
+                    operation_id: Some(current.operation_id),
+                    aggregate_kind: skill_delivery::EVAL_SESSION_AGGREGATE.into(),
+                    aggregate_id: session.as_str().into(),
+                    aggregate_revision: 1,
+                    kind: skill_delivery::NATIVE_CONTEXT_KIND.into(),
+                    payload: json!({"providerResultId":event,"attemptId":current.attempt_id}),
+                })?;
+            }
             Ok(())
         })
     }

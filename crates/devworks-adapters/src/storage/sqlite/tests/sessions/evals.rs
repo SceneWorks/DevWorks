@@ -797,3 +797,487 @@ fn a_work_source_changed_after_preparation_refuses_stale_evidence_without_losing
         1
     );
 }
+
+fn measured_turn(
+    fx: &Fx,
+    session: &str,
+    attempt: &str,
+    context_revision: &str,
+    tokens: u64,
+    sources: &[(&str, &str, &str)],
+    calls: Vec<Value>,
+) {
+    let first = fx.session(session).next_sequence;
+    let mut response = assistant("observed", false);
+    response["attemptId"] = json!(attempt);
+    let entries = std::iter::once(response)
+        .chain(calls)
+        .enumerate()
+        .map(|(i, body)| entry(&format!("{attempt}-{i}"), first + i as i64, body))
+        .collect();
+    accepted(fx.append(
+        &fx.worker("agent-a", session),
+        SessionBatch::entries(tbatch(attempt, session, 0, first, entries)),
+    ));
+    let event = NewEvent {
+        id: devworks_core::protocol::EventId(id(&format!("event-{attempt}"))),
+        actor: actor("agent-a"),
+        project_id: Some(project("project-a")),
+        root_id: Some(root("root-a")),
+        operation_id: None,
+        aggregate_kind: "provider_result".into(),
+        aggregate_id: attempt.into(),
+        aggregate_revision: 1,
+        kind: "ProviderResultRecorded".into(),
+        payload: json!({
+            "sessionId": session, "attemptId": attempt, "binding": binding(),
+            "turnStartSequence": first - 1, "evalRole": "worker",
+            "evalSkillEligibility": {"projectId":"project-a","revisions":
+                sources.iter().map(|(id, revision, _)| json!({
+                    "instructionId": id, "revision": revision,
+                })).collect::<Vec<_>>()},
+            "evalRevisions": {"roleRevision":"role-7","routingRevision":context_revision,"appRevision":"app-1"},
+            "evalContext": {
+                "tokenEstimate": tokens, "roleInstructionDigest": format!("prompt-{tokens}"),
+                "sources": sources.iter().map(|(id, revision, disposition)| json!({
+                    "skill": {"instructionId": id, "revision": revision},
+                    "disposition": disposition,
+                })).collect::<Vec<_>>(),
+            },
+        }),
+    };
+    fx.write(move |tx| tx.history().append(event));
+}
+
+#[test]
+fn skill_delivery_report_uses_distinct_sessions_and_preserves_unavailable_coverage() {
+    use devworks_core::services::evals::skill_delivery::{
+        AlwaysOnRevision, SkillDeliveryPeriod, SkillDeliveryScope,
+    };
+
+    let fx = fixture();
+    for session in [
+        "session-b",
+        "session-mixed",
+        "session-legacy",
+        "session-unseen",
+    ] {
+        fx.seed_session(session, "agent-a", Some("root-a"));
+    }
+    fx.h.set_now(T0 + 1);
+    fx.store
+        .with_writer_connection(|connection| {
+            // Production writes immutable provenance at artifact publication. This fixture assigns
+            // it to the arguments artifact seeded by the shared SQLite session fixture.
+            super::super::super::conn::db(
+                connection.execute(
+                    "UPDATE artifacts SET provenance_json=?1 WHERE id='artifact-a'",
+                    [json!({"principalKind":"Host","derived":{
+                        "kind":"ProviderEvidence","sessionId":"session-a","attemptId":"turn-a",
+                        "evalSkillRead":{"instructionId":"skill-a","revision":"1"}
+                    }})
+                    .to_string()],
+                ),
+            )
+        })
+        .unwrap();
+    let reads: Vec<_> = ["open-a", "open-again"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut call = call(name, i as u32);
+            call["capabilityId"] = json!("devworks-query/skills.read");
+            call["call"]["attemptId"] = json!("turn-a");
+            json!({"kind":"ToolCallRecorded","toolCall":call})
+        })
+        .collect();
+    let sources = [
+        ("skill-a", "1", "Included"),
+        ("skill-unreachable", "3", "Omitted"),
+        ("skill-unopened", "4", "Truncated"),
+    ];
+    measured_turn(&fx, "session-a", "turn-a", "context-1", 10, &sources, reads);
+    measured_turn(
+        &fx,
+        "session-b",
+        "turn-b",
+        "context-1",
+        21,
+        &sources,
+        vec![],
+    );
+    measured_turn(
+        &fx,
+        "session-mixed",
+        "turn-m1",
+        "context-1",
+        10,
+        &sources,
+        vec![],
+    );
+    measured_turn(
+        &fx,
+        "session-mixed",
+        "turn-m2",
+        "context-2",
+        70,
+        &[("skill-a", "2", "Included")],
+        vec![],
+    );
+    accepted(fx.append(
+        &fx.worker("agent-a", "session-legacy"),
+        SessionBatch::entries(tbatch(
+            "legacy",
+            "session-legacy",
+            0,
+            1,
+            vec![entry(
+                "legacy-entry",
+                1,
+                assistant("retained text only", false),
+            )],
+        )),
+    ));
+    fx.write(|tx| {
+        tx.actors().register(
+            &actor("external-client"),
+            PrincipalKind::McpClient,
+            "External",
+        )?;
+        for project_id in ["project-a", "project-b"] {
+            tx.history().append(NewEvent {
+                id: devworks_core::protocol::EventId(id(&format!("external-{project_id}"))),
+                actor: actor("external-client"),
+                project_id: Some(project(project_id)),
+                root_id: None,
+                operation_id: None,
+                aggregate_kind: "command".into(),
+                aggregate_id: format!("command-{project_id}"),
+                aggregate_revision: 1,
+                kind: "CommandDecided".into(),
+                payload: json!({}),
+            })?;
+        }
+        Ok(())
+    });
+    fx.h.set_now(T0 + 10);
+    measured_turn(
+        &fx,
+        "session-b",
+        "excluded",
+        "context-3",
+        100,
+        &[("skill-a", "9", "Included")],
+        vec![],
+    );
+    let before = fx.read(|snapshot| Ok(snapshot.stamp().committed_sequence));
+    let grader = EvalService::new(fx.h.ids.clone(), fx.h.clock.clone());
+    let report = grader
+        .skill_delivery_report(
+            fx.store.as_ref(),
+            &SkillDeliveryScope::Project(project("project-a")),
+            SkillDeliveryPeriod {
+                start_ms: T0,
+                end_ms: T0 + 10,
+            },
+            &ReadOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(report.source_watermark, before);
+    assert_eq!(
+        fx.read(|snapshot| Ok(snapshot.stamp().committed_sequence)),
+        before
+    );
+    assert_eq!(report.native_sessions, 5);
+    assert_eq!(report.external_mcp_records_evidence_unavailable, 1);
+    assert_eq!(report.delivery_evidence_unavailable, 2);
+    assert_eq!(report.opening_evidence_unavailable, 2);
+    assert_eq!(report.always_on_evidence_unavailable, 2);
+    let skill = |id: &str, rev| {
+        report
+            .skills
+            .iter()
+            .find(|row| row.skill.instruction_id.as_str() == id && row.skill.revision.get() == rev)
+            .unwrap()
+    };
+    let seen = skill("skill-a", 1);
+    assert_eq!(seen.eligible_sessions, 3);
+    assert_eq!(seen.delivery_observed_sessions, 3);
+    assert_eq!(seen.delivered_sessions, 3);
+    assert_eq!(seen.opening_observed_sessions, 3);
+    assert_eq!(seen.opened_sessions, 1);
+    assert!(!seen.unused);
+    let omitted = skill("skill-unreachable", 3);
+    assert!(omitted.unreachable && omitted.unused);
+    assert_eq!(omitted.delivery_observed_sessions, 3);
+    let truncated = skill("skill-unopened", 4);
+    assert_eq!(truncated.delivered_sessions, 3);
+    assert!(!truncated.unreachable && truncated.unused);
+    assert_eq!(report.skills.len(), 4);
+    assert_eq!(report.always_on.len(), 2);
+    let exact = report
+        .always_on
+        .iter()
+        .find(|row| matches!(row.revision, AlwaysOnRevision::Exact { .. }))
+        .unwrap();
+    assert_eq!(exact.session_count, 2);
+    assert_eq!(
+        (exact.min_tokens, exact.median_tokens, exact.max_tokens),
+        (10, 15.5, 21)
+    );
+    let mixed = report
+        .always_on
+        .iter()
+        .find(|row| matches!(row.revision, AlwaysOnRevision::Mixed))
+        .unwrap();
+    assert_eq!(
+        (mixed.session_count, mixed.min_tokens, mixed.max_tokens),
+        (1, 70, 70)
+    );
+}
+
+#[test]
+fn skill_delivery_report_uses_the_recorded_result_for_an_unversioned_read() {
+    use devworks_core::services::evals::skill_delivery::{SkillDeliveryPeriod, SkillDeliveryScope};
+
+    let fx = fixture();
+    fx.seed_session("session-pending", "agent-a", Some("root-a"));
+    let skill_call = |attempt: &str, argument: &str| {
+        let mut call = call("unversioned", 0);
+        call["call"]["attemptId"] = json!(attempt);
+        call["capabilityId"] = json!("devworks/skills.read");
+        call["arguments"]["artifactId"] = json!(argument);
+        call["arguments"]["versionId"] = json!(format!("version-{argument}"));
+        call
+    };
+    let resolved = skill_call("turn-resolved", "arguments-resolved");
+    let pending = skill_call("turn-pending", "arguments-pending");
+    let recorded_target = json!({"instructionId":"skill-a","revision":null});
+    let call_key = resolved["call"].clone();
+    fx.write(move |tx| {
+        let artifact = tx.artifacts().artifact(&id("artifact-a"))?.unwrap();
+        let version = tx.artifacts().version(&id("version-a"))?.unwrap();
+        for (name, derived) in [
+            (
+                "arguments-resolved",
+                json!({"kind":"ProviderEvidence","sessionId":"session-a",
+                "attemptId":"turn-resolved","evalSkillRead":recorded_target}),
+            ),
+            (
+                "arguments-pending",
+                json!({"kind":"ProviderEvidence","sessionId":"session-pending",
+                "attemptId":"turn-pending","evalSkillRead":recorded_target}),
+            ),
+            (
+                "skill-result",
+                json!({"kind":"ToolResult","sessionId":"session-a","call":call_key,
+                "evalSkillRead":{"instructionId":"skill-a","revision":"2"}}),
+            ),
+        ] {
+            let mut artifact = artifact.clone();
+            artifact.id = id(name);
+            artifact.current_version_id = None;
+            artifact.provenance = json!({"principalKind":"Host","derived":derived});
+            tx.artifacts().insert_artifact(&artifact)?;
+            let mut version = version.clone();
+            version.id = id(&format!("version-{name}"));
+            version.artifact_id = artifact.id.clone();
+            tx.artifacts().insert_version(&version)?;
+            artifact.current_version_id = Some(version.id);
+            tx.artifacts().update_artifact(&artifact)?;
+        }
+        Ok(())
+    });
+    let mut response = art();
+    response["artifactId"] = json!("skill-result");
+    response["versionId"] = json!("version-skill-result");
+    measured_turn(
+        &fx,
+        "session-a",
+        "turn-resolved",
+        "old-context",
+        21,
+        &[("skill-a", "1", "Included")],
+        vec![
+            json!({"kind":"ToolCallRecorded","toolCall":resolved}),
+            json!({"kind":"ToolResponseRecorded","call":resolved["call"],
+                "outcome":{"kind":"Completed","artifacts":[response]}}),
+        ],
+    );
+    measured_turn(
+        &fx,
+        "session-a",
+        "turn-adopted",
+        "new-context",
+        22,
+        &[("skill-a", "2", "Included")],
+        vec![],
+    );
+    measured_turn(
+        &fx,
+        "session-pending",
+        "turn-pending",
+        "old-context",
+        21,
+        &[("skill-a", "1", "Included")],
+        vec![json!({"kind":"ToolCallRecorded","toolCall":pending})],
+    );
+    let report = EvalService::new(fx.h.ids.clone(), fx.h.clock.clone())
+        .skill_delivery_report(
+            fx.store.as_ref(),
+            &SkillDeliveryScope::Project(project("project-a")),
+            SkillDeliveryPeriod {
+                start_ms: T0,
+                end_ms: T0 + 1,
+            },
+            &ReadOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(report.opening_evidence_unavailable, 1);
+    let old = &report.skills[0];
+    assert_eq!(old.skill.revision.get(), 1);
+    assert_eq!(
+        (
+            old.eligible_sessions,
+            old.opening_observed_sessions,
+            old.opened_sessions
+        ),
+        (2, 1, 0)
+    );
+    assert!(!old.unused);
+    let new = &report.skills[1];
+    assert_eq!(new.skill.revision.get(), 2);
+    assert_eq!(new.opened_sessions, 1);
+}
+
+#[test]
+fn skill_delivery_query_is_authorized_bounded_and_ignores_out_of_period_payloads() {
+    use devworks_core::protocol::records::EvalSkillDeliveryRow;
+
+    let fx = fixture();
+    append_values(
+        &fx,
+        "old",
+        vec![assistant("outside the period", false)],
+        vec![],
+    );
+    // A bad historical payload outside the declared period must never be decoded by this query.
+    fx.store.with_writer_connection(|connection| {
+        super::super::super::conn::db(connection.execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             UPDATE transcript_chunks SET payload_json='invalid' WHERE session_id='session-a' AND seq=1;
+             PRAGMA ignore_check_constraints=OFF;",
+        ))
+    }).unwrap();
+    fx.h.set_now(T0 + 2);
+    measured_turn(
+        &fx,
+        "session-a",
+        "new",
+        "route-1",
+        10,
+        &[("skill-a", "1", "Included"), ("skill-b", "1", "Omitted")],
+        vec![],
+    );
+    let query = |ctx: &InvocationContext, project_id: &str, cursor: Option<&str>| {
+        let mut page = json!({"limit":1});
+        if let Some(cursor) = cursor {
+            page["cursor"] = json!(cursor);
+        }
+        fx.raw_query(ctx, "evals.skill_delivery_report", json!({
+            "protocol":"1.0-draft.1","mode":"Query","schemaRevision":36,"queryId":"report-query",
+            "body":{"kind":"evals.skill_delivery_report","scope":{"kind":"Project","projectId":project_id},
+                "startMs":(T0+1).to_string(),"endMs":(T0+3).to_string(),"page":page}
+        }))
+    };
+    let user = fx.user();
+    let worker = fx.worker("agent-p", "session-a");
+    for caller in [&user, &worker] {
+        let OperationResult::EvalsSkillDeliveryReport { value } =
+            result(query(caller, "project-a", None))
+        else {
+            panic!("expected skill delivery report")
+        };
+        assert_eq!(value.coverage.native_sessions.get(), 1);
+        assert_eq!(value.coverage.delivery_evidence_unavailable.get(), 0);
+        assert_eq!(value.items.0.len(), 1);
+        assert!(matches!(
+            value.items.0[0],
+            EvalSkillDeliveryRow::Skill { .. }
+        ));
+        assert!(value.has_more);
+        let cursor = value.next_cursor.as_ref().unwrap();
+        let OperationResult::EvalsSkillDeliveryReport { value: next } =
+            result(query(caller, "project-a", Some(&cursor.0)))
+        else {
+            panic!("expected next page")
+        };
+        assert_ne!(
+            serde_json::to_value(&value.items).unwrap(),
+            serde_json::to_value(next.items).unwrap()
+        );
+    }
+    assert!(matches!(
+        query(&worker, "project-b", None),
+        DomainQueryReply::Rejected { .. }
+    ));
+}
+
+#[test]
+fn skill_delivery_context_groups_use_route_and_app_witnesses_instead_of_prompt_bytes() {
+    use devworks_core::services::evals::skill_delivery::{
+        AlwaysOnRevision, SkillDeliveryPeriod, SkillDeliveryScope,
+    };
+
+    let fx = fixture();
+    fx.seed_session("session-app", "agent-a", Some("root-a"));
+    fx.seed_session("session-stable", "agent-a", Some("root-a"));
+    for (session, attempt, route, tokens) in [
+        ("session-a", "route-before", "route-1", 10),
+        ("session-a", "route-after", "route-2", 10),
+        ("session-app", "app-before", "route-1", 10),
+        ("session-app", "app-after", "route-1", 10),
+        ("session-stable", "prompt-short", "route-1", 10),
+        ("session-stable", "prompt-long", "route-1", 25),
+    ] {
+        measured_turn(
+            &fx,
+            session,
+            attempt,
+            route,
+            tokens,
+            &[("skill-a", "1", "Included")],
+            vec![],
+        );
+    }
+    fx.store.with_writer_connection(|connection| {
+        super::super::super::conn::db(connection.execute(
+            "UPDATE events SET payload_json=json_set(payload_json,'$.evalRevisions.appRevision','app-2') WHERE aggregate_kind='provider_result' AND aggregate_id='app-after'",
+            [],
+        ))
+    }).unwrap();
+    let report = EvalService::new(fx.h.ids.clone(), fx.h.clock.clone())
+        .skill_delivery_report(
+            fx.store.as_ref(),
+            &SkillDeliveryScope::Project(project("project-a")),
+            SkillDeliveryPeriod {
+                start_ms: T0,
+                end_ms: T0 + 1,
+            },
+            &ReadOptions::default(),
+        )
+        .unwrap();
+    let mixed = report
+        .always_on
+        .iter()
+        .find(|group| matches!(group.revision, AlwaysOnRevision::Mixed))
+        .unwrap();
+    assert_eq!(mixed.session_count, 2);
+    let exact = report
+        .always_on
+        .iter()
+        .find(|group| matches!(group.revision, AlwaysOnRevision::Exact { .. }))
+        .unwrap();
+    assert_eq!(exact.session_count, 1);
+    assert_eq!(exact.median_tokens, 25.0);
+}

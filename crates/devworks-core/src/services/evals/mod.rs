@@ -6,6 +6,7 @@ pub mod automatic;
 mod mcp;
 pub mod records;
 pub mod rubric;
+pub mod skill_delivery;
 
 use crate::context::InvocationContext;
 use crate::fingerprint::sha256_hex;
@@ -32,11 +33,12 @@ use crate::services::kernel::{
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
-pub const OPERATIONS: [&str; 4] = [
+pub const OPERATIONS: [&str; 5] = [
     "evals.grade",
     "evals.results",
     "evals.grade_mcp_command",
     "evals.mcp_results",
+    "evals.skill_delivery_report",
 ];
 /// Bounds retained evidence, never silently removes instances from coverage.
 const REPORT_BYTES: usize = 512 * 1024;
@@ -48,10 +50,15 @@ const REPORT_PAGE: u32 = 8;
 pub struct EvalService {
     ids: Arc<dyn IdSource>,
     clock: Arc<dyn Clock>,
+    recorded_artifacts: Option<Arc<crate::services::artifacts::ArtifactService>>,
 }
 impl EvalService {
     pub fn new(ids: Arc<dyn IdSource>, clock: Arc<dyn Clock>) -> Self {
-        Self { ids, clock }
+        Self {
+            ids,
+            clock,
+            recorded_artifacts: None,
+        }
     }
     fn correlation(&self) -> CorrelationId {
         CorrelationId(self.ids.next_id(IdKind::Correlation))
@@ -841,6 +848,9 @@ impl QueryHandler for EvalService {
         let result = (|| -> Result<_, Failure> {
             if let OperationInput::Evals(ops::Input::McpResults(input)) = query.input() {
                 return mcp::results(snapshot, ctx, input);
+            }
+            if let OperationInput::Evals(ops::Input::SkillDeliveryReport(input)) = query.input() {
+                return self.skill_delivery_query(snapshot, ctx, input);
             }
             let OperationInput::Evals(ops::Input::Results(input)) = query.input() else {
                 return Err(

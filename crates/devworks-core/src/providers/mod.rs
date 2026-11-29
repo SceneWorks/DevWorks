@@ -77,6 +77,12 @@ pub struct PreparedRequest {
     pub response_mode: ResponseMode,
     pub tools: Vec<PreparedTool>,
     pub embedding_dimensions: Option<u32>,
+    /// Content-free projection of the validated instructions carried by this generation request.
+    pub recorded_context: Option<crate::services::evals::skill_delivery::RecordedProviderContext>,
+    /// The native guard independently qualifies the skill revisions allowed for this request.
+    pub skill_eligibility: Option<crate::services::evals::skill_delivery::SkillEligibility>,
+    /// Exact native revision witnesses captured alongside the admitted generation.
+    pub recorded_revisions: Option<crate::services::evals::skill_delivery::RecordedNativeRevisions>,
     /// Stable per-session affinity for provider-specific send-time headers.
     pub session_key: Option<String>,
     /// Every exact source read, for the host's final current-visibility/metadata fence.

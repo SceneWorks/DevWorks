@@ -12,6 +12,13 @@ use std::{
     path::Path,
 };
 
+/// Host guidance after the role text when the selected tools span several windows. It is not
+/// part of the role: adopting a changed role keeps it.
+pub const TOOL_WINDOW_NOTICE: &str = "Selected tools are presented in successive windows. A completed \
+    response may be followed by another turn with the remaining tools \
+    before the assignment closes. If a needed tool is absent, state the \
+    intended operation and continue when the next window appears.";
+
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_SOURCES: usize = 128;
 const MAX_TOTAL_BYTES: usize = 512 * 1024;

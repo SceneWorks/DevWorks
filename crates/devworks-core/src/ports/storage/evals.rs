@@ -63,12 +63,37 @@ pub trait EvalRead {
         project: &ProjectId,
         configuration: &str,
     ) -> Result<(i64, i64, i64), StorageError>;
+    /// Native attempt and package skill read witnesses, indexed by the durable session.
+    fn session_eval_events(
+        &self,
+        session: &Id,
+        start_ms: i64,
+        end_ms: i64,
+        after: i64,
+        limit: u16,
+    ) -> Result<Vec<EventRecord>, StorageError>;
+    /// Older package broker records do not identify the originating session. When such a
+    /// record lies in the selected project/time, a native no-open claim lacks evidence.
+    fn unlinked_package_skill_reads(
+        &self,
+        project: Option<&ProjectId>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<bool, StorageError>;
     /// A decided command of a registered historical MCP client in the exact project.
     fn mcp_command_event(
         &self,
         project: &ProjectId,
         command: &Id,
     ) -> Result<Option<EventRecord>, StorageError>;
+    /// Count durable external work records within a half-open UTC period. DevWorks does not
+    /// record an external conversation ID, so the denominator is command records, not sessions.
+    fn mcp_command_count(
+        &self,
+        project: Option<&ProjectId>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<u64, StorageError>;
     /// Keyset page of external commands lacking final evidence for this measurement.
     fn mcp_command_events(
         &self,

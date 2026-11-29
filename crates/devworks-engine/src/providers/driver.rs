@@ -86,6 +86,17 @@ impl ProviderComposition {
         )));
         self
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_skill_source(
+        self,
+        store: Arc<dyn ApplicationStore>,
+        skills: Arc<devworks_core::services::instructions::InstructionService>,
+    ) -> Self {
+        self.with_instruction_guard(Arc::new(
+            crate::instruction_guard::InstructionGuard::new(store, None).with_skills(Some(skills)),
+        ))
+    }
+
     pub(crate) fn with_instruction_guard(
         mut self,
         guard: Arc<crate::instruction_guard::InstructionGuard>,
@@ -356,9 +367,12 @@ impl NativeProviders {
         ctx: &InvocationContext,
         context: &devworks_core::protocol::provider::ArtifactRef,
         targets: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<
+        Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
+        StorageError,
+    > {
         let Some(guard) = &self.composition.instruction_guard else {
-            return Ok(());
+            return Ok(None);
         };
         let bytes = self
             .artifacts
@@ -374,11 +388,14 @@ impl NativeProviders {
         ctx: &InvocationContext,
         request: &InferenceRequest,
         targets: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<
+        Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
+        StorageError,
+    > {
         if let InferenceInput::Generation { context, .. } = &request.input {
             self.verify_instruction_material(ctx, context, targets)
         } else {
-            Ok(())
+            Ok(None)
         }
     }
     /// Explicit host-qualified declarations, including Unknown support. Every request still
@@ -1239,6 +1256,7 @@ impl NativeProviders {
             model_id: attempt.catalog_model_id.clone(),
             context_epoch,
         };
+        let model_revision = model.as_ref().map(|model| model.revision);
         let upstream =
             super::wire_model::registered_upstream(&connection, model.as_ref(), &bound.query)?;
         let capabilities = self.capabilities(
@@ -1261,14 +1279,14 @@ impl NativeProviders {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| invalid("current OpenRouter policy"))?;
-        self.verify_instruction_context(context, request, targets)?;
+        let skill_eligibility = self.verify_instruction_context(context, request, targets)?;
         let materials = OwnedMaterials {
             store: self.store.as_ref(),
             artifacts: self.artifacts.as_ref(),
             context,
             schemas: self.schemas.as_ref(),
         };
-        let prepared = encode::prepare(
+        let mut prepared = encode::prepare(
             identity,
             request,
             &capabilities,
@@ -1281,6 +1299,78 @@ impl NativeProviders {
             },
         )
         .map_err(|_| invalid("provider request materialization refused"))?;
+        if let Some(delivery) = &prepared.recorded_context {
+            use devworks_core::services::evals::skill_delivery::{
+                RecordedNativeRevisions, provider_role,
+            };
+            let role_revision =
+                read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    use devworks_core::settings::catalog::AgentRole;
+                    let role = if context.workspace_reply().is_some() {
+                        Some(AgentRole::WorkspaceCoordinator)
+                    } else {
+                        provider_role(&attempt.role).and_then(|id| AgentRole::parse(id.as_str()))
+                    };
+                    let Some(role) = role else { return Ok(None) };
+                    let effective = devworks_core::settings::service::role_instructions(
+                        read.configuration(),
+                        role,
+                        attempt.project_id.as_ref(),
+                    )
+                    .ok();
+                    let digest = &delivery.role_instruction_digest;
+                    if let Some(effective) =
+                        effective.filter(|role| sha256_hex(role.text.as_bytes()) == *digest)
+                    {
+                        let scope = devworks_core::ports::storage::ConfigScope::from(
+                            &effective.source.source_scope,
+                        );
+                        let role_item =
+                            devworks_core::services::instructions::role_item_id(role, &scope);
+                        if let Some(revision) = read
+                            .instructions()
+                            .instruction_item(&role_item)?
+                            .and_then(|item| item.active_revision)
+                            && let Some(source) = read
+                                .instructions()
+                                .instruction_revision(&role_item, revision)?
+                            && source.content["sha256"].as_str() == Some(digest.as_str())
+                        {
+                            return Ok(Some(format!("{}:{}", role_item.as_str(), revision)));
+                        }
+                        return Ok(Some(format!(
+                            "{}:{}",
+                            scope.key(),
+                            effective.source.revision.get()
+                        )));
+                    }
+                    // The initial assignment may still be on the role saved at launch.
+                    if let Some(assignment) = attempt.assignment_id.as_ref()
+                        && let Some(source) = read.runs().agent_assignment_context(assignment)?
+                        && sha256_hex(source.role_instructions.as_bytes()) == *digest
+                    {
+                        return Ok(Some(source.role_revisions.to_string()));
+                    }
+                    Ok(None)
+                })
+                .unwrap_or(None);
+            let routing_revision =
+                devworks_core::fingerprint::canonical_digest(&serde_json::json!({
+                    "model": attempt.catalog_model_id, "modelRevision": model_revision,
+                    "connection": connection.id, "connectionRevision": connection.revision,
+                    "accountRevision": connection.account_revision, "selection": bound.selection,
+                }))
+                .map_err(|_| invalid("admitted routing revision"))?;
+            let app_revision = option_env!("DEVWORKS_RELEASE_BUILD")
+                .or(option_env!("GITHUB_SHA"))
+                .unwrap_or(concat!("devworks/", env!("CARGO_PKG_VERSION")));
+            prepared.recorded_revisions = Some(RecordedNativeRevisions {
+                role_revision,
+                routing_revision,
+                app_revision: app_revision.into(),
+            });
+        }
+        prepared.skill_eligibility = skill_eligibility;
         Ok((prepared, connection))
     }
 }

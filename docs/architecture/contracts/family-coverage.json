@@ -1,10 +1,10 @@
 {
   "status": "All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage",
   "date": "2026-11-24",
-  "catalogSha256": "8b625917214a4e0bd7d89cb45d6131bcaaf9d6054cf351185a83c5c4564b7e87",
+  "catalogSha256": "193bb89ce8ef336cde835b3b052217fcc8e9a95c4406b0a95562707ba1bfe05d",
   "familyCount": 50,
-  "operationCount": 395,
-  "concreteInputCandidates": 395,
+  "operationCount": 396,
+  "concreteInputCandidates": 396,
   "domainInputsPending": 0,
   "families": [
     {
@@ -21069,6 +21069,53 @@
           "authority": "Scoped",
           "effect": "Local",
           "semanticRules": "Page immutable reports for an attributed incoming MCP command of the selected project. Current project access is required. Revoking an MCP client preserves its historical evidence.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 36,
+          "operation": "evals.skill_delivery_report",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.skill_delivery_report",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.skill_delivery_report"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.skill_delivery_report"
+          },
+          "resultValueType": "EvalSkillDeliveryPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 36,
+              "inputSchema": "domain-request.r36.schema.json",
+              "resultSchema": "operation-result.r36.schema.json",
+              "queryReplySchema": "domain-query-reply.r36.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Measure recorded skill eligibility, delivery and reads, and always-on context estimates for one visible workspace or project during a half-open UTC period. Outputs are paged from one read-only history snapshot. Missing native evidence and external MCP command records remain visible in coverage. No inference.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",

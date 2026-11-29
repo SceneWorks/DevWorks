@@ -520,13 +520,19 @@ fn application(
             action,
             name: admitted.descriptor.name,
             digest: &digest,
-            detail: json!({}),
+            detail: if admitted.descriptor.name == "skills.read" {
+                json!({(devworks_core::services::evals::skill_delivery::SKILL_READ_FIELD):
+                    devworks_core::services::evals::skill_delivery::decode_skill_read(&bytes)})
+            } else {
+                json!({})
+            },
         },
     )?;
     // A command's final decision is made under the invocation's revocation lock (as a state
     // compare-and-set is): a cancelled or expired invocation never applies one afterwards. Its
     // preparation (a retained receive's wait) runs outside the lock and stops when the
     // invocation is revoked, so the revocation and `host.cancel` are never held behind it.
+    let admitted_name = admitted.descriptor.name;
     let ended = decide(
         &*gateway,
         &admitted,
@@ -549,12 +555,21 @@ fn application(
             Err(error)
         }
         Ended::Answered(state, reply) => {
+            use devworks_core::services::evals::skill_delivery::{SKILL_READ_FIELD, opened_skill};
+            let skill_result = if admitted_name == "skills.read" {
+                serde_json::from_slice(&reply)
+                    .ok()
+                    .as_ref()
+                    .and_then(opened_skill)
+            } else {
+                None
+            };
             let produced = publish(
                 host,
                 &ports.artifacts,
                 principal,
                 &operation,
-                Journaling::Settle(state, json!({})),
+                Journaling::Settle(state, json!({(SKILL_READ_FIELD): skill_result})),
                 &reply,
             )
             .map_err(|e| {
@@ -711,6 +726,8 @@ pub(super) fn journal(
         if let (Some(fields), Value::Object(more)) = (payload.as_object_mut(), detail) {
             fields.extend(more);
         }
+        let observed_target =
+            payload[devworks_core::services::evals::skill_delivery::SKILL_READ_FIELD].clone();
         tx.operations().record_intent(NewOperation {
             id: operation.clone(),
             root_id: principal.as_ref().and_then(|p| p.root_id().cloned()),
@@ -730,10 +747,15 @@ pub(super) fn journal(
             OperationState::Dispatching,
             None,
         )?;
+        use devworks_core::services::evals::skill_delivery as skill_eval;
+        let skill_session = match principal.as_ref().and_then(|p| p.session_id()) {
+            Some(session) if name == "skills.read" => tx.sessions().session(session)?,
+            _ => None,
+        };
         let event = EventId(tx.new_id(IdKind::Event));
         tx.history().append(NewEvent {
             id: event,
-            actor,
+            actor: actor.clone(),
             project_id: principal.as_ref().and_then(|p| p.project_id().cloned()),
             root_id: principal.as_ref().and_then(|p| p.root_id().cloned()),
             operation_id: Some(operation.clone()),
@@ -742,8 +764,23 @@ pub(super) fn journal(
             aggregate_revision: dispatching.revision,
             kind: "PackageBrokerCallStarted".into(),
             payload: json!({"operation": name, "actionKey": action,
-                "invocationOperationId": invocation}),
+                "invocationOperationId": invocation, "evalLinked": skill_session.is_some()}),
         })?;
+        if let Some(session) = skill_session {
+            let event = EventId(tx.new_id(IdKind::Event));
+            tx.history().append(NewEvent {
+                id: event,
+                actor,
+                project_id: session.project_id,
+                root_id: session.root_id,
+                operation_id: Some(operation.clone()),
+                aggregate_kind: skill_eval::EVAL_SESSION_AGGREGATE.into(),
+                aggregate_id: session.id.as_str().into(),
+                aggregate_revision: 1,
+                kind: skill_eval::PACKAGE_SKILL_READ_KIND.into(),
+                payload: json!({(skill_eval::SKILL_READ_FIELD): observed_target}),
+            })?;
+        }
         Ok(None)
     });
     match written {

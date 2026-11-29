@@ -189,6 +189,31 @@ macro_rules! eval_reads {
                 ))
             }
 
+            fn session_eval_events(
+                &self, session: &Id, start_ms: i64, end_ms: i64, after: i64, limit: u16,
+            ) -> Result<Vec<EventRecord>, StorageError> {
+                page_limit(limit)?;
+                let mut stmt = db(self.conn.prepare_cached(&format!(
+                    "SELECT {EVENT_COLUMNS} FROM events
+                     WHERE aggregate_kind='eval_session' AND aggregate_id=?1
+                       AND seq>?2 AND created_at>=?3 AND created_at<?4 ORDER BY seq LIMIT ?5",
+                )))?;
+                let rows = db(stmt.query_map(params![session.as_str(),after,start_ms,end_ms,limit], event_row))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(event_of).collect()
+            }
+
+            fn unlinked_package_skill_reads(
+                &self, project: Option<&ProjectId>, start_ms: i64, end_ms: i64,
+            ) -> Result<bool, StorageError> {
+                db(db(self.conn.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM events
+                     WHERE aggregate_kind='package' AND kind='PackageBrokerCallStarted'
+                       AND project_id IS ?1 AND created_at>=?2 AND created_at<?3
+                       AND json_extract(payload_json,'$.operation')='skills.read'
+                       AND json_extract(payload_json,'$.evalLinked') IS NOT 1 LIMIT 1)",
+                ))?.query_row(params![project.map(|project| project.0.as_str()),start_ms,end_ms], |row| row.get(0)))
+            }
+
             fn mcp_command_event(
                 &self,
                 project: &ProjectId,
@@ -201,6 +226,22 @@ macro_rules! eval_reads {
                 )?
                 .into_iter()
                 .next())
+            }
+
+            fn mcp_command_count(
+                &self,
+                project: Option<&ProjectId>,
+                start_ms: i64,
+                end_ms: i64,
+            ) -> Result<u64, StorageError> {
+                let count: i64 = db(db(self.conn.prepare_cached(
+                    "SELECT COUNT(*) FROM (SELECT id AS mcp_actor FROM actors WHERE kind='mcp_client')
+                     CROSS JOIN events INDEXED BY event_external_eval_candidates
+                     WHERE actor_id=mcp_actor AND aggregate_kind='command' AND kind='CommandDecided'
+                       AND project_id IS NOT NULL AND (?1 IS NULL OR project_id=?1)
+                       AND created_at>=?2 AND created_at<?3",
+                ))?.query_row(params![project.map(|p| p.0.as_str()), start_ms, end_ms], |row| row.get(0)))?;
+                Ok(count as u64)
             }
 
             fn mcp_command_events(

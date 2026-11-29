@@ -23,6 +23,7 @@ use devworks_core::{
     registry::{Envelope, Mode, OperationDescriptor, SchemaRevision},
     services::{
         artifacts::{ArtifactService, host::HostArtifactPublication, version_ref},
+        evals::skill_delivery::{RecordedSkillRead, SKILL_READ_FIELD, opened_skill},
         sessions::{
             transcript::{BatchOutcome, SessionBatch, SessionWriter},
             turn,
@@ -1824,6 +1825,7 @@ impl ParkedReceive {
                 &key,
                 outcome,
                 bytes,
+                None,
             )
         })
         .await
@@ -1957,6 +1959,7 @@ pub(crate) fn dispatch_step(
     if cancellation.is_some_and(Cancellation::is_cancelled) {
         return Err(StorageError::Cancelled);
     }
+    let mut skill_read = None;
     let (outcome, bytes) = if call.capability_id.as_str().starts_with("mcp/") {
         let alias = schemas
             .selected_mcp_tools(ctx)?
@@ -2091,6 +2094,7 @@ pub(crate) fn dispatch_step(
                 },
             ) {
                 Ok(reply @ DomainQueryReply::Result { .. }) => {
+                    skill_read = opened_skill(&reply);
                     completed(serde_json::to_vec(&reply).map_err(invalid)?)
                 }
                 Ok(DomainQueryReply::Rejected { fault, .. }) => {
@@ -2154,8 +2158,10 @@ pub(crate) fn dispatch_step(
             Err(_) => failed("tool_invalid_arguments"),
         }
     };
-    record_response(store, artifacts, ctx, session_id, key, outcome, bytes)
-        .map(DispatchStep::Answered)
+    record_response(
+        store, artifacts, ctx, session_id, key, outcome, bytes, skill_read,
+    )
+    .map(DispatchStep::Answered)
 }
 
 /// Records the one response of a dispatched call (staging its result bytes as an artifact).
@@ -2167,6 +2173,7 @@ fn record_response(
     key: &ToolCallKey,
     outcome: ToolOutcome,
     bytes: Option<Vec<u8>>,
+    opened_skill: Option<RecordedSkillRead>,
 ) -> Result<BatchOutcome, StorageError> {
     let staged =
         if let Some(bytes) = &bytes {
@@ -2192,11 +2199,20 @@ fn record_response(
             let scope = session
                 .project_id
                 .map_or(ArtifactScope::Workspace, ArtifactScope::Project);
-            let version = artifacts_for_write.commit_host_bytes_in_scope(tx, staged, HostArtifactPublication {
-                title: "Tool result", media_type: "application/json",
-                provenance: json!({"kind":"ToolResult","sessionId":session_for_write,"call":key_for_write}),
-                scope, owner: ctx_for_write.principal().clone(),
-            })?;
+            let version = artifacts_for_write.commit_host_bytes_in_scope(
+                tx,
+                staged,
+                HostArtifactPublication {
+                    title: "Tool result",
+                    media_type: "application/json",
+                    provenance: json!({
+                        "kind": "ToolResult", "sessionId": session_for_write, "call": key_for_write,
+                        (SKILL_READ_FIELD): opened_skill,
+                    }),
+                    scope,
+                    owner: ctx_for_write.principal().clone(),
+                },
+            )?;
             match &mut outcome {
                 ToolOutcome::Completed { artifacts }
                 | ToolOutcome::OperationAccepted { artifacts, .. } => {
