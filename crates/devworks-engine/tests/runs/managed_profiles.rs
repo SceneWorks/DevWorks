@@ -663,7 +663,11 @@ fn check_plan_profile(change: PlanChange) {
         files: Default::default(),
         source_files: [(
             "review-repository".into(),
-            [("lib.rs".into(), "fn captured_rebuild_contract() {}".into())].into(),
+            [
+                ("lib.rs".into(), "fn captured_rebuild_contract() {}".into()),
+                ("changed.rs".into(), "fn approved_other_bytes() {}".into()),
+            ]
+            .into(),
         )]
         .into(),
         new_paths: Default::default(),
@@ -734,9 +738,15 @@ fn check_plan_profile(change: PlanChange) {
         assert_ne!(p.agent_input(), p.classifier_input());
         let classifier = run.block_on(p.classifier_rendered_context()).unwrap();
         let classifier = json!(classifier).to_string();
-        assert!(classifier.contains("Rubric version") && classifier.contains("Assigned role: PlanReviewer"));
+        assert!(
+            classifier.contains("Rubric version")
+                && classifier.contains("Assigned role: PlanReviewer")
+        );
         assert!(classifier.contains("Project:") && classifier.contains("Work:"));
-        assert!(!classifier.contains("private plan grade") && !classifier.contains("reviewedPlanDigest"));
+        assert!(
+            !classifier.contains("private plan grade")
+                && !classifier.contains("reviewedPlanDigest")
+        );
         assert_ne!(p.classifier_rendered_input(), p.classifier_input());
         run.block_on(p.revalidate()).unwrap();
         profiles.push(Arc::new(p));
@@ -875,19 +885,49 @@ fn check_plan_profile(change: PlanChange) {
             assert!(current.authorize_outbound_task(tx, &first_digest).is_err());
             current.authorize_outbound_task(tx, &outbound_digest)
         });
-        assert!(json!(&continued.context).to_string().contains("Allowed view IDs: review-view-1"));
-        assert!(json!(&continued.context).to_string().contains("Preserve the committed invoice."));
-        assert_eq!(run.block_on(p.outbound_task(0)).unwrap().0.head, continued.head);
+        assert!(
+            json!(&continued.context)
+                .to_string()
+                .contains("Allowed view IDs: review-view-1")
+        );
+        assert!(
+            json!(&continued.context)
+                .to_string()
+                .contains("Preserve the committed invoice.")
+        );
+        assert_eq!(
+            run.block_on(p.outbound_task(0)).unwrap().0.head,
+            continued.head
+        );
         managed_review_witness::record_report(p, &continued, false);
         let query=serde_json::from_value(json!({"protocol":PROTOCOL,"queryId":"managed-review-source","scope":{"kind":"Project","projectId":p.actor().project_id()},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":"lib.rs","startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}})).unwrap();
-        let mut unrelated = serde_json::to_value(&query).unwrap();
-        unrelated["query"]["selection"]["path"] = json!("internal.rs");
-        assert!(
-            run.block_on(
-                p.read_plan_source(app.clone(), serde_json::from_value(unrelated).unwrap())
-            )
-            .is_err()
-        );
+        for path in ["internal.rs", "changed.rs"] {
+            let mut denied = serde_json::to_value(&query).unwrap();
+            denied["query"]["selection"]["path"] = json!(path);
+            let mut native = denied.clone();
+            native["schemaRevision"] = json!(3);
+            native["scope"]["projectId"] = json!(source_reviewer.project_id());
+            let proof = app
+                .query(
+                    &source_reviewer,
+                    "code.source",
+                    native.to_string().as_bytes(),
+                )
+                .unwrap();
+            assert!(
+                json!(proof)
+                    .to_string()
+                    .contains("captured_rebuild_contract"),
+                "normal reviewer can open {path}"
+            );
+            assert!(
+                run.block_on(
+                    p.read_plan_source(app.clone(), serde_json::from_value(denied).unwrap())
+                )
+                .is_err(),
+                "{path} is outside the case's exact public bytes"
+            );
+        }
         let value = run
             .block_on(p.read_plan_source(app.clone(), query))
             .unwrap();
@@ -931,15 +971,21 @@ fn check_plan_profile(change: PlanChange) {
     });
     assert!(parent_view_remains_external.is_none());
     let outcome = read(&**child.store(), |s| {
-        Ok(devworks_core::services::work::plan_review::target_for_assignment(
-            s.work(),
-            &child.actor().root_id().unwrap().0,
-            child.actor().assignment_id().unwrap(),
-        )?.unwrap().0.outcome)
+        Ok(
+            devworks_core::services::work::plan_review::target_for_assignment(
+                s.work(),
+                &child.actor().root_id().unwrap().0,
+                child.actor().assignment_id().unwrap(),
+            )?
+            .unwrap()
+            .0
+            .outcome,
+        )
     });
-    assert!(matches!(outcome, devworks_core::services::work::plan_review::ReviewOutcome::Complete {
-        findings: 0, ..
-    }));
+    assert!(matches!(
+        outcome,
+        devworks_core::services::work::plan_review::ReviewOutcome::Complete { findings: 0, .. }
+    ));
     let completed = child.clone();
     let local_host = principal(
         &**child.store(),
