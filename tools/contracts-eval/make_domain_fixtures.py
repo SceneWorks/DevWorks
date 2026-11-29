@@ -1657,8 +1657,10 @@ for name, mode in [('sessions.list','Query'),('sessions.start','Command'),('sess
  case(f'r33-input-{name}','domain-request.r33',{**request(name,mode),'schemaRevision':33})
  result33={'items':[project_session33],'hasMore':False} if name=='sessions.list' else project_session33
  case(f'r33-result-{name}','operation-result.r33',{'kind':name,'value':result33})
+managed_append=session_case('r3-input-sessions.append_message')
+managed_append.pop('replyRoute')
 case('r33-input-sessions.append_message','session-command-request.r3',
- {**session_case('r3-input-sessions.append_message'),'schemaRevision':33})
+ {**managed_append,'schemaRevision':33})
 case('r33-input-sessions.append_screen_context','domain-request.r33',
  {**session_case('input-sessions.append_screen_context-Command'),'schemaRevision':33})
 for name in ['sessions.append_message','sessions.append_screen_context']:

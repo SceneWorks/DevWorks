@@ -39,13 +39,9 @@ use devworks_core::settings::view::SettingsView;
 use serde_json::Value;
 
 pub const PROTOCOL: &str = "1.0-draft.1";
-/// Workspace artifacts (attachments without a project) need artifact schema revision 3. The
-/// registry lists a newer one for `artifacts.save`; the desktop keeps sending the revision its
-/// workspace saves were written against.
-const WORKSPACE_ARTIFACT_NEGOTIATION: Negotiate = Negotiate::pinned(
-    3,
-    "workspace artifact saves are written against schema revision 3",
-);
+/// Workspace saves and tagged attachments use the revision that introduced those fields.
+const TAGGED_ARTIFACT_NEGOTIATION: Negotiate =
+    Negotiate::pinned(3, "workspace saves and conversation tags use revision 3");
 /// Most rows one page request asks for.
 pub const PAGE_LIMIT: u16 = 200;
 
@@ -639,6 +635,47 @@ pub fn append_message_with_route(
     } else {
         Negotiate::pinned(2, "message append without workspace routing preferences")
     };
+    append_message_frame(
+        backend,
+        session,
+        revision,
+        text,
+        attachments,
+        route,
+        revision_mode,
+    )
+}
+
+pub(crate) fn append_managed_message(
+    backend: &dyn Backend,
+    session: &str,
+    revision: i64,
+    text: &str,
+    attachments: &[ArtifactRef],
+) -> Vec<u8> {
+    append_message_frame(
+        backend,
+        session,
+        revision,
+        text,
+        attachments,
+        None,
+        Negotiate::pinned(
+            devworks_core::services::sessions::INTERACTIVE_SESSION_REVISION,
+            "managed sends check whether the exact assignment still accepts input",
+        ),
+    )
+}
+
+fn append_message_frame(
+    backend: &dyn Backend,
+    session: &str,
+    revision: i64,
+    text: &str,
+    attachments: &[ArtifactRef],
+    route: Option<ConversationRoutePreference>,
+    revision_mode: Negotiate,
+) -> Vec<u8> {
     frame::with(backend, revision_mode, || {
         let mut content = Vec::new();
         if !text.trim().is_empty() {
@@ -733,7 +770,7 @@ pub(crate) fn save_artifact_upload(
     let negotiate = if project.is_some() && tags.is_empty() {
         Negotiate::Initial
     } else {
-        WORKSPACE_ARTIFACT_NEGOTIATION
+        TAGGED_ARTIFACT_NEGOTIATION
     };
     frame::with(backend, negotiate, || {
         let command = ArtifactCommand::Save {
@@ -1372,7 +1409,7 @@ pub fn session_get(backend: &dyn Backend, session: &str) -> Vec<u8> {
     frame::with(
         backend,
         Negotiate::pinned(
-            devworks_core::services::sessions::SCOPED_GET_REVISION,
+            devworks_core::services::sessions::INTERACTIVE_SESSION_REVISION,
             "conversation editing requires authoritative project scope and input availability",
         ),
         || {

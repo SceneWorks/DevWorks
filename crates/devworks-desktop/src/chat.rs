@@ -476,9 +476,11 @@ impl Chat {
             .find(|a| a.local == local)
     }
     pub fn session(&self, id: &str) -> Option<&SessionRecord> {
+        let listed = self.sessions.items.iter().find(|s| s.id.as_str() == id);
         self.linked_sessions
             .get(id)
-            .or_else(|| self.sessions.items.iter().find(|s| s.id.as_str() == id))
+            .filter(|linked| listed.is_none_or(|row| linked.revision.get() >= row.revision.get()))
+            .or(listed)
     }
 
     pub(crate) fn select_workspace(&mut self, id: Option<String>) {

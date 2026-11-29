@@ -30,7 +30,25 @@ pub enum TurnError {
     Worker(String),
 }
 
-pub(crate) const SESSION_ROUTE_PIN: &str = "session_route_pin";
+const SESSION_ROUTE_PIN: &str = "session_route_pin";
+
+pub(crate) fn session_route_changed(
+    session: &devworks_core::protocol::Id,
+    expected: i64,
+    current: i64,
+) -> StorageError {
+    use devworks_core::protocol::{Revision, support::RevisionDimension};
+    let (Ok(expected), Ok(current)) = (Revision::new(expected), Revision::new(current)) else {
+        return StorageError::InvalidRecord("session route pin revision".into());
+    };
+    StorageError::conflict(
+        RevisionDimension::Configuration,
+        SESSION_ROUTE_PIN,
+        session.clone(),
+        expected,
+        current,
+    )
+}
 
 impl From<StorageError> for TurnError {
     fn from(error: StorageError) -> Self {

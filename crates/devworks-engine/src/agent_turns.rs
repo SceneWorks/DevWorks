@@ -18,7 +18,6 @@ use devworks_core::protocol::provider::{
 };
 use devworks_core::protocol::records::{AgentRecord, EffortName, RouteChoice, RouteIntent};
 use devworks_core::protocol::results::{DomainDecision, OperationResult};
-use devworks_core::protocol::support::RevisionDimension;
 use devworks_core::protocol::{
     AttemptId, CommandReply, Counter, Id, OperationState, ProjectId, Protocol, RetryAdvice,
     Revision,
@@ -2936,14 +2935,10 @@ fn require_route_pin(
     if route_pin_matches(pin, route) {
         return Ok(());
     }
-    let current = Revision::new(pin.revision)
-        .map_err(|_| StorageError::InvalidRecord("stored route pin revision".into()))?;
-    Err(StorageError::conflict(
-        RevisionDimension::Configuration,
-        crate::turn_error::SESSION_ROUTE_PIN,
-        session.clone(),
-        route.pin_revision.clone(),
-        current,
+    Err(crate::turn_error::session_route_changed(
+        session,
+        route.pin_revision.get(),
+        pin.revision,
     ))
 }
 

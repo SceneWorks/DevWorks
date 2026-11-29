@@ -16319,7 +16319,7 @@
   {
     "id": "r33-input-sessions.append_message",
     "entry": "session-command-request.r3",
-    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":33,\"replyRoute\":{\"intent\":{\"kind\":\"DevWorksAuto\"},\"effort\":\"Default\"}}",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":33}",
     "typedValid": true,
     "schemaValid": true
   },

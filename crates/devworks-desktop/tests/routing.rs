@@ -77,6 +77,15 @@ fn choose(
     combo: &str,
     option: &str,
 ) {
+    pick(h, combo, option);
+    settle(h);
+}
+
+fn pick(
+    h: &mut egui_kittest::Harness<'_, devworks_desktop::shell::Shell>,
+    combo: &str,
+    option: &str,
+) {
     h.get_by_role_and_label(Role::ComboBox, combo).click();
     h.step();
     h.step();
@@ -86,7 +95,6 @@ fn choose(
         .find(|n| n.accesskit_node().role() != Role::ComboBox)
         .unwrap_or_else(|| panic!("option {option} in {combo}"))
         .click_accesskit();
-    settle(h);
 }
 
 fn options(
@@ -797,6 +805,11 @@ fn a_waiting_first_route_of_a_conversation_beyond_the_listed_page_is_still_route
         "opus",
         "its record is read, then routed"
     );
+    assert_eq!(
+        h.state().chat.selected.as_deref(),
+        Some(session.as_str()),
+        "a restored History selection outside the first page is still selected"
+    );
     assert!(h.state().chat.routing.first_route.is_empty());
 }
 
@@ -1277,11 +1290,38 @@ fn the_shared_feature_composer_saves_route_effort_and_all_attachment_inputs() {
     }
     .save(&root.memory())
     .unwrap();
-    let mut h = harness(shell(&engine, &root, dialogs), 1440.0, 1000.0);
+    let route_gate = Gate::holding_replies("router.route");
+    let mut h = harness(
+        shell_with(Ok(route_gate.over(backend.clone())), &root, dialogs, None),
+        1440.0,
+        1000.0,
+    );
     settle(&mut h);
     assert_eq!(h.state().chat.selected.as_deref(), Some(session.as_str()));
     assert_eq!(combo_text(&h, ROUTE_LABEL), "Managed default");
-    choose(&mut h, ROUTE_LABEL, "Opus");
+    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
+        .focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
+        .type_text("Feature-specific input.");
+    settle(&mut h);
+    assert!(
+        !h.get_by_role_and_label(Role::Button, SEND_LABEL)
+            .accesskit_node()
+            .is_disabled()
+    );
+    route_gate.close();
+    pick(&mut h, ROUTE_LABEL, "Opus");
+    step_until(&mut h, "the first route is saved but unconfirmed", |_| {
+        route_gate.has_waiter()
+    });
+    let blocked = h
+        .get_by_role_and_label(Role::Button, SEND_LABEL)
+        .accesskit_node()
+        .is_disabled();
+    route_gate.open();
+    assert!(blocked);
+    settle(&mut h);
     choose(&mut h, EFFORT_LABEL, "High");
     let (model, intent, effort) = pin_of(b, session.as_str()).unwrap();
     assert!(matches!(intent, RouteIntent::Model { .. }));
@@ -1300,9 +1340,6 @@ fn the_shared_feature_composer_saves_route_effort_and_all_attachment_inputs() {
     ))));
     settle(&mut h);
     assert_eq!(h.state().chat.draft().unwrap().stored().len(), 3);
-    h.get_by_role_and_label(Role::TextInput, COMPOSER_LABEL)
-        .type_text("Feature-specific input.");
-    settle(&mut h);
     click(&mut h, Role::Button, SEND_LABEL);
 
     let page = ops::transcript_page(b.query(
@@ -1464,6 +1501,13 @@ fn a_rootless_project_chat_waits_for_authoritative_scope_before_attaching() {
     assert_eq!(record.project_id.as_ref(), Some(&project));
     assert!(record.root_id.is_none());
     assert_eq!(record.accepts_input, Some(true));
+    choose(&mut h, ROUTE_LABEL, "Open Router Auto");
+    assert!(pin_of(b, session.as_str()).is_none());
+    assert_eq!(
+        combo_text(&h, ROUTE_LABEL),
+        "Managed default",
+        "a refused first route restores the configured default"
+    );
     h.input_mut().dropped_files.push(Arc::new(Dropped(file)));
     settle(&mut h);
     let [artifact]: [_; 1] = h.state().chat.draft().unwrap().stored().try_into().unwrap();

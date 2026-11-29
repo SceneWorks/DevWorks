@@ -51,8 +51,8 @@ pub mod transcript;
 pub mod turn;
 pub mod workspace_reply;
 
-/// The revision of `sessions.get` with authoritative project and input availability metadata.
-pub const SCOPED_GET_REVISION: u32 = 33;
+/// The session revision exposing and enforcing conversational input availability.
+pub const INTERACTIVE_SESSION_REVISION: u32 = 33;
 
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
@@ -160,6 +160,18 @@ pub fn session_record(s: &StoredSession, last_entry_ms: Option<i64>) -> SessionR
 }
 
 /// [`session_record`] with the last entry time read from `read`.
+fn assignment_accepts_input(
+    read: &dyn crate::ports::storage::RunRead,
+    session: &StoredSession,
+) -> Result<bool, StorageError> {
+    match &session.root_id {
+        Some(root) => Ok(read
+            .session_assignment_live(root, &session.id)?
+            .unwrap_or(true)),
+        None => Ok(true),
+    }
+}
+
 fn record_from(read: &dyn SessionRead, s: &StoredSession) -> Result<SessionRecord, StorageError> {
     Ok(session_record(s, read.last_entry_at_ms(&s.id)?))
 }
@@ -598,6 +610,7 @@ impl SessionService {
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,
         input: &SessionCommandRequest,
+        revision: u32,
     ) -> Result<(DomainDecision, Option<crate::protocol::OperationId>), Failure> {
         let session = project_session(tx.sessions(), ctx, &input.session_id)?;
         Self::may_act(tx, ctx, &session)?;
@@ -618,6 +631,17 @@ impl SessionService {
             return Err(Refusal::new(
                 DomainErrorCode::Conflict,
                 SESSION_CLOSED,
+                Some(session.id.clone()),
+            )
+            .into());
+        }
+        if revision >= INTERACTIVE_SESSION_REVISION
+            && ctx.principal_kind() == PrincipalKind::Human
+            && !assignment_accepts_input(tx.runs(), &session)?
+        {
+            return Err(Refusal::new(
+                DomainErrorCode::Conflict,
+                "assignment_retired",
                 Some(session.id.clone()),
             )
             .into());
@@ -1146,18 +1170,19 @@ impl QueryHandler for SessionService {
             ops::Input::Get(i) => visible_session(snapshot.sessions(), ctx, &i.session_id)
                 .and_then(|s| {
                     let mut value = record_from(snapshot.sessions(), &s)?;
-                    if query.schema_revision().0 >= SCOPED_GET_REVISION {
-                        let live = match s.root_id.as_ref().filter(|_| !s.closed()) {
-                            Some(root) => snapshot
-                                .runs()
-                                .session_assignment_live(root, &s.id)?
-                                .unwrap_or(true),
-                            None => true,
-                        };
+                    if query.schema_revision().0 >= INTERACTIVE_SESSION_REVISION {
                         let workspace_owner = s.project_id.is_some()
                             || ctx.principal_kind() != PrincipalKind::Human
                             || ctx.principal() == &s.created_by;
-                        value.accepts_input = Some(!s.closed() && live && workspace_owner);
+                        value.accepts_input = Some(
+                            !s.closed()
+                                && workspace_owner
+                                && assignment_accepts_input(snapshot.runs(), &s)?
+                                && !transcript::isolated_plan_review(
+                                    snapshot.authority(),
+                                    &s.agent_id,
+                                )?,
+                        );
                     }
                     Ok(OperationResult::SessionsGet { value })
                 }),
@@ -1216,7 +1241,7 @@ impl CommandHandler for SessionService {
                 self.append_screen_context(tx, ctx, command, i)
             }
             OperationInput::Sessions(ops::Input::AppendMessage(i)) => {
-                return match self.append_message(tx, ctx, i) {
+                return match self.append_message(tx, ctx, i, command.schema_revision().0) {
                     Ok((decision, operation_id)) => Ok(Decided {
                         decision,
                         operation_id,

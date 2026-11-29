@@ -7,7 +7,6 @@ use devworks_core::protocol::{
     records::RouteChoice,
 };
 use devworks_core::providers::capabilities::{Capabilities, EffortEncoding};
-use devworks_core::services::artifacts::{host::HostArtifactPublication, version_ref};
 use devworks_core::services::usage::host::DriveOutcome;
 use devworks_engine::agent_turns::{plan_generation, publish_first_context};
 
@@ -39,36 +38,101 @@ impl StreamingHttp for ManagedWire {
     }
 }
 
+#[derive(Default)]
+struct ReadPause {
+    target: Mutex<Option<(String, Id)>>,
+    entered: tokio::sync::Notify,
+    release: (Mutex<bool>, Condvar),
+}
+
+impl ReadPause {
+    fn install(self: &Arc<Self>, f: &Fx, ports: &mut Composition) -> Arc<HostArtifactSources> {
+        let files = FaultFiles::over(Arc::new(NativeArtifactFiles::new(
+            f.h.root.clone(),
+            f.h.root.with_extension("cache"),
+        )));
+        let pause = self.clone();
+        let store = Arc::downgrade(&f.store);
+        files.before(FileOp::Open, move |call| {
+            let Some((digest, request)) = pause.target.lock().unwrap().clone() else {
+                return Ok(());
+            };
+            let Some(store) = store.upgrade().filter(|_| call.digest == digest) else {
+                return Ok(());
+            };
+            let dispatched = read(store.as_ref(), |snapshot| {
+                let Some(route) = snapshot.router().route_request(&request)? else {
+                    return Ok(false);
+                };
+                let operation = snapshot
+                    .operations()
+                    .operation(&route.operation_id)?
+                    .unwrap();
+                for attempt in operation.attempts {
+                    if snapshot
+                        .usage()
+                        .inference_attempt(&attempt.id.0)?
+                        .is_some_and(|attempt| attempt.state == AttemptState::Dispatched)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            });
+            if dispatched && pause.target.lock().unwrap().take().is_some() {
+                pause.entered.notify_one();
+                let (released, signal) = &pause.release;
+                let (_guard, timeout) = signal
+                    .wait_timeout_while(released.lock().unwrap(), Duration::from_secs(20), |v| !*v)
+                    .unwrap();
+                assert!(!timeout.timed_out(), "the fixture repins before the send");
+            }
+            Ok(())
+        });
+        let sources = Arc::new(HostArtifactSources::new(f.h.clock(), f.h.ids.clone()));
+        ports.artifacts =
+            ArtifactComposition::new(files, sources.clone(), Arc::new(NativeFilesystem::new()));
+        sources
+    }
+
+    fn release(&self) {
+        *self.release.0.lock().unwrap() = true;
+        self.release.1.notify_one();
+    }
+}
+
 fn attachment(
     app: &devworks_engine::Runtime,
     f: &Fx,
+    sources: &HostArtifactSources,
     media: &'static str,
     bytes: &[u8],
 ) -> ArtifactRef {
-    let store = app.store();
-    let artifacts = app.artifacts();
-    let staged = artifacts
-        .stage_host_bytes(store.as_ref(), bytes, json!({"kind":"ChatFixture"}))
-        .unwrap()
-        .unwrap();
-    let pending = staged.clone();
-    let writer = artifacts.clone();
-    let owner = f.user.principal().clone();
-    let saved = run_write(store.as_ref(), WriteOptions::observed(), move |tx| {
-        writer.commit_host_bytes_in_scope(
-            tx,
-            &pending,
-            HostArtifactPublication {
-                title: "Chat attachment",
-                media_type: media,
-                provenance: json!({"kind":"ChatFixture"}),
-                scope: ArtifactScope::Project(ProjectId(id("project-a"))),
-                owner,
-            },
-        )
+    let project = ProjectId(id("project-a"));
+    let title = if media.starts_with("image/") {
+        "chat.png"
+    } else {
+        "chat.txt"
+    };
+    let path = f.h.root.join(title);
+    std::fs::write(&path, bytes).unwrap();
+    let scope = f
+        .user
+        .clone()
+        .with_lineage(Some(project.clone()), None, None);
+    let ticket = sources.mint_upload(&scope, &path, 60_000).unwrap();
+    let frame = json!({
+        "protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),
+        "command":{"kind":"Save","projectId":project,"title":title,"mediaType":media,
+            "source":{"kind":"Upload","ticketId":ticket},
+            "expectedDigest":devworks_core::fingerprint::sha256_hex(bytes),
+            "expectedBytes":bytes.len().to_string()}
     });
-    artifacts.settle_host_bytes(store.as_ref(), &staged, saved.is_ok());
-    version_ref(&saved.unwrap())
+    let row = applied(
+        &app.command(&f.user, "artifacts.save", frame.to_string().as_bytes())
+            .unwrap(),
+    );
+    serde_json::from_value(row["artifact"].clone()).unwrap()
 }
 
 fn route(
@@ -103,10 +167,19 @@ fn managed_chat_sends_the_saved_attachments_and_effort_using_the_current_pin() {
         model.image_input = true;
         model.efforts = vec!["High".into()];
         model.context_tokens = Some(128_000);
-        tx.router().put_route_model(&model, Some(expected))
+        tx.router().put_route_model(&model, Some(expected))?;
+        model.id = id("text-only-chat-model");
+        model.upstream_model_id = "text-only-chat-fixture".into();
+        model.position = 2;
+        model.revision = 1;
+        model.image_input = false;
+        tx.router().put_route_model(&model, None)
     });
     let wire = Arc::new(ManagedWire::default());
     let mut ports = workspace_ports(&f, wire.clone());
+    let pause = Arc::new(ReadPause::default());
+    let sources = pause.install(&f, &mut ports);
+
     let mut capability = Capabilities::unknown(NativeBinding {
         connection_id: id("watch-connection"),
         account_revision: Revision::new(1).unwrap(),
@@ -206,6 +279,24 @@ fn managed_chat_sends_the_saved_attachments_and_effort_using_the_current_pin() {
             DriveOutcome::Refused(_)
         ));
         assert!(wire.0.lock().unwrap().is_empty());
+        let late = plan_generation(app.turn_engine(), &context, &chosen, &binding, &head).unwrap();
+        *pause.target.lock().unwrap() = Some((head.sha256.as_str().into(), late.request.request_id.clone()));
+        let producing = {
+            let app = app.clone();
+            tokio::spawn(async move { app.produce_and_dispatch_native_turn(late, None).await })
+        };
+        within("the admitted source starts materializing the request", pause.entered.notified()).await;
+        let replacement = route(&app, &f, &session.id, "router.pin", json!({
+            "expectedPinRevision":chosen.pin_revision, "effort":"Default"
+        }));
+        pause.release();
+        let late_result = producing.await.unwrap();
+        assert!(matches!(late_result, Err(StorageError::RevisionConflict(conflict))
+            if conflict.expected == chosen.pin_revision && conflict.current == replacement.pin_revision));
+        assert!(wire.0.lock().unwrap().is_empty(), "the stale source never opens HTTP");
+        route(&app, &f, &session.id, "router.pin", json!({
+            "expectedPinRevision":replacement.pin_revision, "effort":"High"
+        }));
         let sid = session.id.clone();
         f.tx(move |service, tx| {
             service
@@ -213,14 +304,22 @@ fn managed_chat_sends_the_saved_attachments_and_effort_using_the_current_pin() {
                 .map_err(|fence| StorageError::InvalidRecord(format!("turn end: {fence:?}")))
         });
 
-        let text = attachment(&app, &f, "text/plain", b"detail for the issue");
+        let text = attachment(&app, &f, &sources, "text/plain", b"detail for the issue");
         // A one-pixel PNG; the scripted provider checks the actual data URL.
         let png = [
             137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
             8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31,
             0, 3, 3, 2, 0, 239, 163, 41, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ];
-        let image = attachment(&app, &f, "image/png", &png);
+        let image = attachment(&app, &f, &sources, "image/png", &png);
+        assert_eq!(
+            app.artifacts()
+                .read_exact(app.store().as_ref(), &context, &image, 1024)
+                .unwrap()
+                .0,
+            png
+        );
+
         let frame = json!({"protocol":PROTOCOL,"schemaRevision":2,"requestKey":f.key(),
             "sessionId":session.id,"expectedSessionRevision":session.revision.to_string(),
             "content":[{"kind":"Text","text":"Review the saved attachments."},
@@ -260,6 +359,17 @@ fn managed_chat_sends_the_saved_attachments_and_effort_using_the_current_pin() {
             assert!(material.contains(text.version_id.as_str()));
             assert!(material.contains("data:image/png;base64,iVBORw0KGgo"));
         }
+        let pinned = read(&*f.store, |snapshot| snapshot.router().session_pin(&session.id)).unwrap();
+        assert!(pinned.required_capabilities.iter().any(|capability| capability == "vision"));
+        let without_vision = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,
+            "requestKey":f.key(),"body":{"kind":"router.pin","sessionId":session.id,
+                "expectedPinRevision":pinned.revision.to_string(),
+                "intent":{"kind":"Model","modelId":"text-only-chat-model"},"effort":"High"}});
+        let refused = app.command(&f.user, "router.pin", without_vision.to_string().as_bytes()).unwrap();
+        assert!(matches!(refused, CommandReply::Recorded { receipt, .. }
+            if matches!(receipt.decision, DomainDecision::Refused { .. })));
+        assert_eq!(wire.0.lock().unwrap().len(), 1);
+
         app.shutdown().await;
     });
 }

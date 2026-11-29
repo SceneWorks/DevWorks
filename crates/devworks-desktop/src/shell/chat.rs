@@ -960,7 +960,12 @@ impl ChatCtl<'_, '_> {
             ChatSlot::Append(id),
             "Saving your message",
             "sessions.append_message",
-            move |b| ops::append_message_with_route(b, &sid, revision, &text, &refs, route),
+            move |b| match route {
+                Some(route) => {
+                    ops::append_message_with_route(b, &sid, revision, &text, &refs, Some(route))
+                }
+                None => ops::append_managed_message(b, &sid, revision, &text, &refs),
+            },
         );
     }
 
@@ -1320,9 +1325,24 @@ impl ChatCtl<'_, '_> {
             .selected
             .clone()
             .or_else(|| self.chat.restored_selection.take());
-        let exists = |id: &str| self.chat.sessions.items.iter().any(|s| s.id.as_str() == id);
+        if let Some(id) = &wanted
+            && self.chat.session(id).is_none()
+            && !self.chat.unavailable_sessions.contains(id)
+        {
+            // One page does not prove an older workspace conversation is gone.
+            self.chat.select_workspace(Some(id.clone()));
+            self.load_session_record(id);
+            return;
+        }
         let pick = match wanted {
-            Some(id) if exists(&id) => Some(id),
+            Some(id)
+                if self
+                    .chat
+                    .session(&id)
+                    .is_some_and(|s| s.project_id.is_none()) =>
+            {
+                Some(id)
+            }
             _ => self
                 .chat
                 .sessions
@@ -1750,42 +1770,49 @@ impl ChatCtl<'_, '_> {
                     Applied::Stale | Applied::Appended | Applied::Fenced => {}
                 }
             }
-            (ChatSlot::RouteSession(id), Reply::Query(q)) => match ops::session_record(q) {
-                Ok(record)
-                    if record.id.as_str() == id
-                        && record.accepts_input.is_some()
-                        && (record.root_id.is_none() || record.project_id.is_some()) =>
-                {
-                    if self.chat.unavailable_sessions.remove(&id)
-                        && self.chat.selected.as_deref() == Some(id.as_str())
+            (ChatSlot::RouteSession(id), Reply::Query(q)) => {
+                match ops::session_record(q) {
+                    Ok(record)
+                        if record.id.as_str() == id
+                            && record.accepts_input.is_some()
+                            && (record.root_id.is_none() || record.project_id.is_some()) =>
                     {
-                        self.chat.notice = None;
+                        if self.chat.unavailable_sessions.remove(&id)
+                            && self.chat.selected.as_deref() == Some(id.as_str())
+                        {
+                            self.chat.notice = None;
+                        }
+                        self.chat.update_linked(record);
+                        self.store_waiting(&id);
+                        if self.chat.routing.first_route.contains(&id) {
+                            self.route_first(&id);
+                        }
                     }
-                    self.chat.update_linked(record);
-                    self.store_waiting(&id);
-                    if self.chat.routing.first_route.contains(&id) {
-                        self.route_first(&id);
+                    outcome => {
+                        self.chat.linked_sessions.remove(&id);
+                        self.chat.unavailable_sessions.insert(id.clone());
+                        if self.chat.selected.as_deref() == Some(id.as_str()) {
+                            self.chat.notice = Some((
+                                Tone::Attention,
+                                match outcome {
+                                    Err(e) => format!(
+                                        "The conversation could not be opened: {}",
+                                        e.describe()
+                                    ),
+                                    Ok(_) => {
+                                        "The conversation's project scope could not be verified."
+                                            .into()
+                                    }
+                                },
+                            ));
+                        }
                     }
                 }
-                outcome => {
-                    self.chat.linked_sessions.remove(&id);
-                    self.chat.unavailable_sessions.insert(id.clone());
-                    if self.chat.selected.as_deref() == Some(id.as_str()) {
-                        self.chat.notice = Some((
-                            Tone::Attention,
-                            match outcome {
-                                Err(e) => format!(
-                                    "The conversation could not be opened: {}",
-                                    e.describe()
-                                ),
-                                Ok(_) => {
-                                    "The conversation's project scope could not be verified.".into()
-                                }
-                            },
-                        ));
-                    }
+                if !self.chat.linked_selected && self.chat.selected.as_deref() == Some(id.as_str())
+                {
+                    self.reconcile_selection();
                 }
-            },
+            }
             (ChatSlot::RouteStatus(key), Reply::Query(_))
                 if self.pending(&ChatSlot::RouteStatus(key.clone())) =>
             {
@@ -1832,14 +1859,25 @@ impl ChatCtl<'_, '_> {
                     // the selection stays locked until then.
                     return None;
                 }
-                if self.chat.selected.as_deref() == Some(key.as_str()) && self.chat.managed() {
-                    match result {
-                        Ok(_) => self.announce("The conversation's model selection was saved."),
-                        Err(e) => {
-                            self.chat.notice = Some(chat::failure_notice(
-                                "The model selection was not changed",
-                                &e,
-                            ))
+                if self
+                    .chat
+                    .session(&key)
+                    .is_some_and(|s| s.project_id.is_some())
+                {
+                    // A decided first-route refusal leaves the configured native default
+                    // available. An unknown receipt above retains the exact tentative choice.
+                    if result.is_err() {
+                        self.chat.routing.selections.remove(&key);
+                    }
+                    if self.chat.selected.as_deref() == Some(key.as_str()) {
+                        match result {
+                            Ok(_) => self.announce("The conversation's model selection was saved."),
+                            Err(e) => {
+                                self.chat.notice = Some(chat::failure_notice(
+                                    "Selecting the conversation's model",
+                                    &e,
+                                ))
+                            }
                         }
                     }
                 }
@@ -2072,7 +2110,14 @@ impl ChatCtl<'_, '_> {
                         }
                     }
                     Err(e) => {
-                        if let Failure::Refused(f) = &e
+                        if self.chat.linked_sessions.contains_key(&id)
+                            || self
+                                .chat
+                                .session(&id)
+                                .is_none_or(|s| s.project_id.is_some())
+                        {
+                            self.load_session_record(&id);
+                        } else if let Failure::Refused(f) = &e
                             && f.code == DomainErrorCode::RevisionConflict
                         {
                             self.load_sessions();
@@ -2275,6 +2320,23 @@ mod tests {
         provider::{TranscriptBody, TranscriptEntry},
     };
     use devworks_engine::providers::live::LiveTurn;
+    #[test]
+    fn a_newer_workspace_list_record_displaces_a_stale_linked_read() {
+        let record = |revision: &str, closed| {
+            serde_json::from_value::<SessionRecord>(serde_json::json!({
+                "id":"workspace-chat","revision":revision,"title":"Workspace",
+                "contextEpoch":"0","closed":closed
+            }))
+            .unwrap()
+        };
+        let mut chat = Chat::new();
+        chat.update_linked(record("1", false));
+        chat.sessions.items.push(record("2", true));
+        chat.select_workspace(Some("workspace-chat".into()));
+        assert_eq!(chat.selected_session().unwrap().revision.get(), 2);
+        assert!(chat.input_block().is_some());
+    }
+
     fn id(s: &str) -> Id {
         s.to_owned().try_into().unwrap()
     }
