@@ -19,8 +19,12 @@ use devworks_engine::trials::{
     FrozenTrial, Grade, TrialCase, native::managed_assignment::ManagedAssignments,
 };
 
-#[test]
-fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
+fn profile_fixture() -> (
+    Fx,
+    Arc<ArtifactService>,
+    InvocationContext,
+    InvocationContext,
+) {
     let h = Harness::new();
     let mut config = SqliteConfig::new(
         h.root.clone(),
@@ -57,6 +61,30 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
             Ok(())
         }
     });
+    (f, files, host, person)
+}
+
+fn profile_owner(f: &Fx, files: &Arc<ArtifactService>) -> ManagedAssignments {
+    ManagedAssignments::new(
+        f.store.clone(),
+        files.clone(),
+        Arc::new(InferenceRouter::new(
+            f.h.ids.clone(),
+            f.h.clock(),
+            Arc::new(devworks_core::ports::router::NoConnections),
+        )),
+        Arc::new(SqliteManagedProfiles::new(
+            f.h.root.clone(),
+            f.h.clock(),
+            f.h.ids.clone(),
+        )),
+        f.h.ids.clone(),
+    )
+}
+
+#[test]
+fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
+    let (f, files, host, person) = profile_fixture();
     let b = b"bounded, independently entitled invoice attachment";
     let stage = Arc::new(
         files
@@ -146,21 +174,7 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
                 .unwrap())
         }
     });
-    let owner = ManagedAssignments::new(
-        f.store.clone(),
-        files.clone(),
-        Arc::new(InferenceRouter::new(
-            f.h.ids.clone(),
-            f.h.clock(),
-            Arc::new(devworks_core::ports::router::NoConnections),
-        )),
-        Arc::new(SqliteManagedProfiles::new(
-            f.h.root.clone(),
-            f.h.clock(),
-            f.h.ids.clone(),
-        )),
-        f.h.ids.clone(),
-    );
+    let owner = profile_owner(&f, &files);
     let run = runtime();
     for (i, agent) in [primary, child].into_iter().enumerate() {
         let source = read(&*f.store, |s| {
@@ -251,5 +265,161 @@ fn managed_profile_uses_actual_primary_and_delegated_entitled_assignment() {
                 assert!(run.block_on(profile.revalidate()).is_err());
             }
         }
+    }
+}
+
+#[test]
+fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession() {
+    use devworks_core::services::work::{
+        model::{PendingPlan, plan_digest},
+        plan_review::next_target,
+    };
+    let (f, files, host, person) = profile_fixture();
+    let reference = files
+        .publish_evidence(
+            &*f.store,
+            devworks_core::services::artifacts::evidence::Evidence {
+                scope: ArtifactScope::Project(ProjectId(id("project-a"))),
+                producer: person.principal().clone(),
+                principal_kind: "Human".into(),
+                agent_session: None,
+                root: None,
+                assignment: None,
+                title: "Plan".into(),
+                media_type: "text/plain".into(),
+                tags: vec![],
+                source: json!({"kind":"TestPlan"}),
+            },
+            b"Preserve the committed invoice.",
+            |_, _| Ok(()),
+        )
+        .unwrap()
+        .0;
+    let draft=serde_json::from_value(json!({"content":reference,"repositoryIds":[],"acceptance":[],"goals":[],"acceptanceTests":[],"requirements":[{"id":"E1","statement":"Recover the invoice after restart","status":"Confirmed","coveredByTaskIds":[]}]})).unwrap();
+    let digest = plan_digest(&draft);
+    let pending = serde_json::to_value(PendingPlan {
+        digest: digest.clone(),
+        draft,
+        budget: None,
+        review_required: true,
+    })
+    .unwrap();
+    f.tx(move |_, tx| {
+        tx.work().put_feature_plan(
+            &StoredFeaturePlan {
+                feature_id: id("root-f"),
+                revision: 1,
+                approved: None,
+                approved_by: None,
+                approved_at_ms: None,
+                pending: Some(pending),
+                pending_revision: Some(1),
+            },
+            None,
+        )
+    });
+    applied(&f.start(&f.user, "root-f", 1, 1));
+    let act = f.launch("source-supervisor");
+    let agents = Arc::new(AgentService::new(f.h.ids.clone(), f.service.clone()));
+    let child = f.tx({
+        let store = f.store.clone();
+
+        move |_, tx| {
+            let parent = agents
+                .materialize_primary(tx, &host, &act.id, act.owner_epoch)
+                .unwrap();
+            let row = tx.runs().assignment(&parent.assignment_id)?.unwrap();
+            let session = tx.sessions().session(&row.session_id)?.unwrap();
+            let ctx = devworks_core::context::HostIngress::new(&*store)
+                .context(
+                    session.agent_id,
+                    PrincipalKind::Agent,
+                    id("source-turn"),
+                    id("agent-turn"),
+                    Counter::new(store.info().restore_epoch).unwrap(),
+                    Revision::new(1).unwrap(),
+                )
+                .with_session(session.id)
+                .with_lineage(
+                    Some(ProjectId(id("project-a"))),
+                    Some(rid("root-f")),
+                    Some(parent.assignment_id),
+                )
+                .with_activation(act.id.clone(), act.owner_epoch);
+            let (target, existing) =
+                next_target(tx, &id("root-f"), &act.id, act.owner_epoch)?.unwrap();
+            assert!(existing.is_none());
+            let review = agents.delegate_plan_review(tx, &ctx, &target).unwrap();
+            Ok(agents
+                .activate_child(tx, &host, &review.assignment_id, &act.id, act.owner_epoch)
+                .unwrap()
+                .unwrap())
+        }
+    });
+    let source = read(&*f.store, |s| {
+        s.runs().agent_assignment_context(&child.assignment_id)
+    })
+    .unwrap();
+    let case = FrozenTrial::freeze(TrialCase {
+        source: "Real independent review".into(),
+        task: source.brief,
+        captured_at_ms: 1,
+        files: Default::default(),
+        new_paths: Default::default(),
+        read_only: true,
+        checks_pass: true,
+        review_approved: false,
+        grade: Grade {
+            expected_answer: "private plan grade".into(),
+            accepted_answers: vec![],
+            expected_files: Default::default(),
+            require_delivery: false,
+            private_resources: Default::default(),
+        },
+    })
+    .unwrap();
+    let owner = profile_owner(&f, &files);
+    let run = runtime();
+    let mut profiles = Vec::new();
+    for arm in [Arm::Baseline, Arm::Candidate] {
+        let p = run
+            .block_on(owner.open(
+                &person,
+                id("plan-review-test"),
+                id("managed-change"),
+                child.assignment_id.clone(),
+                &case,
+                id("check"),
+                arm,
+                1,
+            ))
+            .unwrap();
+        let context = serde_json::to_string(&run.block_on(p.agent_context()).unwrap()).unwrap();
+        assert!(
+            context.contains(&digest)
+                && context.contains("Preserve the committed invoice.")
+                && context.contains("Recover the invoice after restart")
+        );
+        assert!(!context.contains("private plan grade"));
+        assert_ne!(p.agent_input(), p.classifier_input());
+        run.block_on(p.revalidate()).unwrap();
+        profiles.push(Arc::new(p));
+    }
+    assert_eq!(profiles[0].agent_input(), profiles[1].agent_input());
+    let original = profiles[0].clone();
+    f.tx(move |_, tx| original.authorize_parent(tx));
+    f.tx(move |_, tx| {
+        let mut slot = tx.work().feature_plan(&id("root-f"))?.unwrap();
+        let before = slot.revision;
+        slot.pending_revision = Some(2);
+        slot.revision += 1;
+        tx.work().put_feature_plan(&slot, Some(before))
+    });
+    for p in profiles {
+        assert!(run.block_on(p.revalidate()).is_err());
+        f.tx(move |_, tx| {
+            assert!(p.authorize_parent(tx).is_err());
+            Ok(())
+        });
     }
 }

@@ -68,12 +68,16 @@ pub struct FrozenAssignment {
     pub assignment_generation: i64,
     pub assignment_revision: i64,
     pub session_revision: i64,
+    pub context_epoch: i64,
+    pub session_title: String,
+    pub source_redirect: Option<(Id, i64)>,
     pub control_revision: i64,
     pub activation: Id,
     pub activation_epoch: i64,
     pub parent_assignment: Option<AssignmentId>,
     pub checkpoint: Option<Id>,
     pub independent_review: Option<IndependentReview>,
+    pub reviewer_artifacts: Vec<(Id, i64, i64)>,
     pub principal_revision: i64,
     #[serde(serialize_with = "serialize_role")]
     pub role: AgentRole,
@@ -139,6 +143,12 @@ impl SourceRead<'_> {
         match self {
             Self::Snapshot(s) => s.work(),
             Self::Transaction(tx) => tx.work(),
+        }
+    }
+    fn operations(&mut self) -> &dyn OperationRead {
+        match self {
+            Self::Snapshot(s) => s.operations(),
+            Self::Transaction(tx) => tx.operations(),
         }
     }
     fn git(&mut self) -> &dyn GitRead {
@@ -345,6 +355,14 @@ impl FrozenAssignment {
                     }
                     repositories.push((repo.clone(), registered.revision, published));
                 }
+                let mut current_views = repositories
+                    .iter()
+                    .filter_map(|(_, _, view)| view.as_ref().map(|v| v.0.clone()))
+                    .collect::<Vec<_>>();
+                current_views.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                if current_views != review.source_views {
+                    return Err(StorageError::ScopeDenied);
+                }
                 Some(IndependentReview::Plan {
                     revision: target.revision,
                     digest: target.digest,
@@ -364,9 +382,84 @@ impl FrozenAssignment {
                 person.restore_epoch().get(),
                 person.policy_revision().get(),
             )?
-            .map(IndependentReview::Code),
+            .map(|mut review| {
+                review.authenticate_operation(s.operations())?;
+                review.authenticate_artifacts(s.artifacts())?;
+                review.authenticate_git_targets(s.git())?;
+                review.authenticate_repositories(s.projects())?;
+                review.authenticate_views(s.indexing())?;
+                Ok::<_, StorageError>(IndependentReview::Code(review))
+            })
+            .transpose()?,
             _ => None,
         };
+        let mut source_redirect = None;
+        if let Some(IndependentReview::Plan { attempt, .. }) = &independent_review
+            && attempt.source_phase
+        {
+            let expected =
+                serde_json::to_value(crate::protocol::provider::TranscriptBody::UserMessage {
+                    content: vec![crate::protocol::provider::UserContent::Text {
+                        text: crate::services::work::plan_review::source_redirect(
+                            &attempt.source_views,
+                        ),
+                    }],
+                })
+                .map_err(|_| invalid())?;
+            let mut after = 0;
+            loop {
+                let rows = s.sessions().entries(&session.id, after, 128)?;
+                let more = rows.len() == 128;
+                for row in rows {
+                    after = row.sequence;
+                    if row.context_epoch == session.context_epoch
+                        && row.kind == "UserMessage"
+                        && row.body == expected
+                        && s.actors().actor_kind(&row.actor)? == Some(PrincipalKind::Host)
+                    {
+                        if source_redirect
+                            .replace((row.entry_id, row.sequence))
+                            .is_some()
+                        {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+            if source_redirect.is_none() {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
+        let review_refs: Vec<_> = match &independent_review {
+            Some(IndependentReview::Plan { draft, .. }) => vec![&draft.content],
+            Some(IndependentReview::Code(code)) => code
+                .input
+                .source_artifacts
+                .iter()
+                .map(|a| &a.reference)
+                .collect(),
+            None => vec![],
+        };
+        let mut reviewer_artifacts = Vec::new();
+        for reference in review_refs {
+            let row = s
+                .artifacts()
+                .artifact(&reference.artifact_id)?
+                .filter(|r| r.state == ArtifactState::Live)
+                .ok_or(StorageError::ScopeDenied)?;
+            let version = s
+                .artifacts()
+                .version(&reference.version_id)?
+                .filter(|v| v.live())
+                .ok_or(StorageError::ScopeDenied)?;
+            if crate::services::artifacts::version_ref(&version) != *reference {
+                return Err(StorageError::ScopeDenied);
+            }
+            reviewer_artifacts.push((row.id, row.scope_revision, row.reference_revision));
+        }
         let tasks = serde_json::from_value::<Vec<Id>>(source.task_ids)
             .map_err(|_| invalid())?
             .into_iter()
@@ -449,7 +542,11 @@ impl FrozenAssignment {
             parent_assignment: a.parent_id,
             checkpoint: source.source_checkpoint_id,
             independent_review,
+            reviewer_artifacts,
             session_revision: session.revision,
+            context_epoch: session.context_epoch,
+            session_title: session.title,
+            source_redirect,
             control_revision: control.revision,
             activation: activation.id,
             activation_epoch: activation.owner_epoch,
@@ -470,6 +567,37 @@ impl FrozenAssignment {
         crate::fingerprint::canonical_digest(&value)
             .map(Digest)
             .map_err(|_| invalid())
+    }
+    /// Only the authenticated host source redirect of the same review may advance a frozen
+    /// assignment. Every other owner field, entitlement and generation remains bound.
+    pub fn current_for(&self, original: &Self) -> Result<bool, StorageError> {
+        let exact = original.digest()?;
+        if self.digest()? == exact {
+            return Ok(true);
+        }
+        let Some(IndependentReview::Plan {
+            attempt: before, ..
+        }) = &original.independent_review
+        else {
+            return Ok(false);
+        };
+        let mut current = self.clone();
+        let Some(IndependentReview::Plan { attempt: now, .. }) = &mut current.independent_review
+        else {
+            return Ok(false);
+        };
+        if before.source_phase
+            || !now.source_phase
+            || current.source_redirect.is_none()
+            || current.session_revision < original.session_revision
+            || current.session_revision > original.session_revision + 1
+        {
+            return Ok(false);
+        }
+        now.source_phase = false;
+        current.session_revision = original.session_revision;
+        current.source_redirect = None;
+        Ok(current.digest()? == exact)
     }
     pub fn agent(
         &self,
@@ -699,21 +827,80 @@ pub fn start_local(
             .ok_or(StorageError::ScopeDenied)?;
         let coordinator_ctx = coordinator_context(coordinator_session, &coordinator, &started);
         let control = crate::services::runs::control_of(tx.runs(), &root_id)?;
-        let child = agents
-            .delegate(
-                tx,
-                &coordinator_ctx,
-                &crate::operations::agents::DelegateInput {
-                    root_id: root_id.clone(),
-                    expected_control_revision: Revision::new(control.revision)
-                        .map_err(|_| invalid())?,
-                    task_ids: BoundedList(tasks.clone()),
-                    role_id: Id::new(source.role.as_str()).map_err(|_| invalid())?,
-                    instruction: BoundedText(source.brief.clone()),
-                    source_checkpoint_id: None,
-                },
-            )
-            .map_err(mapped)?;
+        let child = match &source.independent_review {
+            Some(IndependentReview::Plan {
+                revision,
+                digest,
+                draft,
+                attempt,
+                ..
+            }) => {
+                // A disposable profile reviews a retained specimen. It never receives an
+                // approved plan slot or a Human principal. Visible target identities stay exact.
+                let prior = tx
+                    .work()
+                    .feature_plan(&root_id.0)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                if prior.approved.is_some() || prior.pending.is_some() {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let mut slot = prior.clone();
+                slot.revision += 1;
+                slot.pending_revision = Some(*revision);
+                slot.pending = Some(
+                    serde_json::to_value(crate::kernel::work_plan::PendingPlan {
+                        draft: draft.clone(),
+                        digest: digest.clone(),
+                        review_required: true,
+                        budget: None,
+                    })
+                    .map_err(|_| invalid())?,
+                );
+                tx.work().put_feature_plan(&slot, Some(prior.revision))?;
+                let (target, existing) = crate::services::work::plan_review::next_target(
+                    tx,
+                    &root_id.0,
+                    &started.id,
+                    started.owner_epoch,
+                )?
+                .ok_or(StorageError::ScopeDenied)?;
+                if existing.is_some() || target.digest != *digest || target.revision != *revision {
+                    return Err(StorageError::ScopeDenied);
+                }
+                agents
+                    .delegate_plan_review_with_views(
+                        tx,
+                        &coordinator_ctx,
+                        &target,
+                        Some(&attempt.source_views),
+                    )
+                    .map_err(mapped)?
+            }
+            Some(IndependentReview::Code(review)) => {
+                crate::services::reviews::start_frozen_local_review(
+                    tx,
+                    review,
+                    &coordinator_ctx,
+                    agents,
+                    &tasks,
+                )?
+            }
+            None => agents
+                .delegate(
+                    tx,
+                    &coordinator_ctx,
+                    &crate::operations::agents::DelegateInput {
+                        root_id: root_id.clone(),
+                        expected_control_revision: Revision::new(control.revision)
+                            .map_err(|_| invalid())?,
+                        task_ids: BoundedList(tasks.clone()),
+                        role_id: Id::new(source.role.as_str()).map_err(|_| invalid())?,
+                        instruction: BoundedText(source.brief.clone()),
+                        source_checkpoint_id: None,
+                    },
+                )
+                .map_err(mapped)?,
+        };
         agents
             .activate_child(
                 tx,

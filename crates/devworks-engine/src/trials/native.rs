@@ -2,6 +2,8 @@
 //! use private immutable evaluation evidence; agent tools have no read/write path to it.
 #[path = "managed_assignment.rs"]
 pub mod managed_assignment;
+#[path = "managed_code_review.rs"]
+pub(crate) mod managed_code_review;
 use super::*;
 use crate::{
     mcp_sampling::McpSampling, package_host::inference::person_grant,

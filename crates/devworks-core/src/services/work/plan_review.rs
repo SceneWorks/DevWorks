@@ -159,6 +159,17 @@ pub fn attach(
     assignment: AssignmentId,
     session: Id,
 ) -> Result<(), StorageError> {
+    attach_with_views(tx, ctx, target, assignment, session, None)
+}
+
+pub(crate) fn attach_with_views(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    target: &ReviewTarget,
+    assignment: AssignmentId,
+    session: Id,
+    frozen: Option<&[Id]>,
+) -> Result<(), StorageError> {
     let (Some(root), Some((activation, owner_epoch))) = (ctx.root_id(), ctx.activation()) else {
         return Err(StorageError::ScopeDenied);
     };
@@ -168,7 +179,10 @@ pub fn attach(
         .map(|r| Slots::of(&r.body))
         .unwrap_or_default();
     let current = targets(tx.work(), &root.0)?;
-    let source_views = published_views(tx.indexing(), &target.draft.repository_ids.0)?;
+    let source_views = match frozen {
+        Some(views) => views.to_vec(),
+        None => published_views(tx.indexing(), &target.draft.repository_ids.0)?,
+    };
     if !current
         .iter()
         .any(|t| t.digest == target.digest && t.revision == target.revision)
@@ -242,6 +256,14 @@ pub fn attach(
         &slots,
         &review,
         "PlanReviewStarted",
+    )
+}
+
+/// Text emitted by the native source-phase transition and recognized by retained trials.
+pub fn source_redirect(views: &[Id]) -> String {
+    let views = views.iter().map(Id::as_str).collect::<Vec<_>>().join(", ");
+    format!(
+        "Use the allowed exact source views to resolve the material uncertainties, then return the final JSON report. Allowed view IDs: {views}."
     )
 }
 

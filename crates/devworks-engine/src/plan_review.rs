@@ -95,23 +95,25 @@ pub(crate) fn attempt_is_current_in(
 pub(crate) fn bind_prompt(
     engine: &TurnEngine,
     ctx: &InvocationContext,
+    prompt: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
+    bind_from_store(engine.store().as_ref(), engine.artifacts(), ctx, prompt)
+}
+
+pub(crate) fn bind_from_store(
+    store: &dyn ApplicationStore,
+    artifacts: &devworks_core::services::artifacts::ArtifactService,
+    ctx: &InvocationContext,
     mut prompt: ProviderContext,
 ) -> Result<ProviderContext, StorageError> {
-    let (review, target) = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |s| {
-        binding(s.work(), ctx)
-    })?
-    .ok_or(StorageError::ScopeDenied)?;
+    let (review, target) =
+        read_snapshot(store, &ReadOptions::default(), |s| binding(s.work(), ctx))?
+            .ok_or(StorageError::ScopeDenied)?;
     if !matches!(review.outcome, ReviewOutcome::Running) {
         return Err(StorageError::ScopeDenied);
     }
-    let bytes = engine
-        .artifacts()
-        .read_exact(
-            engine.store().as_ref(),
-            ctx,
-            &target.draft.content,
-            MAX_PLAN_DOCUMENT as u64,
-        )
+    let bytes = artifacts
+        .read_exact(store, ctx, &target.draft.content, MAX_PLAN_DOCUMENT as u64)
         .map_err(|_| StorageError::InvalidRecord("the exact plan document is unavailable".into()))?
         .0;
     let text = String::from_utf8(bytes)
@@ -248,38 +250,41 @@ pub(crate) async fn report(
     engine: &TurnEngine,
     ctx: &InvocationContext,
 ) -> Result<Report, StorageError> {
-    let session = ctx.session_id().cloned().ok_or(StorageError::ScopeDenied)?;
-    let actor = ctx.principal().clone();
-    let text = store::read(engine.store(), move |s| {
-        let mut after = 0;
-        let mut last = None;
-        loop {
-            let entries = s.sessions().entries(&session, after, 100)?;
-            let more = entries.len() == 100;
-            for entry in entries {
-                after = entry.sequence;
-                if entry.kind == "AssistantAttempt" && entry.actor == actor {
-                    let body: TranscriptBody =
-                        serde_json::from_value(entry.body).map_err(|_| {
-                            StorageError::InvalidRecord("invalid review transcript".into())
-                        })?;
-                    if let TranscriptBody::AssistantAttempt {
-                        visible_text,
-                        interrupted: false,
-                        ..
-                    } = body
-                    {
-                        last = Some(visible_text);
-                    }
+    let ctx = ctx.clone();
+    store::read(engine.store(), move |s| report_in(s.sessions(), &ctx)).await
+}
+
+pub(crate) fn report_in(
+    read: &dyn devworks_core::ports::storage::SessionRead,
+    ctx: &InvocationContext,
+) -> Result<Report, StorageError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let mut after = 0;
+    let mut last = None;
+    loop {
+        let entries = read.entries(session, after, 100)?;
+        let more = entries.len() == 100;
+        for entry in entries {
+            after = entry.sequence;
+            if entry.kind == "AssistantAttempt" && &entry.actor == ctx.principal() {
+                let body: TranscriptBody = serde_json::from_value(entry.body)
+                    .map_err(|_| StorageError::InvalidRecord("invalid review transcript".into()))?;
+                if let TranscriptBody::AssistantAttempt {
+                    visible_text,
+                    interrupted: false,
+                    ..
+                } = body
+                {
+                    last = Some(visible_text);
                 }
             }
-            if !more {
-                return Ok(last);
-            }
         }
-    })
-    .await?
-    .ok_or_else(|| StorageError::InvalidRecord("the reviewer returned no report".into()))?;
+        if !more {
+            break;
+        }
+    }
+    let text =
+        last.ok_or_else(|| StorageError::InvalidRecord("the reviewer returned no report".into()))?;
     let report: Report = serde_json::from_str(text.trim()).map_err(|_| {
         StorageError::InvalidRecord(
             "the reviewer did not return the requested structured report".into(),
@@ -310,18 +315,27 @@ pub(crate) async fn enable_sources(
     let ctx = ctx.clone();
     let host = host_context(engine, &ctx);
     store::write(engine.store(), WriteOptions::host_state(), move |tx| {
-        let (review, _) = binding(tx.work(), &ctx)?.ok_or(StorageError::ScopeDenied)?;
-        if !plan_review::begin_source_phase(tx, &ctx)? {
-            return Err(StorageError::InvalidRecord(
-                "no verified source views are available for this review".into(),
-            ));
-        }
-        let views = review.source_views.iter().map(Id::as_str).collect::<Vec<_>>().join(", ");
-        append_host_message(
-            tx, &host, &review.session,
-            format!("Use the allowed exact source views to resolve the material uncertainties, then return the final JSON report. Allowed view IDs: {views}."),
-        )
-    }).await
+        enable_sources_in(tx, &host, &ctx)
+    })
+    .await
+}
+
+/// Only the native reviewer that returned an independent source request may advance its session.
+pub(crate) fn enable_sources_in(
+    tx: &mut dyn WriteTransaction,
+    host: &InvocationContext,
+    ctx: &InvocationContext,
+) -> Result<(), StorageError> {
+    let (review, _) = binding(tx.work(), ctx)?.ok_or(StorageError::ScopeDenied)?;
+    if !report_in(tx.sessions(), ctx)?.needs_source || !plan_review::begin_source_phase(tx, ctx)? {
+        return Err(StorageError::ScopeDenied);
+    }
+    append_host_message(
+        tx,
+        host,
+        &review.session,
+        plan_review::source_redirect(&review.source_views),
+    )
 }
 
 fn host_context(engine: &TurnEngine, ctx: &InvocationContext) -> InvocationContext {
