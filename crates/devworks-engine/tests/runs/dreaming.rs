@@ -1235,7 +1235,13 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
         for (n,id) in proposals.iter().enumerate() {
             let saved = read(&*fx.store, |s| s.decisions().approval(id)).unwrap();
             assert_eq!(saved.state,"Pending");
-            let evaluation=&saved.payload["evaluation"];
+            let inspect = json!({"mode":"Query","protocol":PROTOCOL,"queryId":"inspect-draft","schemaRevision":3,
+                "body":{"kind":"approvals.inspect","proposalId":id}});
+            let reply = app.query(&fx.user,"approvals.inspect",inspect.to_string().as_bytes()).unwrap();
+            let DomainQueryReply::Result {result,..}=reply else { panic!("native approval inspection: {reply:?}") };
+            let view = serde_json::to_value(result).unwrap();
+            let evaluation=&view["value"]["reviewedContent"]["evaluation"];
+            assert_eq!(saved.payload["evaluation"],*evaluation);
             assert_eq!(evaluation["overrideRequired"],true);
             let material=read(&*fx.store, |s| devworks_core::services::dreaming::evaluation_candidate(s,&fx.user,id));
             assert_eq!(material.change.source_id,claim);
@@ -1261,7 +1267,7 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 let request=json!({"protocol":PROTOCOL,"mode":"Command","requestKey":fx.key(),"body":body});
                 let result=app.command(&ctx,op,request.to_string().as_bytes()).unwrap();
                 let after=read(&*fx.store,|r|r.decisions().approval(id)).unwrap();
-                assert_eq!(after.state,if pass {"Approved"} else {"Pending"},"{result:?}");
+                assert_eq!(after.state,if pass {"Approved"} else {"Pending"},"{op} {n} {result:?}");
                 if pass {
                     let audit=read(&*fx.store,|s|s.decisions().human_decision(devworks_core::ports::storage::ApprovalSource::Generic,id)).unwrap();
                     assert!(audit.reviewed_snapshot.to_string().contains(evaluation["binding"].as_str().unwrap()));
