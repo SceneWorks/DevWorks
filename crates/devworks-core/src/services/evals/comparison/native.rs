@@ -279,6 +279,7 @@ fn observe_trial(
         prior_measurement: None,
         prior_measurement_binding: None,
         transcript: None,
+        running_images: BTreeMap::new(),
         native_trial: Some(NativeTrialSummary {
             check_id: receipt.check_id,
             score: receipt.score,

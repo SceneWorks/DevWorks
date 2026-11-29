@@ -830,6 +830,7 @@ fn write_batch(
     tx.sessions().update_session(&session)?;
 
     let event_id = EventId(tx.new_id(IdKind::Event));
+    let running_image = tx.running_image();
     let committed = tx.history().append(NewEvent {
         id: event_id.clone(),
         actor: actor.clone(),
@@ -842,6 +843,7 @@ fn write_batch(
         kind: BATCH_APPENDED.into(),
         payload: json!({
             "batchId": b.batch_id.as_str(),
+            "runningImageSha256": running_image,
             "firstSequence": first,
             "lastSequence": last,
             "contextEpoch": epoch,

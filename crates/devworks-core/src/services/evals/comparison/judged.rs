@@ -376,7 +376,11 @@ fn verify_output(
             let EvalRevisionContext::Exact { sources, .. } = context else {
                 return Ok((!production).then(Vec::new));
             };
-            let matches = super::recorded::matches_material(&material, subject, revision);
+            let matches = super::recorded::matches_material(&material, subject, revision)
+                && (!production
+                    || !matches!(subject.subject.kind, EvalSubjectKind::Build)
+                    || attribution::running_image(read, &entry)?.as_ref()
+                        == Some(&revision.content));
             Ok((matches || !production).then_some(sources.0))
         }
         // External MCP reports do not attest a role/skill context and do not expose a

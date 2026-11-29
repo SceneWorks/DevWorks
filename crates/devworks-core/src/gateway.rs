@@ -2012,6 +2012,9 @@ impl DurableQueue for HandlerTx<'_> {
 }
 
 impl WriteTransaction for HandlerTx<'_> {
+    fn running_image(&self) -> Option<crate::protocol::provider::Digest> {
+        self.inner.borrow().running_image()
+    }
     fn now_ms(&self) -> i64 {
         self.inner.borrow().now_ms()
     }

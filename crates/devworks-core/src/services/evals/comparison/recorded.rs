@@ -117,7 +117,26 @@ impl Arm {
             .as_ref()
             .is_none_or(|report| report.measured_under(definition, measurement));
         self.non_comparable |= !comparable;
+        let mut running_images = BTreeMap::new();
+        let exact = if !production {
+            true
+        } else if let Some(report) = &report {
+            let (exact, missing_identity) = production_attribution(
+                read,
+                &source,
+                report,
+                &definition.subject,
+                subject_revision,
+                &mut self.revisions,
+                &mut running_images,
+            )?;
+            self.non_comparable |= missing_identity;
+            exact
+        } else {
+            false
+        };
         self.evidence.reports.push(ReportProvenance {
+            running_images,
             source: source.clone(),
             report: report.as_ref().map(|report| report.id.clone()),
             evidence: report.as_ref().map(|report| report.evidence.clone()),
@@ -154,23 +173,6 @@ impl Arm {
                     .push(instance);
             }
         }
-        let exact = if !production {
-            true
-        } else if let Some(report) = &report {
-            let (exact, missing_identity) = production_attribution(
-                read,
-                &source,
-                report,
-                &definition.subject,
-                subject_revision,
-                &mut self.revisions,
-            )?;
-            self.non_comparable |= missing_identity;
-            exact
-        } else {
-            false
-        };
-
         for (check, arm) in &mut self.metrics {
             let mut run = Counts::default();
             let mut seen = HashSet::new();
@@ -264,6 +266,7 @@ fn production_attribution(
     subject: &SubjectComparison,
     revision: &SubjectRevision,
     observed: &mut Revisions,
+    running_images: &mut BTreeMap<i64, Option<Digest>>,
 ) -> Result<(bool, bool), StorageError> {
     let WorkSource::Session { session_id } = source else {
         return Ok((false, true));
@@ -279,30 +282,42 @@ fn production_attribution(
         let Some(step) = &instance.source else {
             continue;
         };
-        let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
-            matched = false;
-            continue;
-        };
-        found = true;
-        record_revisions(observed, &sources.0);
         let key = (step.sequence.get(), step.entry_id.clone());
         let verified_step = if let Some(verified_step) = verified.get(&key) {
             *verified_step
         } else {
-            let valid = if let Some(entry) = super::paired::transcript_step(read.sessions(), step)?
-            {
+            let entry = super::paired::transcript_step(read.sessions(), step)?;
+            let image_matches = if matches!(subject.subject.kind, EvalSubjectKind::Build) {
+                let image = match &entry {
+                    Some(entry) => super::super::attribution::running_image(read, entry)?,
+                    None => None,
+                };
+                let known = image.as_ref() == Some(&revision.content);
+                running_images.insert(step.sequence.get(), image);
+                known
+            } else {
+                true
+            };
+            let valid = if let Some(entry) = entry {
                 let (_, material) = super::super::attribution::revision_evidence(
                     read.sessions(),
                     &session,
                     &entry,
                 )?;
-                matches_material(&material, subject, revision)
+                image_matches && matches_material(&material, subject, revision)
             } else {
                 false
             };
             verified.insert(key, valid);
             valid
         };
+        let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
+            matched = false;
+            missing_identity |= !verified_step;
+            continue;
+        };
+        found = true;
+        record_revisions(observed, &sources.0);
         matched &= verified_step;
         missing_identity |= !verified_step;
     }
