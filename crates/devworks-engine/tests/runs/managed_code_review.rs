@@ -474,6 +474,7 @@ pub(super) async fn prove_projection(
     );
     if let Some(change) = change {
         let selected = original.input.source_artifacts[0].reference.clone();
+        let user = fx.user.clone();
         fx.tx(move |_, tx| match change {
             ProjectionChange::Superseded => {
                 let mut row = tx.git().code_review(&original.input.review_id)?.unwrap();
@@ -493,9 +494,14 @@ pub(super) async fn prove_projection(
             }
             ProjectionChange::Revoked => {
                 let principal = tx.authority().principal(parent.principal())?.unwrap();
-                tx.authority()
-                    .revoke_principal(parent.principal(), principal.revision)?;
-                Ok(())
+                devworks_core::authority::service::revoke_principal(
+                    tx,
+                    &user,
+                    parent.principal(),
+                    principal.revision,
+                )
+                .map(|_| ())
+                .map_err(devworks_core::services::kernel::Failure::into_storage)
             }
         });
         for profile in profiles {

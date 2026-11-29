@@ -116,7 +116,10 @@ pub(crate) fn read_bound_patches(
     // Recheck all witnesses together before returning the reviewed byte set.
     read_snapshot(store, &ReadOptions::default(), |snapshot| {
         let current = bound_local_review(snapshot, ctx)?.ok_or(StorageError::ScopeDenied)?;
-        if current.revision != expected.revision || current.state_digest != expected.state_digest {
+        if current.revision != expected.revision
+            || current.state_digest != expected.state_digest
+            || current.input != expected.input
+        {
             return Err(StorageError::ScopeDenied);
         }
         for (index, (_, _, provenance)) in patches.iter().enumerate() {

@@ -3,8 +3,8 @@ use super::{FrozenLocalReview, ReviewDiffArtifact, ReviewStateRecord, ReviewTarg
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::ports::IdKind;
 use crate::ports::storage::{
-    ArtifactRead, ArtifactState, GitRead, IndexRead, NewOperation, OperationRead, ProjectRead,
-    StorageError, StoredCodeReview, WriteTransaction,
+    ArtifactRead, ArtifactState, GitRead, GithubRead, IndexRead, NewOperation, OperationRead,
+    ProjectRead, StorageError, StoredCodeReview, WriteTransaction,
 };
 use crate::protocol::provider::Digest;
 use crate::protocol::records::{
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct ReviewArtifactWitness {
+    source: ReviewDiffArtifact,
     artifact_revision: i64,
     scope_revision: i64,
     reference_revision: i64,
@@ -86,6 +87,7 @@ fn exact_patch(
     });
     Ok((
         ReviewArtifactWitness {
+            source: source.clone(),
             artifact_revision: artifact.revision,
             scope_revision: artifact.scope_revision,
             reference_revision: artifact.reference_revision,
@@ -221,6 +223,34 @@ impl FrozenLocalReview {
         Ok(())
     }
 
+    /// A pull-request fallback remains eligible only while the exact source observed by
+    /// production readiness still matches its open pull request and base.
+    pub fn authenticate_pull_targets(&self, github: &dyn GithubRead) -> Result<(), StorageError> {
+        if let ReviewTarget::PullRequests { barrier } = &self.target {
+            for round in &self.rounds {
+                let repo = barrier
+                    .repositories
+                    .iter()
+                    .find(|entry| {
+                        entry.repository_id == round.repository_id
+                            && entry.pull_request_id == round.pull_id
+                    })
+                    .ok_or(StorageError::ScopeDenied)?;
+                if !super::readiness::observed_pull_target(
+                    github,
+                    &self.project,
+                    &repo.repository_id,
+                    round.pull_number,
+                    &repo.expected_head.hex,
+                    &repo.observed_base.hex,
+                )? {
+                    return Err(StorageError::ScopeDenied);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn authenticate_views(&mut self, indexing: &dyn IndexRead) -> Result<(), StorageError> {
         self.view_witnesses = self
             .input
@@ -312,7 +342,8 @@ impl FrozenLocalReview {
             .ok_or(StorageError::ScopeDenied)?;
         let (current, provenance) = self.exact_patch(read, source)?;
         if self.source_witnesses.get(index).is_some_and(|frozen| {
-            frozen.artifact_revision != current.artifact_revision
+            frozen.source != current.source
+                || frozen.artifact_revision != current.artifact_revision
                 || frozen.scope_revision != current.scope_revision
                 || frozen.reference_revision != current.reference_revision
                 || frozen.blob_generation != current.blob_generation
@@ -375,7 +406,15 @@ pub fn start_frozen_local_review(
         return Err(StorageError::ScopeDenied);
     }
     frozen.validate_original_target()?;
-    for source in &frozen.input.source_artifacts {
+    for (source, witness) in frozen
+        .input
+        .source_artifacts
+        .iter()
+        .zip(&frozen.source_witnesses)
+    {
+        if source != &witness.source {
+            return Err(StorageError::ScopeDenied);
+        }
         exact_patch(
             tx.artifacts(),
             source,
