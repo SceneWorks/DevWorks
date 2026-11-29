@@ -19,7 +19,7 @@ impl ManagedRestartEffects {
     pub(crate) fn continuing_session(facts: &impl Serialize) -> Self {
         Self::ContinuingSession(digest(&("continuing", facts)))
     }
-    fn digest(&self) -> &Digest {
+    pub(in crate::trials) fn digest(&self) -> &Digest {
         match self {
             Self::Unsent(value) | Self::ContinuingSession(value) => value,
         }
