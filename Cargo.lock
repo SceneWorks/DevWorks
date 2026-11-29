@@ -1363,6 +1363,7 @@ dependencies = [
  "devworks-core",
  "devworks-extension-protocol",
  "devworks-test-support",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "hmac",
  "jiff",

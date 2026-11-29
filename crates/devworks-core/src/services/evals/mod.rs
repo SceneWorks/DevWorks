@@ -4,6 +4,7 @@
 pub mod adoption;
 pub mod attribution;
 pub mod automatic;
+pub mod builds;
 pub mod comparison;
 mod mcp;
 pub mod measurement;

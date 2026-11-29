@@ -101,7 +101,7 @@ impl ArtifactService {
             scope,
             &source,
             gate,
-            bytes,
+            super::publish::Input::Bytes(bytes),
             move |tx, files, staged| record_observed(tx, files, &owned_ctx, &observed, staged),
             then,
         )?)

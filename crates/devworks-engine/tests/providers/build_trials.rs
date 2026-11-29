@@ -4,14 +4,8 @@ use super::*;
 use devworks_core::{
     fingerprint::sha256_hex,
     ports::storage::ArtifactScope,
-    protocol::{
-        ProjectId,
-        provider::{ArtifactRef, Digest},
-    },
-    services::{
-        artifacts::evidence::Evidence,
-        evals::trial::{BuildArm, load_step},
-    },
+    protocol::{ProjectId, provider::Digest},
+    services::evals::trial::{BuildArm, load_step},
 };
 use devworks_engine::trials::{
     FrozenTrial, Grade, TrialCase,
@@ -144,7 +138,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         f.artifacts
             .publish_evidence(
                 f.store.as_ref(),
-                Evidence {
+                devworks_core::services::artifacts::evidence::Evidence {
                     scope: ArtifactScope::Project(project.clone()),
                     producer: owner.principal().clone(),
                     principal_kind: "Human".into(),
@@ -181,17 +175,14 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     };
     let (baseline, baseline_source) = input("baseline", b"baseline bytes");
     let (candidate, candidate_source) = input("candidate", b"candidate bytes");
-    let images = [artifact(&baseline), artifact(&candidate)];
-    assert_ne!(images[0].sha256, images[1].sha256);
-    drop(baseline);
-    let pin = |image: &ArtifactRef, commit: &str| ReleaseImage {
+    let pin = |image: &[u8], commit: &str| ReleaseImage {
         source_commit: commit.to_owned(),
         revision: SubjectRevision {
             revision: Revision::new(1).unwrap(),
-            content: image.sha256.clone(),
+            content: sum(image),
         },
-        byte_length: image.byte_length.get() as u64,
-        media_type: image.media_type.clone(),
+        byte_length: image.len() as u64,
+        media_type: "application/octet-stream".into(),
     };
     let grant = ReleasePair {
         schema: "devworks-build-trial-pair/v1".into(),
@@ -201,8 +192,8 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         operating_system: std::env::consts::OS.into(),
         architecture: std::env::consts::ARCH.into(),
         worker_protocol: 1,
-        baseline: pin(&images[0], &baseline_source),
-        candidate: pin(&images[1], &candidate_source),
+        baseline: pin(&baseline, &baseline_source),
+        candidate: pin(&candidate, &candidate_source),
     };
     let key = SigningKey::from_bytes(&[7; 32]);
     let signed = serde_json::to_vec(&grant).unwrap();
@@ -213,6 +204,33 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     let auth = verify(&sum(&signed), &signed, &sig).unwrap();
     assert!(verify(&sum(b"another authorization"), &signed, &sig).is_err());
     assert!(verify(&sum(&signed), &signed, &[0; 64]).is_err());
+    let policy = read(f.store.as_ref(), |s| {
+        Ok(f.artifacts
+            .storage_status(s, &ArtifactScope::Project(project.clone()))
+            .unwrap())
+    });
+    println!(
+        "release preflight: ordinary file limit {}; quota {}; baseline {} bytes {} {}; candidate {} bytes {} {}",
+        policy.max_file_bytes,
+        policy.quota_bytes,
+        grant.baseline.byte_length,
+        grant.baseline.source_commit,
+        grant.baseline.revision.content.as_str(),
+        grant.candidate.byte_length,
+        grant.candidate.source_commit,
+        grant.candidate.revision.content.as_str()
+    );
+    let publish = |role, mut bytes: &[u8]| {
+        f.artifacts
+            .publish_build_image(&*f.store, &owner, &auth, role, &mut bytes)
+    };
+    assert!(publish(BuildArm::Baseline, b"substitution").is_err());
+    let images = [
+        publish(BuildArm::Baseline, &baseline).unwrap(),
+        publish(BuildArm::Candidate, &candidate).unwrap(),
+    ];
+    assert_ne!(images[0].sha256, images[1].sha256);
+    drop(baseline);
     let launches = Arc::new(AtomicUsize::new(0));
     let service = |substitute| {
         executor().with_builds(BuildTrials::scripted(

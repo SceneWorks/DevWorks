@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+from contextlib import ExitStack
 import subprocess
 import tempfile
 import sys
@@ -54,33 +55,35 @@ def main():
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--locked",
                                                   "--format-version", "1"]))
     target = Path(metadata["target_directory"])
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         root = Path(directory)
-        checkout = root / "baseline-source"
         session = root / "disposable-session"
         session.mkdir()
         common_test = Path.cwd() / "crates/devworks-desktop/tests/production_build_identity.rs"
-        subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "worktree", "add",
-                        "--quiet", "--detach", str(checkout), BASELINE], check=True)
-        try:
-            for role, source, commit in [("baseline", checkout, BASELINE),
-                                         ("candidate", Path.cwd(), current)]:
-                exercise_session(source,target,session,common_test)
-                if sessions_only:
-                    continue
+        sources = []
+        for role, commit in [("baseline", BASELINE), ("candidate", current)]:
+            source = root / (role + "-source")
+            subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "worktree", "add",
+                            "--quiet", "--detach", str(source), commit], check=True)
+            cleanup.callback(subprocess.run, ["git", "worktree", "remove", "--force", str(source)], check=True)
+            sources.append(source)
+            if not sessions_only:
                 subprocess.run(["cargo", "build", "-p", "devworks-desktop", "--locked",
                                 "--target-dir", target], cwd=source, check=True)
                 shutil.copyfile(target / "debug/devworks-desktop", root / role)
+                with (root / role).open("rb") as image:
+                    print(json.dumps({"role": role, "source": commit,
+                                      "bytes": (root / role).stat().st_size,
+                                      "sha256": hashlib.file_digest(image, "sha256").hexdigest()}), flush=True)
                 (root / (role + ".commit")).write_text(commit)
-            if sessions_only:
-                return
+        if not sessions_only:
             subprocess.run(["cargo", "test", "--locked", "-p", "devworks-engine",
                             "--test", "providers",
                             "build_trials::native_build_pair_runs_through_trial_and_comparison_owners",
-                            "--", "--exact", "--ignored", "--nocapture"], check=True,
+                            "--", "--exact", "--ignored", "--nocapture"], check=True, cwd=sources[1],
                            env={**os.environ, "DEVWORKS_TRIAL_QUALIFICATION": str(root)})
-        finally:
-            subprocess.run(["git", "worktree", "remove", "--force", str(checkout)], check=True)
+        for source in sources:
+            exercise_session(source, target, session, common_test)
 
 
 if __name__ == "__main__":
