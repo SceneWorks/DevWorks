@@ -1,6 +1,8 @@
 //! The native parent owns admission, the immutable paired source and the exact private store.
 use super::*;
 use crate::agent_supervisor::AgentLauncher;
+use devworks_core::protocol::provider::ArtifactRef;
+use devworks_core::providers::context::ProviderContext;
 use devworks_core::{
     ports::{IdSource, storage::ConfigScope},
     protocol::{AssignmentId, StoreId, records::AgentRecord},
@@ -45,7 +47,14 @@ impl NativeTrials {
         )
     }
 }
+#[derive(Clone)]
+struct Rendered {
+    classifier: ProviderContext,
+    task: ProviderContext,
+}
+
 struct Inputs {
+    original: Rendered,
     assignment: FrozenAssignment,
     routing: FrozenRouting,
     source: Digest,
@@ -133,6 +142,27 @@ impl ManagedAssignments {
             agent.2,
             agent.3,
         );
+        let original = render_native(self.parent.clone(), ctx.clone(), agent.0.clone()).await?;
+        let tasks: Vec<_> = assignment.tasks.iter().map(|t| t.source.clone()).collect();
+        let render = |redirects| {
+            crate::agent_turns::render_assignment_context(
+                assignment.role_instructions.clone(),
+                assignment.brief.clone(),
+                &tasks,
+                &assignment.assignment.0,
+                redirects,
+            )
+        };
+        let redirects = assignment
+            .redirects
+            .iter()
+            .map(|r| (r.message.clone(), r.attachments.clone()))
+            .collect();
+        if digest(&render(vec![])?) != digest(&original.classifier)
+            || digest(&render(redirects)?) != digest(&original.task)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
         let (store, files, person, case, redirects) = (
             self.parent.clone(),
             self.artifacts.clone(),
@@ -192,6 +222,7 @@ impl ManagedAssignments {
             r.case.measurement_digest(&r.check),
         ));
         Ok(Inputs {
+            original,
             assignment,
             routing,
             source,
@@ -320,7 +351,12 @@ impl ManagedAssignments {
             activation,
             epoch,
         );
-        let (classifier_material, actor_material) = material(&opened, &actor, &local.agent).await?;
+        let rendered =
+            render_native(opened.store.clone(), actor.clone(), local.agent.clone()).await?;
+        let display = display_mapping(&opened, &local, &input.assignment, &rendered).await?;
+        let (classifier_material, actor_material) =
+            (digest(&rendered.classifier), digest(&rendered.task));
+        let originals = input.original.clone();
         let receipt_key = format!("managed/inputs/{}", key.digest()?.as_str());
         let campaign = r.campaign.clone();
         let p = key.project.clone();
@@ -338,15 +374,25 @@ impl ManagedAssignments {
             producer,
             classifier_material,
             actor_material,
-            r.case.measurement_digest(&r.check)
+            r.case.measurement_digest(&r.check),
+            digest(&originals.classifier),
+            digest(&originals.task),
+            display
         ]);
-        store::write(&self.parent, WriteOptions::host_state(), move |tx| match tx
-            .evals()
-            .eval_evidence(&p, &campaign, &receipt_key)?
-        {
-            Some(previous) if previous != binding => Err(StorageError::ScopeDenied),
-            Some(_) => Ok(()),
-            None => put(tx, &p, &campaign, receipt_key, binding),
+        store::write(&self.parent, WriteOptions::host_state(), move |tx| {
+            for context in [
+                originals.classifier,
+                originals.task,
+                rendered.classifier,
+                rendered.task,
+            ] {
+                seal_render(tx, &p, &campaign, &context)?;
+            }
+            match tx.evals().eval_evidence(&p, &campaign, &receipt_key)? {
+                Some(previous) if previous != binding => Err(StorageError::ScopeDenied),
+                Some(_) => Ok(()),
+                None => put(tx, &p, &campaign, receipt_key, binding),
+            }
         })
         .await?;
         let profile = ManagedProfile {
@@ -515,20 +561,151 @@ impl ManagedProfile {
     }
 }
 
+fn seal_render(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    campaign: &Id,
+    context: &ProviderContext,
+) -> Result<(), StorageError> {
+    let payload = serde_json::to_string(context).map_err(|_| invalid("managed rendered input"))?;
+    if payload.len() > 4 * 1024 * 1024 {
+        return Err(invalid("managed rendered input exceeds trial bound"));
+    }
+    let key = format!("managed/render/{}", digest(context).as_str());
+    let pieces = super::evidence_chunks(&payload);
+    if let Some(count) = tx.evals().eval_evidence(project, campaign, &key)? {
+        if count != json!(pieces.len()) {
+            return Err(StorageError::ScopeDenied);
+        }
+        return Ok(());
+    }
+    put(tx, project, campaign, key.clone(), json!(pieces.len()))?;
+    for (i, part) in pieces.into_iter().enumerate() {
+        put(
+            tx,
+            project,
+            campaign,
+            format!("{key}/{i}"),
+            Value::String(part),
+        )?;
+    }
+    Ok(())
+}
+
+async fn render_native(
+    store: Arc<dyn ApplicationStore>,
+    actor: InvocationContext,
+    agent: AgentRecord,
+) -> Result<Rendered, StorageError> {
+    tokio::task::spawn_blocking(move || {
+        Ok(Rendered {
+            classifier: crate::agent_turns::classifier_assignment_context(&*store, &actor, &agent)?,
+            task: crate::agent_turns::initial_context(&*store, &actor, &agent)?,
+        })
+    })
+    .await
+    .map_err(|_| StorageError::ViewUnavailable)?
+}
+
 async fn material(
     opened: &OpenedProfile,
     actor: &InvocationContext,
     agent: &AgentRecord,
 ) -> Result<(Digest, Digest), StorageError> {
-    let (store, actor, agent) = (opened.store.clone(), actor.clone(), agent.clone());
-    tokio::task::spawn_blocking(move || {
-        let classifier =
-            crate::agent_turns::classifier_assignment_context(&*store, &actor, &agent)?;
-        let conversation = crate::agent_turns::initial_context(&*store, &actor, &agent)?;
-        Ok((digest(&classifier), digest(&conversation)))
+    let rendered = render_native(opened.store.clone(), actor.clone(), agent.clone()).await?;
+    Ok((digest(&rendered.classifier), digest(&rendered.task)))
+}
+
+/// All rewrites apply only to IDs delivered to the native renderer by the assignment and
+/// artifact owners. User-authored content never passes through text substitution.
+async fn display_mapping(
+    opened: &OpenedProfile,
+    local: &LocalWork,
+    source: &FrozenAssignment,
+    actual: &Rendered,
+) -> Result<Value, StorageError> {
+    let source = source.clone();
+    let local = local.clone();
+    let expected = actual.clone();
+    store::read(&opened.store, move |s| {
+        let mut fields = vec![json!([
+            "assignment",
+            source.assignment,
+            local.agent.assignment_id
+        ])];
+        if source.tasks.len() != local.task_ids.len() {
+            return Err(StorageError::ScopeDenied);
+        }
+        for (from, to) in source.tasks.iter().zip(&local.task_ids) {
+            let work = s.work().work(to)?.ok_or(StorageError::ScopeDenied)?;
+            if work.project_id != local.project
+                || work.title != from.title
+                || devworks_core::services::work::model::WorkBrief::of(&work)?.description
+                    != from.description
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            fields.push(json!(["task", from.source, to]));
+        }
+        let rows = s.runs().instructions(&local.root, 0, 513)?;
+        if rows.len() != source.redirects.len() {
+            return Err(StorageError::ScopeDenied);
+        }
+        let mut redirects = Vec::new();
+        let mut ids = std::collections::HashMap::new();
+        for (from, row) in source.redirects.iter().zip(rows) {
+            let refs: Vec<ArtifactRef> = serde_json::from_value(row.attachments)
+                .map_err(|_| invalid("local redirect references"))?;
+            if refs.len() != from.attachments.len() || row.message != from.message {
+                return Err(StorageError::ScopeDenied);
+            }
+            for (original, to) in from.attachments.iter().zip(&refs) {
+                let copy = s
+                    .artifacts()
+                    .artifact(&to.artifact_id)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                if copy.provenance["derived"]["original"] != json!(original)
+                    || copy.scope.project() != Some(&local.project)
+                    || to.sha256 != original.sha256
+                    || to.media_type != original.media_type
+                    || to.byte_length != original.byte_length
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                for (family, before, after) in [
+                    ("artifact", &original.artifact_id, &to.artifact_id),
+                    ("version", &original.version_id, &to.version_id),
+                ] {
+                    if ids.iter().any(|((kind, prior), target)| {
+                        *kind == family && prior != before && target == after
+                    }) || ids
+                        .insert((family, before.clone()), after.clone())
+                        .is_some_and(|prior| &prior != after)
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    fields.push(json!([family, before, after]));
+                }
+            }
+            redirects.push((from.message.clone(), refs));
+        }
+        let render = |redirects| {
+            crate::agent_turns::render_assignment_context(
+                source.role_instructions.clone(),
+                source.brief.clone(),
+                &local.task_ids,
+                &local.agent.assignment_id.0,
+                redirects,
+            )
+        };
+        if digest(&render(vec![])?) != digest(&expected.classifier)
+            || digest(&render(redirects)?) != digest(&expected.task)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(json!(fields))
     })
     .await
-    .map_err(|_| StorageError::ViewUnavailable)?
 }
 
 async fn local_authority(

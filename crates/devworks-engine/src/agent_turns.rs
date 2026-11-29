@@ -2187,7 +2187,11 @@ fn initial_assignment_context(
                 for instruction in page {
                     after = instruction.seq;
                     if instruction.session_id.as_ref() != Some(&session.id) {
-                        unlinked.push(instruction);
+                        let attachments =
+                            serde_json::from_value(instruction.attachments).map_err(|_| {
+                                StorageError::InvalidRecord("stored redirect attachments".into())
+                            })?;
+                        unlinked.push((instruction.message, attachments));
                     }
                 }
                 if !more {
@@ -2196,6 +2200,18 @@ fn initial_assignment_context(
             }
             Ok((source.role_instructions, source.brief, tasks, unlinked))
         })?;
+    render_assignment_context(role, brief, &tasks, &agent.assignment_id.0, unlinked)
+}
+
+/// Takes typed identity fields so a verified trial can compare two native renders without
+/// replacing ID-like substrings inside instructions, user text, documents or patches.
+pub(crate) fn render_assignment_context(
+    role: String,
+    brief: String,
+    tasks: &[Id],
+    assignment: &Id,
+    redirects: Vec<(String, Vec<ArtifactRef>)>,
+) -> Result<ProviderContext, StorageError> {
     let brief = if tasks.is_empty() {
         brief
     } else {
@@ -2224,23 +2240,21 @@ fn initial_assignment_context(
                     cache: None,
                 },
                 ContentBlock::Text {
-                    text: format!("Current assignment ID: {}", agent.assignment_id.0.as_str()),
+                    text: format!("Current assignment ID: {}", assignment.as_str()),
                     cache: None,
                 },
             ],
         }],
         parameters: GenerationParameters::default(),
     };
-    for instruction in unlinked {
+    for (message, attachments) in redirects {
         let mut content = Vec::new();
-        if !instruction.message.is_empty() {
+        if !message.is_empty() {
             content.push(ContentBlock::Text {
-                text: instruction.message,
+                text: message,
                 cache: None,
             });
         }
-        let attachments: Vec<ArtifactRef> = serde_json::from_value(instruction.attachments)
-            .map_err(|_| StorageError::InvalidRecord("stored redirect attachments".into()))?;
         for artifact in attachments {
             if artifact.media_type.starts_with("image/") {
                 content.push(ContentBlock::Image {

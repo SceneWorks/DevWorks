@@ -10,7 +10,7 @@ use crate::protocol::records::{
     AgentRecord, CodeReviewSeverity, ReviewFinding, ReviewObservationState, ReviewState, Severity,
 };
 use crate::protocol::support::{BoundedList, BoundedText};
-use crate::protocol::{ActorId, AssignmentId, EventId, Id, RootId};
+use crate::protocol::{ActorId, AssignmentId, EventId, Id, ProjectId, RootId};
 use crate::services::agents::AgentService;
 use crate::services::artifacts::{host::HostArtifactPublication, version_ref};
 use crate::services::kernel::{Failure, content, counter, rev};
@@ -42,7 +42,7 @@ pub struct CodeReviewReportFinding {
     pub repository_id: Option<Id>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalReviewInput {
     pub review_id: Id,
     pub diff_digest: String,
@@ -98,6 +98,57 @@ fn ready_for_fallback(state: &ReviewStateRecord) -> bool {
                         && matches!(source.state, ReviewObservationState::Completed)
                 })
         })
+}
+
+/// A native independently bound local/fallback review. Canonical state and exact immutable
+/// patch references stay tied to the actual session and revision of the review owner.
+#[derive(Clone, Debug, Serialize)]
+pub struct FrozenLocalReview {
+    pub revision: i64,
+    pub input: LocalReviewInput,
+    pub state_digest: String,
+}
+pub(crate) fn frozen_local_review(
+    git: &dyn GitRead,
+    root: &RootId,
+    assignment: &AssignmentId,
+    session: &Id,
+    actor: &ActorId,
+    project: Option<&ProjectId>,
+    epoch: i64,
+    policy: i64,
+) -> Result<Option<FrozenLocalReview>, StorageError> {
+    let Some((row, state)) = pending_for_root(git, root, Some((assignment, session, actor)), None)
+        .map_err(Failure::into_storage)?
+    else {
+        return Ok(None);
+    };
+    if Some(&row.project_id) != project
+        || state.restore_epoch != epoch
+        || state.revision_of_policy != policy
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let state_digest = crate::fingerprint::canonical_digest_or_text(&row.body);
+    let allowed = &state
+        .local_binding
+        .as_ref()
+        .ok_or(StorageError::ScopeDenied)?
+        .repositories;
+    let sources = state
+        .source_artifacts
+        .into_iter()
+        .filter(|s| allowed.contains(&s.repository_id))
+        .collect();
+    Ok(Some(FrozenLocalReview {
+        revision: row.revision,
+        state_digest,
+        input: LocalReviewInput {
+            review_id: row.id,
+            diff_digest: state.value.head_digest.0,
+            source_artifacts: sources,
+        },
+    }))
 }
 
 impl ReviewService {
@@ -284,47 +335,24 @@ impl ReviewService {
             || !snapshot
                 .runs()
                 .agent_assignment_context(assignment)?
-                .is_some_and(|owner| owner.role_id.as_str() == AgentRole::CodeReviewer.as_str())
-        {
-            return Ok(None);
-        }
-        let found = pending_for_root(
-            snapshot.git(),
-            root,
-            Some((assignment, session, ctx.principal())),
-            None,
-        )
-        .map_err(Failure::into_storage)?;
-        let Some((row, state)) = found else {
-            return Ok(None);
-        };
-        if ctx.project_id() != Some(&row.project_id)
-            || ctx.restore_epoch().get() != state.restore_epoch
-            || ctx.policy_revision().get() != state.revision_of_policy
-            || !snapshot
-                .runs()
-                .agent_assignment_context(assignment)?
                 .is_some_and(|owner| {
                     owner.role_id.as_str() == AgentRole::CodeReviewer.as_str()
-                        && owner.project_id == row.project_id
+                        && Some(&owner.project_id) == ctx.project_id()
                 })
         {
-            return Err(StorageError::ScopeDenied);
+            return Ok(None);
         }
-        Ok(Some(LocalReviewInput {
-            review_id: row.id,
-            diff_digest: state.value.head_digest.0,
-            source_artifacts: state
-                .source_artifacts
-                .into_iter()
-                .filter(|source| {
-                    state
-                        .local_binding
-                        .as_ref()
-                        .is_some_and(|binding| binding.repositories.contains(&source.repository_id))
-                })
-                .collect(),
-        }))
+        let binding = frozen_local_review(
+            snapshot.git(),
+            root,
+            assignment,
+            session,
+            ctx.principal(),
+            ctx.project_id(),
+            ctx.restore_epoch().get(),
+            ctx.policy_revision().get(),
+        )?;
+        Ok(binding.map(|r| r.input))
     }
 
     /// Publish one attributable result. Empty findings must arrive in an explicit completed report.

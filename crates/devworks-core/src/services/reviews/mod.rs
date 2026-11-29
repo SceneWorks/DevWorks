@@ -7,7 +7,8 @@ mod final_review;
 mod findings;
 mod local;
 mod local_fix;
-pub use local::{CodeReviewReport, LocalReviewInput};
+pub(crate) use local::frozen_local_review;
+pub use local::{CodeReviewReport, FrozenLocalReview, LocalReviewInput};
 pub mod policy;
 mod queries;
 mod readiness;
@@ -173,7 +174,7 @@ struct ReviewStateRecord {
     verified_candidates: Vec<crate::protocol::records::ReviewCandidateRepair>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewDiffArtifact {
     pub repository_id: Id,

@@ -40,6 +40,19 @@ pub struct FrozenRedirect {
     pub attachment_scopes: Vec<(i64, i64)>,
 }
 #[derive(Clone, Debug, Serialize)]
+pub enum IndependentReview {
+    Plan {
+        revision: i64,
+        digest: String,
+        draft: crate::protocol::records::PlanDraft,
+        pending: bool,
+        attempt: crate::kernel::work_plan::PlanReview,
+        repositories: Vec<(Id, i64, Option<(Id, i64, String)>)>,
+    },
+    Code(crate::services::reviews::FrozenLocalReview),
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct FrozenAssignment {
@@ -60,6 +73,7 @@ pub struct FrozenAssignment {
     pub activation_epoch: i64,
     pub parent_assignment: Option<AssignmentId>,
     pub checkpoint: Option<Id>,
+    pub independent_review: Option<IndependentReview>,
     pub principal_revision: i64,
     #[serde(serialize_with = "serialize_role")]
     pub role: AgentRole,
@@ -125,6 +139,18 @@ impl SourceRead<'_> {
         match self {
             Self::Snapshot(s) => s.work(),
             Self::Transaction(tx) => tx.work(),
+        }
+    }
+    fn git(&mut self) -> &dyn GitRead {
+        match self {
+            Self::Snapshot(s) => s.git(),
+            Self::Transaction(tx) => tx.git(),
+        }
+    }
+    fn indexing(&mut self) -> &dyn IndexRead {
+        match self {
+            Self::Snapshot(s) => s.indexing(),
+            Self::Transaction(tx) => tx.indexing(),
         }
     }
     fn actors(&mut self) -> &dyn ActorRead {
@@ -273,6 +299,74 @@ impl FrozenAssignment {
         {
             return Err(StorageError::ScopeDenied);
         }
+        let independent_review = match role {
+            AgentRole::PlanReviewer => {
+                let (review, target) =
+                    crate::kernel::work_plan::target_for_assignment(s.work(), &root.id, &a.id)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                if !matches!(
+                    review.outcome,
+                    crate::kernel::work_plan::ReviewOutcome::Running
+                ) || review.session != session.id
+                    || review.actor != session.agent_id
+                    || review.activation != activation.id
+                    || review.owner_epoch != activation.owner_epoch
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let members = s.projects().members(&project.id)?;
+                let mut repositories = Vec::new();
+                for repo in &target.draft.repository_ids.0 {
+                    if !members.contains(repo) {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    let registered = s
+                        .projects()
+                        .repository(repo)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    let published = s
+                        .indexing()
+                        .published(repo)?
+                        .map(|head| {
+                            let view = s
+                                .indexing()
+                                .view(&head.view_id)?
+                                .filter(|v| v.repository_id == *repo)
+                                .ok_or(StorageError::ScopeDenied)?;
+                            Ok::<_, StorageError>((head.view_id, head.revision, view.view_digest))
+                        })
+                        .transpose()?;
+                    if review.source_phase
+                        && !published
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| review.source_views.contains(id))
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    repositories.push((repo.clone(), registered.revision, published));
+                }
+                Some(IndependentReview::Plan {
+                    revision: target.revision,
+                    digest: target.digest,
+                    draft: target.draft,
+                    pending: target.pending,
+                    attempt: review,
+                    repositories,
+                })
+            }
+            AgentRole::CodeReviewer => crate::services::reviews::frozen_local_review(
+                s.git(),
+                &a.root_id,
+                &a.id,
+                &session.id,
+                &session.agent_id,
+                Some(&project.id),
+                person.restore_epoch().get(),
+                person.policy_revision().get(),
+            )?
+            .map(IndependentReview::Code),
+            _ => None,
+        };
         let tasks = serde_json::from_value::<Vec<Id>>(source.task_ids)
             .map_err(|_| invalid())?
             .into_iter()
@@ -354,6 +448,7 @@ impl FrozenAssignment {
             assignment_revision: a.revision,
             parent_assignment: a.parent_id,
             checkpoint: source.source_checkpoint_id,
+            independent_review,
             session_revision: session.revision,
             control_revision: control.revision,
             activation: activation.id,

@@ -169,6 +169,20 @@ fn authorize(
     }
     Ok(())
 }
+fn evidence_chunks(source: &str) -> Vec<String> {
+    // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
+    let mut chunks = Vec::new();
+    let mut offset = 0;
+    while offset < source.len() {
+        let mut end = (offset + 64 * 1024).min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(source[offset..end].to_string());
+        offset = end;
+    }
+    chunks
+}
 fn put(
     tx: &mut dyn WriteTransaction,
     project: &ProjectId,
@@ -511,17 +525,7 @@ impl NativeTrials {
         let id = campaign(ctx, &arm.id);
         let source = serde_json::to_string(case.private_snapshot())
             .map_err(|_| invalid("snapshot unavailable"))?;
-        // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
-        let mut chunks = Vec::new();
-        let mut offset = 0;
-        while offset < source.len() {
-            let mut end = (offset + 64 * 1024).min(source.len());
-            while !source.is_char_boundary(end) {
-                end -= 1;
-            }
-            chunks.push(source[offset..end].to_string());
-            offset = end;
-        }
+        let chunks = evidence_chunks(&source);
         let (instruction, tier) = match input {
             Some(OwnerInput::Instruction(bound)) => (Some(bound), None),
             Some(OwnerInput::Tier(bound)) => (None, Some(bound)),

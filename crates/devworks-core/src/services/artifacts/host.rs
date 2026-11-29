@@ -353,6 +353,7 @@ impl ArtifactService {
             provenance,
             scope,
             Some(owner),
+            None,
         )
     }
 
@@ -375,6 +376,38 @@ impl ArtifactService {
             provenance,
             ArtifactScope::Project(project),
             None,
+            None,
+        )
+    }
+
+    /// Preserve the public identity required by an exact plan or review digest in an
+    /// authenticated disposable profile. Native inserts reject a prior object at either ID.
+    pub fn commit_frozen_review_input(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        staged: &StagedFile,
+        key: &crate::services::evals::managed_profile::ProfileKey,
+        project: &crate::protocol::ProjectId,
+        reference: &crate::protocol::provider::ArtifactRef,
+        owner: Option<crate::protocol::ActorId>,
+        provenance: Value,
+    ) -> Result<StoredVersion, StorageError> {
+        if tx.store().store_id == key.parent_store
+            || tx.store().host_actor.0.as_str() != format!("trial-host-{}", key.digest()?.as_str())
+            || reference.sha256.as_str() != staged.digest
+            || reference.byte_length.get() != staged.byte_count
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        self.publish_staged(
+            tx,
+            staged,
+            "Frozen independent review input",
+            &reference.media_type,
+            provenance,
+            ArtifactScope::Project(project.clone()),
+            owner,
+            Some((&reference.artifact_id, &reference.version_id)),
         )
     }
 
@@ -387,12 +420,18 @@ impl ArtifactService {
         provenance: Value,
         scope: ArtifactScope,
         owner: Option<crate::protocol::ActorId>,
+        retained_ids: Option<(&crate::protocol::Id, &crate::protocol::Id)>,
     ) -> Result<StoredVersion, StorageError> {
         let generation = put_staged_blob(tx, &*self.files, staged)?;
         let host = tx.store().host_actor.clone();
         let now = tx.now_ms();
-        let artifact_id = tx.new_id(IdKind::Artifact);
-        let version_id = tx.new_id(IdKind::ArtifactVersion);
+        let (artifact_id, version_id) = match retained_ids {
+            Some((artifact, version)) => (artifact.clone(), version.clone()),
+            None => (
+                tx.new_id(IdKind::Artifact),
+                tx.new_id(IdKind::ArtifactVersion),
+            ),
+        };
         let mut artifact = StoredArtifact {
             id: artifact_id.clone(),
             origin_project_id: scope.project().cloned(),
