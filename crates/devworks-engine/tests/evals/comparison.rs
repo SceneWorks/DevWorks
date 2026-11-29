@@ -802,7 +802,7 @@ fn live_manual_grade_is_readable_and_lacks_a_terminal_grading_receipt() {
         let terminal = recorded_session(&*store, "terminal-bound", false, 2, 1);
         let app = boot(composition(&h, store.clone(), vec![])).await.unwrap();
         let request = serde_json::to_vec(&json!({
-            "mode":"Command", "protocol":"1.0-draft.1", "schemaRevision":35,
+            "mode":"Command", "protocol":"1.0-draft.1", "schemaRevision":1,
             "requestKey":"live-partial-grade",
             "body":{"kind":"evals.grade","sessionId":live.id,"suite":suite}
         })).unwrap();
@@ -836,7 +836,7 @@ fn live_manual_grade_is_readable_and_lacks_a_terminal_grading_receipt() {
         assert!(evidence.candidate().reports[0].measurement_binding.is_some());
 
         let query = serde_json::to_vec(&json!({
-            "mode":"Query","protocol":"1.0-draft.1","schemaRevision":35,"queryId":"bound-report-read",
+            "mode":"Query","protocol":"1.0-draft.1","schemaRevision":1,"queryId":"bound-report-read",
             "body":{"kind":"evals.results","sessionId":terminal.id,"page":{"limit":4}}
         })).unwrap();
         let reply = app.query(&ctx, "evals.results", &query).unwrap();

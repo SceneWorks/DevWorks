@@ -58,6 +58,14 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
             },
         })
         .unwrap();
+        for capture in 1..=8 {
+            let mut duplicate = case.private_snapshot().clone();
+            duplicate.source = format!("capture-{capture}");
+            duplicate.captured_at_ms += capture;
+            let duplicate = FrozenTrial::freeze(duplicate).unwrap();
+            assert_ne!(duplicate.identity(), case.identity());
+            assert_eq!(duplicate.case_identity(), case.case_identity());
+        }
         let arm = TrialArm {
             id: id("baseline"),
             subject: id("role"),
