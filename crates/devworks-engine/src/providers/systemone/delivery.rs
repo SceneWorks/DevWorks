@@ -139,6 +139,9 @@ impl SystemOne {
         let mut reason = "No saved decision model still meets the request requirements";
         let pooled = intent.input.use_pool == Some(true);
         let mut remote = |url: &str, video, declared: Option<&str>, remaining_bytes| {
+            if managed.is_some() {
+                return Err(devworks_core::providers::ProviderError::MaterialUnavailable);
+            }
             self.web
                 .as_ref()
                 .ok_or(devworks_core::providers::ProviderError::MaterialUnavailable)?
@@ -169,42 +172,12 @@ impl SystemOne {
                     ));
                 }
             };
-        let models = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-            intent
-                .candidates
-                .iter()
-                .filter(|candidate| managed.is_none_or(|m| &m.candidate == *candidate))
-                .map(|candidate| {
-                    self.decisions
-                        .current_candidate(
-                            read.router(),
-                            candidate,
-                            &intent.requirements,
-                            pooled,
-                            read.stamp().now_ms,
-                        )
-                        .map(|model| model.map(|model| (candidate.clone(), model)))
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        let mut verified = Vec::new();
-        for (candidate, model) in models.into_iter().flatten() {
-            let schema: SchemaRef = serde_json::from_str(&model.result_schema).map_err(invalid)?;
-            let upstream_bytes = serde_json::to_vec(&model.upstream_model_id)
-                .map_err(invalid)?
-                .len();
-            let input_bytes = materialized
-                .len()
-                .saturating_sub(2)
-                .saturating_add(upstream_bytes);
-            if check_body_size(&model, &intent, input_bytes)?
-                && input_bytes <= systemone::MAX_REQUEST_BYTES
-                && schema_document(schemas.as_ref(), &context, &schema).is_ok()
-                && self.connections.access(&model.connection_id, None).is_ok()
-            {
-                verified.push(candidate);
-            }
-        }
+        let verified = self.verified_candidates(
+            &intent,
+            &context,
+            materialized.len(),
+            managed.map(|m| &m.candidate),
+        )?;
         let candidates = if let Some(m) = managed {
             if !verified.contains(&m.candidate) {
                 return Err(StorageError::ScopeDenied);
@@ -339,12 +312,40 @@ impl SystemOne {
                 args_digest: devworks_core::fingerprint::sha256_hex(&body),
             };
             let reply = Arc::new(Mutex::new(None));
-            let source = Source::new(
+            let mut source = Source::new(
                 self.http.clone(),
                 request(&access.endpoint, token, body),
                 timeout,
                 reply.clone(),
             );
+            if let Some(managed) = managed {
+                let access_owner = self.connections.clone();
+                let store = self.store.clone();
+                let fence = self.usage.accounting_fence();
+                let custody = managed.custody.clone();
+                let ctx = context.clone();
+                let connection = connection.clone();
+                let expected = fences.clone();
+                source.before_open = Some(Box::new(move |attempt| {
+                    let access = access_owner
+                        .access(&attempt.connection_id, None)
+                        .map_err(|_| StorageError::ScopeDenied)?;
+                    if access.profile != "SystemOne"
+                        || access.endpoint != connection.endpoint
+                        || access.credential_revision != connection.credential_revision
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    let attempt = attempt.clone();
+                    fence.write(store.as_ref(), move |tx| {
+                        super::super::sink::validate(tx, &ctx, &attempt)?;
+                        if !devworks_core::authority::fences_hold(tx, &expected)? {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                        custody.before_send(tx, &attempt)
+                    })
+                }));
+            }
             let attempt = AttemptRequest {
                 admission_key,
                 request_id: request_id.clone(),
@@ -511,6 +512,92 @@ impl SystemOne {
             }
         }
         Ok(EffectOutcome::Failed(reason.into()))
+    }
+
+    fn verified_candidates(
+        &self,
+        intent: &DecisionIntent,
+        context: &InvocationContext,
+        size: usize,
+        selected: Option<&devworks_core::services::router::decisions::Candidate>,
+    ) -> Result<Vec<devworks_core::services::router::decisions::Candidate>, StorageError> {
+        let pooled = intent.input.use_pool == Some(true);
+        let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
+        let models = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            intent
+                .candidates
+                .iter()
+                .filter(|candidate| selected.is_none_or(|m| m == *candidate))
+                .map(|candidate| {
+                    self.decisions
+                        .current_candidate(
+                            read.router(),
+                            candidate,
+                            &intent.requirements,
+                            pooled,
+                            read.stamp().now_ms,
+                        )
+                        .map(|model| model.map(|model| (candidate.clone(), model)))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let mut verified = Vec::new();
+        for (candidate, model) in models.into_iter().flatten() {
+            let schema: SchemaRef = serde_json::from_str(&model.result_schema).map_err(invalid)?;
+            let upstream_bytes = serde_json::to_vec(&model.upstream_model_id)
+                .map_err(invalid)?
+                .len();
+            let input_bytes = size.saturating_sub(2).saturating_add(upstream_bytes);
+            if check_body_size(&model, intent, input_bytes)?
+                && input_bytes <= systemone::MAX_REQUEST_BYTES
+                && schema_document(schemas.as_ref(), context, &schema).is_ok()
+                && self.connections.access(&model.connection_id, None).is_ok()
+            {
+                verified.push(candidate);
+            }
+        }
+        Ok(verified)
+    }
+
+    /// Verify current parent schema and connectivity before rotating the private decision pool.
+    /// The caller has rebuilt and checked the typed question against the original assignment.
+    pub(crate) fn allocate_managed(
+        &self,
+        profile: &crate::trials::native::managed_assignment::ManagedProfile,
+        operation: OperationRecord,
+        ctx: &InvocationContext,
+    ) -> Result<Vec<devworks_core::services::router::decisions::Candidate>, StorageError> {
+        let intent = intent(&operation)?;
+        let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
+        let source = OwnedMaterials {
+            store: profile.store().as_ref(),
+            artifacts: profile.artifacts().as_ref(),
+            context: profile.actor(),
+            schemas: schemas.as_ref(),
+        };
+        let body = systemone::encode(
+            &intent.input,
+            "",
+            &source,
+            self.validator.as_ref(),
+            &mut |_, _, _, _| Err(devworks_core::providers::ProviderError::MaterialUnavailable),
+        )
+        .map_err(|_| StorageError::ScopeDenied)?;
+        let verified = self.verified_candidates(&intent, ctx, body.len(), None)?;
+        let router = DecisionService::new(Arc::new(profile.local_router()));
+        run_write(
+            profile.store().as_ref(),
+            WriteOptions::observed(),
+            move |tx| {
+                router.allocate(
+                    tx,
+                    &operation,
+                    &intent,
+                    verified,
+                    &devworks_core::fingerprint::sha256_hex(&body),
+                )
+            },
+        )
     }
 
     fn note_refusal(

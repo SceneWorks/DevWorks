@@ -122,6 +122,8 @@ impl Repetitions {
 }
 
 pub struct NativeTrials {
+    #[cfg(feature = "test-support")]
+    managed_interruptions: Arc<managed_effect::scripted::Interruptions>,
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
@@ -135,7 +137,7 @@ fn invalid(s: &str) -> StorageError {
 fn opaque(prefix: &str, parts: &impl Serialize) -> Id {
     Id::new(format!("{prefix}-{}", digest(parts).as_str())).expect("bounded SHA-256 ID")
 }
-fn campaign(ctx: &InvocationContext, arm: &Id) -> Id {
+pub fn campaign(ctx: &InvocationContext, arm: &Id) -> Id {
     opaque(
         "trial-arm",
         &(ctx.project_id(), ctx.principal(), ctx.invocation_id(), arm),
@@ -186,6 +188,20 @@ fn put(
         calibration: None,
     })
 }
+fn evidence_chunks(source: &str) -> Vec<String> {
+    // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
+    let mut chunks = Vec::new();
+    let mut offset = 0;
+    while offset < source.len() {
+        let mut end = (offset + 64 * 1024).min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(source[offset..end].to_string());
+        offset = end;
+    }
+    chunks
+}
 fn saved_manifest(
     read: &dyn EvalRead,
     project: &ProjectId,
@@ -206,6 +222,8 @@ impl NativeTrials {
         processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
     ) -> Self {
         Self {
+            #[cfg(feature = "test-support")]
+            managed_interruptions: Default::default(),
             instructions: None,
             store,
             artifacts,
@@ -513,17 +531,7 @@ impl NativeTrials {
         let id = campaign(ctx, &arm.id);
         let source = serde_json::to_string(case.private_snapshot())
             .map_err(|_| invalid("snapshot unavailable"))?;
-        // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
-        let mut chunks = Vec::new();
-        let mut offset = 0;
-        while offset < source.len() {
-            let mut end = (offset + 64 * 1024).min(source.len());
-            while !source.is_char_boundary(end) {
-                end -= 1;
-            }
-            chunks.push(source[offset..end].to_string());
-            offset = end;
-        }
+        let chunks = evidence_chunks(&source);
         let (instruction, tier) = match input {
             Some(OwnerInput::Instruction(bound)) => (Some(bound), None),
             Some(OwnerInput::Tier(bound)) => (None, Some(bound)),

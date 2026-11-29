@@ -1,10 +1,16 @@
 //! Parent-side custody of one billable effect of a registered private assignment.
+#[path = "managed_effect/evidence.rs"]
+mod evidence;
+use evidence::{read_evidence, write_evidence};
+#[path = "managed_effect/recovery.rs"]
+mod recovery;
 use super::{managed_assignment::ManagedProfile, *};
 use devworks_core::{
     ports::storage::{AttemptState, ReadOptions, StoredInferenceAttempt, read_snapshot},
     protocol::provider::ArtifactRef,
     services::{evals::managed_profile::ManagedEffectRef, usage::host::AttemptCustody},
 };
+pub use recovery::ManagedRecovery;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -19,9 +25,14 @@ pub(super) struct Effect {
     stage: Stage,
     effect: ManagedEffectRef,
     request: Id,
+    native_request: Id,
+    reservation: u16,
     model: Id,
     connection: Id,
     input: Digest,
+    task_phase: Option<Digest>,
+    #[cfg(feature = "test-support")]
+    interruption: Arc<scripted::Interruptions>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +54,15 @@ pub enum ManagedResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedResult {
+    pub profile: devworks_core::services::evals::managed_profile::ProfileKey,
+    pub effect: ManagedEffectRef,
+    pub input: Digest,
+    pub source: Digest,
+    pub routing: Digest,
+    pub producer: Digest,
+    pub endpoint_profile: String,
+    pub upstream: Option<String>,
+    pub account_revision: i64,
     pub request: Id,
     pub attempt: Id,
     pub model: Id,
@@ -61,16 +81,23 @@ impl Effect {
         model: Id,
         connection: Id,
         input: Digest,
+        task_phase: Option<Digest>,
+        #[cfg(feature = "test-support")] interruption: Arc<scripted::Interruptions>,
     ) -> Self {
         let request = Self::request(&profile, &stage);
         Self {
             profile,
             stage,
             effect,
+            native_request: request.clone(),
+            reservation: 0,
             request,
             model,
             connection,
             input,
+            task_phase,
+            #[cfg(feature = "test-support")]
+            interruption,
         }
     }
     fn request(profile: &ManagedProfile, stage: &Stage) -> Id {
@@ -81,7 +108,7 @@ impl Effect {
     }
     fn row(&self, read: &dyn EvalRead, part: &str) -> Result<Option<Value>, StorageError> {
         let key = self.profile.key();
-        read.eval_evidence(&key.project, &key.campaign, &self.key(part))
+        read_evidence(read, &key.project, &key.campaign, &self.key(part))
     }
     fn put(
         &self,
@@ -93,11 +120,16 @@ impl Effect {
         match self.row(tx.evals(), part)? {
             Some(prior) if prior == body => Ok(()),
             Some(_) => Err(StorageError::ScopeDenied),
-            None => put(tx, &key.project, &key.campaign, self.key(part), body),
+            None => write_evidence(tx, &key.project, &key.campaign, self.key(part), body),
         }
     }
     fn authorize(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
-        self.profile.authorize_parent(tx)?;
+        if let Some(phase) = &self.task_phase {
+            self.profile.authorize_task_context(tx, phase)?;
+            self.profile.authorize_measurement(tx)?;
+        } else {
+            self.profile.authorize_effect(tx)?;
+        }
         let k = self.profile.key();
         let previous = match self.stage {
             Stage::Classifier(0) | Stage::Conversation(1) => None,
@@ -108,14 +140,13 @@ impl Effect {
         };
         if let Some(previous) = previous {
             let previous_id = Self::request(&self.profile, &previous);
-            let row = tx
-                .evals()
-                .eval_evidence(
-                    &k.project,
-                    &k.campaign,
-                    &format!("managed/effect/{}/result", previous_id.as_str()),
-                )?
-                .ok_or(StorageError::ScopeDenied)?;
+            let row = read_evidence(
+                tx.evals(),
+                &k.project,
+                &k.campaign,
+                &format!("managed/effect/{}/result", previous_id.as_str()),
+            )?
+            .ok_or(StorageError::ScopeDenied)?;
             let result: ManagedResult =
                 serde_json::from_value(row).map_err(|_| invalid("managed trial result"))?;
             match (&self.stage, result.response) {
@@ -128,8 +159,8 @@ impl Effect {
     }
     fn claim_body(&self, a: &StoredInferenceAttempt) -> Result<Value, StorageError> {
         let s = accounting::snapshot(a)?;
-        if a.request_id != self.request
-            || s.admission_key != self.request
+        if a.request_id != self.native_request
+            || s.admission_key != self.native_request
             || a.project_id.as_ref() != Some(&self.profile.key().project)
             || a.catalog_model_id != self.model
             || a.connection_id != self.connection
@@ -138,7 +169,7 @@ impl Effect {
             return Err(StorageError::ScopeDenied);
         }
         Ok(
-            json!({"attempt":a.attempt_id,"request":a.request_id,"effect":self.effect,
+            json!({"profile":self.profile.key(),"attempt":a.attempt_id,"request":a.request_id,"effect":self.effect,
             "child": self.profile.store().info().store_id,"source":self.profile.source_digest(),
             "input":self.input,"producer":self.profile.assignment_producer(),"routing":self.profile.routing_digest(),
             "model":a.catalog_model_id,"connection":a.connection_id,"snapshot":s}),
@@ -154,7 +185,7 @@ impl Effect {
             return serde_json::from_value(row).map_err(|_| invalid("managed effect receipt"));
         }
         let claim = self
-            .row(tx.evals(), "claim")?
+            .row(tx.evals(), &recovery::claim_part(self.reservation))?
             .ok_or(StorageError::ScopeDenied)?;
         let id: Id = serde_json::from_value(claim["attempt"].clone())
             .map_err(|_| invalid("managed effect claim"))?;
@@ -181,7 +212,7 @@ impl Effect {
                 ManagedResponse::Uncertain
             }
             AttemptState::Settled if balance.local_quiescent && !balance.unknown_tail => {
-                match self.profile.authorize_parent(tx) {
+                match self.profile.authorize_effect(tx) {
                     Ok(()) => response,
                     Err(StorageError::ScopeDenied) => ManagedResponse::Disqualified,
                     Err(error) => return Err(error),
@@ -189,7 +220,21 @@ impl Effect {
             }
             _ => return Err(StorageError::Busy),
         };
+        let account = self
+            .profile
+            .selection()
+            .connection_generation(&self.connection)
+            .ok_or(StorageError::ScopeDenied)?;
         let result = ManagedResult {
+            profile: self.profile.key().clone(),
+            effect: self.effect.clone(),
+            input: self.input.clone(),
+            producer: self.profile.assignment_producer().clone(),
+            source: self.profile.source_digest().clone(),
+            routing: self.profile.routing_digest().clone(),
+            endpoint_profile: attempt.endpoint_profile.clone(),
+            upstream: attempt.provider_model_id.clone(),
+            account_revision: account.account,
             request: self.request.clone(),
             attempt: id,
             model: self.model.clone(),
@@ -223,13 +268,19 @@ impl AttemptCustody for Effect {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.authorize(tx)?;
-        self.put(tx, "claim", self.claim_body(attempt)?)?;
+        if recovery::current_reservation(&self.profile, tx, &self.request, &self.effect)?
+            != self.reservation
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        self.put(
+            tx,
+            &recovery::claim_part(self.reservation),
+            self.claim_body(attempt)?,
+        )?;
         let key = self.profile.key();
         let reverse = NativeTrials::managed_reference_key(&self.profile, &self.effect);
-        match tx
-            .evals()
-            .eval_evidence(&key.project, &key.campaign, &reverse)?
-        {
+        match read_evidence(tx.evals(), &key.project, &key.campaign, &reverse)? {
             Some(id) if id == json!(self.request) => Ok(()),
             Some(_) => Err(StorageError::ScopeDenied),
             None => put(
@@ -247,11 +298,15 @@ impl AttemptCustody for Effect {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.authorize(tx)?;
-        if self.row(tx.evals(), "claim")? != Some(self.claim_body(attempt)?)
+        if self.row(tx.evals(), &recovery::claim_part(self.reservation))?
+            != Some(self.claim_body(attempt)?)
             || self.row(tx.evals(), "dispatch")?.is_some()
         {
             return Err(StorageError::ScopeDenied);
         }
+        #[cfg(feature = "test-support")]
+        self.interruption
+            .check(ManagedInterruption::BeforeDispatch)?;
         self.put(tx, "dispatch", json!(attempt.attempt_id))
     }
 }
@@ -272,11 +327,27 @@ struct SandboxWitness {
     max_tokens: u32,
 }
 
+/// Host-owned public turn and the immutable evidence key required at transport.
+pub struct ManagedSandboxTurn {
+    pub reference: ManagedEffectRef,
+    pub context: ProviderContext,
+}
+fn with_scenario(mut material: ProviderContext, public_prompt: String) -> ProviderContext {
+    material.messages.push(Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: public_prompt,
+            cache: None,
+        }],
+    });
+    material
+}
+
 impl TrialTurn {
     pub async fn attest_managed(
         &self,
         profile: Arc<ManagedProfile>,
-    ) -> Result<ManagedEffectRef, StorageError> {
+    ) -> Result<ManagedSandboxTurn, StorageError> {
         let key = profile.key();
         if self.campaign != key.campaign
             || self.case_identity != key.case_identity
@@ -309,10 +380,13 @@ impl TrialTurn {
             pin_id: pin.pin_id.clone(),
             turn,
         };
+        let (actor, phase) = profile.current_task_context().await?;
+        let context = with_scenario(actor, self.prompt.clone());
         let prompt = self.prompt.clone();
         let parent = profile.parent_store().clone();
         store::write(&parent, WriteOptions::host_state(), move |tx| {
-            profile.authorize_parent(tx)?;
+            profile.authorize_task_context(tx, &phase)?;
+            profile.authorize_measurement(tx)?;
             let key = profile.key();
             let manifest = saved_manifest(tx.evals(), &key.project, &key.campaign)?
                 .ok_or(StorageError::ScopeDenied)?;
@@ -326,7 +400,7 @@ impl TrialTurn {
             }
             let body = json!(SandboxWitness {
                 profile: key.digest()?,
-                input: profile.agent_input().clone(),
+                input: phase,
                 pin: pin.pin_id,
                 session: local_session,
                 turn,
@@ -335,17 +409,17 @@ impl TrialTurn {
                 public_prompt: prompt,
                 max_tokens: manifest.arm.max_tokens
             });
-            match tx
-                .evals()
-                .eval_evidence(&key.project, &key.campaign, &row_key)?
-            {
+            match read_evidence(tx.evals(), &key.project, &key.campaign, &row_key)? {
                 Some(prior) if prior == body => Ok(()),
                 Some(_) => Err(StorageError::ScopeDenied),
-                None => put(tx, &key.project, &key.campaign, row_key, body),
+                None => write_evidence(tx, &key.project, &key.campaign, row_key, body),
             }
         })
         .await?;
-        Ok(result)
+        Ok(ManagedSandboxTurn {
+            reference: result,
+            context,
+        })
     }
 }
 
@@ -415,22 +489,22 @@ impl NativeTrials {
             let witness: SandboxWitness =
                 snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
                     decoded(
-                        s.evals()
-                            .eval_evidence(&key.project, &key.campaign, &row_key)?
+                        read_evidence(s.evals(), &key.project, &key.campaign, &row_key)?
                             .ok_or(StorageError::ScopeDenied)?,
                     )
                 })?;
+            let (material, phase) = profile.current_task_context().await?;
             if witness.pin != *pin_id
                 || witness.session != *session
                 || witness.turn != *turn
                 || witness.profile != key.digest()?
-                || witness.input != *profile.agent_input()
+                || witness.input != phase
                 || witness.source != *profile.source_digest()
                 || witness.producer != *profile.assignment_producer()
             {
                 return Err(StorageError::ScopeDenied);
             }
-            let (pin, head, route) =
+            let (pin, head, route, requested) =
                 snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
                     let pin = s
                         .router()
@@ -449,11 +523,35 @@ impl NativeTrials {
                                 && h.observed_sequence == session_row.last_durable_sequence()
                         })
                         .ok_or(StorageError::ScopeDenied)?;
-                    Ok((pin, head, s.router().auto_route(session)?))
+                    Ok((
+                        pin,
+                        head,
+                        s.router().auto_route(session)?,
+                        crate::auto_routing::unpinned_selection(s, profile.actor(), session)?.0,
+                    ))
                 })?;
-            let decision: Option<Assignment> = route
-                .map(|r| decoded(r.decision.ok_or(StorageError::ScopeDenied)?))
-                .transpose()?;
+            let decision = match (requested, route) {
+                (RouteIntent::DevWorksAuto {}, Some(record)) => {
+                    let assignment: Assignment =
+                        decoded(record.decision.ok_or(StorageError::ScopeDenied)?)?;
+                    let source: Source = decoded(record.source)?;
+                    if assignment.input_digest != source.material.sha256.as_str()
+                        || assignment.rubric_version
+                            != devworks_core::services::router::auto_routing::RUBRIC_VERSION
+                        || source.rubric_version != assignment.rubric_version
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    Some(assignment)
+                }
+                (
+                    RouteIntent::Tier {
+                        tier: TierName::High,
+                    },
+                    None,
+                ) => None,
+                _ => return Err(StorageError::ScopeDenied),
+            };
             let tier = decision.as_ref().map_or(TierName::High, |a| a.tier.clone());
             let pinned: RouteIntent =
                 serde_json::from_str(&pin.intent).map_err(|_| invalid("managed native pin"))?;
@@ -462,14 +560,21 @@ impl NativeTrials {
                 (RouteIntent::Tier { tier: t }, _) if json!(t) == json!(tier) => {}
                 _ => return Err(StorageError::ScopeDenied),
             }
-            let mut material = profile.agent_context().await?;
-            material.messages.push(Message {
-                role: MessageRole::User,
-                content: vec![ContentBlock::Text {
-                    text: witness.public_prompt,
-                    cache: None,
-                }],
-            });
+            let binding: devworks_core::protocol::provider::NativeBinding = decoded(head.binding)?;
+            let account = profile
+                .selection()
+                .connection_generation(&pin.connection_id)
+                .ok_or(StorageError::ScopeDenied)?;
+            if binding.connection_id != pin.connection_id
+                || binding.model_id != pin.model_id
+                || binding.account_revision.get() != account.account
+                || json!(binding.endpoint_profile) != json!(account.profile)
+                || binding.context_epoch.get() != head.context_epoch
+                || pin.endpoint_profile.as_ref() != Some(&account.profile)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let material = with_scenario(material, witness.public_prompt);
             let artifact: ArtifactRef = decoded(head.artifact)?;
             let (recorded, _) = profile
                 .artifacts()
@@ -492,6 +597,9 @@ impl NativeTrials {
                 pin.model_id.clone(),
                 pin.connection_id.clone(),
                 digest(&material),
+                Some(phase),
+                #[cfg(feature = "test-support")]
+                self.managed_interruptions.clone(),
             ));
             let route = AuxiliaryRoute {
                 model_id: pin.model_id,
@@ -576,6 +684,7 @@ impl NativeTrials {
                 let operation = operation
                     .filter(|op| {
                         op.id == *local_operation
+                            && op.state == devworks_core::protocol::OperationState::Dispatching
                             && op.capability
                                 == devworks_core::services::router::decisions::OPERATION
                     })
@@ -583,7 +692,12 @@ impl NativeTrials {
                 let intent: DecisionIntent = decoded(operation.payload.clone())?;
                 let (text, media) = material_for_decision(&material)?;
                 let expected = auto_decision_input(&source, &text, &media);
-                if !intent.automatic_tier
+                if json!(intent.requirements)
+                    != json!(
+                        devworks_core::providers::systemone::requirements(&expected)
+                            .map_err(|_| StorageError::ScopeDenied)?
+                    )
+                    || !intent.automatic_tier
                     || intent.actor != *profile.actor().principal()
                     || json!(intent.input) != json!(expected)
                     || intent.source_context(&profile.store().info())?.session_id() != Some(session)
@@ -652,6 +766,9 @@ impl NativeTrials {
             model,
             connection,
             digest(&material),
+            None,
+            #[cfg(feature = "test-support")]
+            self.managed_interruptions.clone(),
         ));
         Ok(Resolved {
             effect,
@@ -676,14 +793,13 @@ impl NativeTrials {
     ) -> Result<Option<ManagedResult>, StorageError> {
         store::write(&self.store, WriteOptions::host_state(), move |tx| {
             let k = profile.key();
-            let Some(request) = tx
-                .evals()
-                .eval_evidence(&k.project, &k.campaign, &reverse)?
+            let Some(request) = read_evidence(tx.evals(), &k.project, &k.campaign, &reverse)?
             else {
                 return Ok(None);
             };
             let request: Id = decoded(request)?;
-            let Some(row) = tx.evals().eval_evidence(
+            let Some(row) = read_evidence(
+                tx.evals(),
                 &k.project,
                 &k.campaign,
                 &format!("managed/effect/{}/result", request.as_str()),
@@ -695,7 +811,7 @@ impl NativeTrials {
             if result.request != request {
                 return Err(StorageError::ScopeDenied);
             }
-            match profile.authorize_parent(tx) {
+            match profile.authorize_effect(tx) {
                 Ok(()) => {}
                 Err(StorageError::ScopeDenied) => result.response = ManagedResponse::Disqualified,
                 Err(error) => return Err(error),
@@ -720,7 +836,7 @@ impl NativeTrials {
             return Ok(result);
         }
         let resolved = self.resolve_managed(profile.clone(), reference).await?;
-        let effect = resolved.effect;
+        let mut effect = resolved.effect;
         static OWNERS: std::sync::OnceLock<Repetitions> = std::sync::OnceLock::new();
         let slot = OWNERS
             .get_or_init(Repetitions::default)
@@ -742,6 +858,16 @@ impl NativeTrials {
             // Receipt recovery is independent of the current boot's local execution lease.
             return Ok(prior);
         }
+        let selected = profile.clone();
+        let request = effect.request.clone();
+        let reference = effect.effect.clone();
+        let number = store::write(&self.store, WriteOptions::host_state(), move |tx| {
+            recovery::current_reservation(&selected, tx, &request, &reference)
+        })
+        .await?;
+        let unique = Arc::get_mut(&mut effect).ok_or(StorageError::Busy)?;
+        unique.reservation = number;
+        unique.native_request = recovery::physical(&unique.request, number);
         let grant = person_grant(
             self.store.as_ref(),
             profile.parent_person(),
@@ -776,7 +902,7 @@ impl NativeTrials {
                         profile: profile.clone(),
                         grant,
                         candidate,
-                        request: effect.request.clone(),
+                        request: effect.native_request.clone(),
                         custody: effect.clone(),
                     };
                     let result = tokio::task::spawn_blocking(move || {
@@ -799,7 +925,7 @@ impl NativeTrials {
                 let classifier = matches!(path, Path::Low { .. });
                 let result = if dispatched {
                     self.providers
-                        .recorded_result(&effect.request, &effect.request)?
+                        .recorded_result(&effect.native_request, &effect.native_request)?
                 } else {
                     let mut material = resolved.material;
                     let mut images = false;
@@ -863,19 +989,32 @@ impl NativeTrials {
                                 let prior: ManagedResult =
                                     snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
                                         decoded(
-                                            s.evals()
-                                                .eval_evidence(
-                                                    &key.project,
-                                                    &key.campaign,
-                                                    &format!(
-                                                        "managed/effect/{}/result",
-                                                        a.request_id.as_str()
-                                                    ),
-                                                )?
-                                                .ok_or(StorageError::ScopeDenied)?,
+                                            read_evidence(
+                                                s.evals(),
+                                                &key.project,
+                                                &key.campaign,
+                                                &format!(
+                                                    "managed/effect/{}/result",
+                                                    a.request_id.as_str()
+                                                ),
+                                            )?
+                                            .ok_or(StorageError::ScopeDenied)?,
                                         )
                                     })?;
-                                if prior.model != a.model_id
+                                use devworks_core::services::router::auto_routing::ClassifierKind;
+                                if prior.profile != *profile.key()
+                                    || prior.source != *profile.source_digest()
+                                    || prior.routing != *profile.routing_digest()
+                                    || prior.producer != *profile.assignment_producer()
+                                    || !matches!(
+                                        (&a.classifier, &prior.effect),
+                                        (
+                                            ClassifierKind::SystemOne,
+                                            ManagedEffectRef::SystemOne { .. }
+                                        ) | (ClassifierKind::Low, ManagedEffectRef::Low { .. })
+                                    )
+                                    || prior.request != a.request_id
+                                    || prior.model != a.model_id
                                     || !matches!(prior.response,ManagedResponse::Tier {tier} if json!(tier)==json!(a.tier))
                                 {
                                     return Err(StorageError::ScopeDenied);
@@ -900,12 +1039,12 @@ impl NativeTrials {
                         self.artifacts.clone(),
                         self.providers.clone(),
                         self.router.clone(),
-                        effect.request.clone(),
+                        effect.native_request.clone(),
                         effect.model.clone(),
                     )
                     .with_evaluation_route(Some(route));
                     let mut invocation = sampler
-                        .managed_invocation(&grant, capacity, input)
+                        .managed_invocation(&grant, capacity, input, classifier)
                         .map_err(|_| StorageError::ScopeDenied)?;
                     invocation.attempt.selection = selection;
                     if images {
@@ -965,10 +1104,17 @@ impl NativeTrials {
                 }
             }
         };
-        store::write(&self.store, WriteOptions::host_state(), move |tx| {
+        #[cfg(feature = "test-support")]
+        self.managed_interruptions
+            .check(ManagedInterruption::BeforeResult)?;
+        let result = store::write(&self.store, WriteOptions::host_state(), move |tx| {
             effect.finish(tx, response)
         })
-        .await
+        .await?;
+        #[cfg(feature = "test-support")]
+        self.managed_interruptions
+            .check(ManagedInterruption::BeforeAcknowledgement)?;
+        Ok(result)
     }
 
     fn managed_bytes(
@@ -1000,7 +1146,7 @@ impl NativeTrials {
         let service = self.artifacts.clone();
         let media = media.to_owned();
         let result = run_write(self.store.as_ref(), WriteOptions::host_state(), move |tx| {
-            effect.profile.authorize_parent(tx)?;
+            effect.profile.authorize_effect(tx)?;
             if let Some(v) = effect.row(tx.evals(), &key)? {
                 return decoded(v);
             }
@@ -1055,3 +1201,111 @@ impl ManagedProfile {
         )
     }
 }
+
+impl ManagedProfile {
+    /// The native child decision owner enqueues the exact bounded choice and owns its
+    /// physical pool cursor. It cannot open the parent's provider or acquire a credential.
+    pub async fn enqueue_classifier(
+        &self,
+        cancel: &Cancellation,
+    ) -> Result<Option<OperationId>, StorageError> {
+        let source = self.capture_classifier(cancel).await?;
+        let context = classifier_material(
+            self.store().as_ref(),
+            self.actor(),
+            self.classifier_context().await?,
+        )?;
+        let (text, media) = material_for_decision(&context)?;
+        let request = auto_decision_input(&source, &text, &media);
+        let service = devworks_core::services::router::decisions::DecisionService::new(Arc::new(
+            self.local_router(),
+        ));
+        let actor = self.actor().clone();
+        store::write(self.store(), WriteOptions::observed(), move |tx| {
+            service.enqueue_auto(tx, &actor, &request)
+        })
+        .await
+    }
+}
+impl NativeTrials {
+    /// Called by the private operation dispatcher after it owns the actual child operation.
+    pub async fn allocate_managed_classifier(
+        &self,
+        profile: Arc<ManagedProfile>,
+        operation: OperationId,
+    ) -> Result<Vec<ManagedEffectRef>, StorageError> {
+        profile.revalidate().await?;
+        let session = profile
+            .actor()
+            .session_id()
+            .ok_or(StorageError::ScopeDenied)?;
+        let (source, op) = snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+            let row = s
+                .router()
+                .auto_route(session)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if row.systemone_operation.as_ref() != Some(&operation) {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok((
+                decoded::<Source>(row.source)?,
+                s.operations()
+                    .operation(&operation)?
+                    .ok_or(StorageError::ScopeDenied)?,
+            ))
+        })?;
+        let intent: DecisionIntent = decoded(op.payload.clone())?;
+        let ctx = classifier_material(
+            profile.store().as_ref(),
+            profile.actor(),
+            profile.classifier_context().await?,
+        )?;
+        let (text, media) = material_for_decision(&ctx)?;
+        let expected = auto_decision_input(&source, &text, &media);
+        if json!(expected) != json!(intent.input)
+            || !intent.automatic_tier
+            || intent.actor != *profile.actor().principal()
+            || json!(
+                devworks_core::providers::systemone::requirements(&expected)
+                    .map_err(|_| StorageError::ScopeDenied)?
+            ) != json!(intent.requirements)
+            || op.state != devworks_core::protocol::OperationState::Dispatching
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let owner = self
+            .providers
+            .managed_decisions
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(StorageError::ViewUnavailable)?;
+        let parent = profile.parent_person().clone();
+        let verify = profile.clone();
+        store::write(&self.store, WriteOptions::host_state(), move |tx| {
+            verify.authorize_effect(tx)
+        })
+        .await?;
+        let candidates =
+            tokio::task::spawn_blocking(move || owner.allocate_managed(&profile, op, &parent))
+                .await
+                .map_err(|_| StorageError::ViewUnavailable)??;
+        candidates
+            .into_iter()
+            .map(|c| {
+                Ok(ManagedEffectRef::SystemOne {
+                    local_operation: operation.clone(),
+                    candidate_id: c.model_id,
+                    candidate_revision: Revision::new(c.revision)
+                        .map_err(|_| invalid("decision revision"))?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[path = "managed_effect/scripted.rs"]
+pub(super) mod scripted;
+
+#[cfg(feature = "test-support")]
+pub use scripted::ManagedInterruption;

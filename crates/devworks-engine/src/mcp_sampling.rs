@@ -312,7 +312,12 @@ impl McpSampling {
 
     /// The session's current pin when the router still finds it eligible. A session without a
     /// routed pin has no model to sample with.
-    fn route(&self, grant: &SamplingGrant, call: &SamplingCall) -> Result<Route, SamplingRefusal> {
+    fn route(
+        &self,
+        grant: &SamplingGrant,
+        call: &SamplingCall,
+        native_classifier: bool,
+    ) -> Result<Route, SamplingRefusal> {
         let ctx = &grant.context;
         let session_id = ctx.session_id().ok_or(SamplingRefusal::Unauthorized(
             "sampling needs an agent session",
@@ -371,7 +376,7 @@ impl McpSampling {
             };
             // The subscription Responses endpoint accepts no output limit, so it could exceed
             // the requested maxTokens and the attempt's reservation.
-            if route.endpoint_profile == "CodexSubscriptionResponses" {
+            if !native_classifier && route.endpoint_profile == "CodexSubscriptionResponses" {
                 return Ok(Err("the routed model cannot enforce maxTokens"));
             }
             let model = read
@@ -414,7 +419,14 @@ impl McpSampling {
                 processing_region: None,
                 required_modalities: vec!["Text".into()],
             };
+            let output_headroom =
+                if native_classifier && route.endpoint_profile == "CodexSubscriptionResponses" {
+                    crate::agent_turns::output_headroom(model.context_tokens)
+                } else {
+                    i64::from(call.max_tokens)
+                };
             Ok(Ok(Route {
+                output_headroom,
                 quote: CatalogPriceResolver.quote(read, &query)?,
                 price_generation: read.usage().price_revision()?,
                 override_revision: read.usage().price_override_revision(&route.model_id)?,
@@ -441,7 +453,7 @@ impl McpSampling {
         grant: &SamplingGrant,
         call: &SamplingCall,
     ) -> Result<NativeInvocation, SamplingRefusal> {
-        let route = self.route(grant, call)?;
+        let route = self.route(grant, call, false)?;
         // Temperature and stop sequences are hints the client may omit. They are sent only to a
         // model whose host registration qualifies them; otherwise encoding would refuse them.
         let qualified = self
@@ -479,6 +491,7 @@ impl McpSampling {
         grant: &SamplingGrant,
         capacity: u32,
         context: ArtifactRef,
+        classifier: bool,
     ) -> Result<NativeInvocation, SamplingRefusal> {
         let call = SamplingCall {
             ordinal: 1,
@@ -488,7 +501,7 @@ impl McpSampling {
             temperature: None,
             stop_sequences: vec![],
         };
-        self.invocation(grant, &call, self.route(grant, &call)?, context)
+        self.invocation(grant, &call, self.route(grant, &call, classifier)?, context)
     }
 
     fn invocation(
@@ -557,7 +570,7 @@ impl McpSampling {
                 context_epoch: Counter::new(route.owner.expected_context_epoch.unwrap_or(0))
                     .map_err(|_| SamplingRefusal::Failed("invalid context epoch"))?,
                 tools: vec![],
-                response_headroom_tokens: revision(i64::from(call.max_tokens))?,
+                response_headroom_tokens: revision(route.output_headroom)?,
                 requires_images: false,
                 requires_parallel_tools: false,
             },
@@ -598,7 +611,7 @@ impl McpSampling {
                 pin: route.pin,
             },
             input_tokens: context.byte_length.get(),
-            output_headroom: i64::from(call.max_tokens),
+            output_headroom: route.output_headroom,
             unit_headroom: vec![],
             expected_context_epoch: route.owner.expected_context_epoch,
             dispatch: route.owner.dispatch,
@@ -711,6 +724,7 @@ impl McpSampling {
 }
 
 struct Route {
+    output_headroom: i64,
     query: PriceQuery,
     quote: devworks_core::ports::usage::PriceQuote,
     price_generation: i64,

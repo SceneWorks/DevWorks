@@ -697,6 +697,12 @@ async fn provision(
 }
 
 impl ManagedProfile {
+    pub fn local_router(&self) -> InferenceRouter {
+        self.owner
+            .router
+            .for_managed_assignment(self.opened.ids.clone(), self.routing.clone())
+    }
+
     pub(super) fn parent_store(&self) -> &Arc<dyn ApplicationStore> {
         &self.owner.parent
     }
@@ -726,5 +732,62 @@ impl ManagedProfile {
         (digest(&material) == *self.agent_input())
             .then_some(material)
             .ok_or(StorageError::ScopeDenied)
+    }
+}
+
+impl ManagedProfile {
+    pub(super) fn authorize_effect(
+        &self,
+        tx: &mut dyn WriteTransaction,
+    ) -> Result<(), StorageError> {
+        self.authorize_parent(tx)?;
+        self.authorize_measurement(tx)
+    }
+    pub(super) fn authorize_measurement(
+        &self,
+        tx: &mut dyn WriteTransaction,
+    ) -> Result<(), StorageError> {
+        let k = self.key();
+        let manifest = super::saved_manifest(tx.evals(), &k.project, &k.campaign)?
+            .ok_or(StorageError::ScopeDenied)?;
+        if manifest.owner != *self.parent_person().principal()
+            || manifest.snapshot != k.snapshot
+            || manifest.project != k.project
+            || k.repetition > manifest.repetitions
+            || manifest.arm.check_id != self.request.check
+            || !(1..=4096).contains(&manifest.arm.max_tokens)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        adoption::settings::validate_managed_measurement(
+            tx,
+            manifest
+                .arm
+                .measurement_binding
+                .as_ref()
+                .ok_or(StorageError::ScopeDenied)?,
+            &self.request.check,
+            k,
+            &self.request.case.fixture_digest(),
+        )
+    }
+}
+
+impl ManagedProfile {
+    pub async fn current_task_context(
+        self: &Arc<Self>,
+    ) -> Result<(devworks_core::providers::context::ProviderContext, Digest), StorageError> {
+        Ok((self.agent_context().await?, self.agent_input().clone()))
+    }
+    pub fn authorize_task_context(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        expected: &Digest,
+    ) -> Result<(), StorageError> {
+        self.authorize_parent(tx)?;
+        if expected != self.agent_input() {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(())
     }
 }

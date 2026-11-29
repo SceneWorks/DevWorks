@@ -40,7 +40,9 @@ pub(super) enum Reply {
     NotSent,
 }
 
+type LastSend = Box<dyn FnOnce(&StoredInferenceAttempt) -> Result<(), StorageError> + Send>;
 pub(super) struct Source {
+    before_open: Option<LastSend>,
     pub http: Arc<dyn StreamingHttp>,
     pub request: Option<HttpRequest>,
     pub timeout_ms: u64,
@@ -59,6 +61,7 @@ impl Source {
     ) -> Self {
         Self {
             http,
+            before_open: None,
             request: Some(request),
             timeout_ms,
             reply,
@@ -96,7 +99,7 @@ impl OwnedInferenceSource for Source {
 
     fn start_cancellable(
         &mut self,
-        _: &StoredInferenceAttempt,
+        attempt: &StoredInferenceAttempt,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
         let request = self.request.take().ok_or(StorageError::ScopeDenied)?;
@@ -108,6 +111,13 @@ impl OwnedInferenceSource for Source {
             max_header_bytes: 32 * 1024,
             max_headers: 128,
         };
+        if let Some(fence) = self.before_open.take() {
+            if let Err(e) = fence(attempt) {
+                self.failure = AttemptEnd::Failed;
+                self.set(Reply::NotSent);
+                return Err(e);
+            }
+        }
         match self.http.open(&request, &limits, cancellation) {
             Ok(stream) => self.stream = Some(stream),
             Err(failure) if failure.phase == SendPhase::NotSent => {

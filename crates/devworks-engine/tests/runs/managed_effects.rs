@@ -5,10 +5,7 @@ use devworks_adapters::storage::sqlite::{
 };
 use devworks_core::{
     protocol::provider::Digest,
-    services::{
-        evals::managed_profile::{Arm, ManagedEffectRef},
-        router::InferenceRouter,
-    },
+    services::evals::managed_profile::{Arm, ManagedEffectRef},
 };
 use devworks_engine::trials::{
     FrozenTrial, Grade, TrialCase, native::managed_effect::ManagedResponse,
@@ -16,6 +13,20 @@ use devworks_engine::trials::{
 
 #[test]
 fn managed_classifier_dispatch_and_replay_share_the_native_parent_charge() {
+    exercise_classifier(false, false);
+}
+
+#[test]
+fn managed_systemone_uses_its_private_pool_and_one_parent_attempt_per_candidate() {
+    exercise_classifier(true, false);
+}
+
+#[test]
+fn managed_typed_acceptance_without_a_published_result_refuses_another_send() {
+    exercise_classifier(true, true);
+}
+
+fn exercise_classifier(typed: bool, interrupted: bool) {
     let _serial = native_runtime_case();
     let h = Harness::new();
     let mut cfg = SqliteConfig::new(
@@ -29,11 +40,16 @@ fn managed_classifier_dispatch_and_replay_share_the_native_parent_charge() {
     seed(&h);
     let f = Fx::over(h, store);
     seed_auto(&f, false);
+    if typed {
+        super::auto_routing::seed_systemone(&f);
+    }
     let wire = Arc::new(AutoWire::default());
-    let ports = systemone_ports(&f, wire.clone());
+    let mut ports = systemone_ports(&f, wire.clone());
+    ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
     runtime().block_on(async {
         let app=boot(ports).await.unwrap();
-        let owner=app.trial_executor("git".into(),Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles)).unwrap();
+        let git=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join(if cfg!(windows){"git.exe"}else{"git"})).find(|p|p.is_file()).unwrap();
+        let owner=app.trial_executor(git,Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles)).unwrap();
         let human=f.user.clone().with_lineage(Some(ProjectId(id("project-a"))),None,None);
         f.tx(|_,tx|{
             let key="routing.managedAuto";
@@ -52,8 +68,14 @@ fn managed_classifier_dispatch_and_replay_share_the_native_parent_charge() {
         let case=FrozenTrial::freeze(TrialCase{source:"recorded assignment".into(),captured_at_ms:1,task:scope.brief,
             files:Default::default(),new_paths:Default::default(),read_only:true,checks_pass:true,review_approved:false,
             grade:Grade{expected_answer:"private grading answer".into(),accepted_answers:vec![],expected_files:Default::default(),require_delivery:false,private_resources:Default::default()}}).unwrap();
+        let measurement=approved_suite(&f,&case);
+        use devworks_engine::trials::native::{campaign,TrialArm,SubjectField};
+        let arm=TrialArm{id:id("managed-arm"),subject:id("managed-proposal"),revision:Revision::new(1).unwrap(),subject_field:SubjectField::Model,
+            instructions:String::new(),model:id("watch-model"),max_tokens:128,temperature:None,check_id:id("check"),measurement_binding:Some(measurement)};
+        let campaign=campaign(&human,&arm.id);
+        owner.begin(&human,arm,&case,1).await.unwrap();
         let profiles=owner.managed_assignments(Arc::new(SqliteManagedProfiles::new(f.h.root.clone(),f.h.clock(),f.h.ids.clone())),f.h.ids.clone());
-        let profile=Arc::new(profiles.open(&human,id("managed-campaign"),id("managed-proposal"),primary.assignment_id.clone(),&case,id("check"),Arm::Candidate,1).await.unwrap());
+        let profile=Arc::new(profiles.open(&human,campaign,id("managed-proposal"),primary.assignment_id.clone(),&case,id("check"),Arm::Candidate,1).await.unwrap());
         profile.revalidate().await.expect("active parent and private assignment");
         let _=profile.classifier_context().await.expect("frozen native classifier material");
         write(profile.store().as_ref(),{let actor=profile.actor().clone();move |tx|devworks_core::services::router::auto_routing::current_authority(tx,&actor)}).expect("private native authority");
@@ -65,15 +87,54 @@ fn managed_classifier_dispatch_and_replay_share_the_native_parent_charge() {
         }}).expect("real private native turn");
         let source=profile.capture_classifier(&Cancellation::new()).await.unwrap();
         let session=profile.actor().session_id().unwrap().clone();
-        let allocator=InferenceRouter::new(f.h.ids.clone(),f.h.clock(),Arc::new(profile.selection().clone()));
-        let selected=write(profile.store().as_ref(),{let local=session.clone();move|tx|{
-            allocator.auto_low_candidates(tx,&local,&[format!("context:{}",source.material.byte_length.get()+16)],false,&[])?.map_err(|_|StorageError::ScopeDenied)
-        }}).unwrap();
-        let ref_for=|i:usize|ManagedEffectRef::Low{local_session:session.clone(),candidate_id:selected[i].model_id.clone(),candidate_revision:Revision::new(selected[i].model_revision).unwrap(),ordinal:selected[i].ordinal};
+        let refs=if typed {
+            let operation=profile.enqueue_classifier(&Cancellation::new()).await.unwrap().unwrap();
+            write(profile.store().as_ref(),{let id=operation.clone();move |tx|{
+                let mut ready=tx.queue().claim_ready(&ClaimRequest {consumer:devworks_core::services::router::decisions::CONSUMER.into(),owner:super::id("private-decision-dispatcher"),lease_ms:30000,limit:1})?;
+                let entry=ready.pop().unwrap();
+                assert_eq!(entry.operation_id.as_ref(),Some(&id));
+                let op=tx.operations().operation(&id)?.unwrap();
+                let a=tx.operations().begin_attempt(&id,op.revision,AttemptBinding{owner_generation:Some(entry.generation),..Default::default()})?;
+                tx.operations().transition(&id,op.revision+1,Some(&a.fence()),devworks_core::protocol::OperationState::Dispatching,None)
+            }}).unwrap();
+            owner.allocate_managed_classifier(profile.clone(),operation).await.unwrap()
+        }else{
+            let allocator=profile.local_router();
+            let selected=write(profile.store().as_ref(),{let local=session.clone();move|tx|{
+                allocator.auto_low_candidates(tx,&local,&[format!("context:{}",source.material.byte_length.get()+16)],false,&[])?.map_err(|_|StorageError::ScopeDenied)
+            }}).unwrap();
+            selected.into_iter().map(|c|ManagedEffectRef::Low {local_session:session.clone(),candidate_id:c.model_id,candidate_revision:Revision::new(c.model_revision).unwrap(),ordinal:c.ordinal}).collect()
+        };
+        let ref_for=|i:usize|refs[i].clone();
+        let recover=||write(f.store.as_ref(),{let profile=profile.clone();move|tx|profile.effect_recovery(tx)}).unwrap();
+        use devworks_engine::trials::native::managed_effect::ManagedRecovery;
         assert!(owner.managed_effect(profile.clone(),ref_for(1),Cancellation::new()).await.is_err());
         assert_eq!(wire.requests.lock().unwrap().len(),0);
-        let a=owner.managed_effect(profile.clone(),ref_for(0),Cancellation::new()).await.unwrap();
+        use devworks_engine::trials::native::managed_effect::ManagedInterruption;
+        if interrupted {
+            owner.interrupt_managed_once(ManagedInterruption::BeforeResult);
+            assert!(matches!(owner.managed_effect(profile.clone(),ref_for(0),Cancellation::new()).await,Err(StorageError::CommitUnknown)));
+            let prior=owner.managed_effect(profile.clone(),ref_for(0),Cancellation::new()).await.unwrap();
+            assert!(matches!(prior.response,ManagedResponse::Uncertain));
+            assert!(matches!(&recover()[..],[ManagedRecovery::Uncertain{attempt,reference,..}] if *attempt==prior.attempt && *reference==ref_for(0)));
+            assert!(owner.managed_effect(profile.clone(),ref_for(1),Cancellation::new()).await.is_err());
+            assert_eq!(wire.requests.lock().unwrap().len(),1);
+            assert!(read(&*f.store,|s|s.usage().attempt_balance(&prior.attempt)).is_some());
+            app.shutdown().await;
+            return;
+        }
+        if !typed {
+            owner.interrupt_managed_once(ManagedInterruption::BeforeDispatch);
+            assert!(owner.managed_effect(profile.clone(),ref_for(0),Cancellation::new()).await.is_err());
+            assert!(wire.requests.lock().unwrap().is_empty());
+            assert!(matches!(&recover()[..],[ManagedRecovery::BeforeSend{reference,..}] if *reference==ref_for(0)));
+        }
+        let (a, duplicate)=tokio::join!(owner.managed_effect(profile.clone(),ref_for(0),Cancellation::new()),owner.managed_effect(profile.clone(),ref_for(0),Cancellation::new()));
+        let a=a.unwrap();
+        assert_eq!(json!(a),json!(duplicate.unwrap()));
         assert!(matches!(a.response,ManagedResponse::Unusable{..}));
+        owner.interrupt_managed_once(ManagedInterruption::BeforeAcknowledgement);
+        assert!(matches!(owner.managed_effect(profile.clone(),ref_for(1),Cancellation::new()).await,Err(StorageError::CommitUnknown)));
         let b=owner.managed_effect(profile.clone(),ref_for(1),Cancellation::new()).await.unwrap();
         assert!(matches!(&b.response,ManagedResponse::Tier{tier} if json!(tier)=="High"));
         let replay=owner.managed_effect(profile.clone(),ref_for(1),Cancellation::new()).await.unwrap();
@@ -84,6 +145,80 @@ fn managed_classifier_dispatch_and_replay_share_the_native_parent_charge() {
         assert!(!json!(requests).to_string().contains("private grading answer"));
         assert!(json!(requests).to_string().contains("Assigned role"));
         assert_eq!(read(&*f.store,|s|s.router().session_pin(&session)),None);
+        if typed {
+            assert!(read(&*f.store,|s|s.router().decision_pool_cursor()).is_none());
+            assert!(read(profile.store().as_ref(),|s|s.router().decision_pool_cursor()).is_some());
+        }
+        let public_reference=ManagedEffectRef::Conversation{local_session:session.clone(),pin_id:id("forged"),turn:1};
+        assert!(owner.managed_effect(profile.clone(),public_reference,Cancellation::new()).await.is_err());
+        write(profile.store().as_ref(),{
+            let session=session.clone();
+            let src=read(profile.store().as_ref(),|s|s.router().auto_route(&session)).unwrap().source;
+            let decision=devworks_core::services::router::auto_routing::Assignment{
+                tier:devworks_core::protocol::records::TierName::High,rubric_version:devworks_core::services::router::auto_routing::RUBRIC_VERSION,
+                input_digest:src["material"]["sha256"].as_str().unwrap().into(),classifier:if typed{devworks_core::services::router::auto_routing::ClassifierKind::SystemOne}else{devworks_core::services::router::auto_routing::ClassifierKind::Low},
+                model_id:b.model.clone(),request_id:b.request.clone()};
+            move |tx|tx.router().finish_auto_route(&session,&json!(decision))
+        }).unwrap();
+        let clock=f.h.clock();
+        let auth=HostAuthority{store:profile.store().as_ref(),clock:clock.as_ref(),protected_branches:&[]};
+        let gateway=Gateway{authority:&auth,store:profile.store().as_ref(),ids:f.h.ids.as_ref()};
+        let local=UseCases::new().with_router(Arc::new(profile.local_router()));
+        let frame=json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":"managed-local-pin","body":{
+          "kind":"router.route","sessionId":session,"expectedContextEpoch":"0","expectedPinRevision":"0",
+          "intent":{"kind":"DevWorksAuto"},"effort":"Default","requiredCapabilities":[]}});
+        applied(&local.command(&gateway,profile.actor(),"router.route",frame.to_string().as_bytes()).unwrap());
+        let (reference,final_result)=owner.scripted_managed_first_turn(profile.clone(),&case).await.unwrap();
+        assert!(matches!(&final_result.response,ManagedResponse::Text{text} if text=="completed turn"));
+        let again=owner.managed_effect(profile.clone(),reference.clone(),Cancellation::new()).await.unwrap();
+        assert_eq!(json!(again),json!(final_result));
+        assert_eq!(wire.requests.lock().unwrap().len(),3);
+        let final_wire=wire.requests.lock().unwrap().last().unwrap().to_string();
+        assert!(final_wire.contains("scenario"));
+        assert!(!final_wire.contains("private grading answer"));
+        let recovered=recover();
+        assert_eq!(recovered.len(),3);
+        assert!(matches!(&recovered[2], ManagedRecovery::ReceiptOnly{result,..} if result.attempt==final_result.attempt));
+        f.tx(|_,tx|{
+            let mut suite=tx.instructions().instruction_item(&id("managed-suite"))?.unwrap();
+            suite.version+=1;
+            suite.enabled=false;
+            tx.instructions().update_instruction_item(&suite)
+        });
+        let stale=owner.managed_effect(profile.clone(),reference,Cancellation::new()).await.unwrap();
+        assert!(matches!(stale.response,ManagedResponse::Disqualified));
+        assert_eq!(wire.requests.lock().unwrap().len(),3);
         app.shutdown().await;
     });
+}
+
+fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
+    use devworks_core::services::evals::measurement;
+    let case_identity = case.case_identity();
+    let snapshot = case.identity().to_owned();
+    let fixture = case.fixture_digest();
+    f.tx(move|_,tx|{
+        let mut item=StoredInstructionItem {
+            id:id("managed-suite"),kind:InstructionKind::Suite,name:"Managed suite".into(),scope:ConfigScope::Workspace,
+            origin:InstructionOrigin::Harness,root_path:Some("evals".into()),source_path:Some("evals/managed".into()),
+            latest_revision:0,active_revision:None,enabled:true,materialized_digest:None,observed_digest:None,
+            present:true,version:1,created_at_ms:1,updated_at_ms:1,confined_project:None,
+        };
+        tx.instructions().insert_instruction_item(&item)?;
+        let revision=StoredInstructionRevision{instruction_id:item.id.clone(),revision:1,content:json!({}),content_digest:"b".repeat(64),
+            state:InstructionRevisionState::Approved,author:tx.store().host_actor.clone(),origin:json!({"suite":{
+             "checks":[{"id":"check","ruleRef":"managed outcome","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"first"}}],
+             "measures":[{"kind":"Routing","name":"routing.managedAuto"}],"exceptions":[],
+             "comparison":{"targetMetric":"check","metrics":[{"checkId":"check","direction":"higher_is_better","method":"difference_in_mean_run_pass_rates",
+             "uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.05,"minimumSample":1,"minimumCoverage":1.0,"provisional":false}],
+             "caseProjects":{"cases/managed.jsonl":{"project":"project-a","caseIdentity":case_identity,"snapshot":snapshot,"fixture":fixture}}}
+            }}),resources:json!([{"path":"cases/managed.jsonl","sha256":snapshot}]),applicability:vec![],approval_id:None,
+            created_at_ms:1,decided_at_ms:Some(1),confined_project:None};
+        tx.instructions().insert_instruction_revision(&revision)?;
+        item.latest_revision=1;
+        item.active_revision=Some(1);
+        item.version+=1;
+        tx.instructions().update_instruction_item(&item)?;
+        measurement::resolve(&item,&revision)?.unwrap().measurement.binding()
+    })
 }
