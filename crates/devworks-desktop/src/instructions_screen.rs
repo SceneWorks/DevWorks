@@ -967,6 +967,38 @@ mod tests {
     }
 
     #[test]
+    fn skill_delivery_report_is_reachable_from_roles_and_skills() {
+        let panel = InstructionsPanel {
+            requested: true,
+            skills: Paged::from_items(vec![]),
+            ..InstructionsPanel::default()
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 1200.0))
+            .build_ui_state(
+                |ui, state: &mut (InstructionsPanel, Vec<InstructionAction>)| {
+                    state.0.ui(ui, true, &mut state.1);
+                },
+                (panel, Vec::new()),
+            );
+        harness.run_steps(2);
+        harness
+            .get_by_label("Skill delivery and context size")
+            .click();
+        harness.run_steps(6);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Measure last 7 days")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .state()
+                .1
+                .contains(&InstructionAction::MeasureSkillDelivery { next: false })
+        );
+    }
+
+    #[test]
     fn a_save_expects_the_revision_its_edit_began_from() {
         let mut panel = InstructionsPanel {
             requested: true,
