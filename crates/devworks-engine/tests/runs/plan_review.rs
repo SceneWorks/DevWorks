@@ -73,12 +73,19 @@ impl StreamingHttp for ReviewWire {
         let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
         let body = payload.to_string();
         let isolated = body.contains("reviewedPlanDigest");
-        let classifier = body.contains("Rubric version") && body.contains("Return exactly one of Low");
+        let classifier =
+            body.contains("Rubric version") && body.contains("Return exactly one of Low");
         if isolated && let Some(store) = &self.routing {
             let pin = read(&**store, |s| {
-                let row = s.work().readiness(&id("root-f"))?.ok_or(StorageError::ScopeDenied)?;
+                let row = s
+                    .work()
+                    .readiness(&id("root-f"))?
+                    .ok_or(StorageError::ScopeDenied)?;
                 let session = id(row.body["planReviews"][0]["session"].as_str().unwrap());
-                Ok(s.router().session_pin(&session)?.ok_or(StorageError::ScopeDenied)?.pin_id)
+                Ok(s.router()
+                    .session_pin(&session)?
+                    .ok_or(StorageError::ScopeDenied)?
+                    .pin_id)
             });
             self.review_pins.lock().unwrap().push(pin);
         }
@@ -259,26 +266,30 @@ pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
             manifest: json!({}),
         };
         tx.indexing().insert_generation(&generation)?;
-        let mut unrelated = capture.clone();
-        unrelated.id = id("private-review-capture");
-        unrelated.unit_key = "internal.rs".into();
-        for capture in [capture, unrelated] {
-            tx.graph().insert_graph_source_capture(&capture)?;
+        for (capture_id, path) in [
+            ("review-capture", "lib.rs"),
+            ("private-review-capture", "internal.rs"),
+            ("mismatched-review-capture", "changed.rs"),
+        ] {
+            let mut unit = capture.clone();
+            unit.id = id(capture_id);
+            unit.unit_key = path.into();
+            tx.graph().insert_graph_source_capture(&unit)?;
             tx.indexing().put_unit(
-            &StoredUnit {
-                generation_id: generation.id.clone(),
-                unit_key: capture.unit_key,
-                content_digest: capture.source_digest,
-                action: UNIT_REPLACE.into(),
-                payload: json!({"sourceCapture": {"id": capture.id, "sha256": capture.blob_digest,
-                "textEncoding": "Utf8", "lineCount": 1, "byteCount": capture.byte_count}}),
-            },
-            &[],
-            &[],
-        )?;
+                &StoredUnit {
+                    generation_id: generation.id.clone(),
+                    unit_key: unit.unit_key,
+                    content_digest: unit.source_digest,
+                    action: UNIT_REPLACE.into(),
+                    payload: json!({"sourceCapture":{"id":unit.id,"sha256":unit.blob_digest,
+                    "textEncoding":"Utf8","lineCount":1,"byteCount":unit.byte_count}}),
+                },
+                &[],
+                &[],
+            )?;
+            generation.watermark += 1;
         }
         generation.state = GEN_SEALED.into();
-        generation.watermark = 2;
         tx.indexing().update_generation(&generation)?;
         let mut view = StoredView {
             view_id: id("review-view-1"),
