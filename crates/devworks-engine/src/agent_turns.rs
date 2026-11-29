@@ -1939,6 +1939,21 @@ pub fn route_context_head(
     Err(TurnError::RouteChanged)
 }
 
+pub(crate) fn generation_requirements(
+    mut required: Vec<String>,
+    tools_required: bool,
+    needs_images: bool,
+) -> Vec<String> {
+    if tools_required && !required.iter().any(|capability| capability == "tools") {
+        required.push("tools".into());
+    }
+    if needs_images && !required.iter().any(|capability| capability == "vision") {
+        required.push("vision".into());
+    }
+    required.sort();
+    required
+}
+
 fn route_observed_head(
     engine: &TurnEngine,
     ctx: &InvocationContext,
@@ -1948,7 +1963,7 @@ fn route_observed_head(
     tools_required: bool,
     needs_images: bool,
 ) -> Result<RouteChoice, TurnError> {
-    let (intent, effort, mut required, pin_revision, reviewer) =
+    let (intent, effort, required, pin_revision, reviewer) =
         read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
             let session = read
                 .sessions()
@@ -1987,13 +2002,7 @@ fn route_observed_head(
                 }
             }
         })?;
-    if tools_required && !required.iter().any(|capability| capability == "tools") {
-        required.push("tools".into());
-    }
-    if needs_images && !required.iter().any(|capability| capability == "vision") {
-        required.push("vision".into());
-    }
-    required.sort();
+    let required = generation_requirements(required, tools_required, needs_images);
     let mut route_identity = format!(
         "agent-route:{}:{context_epoch}:{pin_revision}:{}:{}",
         session_id.as_str(),

@@ -23,6 +23,7 @@ pub struct ManagedOutbound {
     pub window: usize,
     pub tools: Vec<ToolSchema>,
     pub response_headroom: i64,
+    pub required_capabilities: Vec<String>,
     pub requires_images: bool,
 }
 
@@ -95,17 +96,39 @@ impl ManagedProfile {
                     .router()
                     .session_pin(session)?
                     .ok_or(StorageError::ScopeDenied)?;
+                let owner = actor.assignment_id().ok_or(StorageError::ScopeDenied)?;
+                let root = actor.root_id().ok_or(StorageError::ScopeDenied)?;
+                let control = devworks_core::services::runs::control_of(s.runs(), root)?;
                 let activation = actor.activation().ok_or(StorageError::ScopeDenied)?;
                 if head.artifact != row["head"]
                     || head.binding != row["binding"]
                     || head.context_epoch != session_row.context_epoch
                     || head.observed_sequence != session_row.last_durable_sequence()
+                    || control.desired != devworks_core::ports::storage::DesiredExecution::Enabled
+                    || s.authority()
+                        .principal(actor.principal())?
+                        .is_none_or(|role| {
+                            !role.active
+                                || role.kind != PrincipalKind::Agent
+                                || role.project_id.as_ref() != actor.project_id()
+                                || role.role.is_none_or(|role| {
+                                    role.as_str() != self.agent().role_id.as_str()
+                                })
+                        })
+                    || s.runs().assignment(owner)?.is_none_or(|assignment| {
+                        assignment.state != devworks_core::ports::storage::AssignmentState::Active
+                            || assignment.root_id != *root
+                            || assignment.session_id != *session
+                            || assignment.execution_id.as_ref() != Some(activation.0)
+                    })
                     || session_row.closed()
                     || session_row.agent_id != *actor.principal()
                     || row["pin"] != json!(pin.pin_id)
                     || row["pinRevision"] != json!(pin.revision.to_string())
                     || s.runs().activation(activation.0)?.is_none_or(|a| {
                         a.owner_epoch != activation.1
+                            || a.root_id != *root
+                            || a.generation != control.generation
                             || Some(&a.boot_id) != s.stamp().boot_id.as_ref()
                             || a.lease_until_ms
                                 .is_none_or(|lease| lease <= s.stamp().now_ms)
@@ -215,6 +238,7 @@ impl ManagedProfile {
                 "toolWindow": retained.window,
                 "tools": retained.tools,
                 "responseHeadroom": retained.response_headroom,
+                "requiredCapabilities": retained.required_capabilities,
                 "requiresImages": retained.requires_images,
                 "sourceEnabled": source_enabled,
                 "initialTask": profile.agent_input()
@@ -246,7 +270,7 @@ fn routed_head(
     let artifacts = profile.artifacts();
     let actor = profile.actor();
     let session = actor.session_id().ok_or(StorageError::ScopeDenied)?;
-    let (pin, binding, response_headroom, upstream_model, account_revision, model_revision) =
+    let (pin, binding, response_headroom, upstream_model, account_revision, model_revision, model) =
         read_snapshot(store, &ReadOptions::default(), |s| {
             let pin = s
                 .router()
@@ -278,6 +302,9 @@ fn routed_head(
                 .ok_or(StorageError::ScopeDenied)?;
             if endpoint != account.profile
                 || endpoint != connection.profile
+                || connection.credential_ref.is_some()
+                || connection.account_digest.is_some()
+                || connection.enabled
                 || !profile.selection().matches_local_model(&model)
                 || model.upstream_model_id != upstream
                 || session_row.closed()
@@ -304,6 +331,7 @@ fn routed_head(
                     .selection()
                     .model_revision(&model.id)
                     .ok_or(StorageError::ScopeDenied)?,
+                model,
             ))
         })?;
     let is_plan = profile.agent().role_id.as_str() == AgentRole::PlanReviewer.as_str();
@@ -324,8 +352,8 @@ fn routed_head(
         Some(scenario.ok_or(StorageError::ScopeDenied)?)
     };
     let bound_scenario = scenario.is_some();
-    let already_published =
-        tool_turn::recover_context_head(store, artifacts, actor, session)?.is_some();
+    let existing = tool_turn::recover_context_head(store, artifacts, actor, session)?;
+    let already_published = existing.is_some();
     if let Some((turn, prompt)) = scenario {
         let body = write_sandbox_fact(profile, turn, &prompt)?;
         if !already_published {
@@ -338,9 +366,7 @@ fn routed_head(
         response_headroom,
         available.len(),
     );
-    let head = if let Some((head, current, _)) =
-        tool_turn::recover_context_head(store, artifacts, actor, session)?
-    {
+    let head = if let Some((head, current, _)) = existing {
         if current != binding {
             return Err(StorageError::ScopeDenied);
         }
@@ -372,6 +398,14 @@ fn routed_head(
         return Err(StorageError::ScopeDenied);
     }
     let requires_images = agent_turns::context_has_images(&context);
+    if (!tools.is_empty() && !model.tools) || (requires_images && !model.image_input) {
+        return Err(StorageError::ScopeDenied);
+    }
+    let required_capabilities = agent_turns::generation_requirements(
+        pin.required_capabilities,
+        !tools.is_empty(),
+        requires_images,
+    );
     Ok(ManagedOutbound {
         context,
         head,
@@ -389,6 +423,7 @@ fn routed_head(
         window,
         tools,
         response_headroom,
+        required_capabilities,
         requires_images,
     })
 }
