@@ -11,6 +11,7 @@ mod managed_code_review;
 enum ProjectionChange {
     Superseded,
     Misattributed,
+    PullChanged,
     Removed,
     Revoked,
 }

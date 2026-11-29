@@ -25,6 +25,7 @@ fn managed_local_code_reviewer_preserves_two_real_ordered_patches() {
 #[test]
 fn managed_pull_request_fallback_projects_only_the_native_local_patches() {
     local_review_case(false, Some((true, Some(ProjectionChange::Misattributed))));
+    local_review_case(false, Some((true, Some(ProjectionChange::PullChanged))));
 }
 
 #[test]
@@ -678,6 +679,23 @@ pub(super) async fn prove_projection(
                 sources[0]["reference"] = sources[1]["reference"].clone();
                 sources[1]["reference"] = first;
                 tx.git().put_code_review(&row, Some(prior))
+            }
+            ProjectionChange::PullChanged => {
+                let now = tx.now_ms();
+                tx.github()
+                    .append_github_observation(&StoredGithubObservation {
+                        id: id("fixture-changed-pull"),
+                        repository_id: id("fixture-github-0"),
+                        kind: "PullRequest".into(),
+                        subject_id: "1".into(),
+                        remote_revision: "2".into(),
+                        url: "https://github.com/fixture/review-git-repository/pull/1".into(),
+                        head: Some("b".repeat(40)),
+                        payload: json!({"state":"open","baseRef":"main","baseHead":"a".repeat(40)}),
+                        observed_at_ms: now + 1,
+                        source_updated_at_ms: Some(now + 1),
+                    })?;
+                Ok(())
             }
             ProjectionChange::Removed => {
                 let now = tx.now_ms();

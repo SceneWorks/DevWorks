@@ -769,7 +769,9 @@ fn check_plan_profile(change: PlanChange) {
             let prior = current.revision;
             current.account_revision += 1;
             current.revision += 1;
-            tx.router().put_connection(&current, Some(prior))
+            tx.router()
+                .put_connection(&current, Some(prior))
+                .map(|_| ())
         }
         PlanChange::ParentComplete => {
             let assignment = source_reviewer.assignment_id().unwrap().clone();
