@@ -1,12 +1,11 @@
 //! The native feature-plan review step uses an isolated child session and a host-owned result.
 use crate::{store, turn_engine::TurnEngine};
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
-use devworks_core::ports::IdKind;
 use devworks_core::ports::storage::{
     ApplicationStore, ArtifactScope, ReadOptions, ReadSnapshot, StorageError, WorkRead,
     WriteOptions, WriteTransaction, read_snapshot,
 };
-use devworks_core::protocol::provider::{TranscriptBody, UserContent};
+
 use devworks_core::protocol::{Counter, Id, Revision, RootId};
 use devworks_core::providers::context::{
     ContentBlock, Message, MessageRole, ProviderContext, TextBlock,
@@ -14,10 +13,7 @@ use devworks_core::providers::context::{
 use devworks_core::services::agents::AgentService;
 use devworks_core::services::artifacts::evidence::Evidence;
 use devworks_core::services::runs::scope::{ExecutionScope, PlanState, RecordedScope};
-use devworks_core::services::sessions::{
-    transcript::{BatchOutcome, SessionBatch, SessionWriter},
-    turn::batch_of,
-};
+
 use devworks_core::services::work::{
     MAX_PLAN_DOCUMENT,
     plan_review::{self, PlanReview, Report, ReviewOutcome, ReviewTarget},
@@ -251,61 +247,10 @@ pub(crate) async fn report(
     ctx: &InvocationContext,
 ) -> Result<Report, StorageError> {
     let ctx = ctx.clone();
-    store::read(engine.store(), move |s| report_in(s.sessions(), &ctx)).await
-}
-
-pub(crate) fn report_in(
-    read: &dyn devworks_core::ports::storage::SessionRead,
-    ctx: &InvocationContext,
-) -> Result<Report, StorageError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
-    let mut after = 0;
-    let mut last = None;
-    loop {
-        let entries = read.entries(session, after, 100)?;
-        let more = entries.len() == 100;
-        for entry in entries {
-            after = entry.sequence;
-            if entry.kind == "AssistantAttempt" && &entry.actor == ctx.principal() {
-                let body: TranscriptBody = serde_json::from_value(entry.body)
-                    .map_err(|_| StorageError::InvalidRecord("invalid review transcript".into()))?;
-                if let TranscriptBody::AssistantAttempt {
-                    visible_text,
-                    interrupted: false,
-                    ..
-                } = body
-                {
-                    last = Some(visible_text);
-                }
-            }
-        }
-        if !more {
-            break;
-        }
-    }
-    let text =
-        last.ok_or_else(|| StorageError::InvalidRecord("the reviewer returned no report".into()))?;
-    let report: Report = serde_json::from_str(text.trim()).map_err(|_| {
-        StorageError::InvalidRecord(
-            "the reviewer did not return the requested structured report".into(),
-        )
-    })?;
-    if report.findings.len() > 100
-        || report.findings.iter().any(|finding| {
-            [
-                &finding.concern,
-                &finding.consequence,
-                &finding.acceptance_case,
-            ]
-            .into_iter()
-            .any(|field| field.trim().is_empty() || field.len() > 4096)
-        })
-    {
-        return Err(StorageError::InvalidRecord(
-            "the review findings are incomplete or exceed the report limit".into(),
-        ));
-    }
-    Ok(report)
+    store::read(engine.store(), move |s| {
+        plan_review::report_in(s.sessions(), &ctx)
+    })
+    .await
 }
 
 pub(crate) async fn enable_sources(
@@ -315,27 +260,9 @@ pub(crate) async fn enable_sources(
     let ctx = ctx.clone();
     let host = host_context(engine, &ctx);
     store::write(engine.store(), WriteOptions::host_state(), move |tx| {
-        enable_sources_in(tx, &host, &ctx)
+        plan_review::enable_sources_in(tx, &host, &ctx)
     })
     .await
-}
-
-/// Only the native reviewer that returned an independent source request may advance its session.
-pub(crate) fn enable_sources_in(
-    tx: &mut dyn WriteTransaction,
-    host: &InvocationContext,
-    ctx: &InvocationContext,
-) -> Result<(), StorageError> {
-    let (review, _) = binding(tx.work(), ctx)?.ok_or(StorageError::ScopeDenied)?;
-    if !report_in(tx.sessions(), ctx)?.needs_source || !plan_review::begin_source_phase(tx, ctx)? {
-        return Err(StorageError::ScopeDenied);
-    }
-    append_host_message(
-        tx,
-        host,
-        &review.session,
-        plan_review::source_redirect(&review.source_views),
-    )
 }
 
 fn host_context(engine: &TurnEngine, ctx: &InvocationContext) -> InvocationContext {
@@ -348,33 +275,6 @@ fn host_context(engine: &TurnEngine, ctx: &InvocationContext) -> InvocationConte
         Counter::new(info.restore_epoch).expect("store epoch"),
         Revision::new(1).expect("revision"),
     )
-}
-
-fn append_host_message(
-    tx: &mut dyn WriteTransaction,
-    host: &InvocationContext,
-    session: &Id,
-    text: String,
-) -> Result<(), StorageError> {
-    let session = tx
-        .sessions()
-        .session(session)?
-        .ok_or(StorageError::ScopeDenied)?;
-    let host = host.clone().with_session(session.id.clone());
-    let batch = batch_of(
-        &session.id,
-        tx.new_id(IdKind::TranscriptBatch),
-        session.context_epoch,
-        session.next_sequence,
-        vec![TranscriptBody::UserMessage {
-            content: vec![UserContent::Text { text }],
-        }],
-        || tx.new_id(IdKind::TranscriptEntry),
-    );
-    match SessionWriter::append_in(tx, &host, &SessionBatch::entries(batch))? {
-        BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_) => Ok(()),
-        BatchOutcome::Refused(_) => Err(StorageError::ScopeDenied),
-    }
 }
 
 pub(crate) async fn settle(
@@ -500,7 +400,7 @@ fn record(
             .session(&parent.session_id)?
             .is_some_and(|s| !s.closed())
     {
-        append_host_message(tx, host, &parent.session_id, notice)?;
+        plan_review::append_host_message(tx, host, &parent.session_id, notice)?;
     }
     Ok(true)
 }

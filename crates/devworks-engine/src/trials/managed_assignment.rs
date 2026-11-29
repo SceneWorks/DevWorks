@@ -819,7 +819,11 @@ async fn display_mapping(
             }
             fields.push(json!(["task", from.source, to]));
         }
-        let rows = s.runs().instructions(&local.root, 0, 513)?;
+        let mut rows = s.runs().instructions(&local.root, 0, 500)?;
+        if rows.len() == 500 {
+            let after = rows.last().ok_or(StorageError::ScopeDenied)?.seq;
+            rows.extend(s.runs().instructions(&local.root, after, 13)?);
+        }
         if rows.len() != source.redirects.len() {
             return Err(StorageError::ScopeDenied);
         }

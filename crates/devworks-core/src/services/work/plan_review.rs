@@ -11,8 +11,13 @@ use crate::ports::storage::{
     IndexRead, NewEvent, StorageError, StoredReadiness, WorkRead, WriteTransaction,
 };
 use crate::protocol::provider::ArtifactRef;
+use crate::protocol::provider::{TranscriptBody, UserContent};
 use crate::protocol::records::PlanDraft;
 use crate::protocol::{AssignmentId, EventId, Id};
+use crate::services::sessions::{
+    transcript::{BatchOutcome, SessionBatch, SessionWriter},
+    turn::batch_of,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -755,5 +760,120 @@ mod tests {
                 .readiness
                 .is_current()
         );
+    }
+}
+
+pub fn report_in(
+    read: &dyn crate::ports::storage::SessionRead,
+    ctx: &InvocationContext,
+) -> Result<Report, StorageError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let mut after = 0;
+    let mut last = None;
+    loop {
+        let entries = read.entries(session, after, 100)?;
+        let more = entries.len() == 100;
+        for entry in entries {
+            after = entry.sequence;
+            if entry.kind == "AssistantAttempt" && &entry.actor == ctx.principal() {
+                let body: TranscriptBody = serde_json::from_value(entry.body)
+                    .map_err(|_| StorageError::InvalidRecord("invalid review transcript".into()))?;
+                if let TranscriptBody::AssistantAttempt {
+                    visible_text,
+                    interrupted: false,
+                    ..
+                } = body
+                {
+                    last = Some(visible_text);
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let text =
+        last.ok_or_else(|| StorageError::InvalidRecord("the reviewer returned no report".into()))?;
+    let report: Report = serde_json::from_str(text.trim()).map_err(|_| {
+        StorageError::InvalidRecord(
+            "the reviewer did not return the requested structured report".into(),
+        )
+    })?;
+    if report.findings.len() > 100
+        || report.findings.iter().any(|finding| {
+            [
+                &finding.concern,
+                &finding.consequence,
+                &finding.acceptance_case,
+            ]
+            .into_iter()
+            .any(|field| field.trim().is_empty() || field.len() > 4096)
+        })
+    {
+        return Err(StorageError::InvalidRecord(
+            "the review findings are incomplete or exceed the report limit".into(),
+        ));
+    }
+    Ok(report)
+}
+
+/// Only the native reviewer that returned an independent source request may advance its session.
+pub fn enable_sources_in(
+    tx: &mut dyn WriteTransaction,
+    host: &InvocationContext,
+    ctx: &InvocationContext,
+) -> Result<(), StorageError> {
+    if host.principal_kind() != PrincipalKind::Host
+        || host.principal() != &tx.store().host_actor
+        || host.store_id() != &tx.store().store_id
+        || host.restore_epoch().get() != tx.store().restore_epoch
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let (review, _) = target_for_assignment(
+        tx.work(),
+        &ctx.root_id().ok_or(StorageError::ScopeDenied)?.0,
+        ctx.assignment_id().ok_or(StorageError::ScopeDenied)?,
+    )?
+    .ok_or(StorageError::ScopeDenied)?;
+    if ctx.session_id() != Some(&review.session) {
+        return Err(StorageError::ScopeDenied);
+    }
+
+    if !report_in(tx.sessions(), ctx)?.needs_source || !begin_source_phase(tx, ctx)? {
+        return Err(StorageError::ScopeDenied);
+    }
+    append_host_message(
+        tx,
+        host,
+        &review.session,
+        source_redirect(&review.source_views),
+    )
+}
+
+pub fn append_host_message(
+    tx: &mut dyn WriteTransaction,
+    host: &InvocationContext,
+    session: &Id,
+    text: String,
+) -> Result<(), StorageError> {
+    let session = tx
+        .sessions()
+        .session(session)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let host = host.clone().with_session(session.id.clone());
+    let batch = batch_of(
+        &session.id,
+        tx.new_id(IdKind::TranscriptBatch),
+        session.context_epoch,
+        session.next_sequence,
+        vec![TranscriptBody::UserMessage {
+            content: vec![UserContent::Text { text }],
+        }],
+        || tx.new_id(IdKind::TranscriptEntry),
+    );
+    match SessionWriter::append_in(tx, &host, &SessionBatch::entries(batch))? {
+        BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_) => Ok(()),
+        BatchOutcome::Refused(_) => Err(StorageError::ScopeDenied),
     }
 }

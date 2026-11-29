@@ -60,7 +60,7 @@ impl ManagedProfile {
                 return Err(StorageError::ScopeDenied);
             }
             if !review.source_phase {
-                crate::plan_review::enable_sources_in(tx, &host, &ctx)?;
+                devworks_core::services::work::plan_review::enable_sources_in(tx, &host, &ctx)?;
             }
             Ok(())
         })
