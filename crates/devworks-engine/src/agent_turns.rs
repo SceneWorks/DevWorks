@@ -788,7 +788,7 @@ async fn run_native_loop(
         binding = prepared_binding;
         let window = sweep.window(windows);
         if !is_plan_reviewer(agent) {
-            acknowledge_native_instructions(engine, ctx, agent).await?;
+            acknowledge_native_instructions(engine, ctx).await?;
         }
         // A context this turn just compacted is sent as it is, even if it still reaches the
         // threshold: compacting it again could not shrink it.

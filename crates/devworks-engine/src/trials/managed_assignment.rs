@@ -31,6 +31,8 @@ use devworks_core::{
 };
 pub use managed_render::ManagedOutbound;
 pub(crate) use managed_render::ManagedSandboxInput;
+pub(crate) use managed_restart::ManagedRestartEffects;
+pub use managed_restart::ManagedRestartLineage;
 
 #[derive(Clone)]
 pub struct ManagedAssignments {

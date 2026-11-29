@@ -6,6 +6,26 @@ use devworks_core::services::evals::managed_profile::{
     restart::{AuthorizedRestart, RestartRequest},
 };
 
+/// Constructed only by the native parent journal. A fresh independent reviewer
+/// can take over only when the prior launch had no externally emitted stages.
+pub(crate) enum ManagedRestartEffects {
+    Unsent(Digest),
+    ContinuingSession(Digest),
+}
+impl ManagedRestartEffects {
+    pub(crate) fn unsent(facts: &impl Serialize) -> Self {
+        Self::Unsent(digest(&("unsent", facts)))
+    }
+    pub(crate) fn continuing_session(facts: &impl Serialize) -> Self {
+        Self::ContinuingSession(digest(&("continuing", facts)))
+    }
+    fn digest(&self) -> &Digest {
+        match self {
+            Self::Unsent(value) | Self::ContinuingSession(value) => value,
+        }
+    }
+}
+
 impl ManagedProfile {
     pub async fn restart_request(self: &Arc<Self>) -> Result<RestartRequest, StorageError> {
         let p = self.clone();
@@ -38,7 +58,10 @@ impl ManagedProfile {
         self: &Arc<Self>,
         person: &InvocationContext,
         request: &RestartRequest,
-        check: fn(&ManagedProfile, &mut dyn WriteTransaction) -> Result<(), StorageError>,
+        check: fn(
+            &ManagedProfile,
+            &mut dyn WriteTransaction,
+        ) -> Result<ManagedRestartEffects, StorageError>,
     ) -> Result<ManagedProfile, StorageError> {
         if person.principal() != self.request.person.principal()
             || person.store_id() != self.request.person.store_id()
@@ -55,18 +78,19 @@ impl ManagedProfile {
         let human = person.clone();
         let target = request.clone();
         let auth = store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
-            p.check_continuation(tx, check)?;
-            AuthorizedRestart::record(tx, &human, &p.key, &target)
+            let effects = p.check_continuation(tx, check)?;
+            AuthorizedRestart::record(tx, &human, &p.key, &target, effects.digest())
         })
         .await?;
         let owner = self.clone();
         let human = person.clone();
         let target = request.clone();
         let local = store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
-            owner.check_continuation(tx, check)?;
+            let effects = owner.check_continuation(tx, check)?;
             // This authorization already committed in the parent. Hold its authority and
             // native attempt journal stable while the child spends the one-use grant.
-            let verified = AuthorizedRestart::record(tx, &human, &owner.key, &target)?;
+            let verified =
+                AuthorizedRestart::record(tx, &human, &owner.key, &target, effects.digest())?;
             if verified.digest() != auth.digest() {
                 return Err(StorageError::ScopeDenied);
             }
@@ -96,18 +120,21 @@ impl ManagedProfile {
     fn check_continuation(
         &self,
         tx: &mut dyn WriteTransaction,
-        check: fn(&ManagedProfile, &mut dyn WriteTransaction) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError> {
+        check: fn(
+            &ManagedProfile,
+            &mut dyn WriteTransaction,
+        ) -> Result<ManagedRestartEffects, StorageError>,
+    ) -> Result<ManagedRestartEffects, StorageError> {
         self.authorize_parent(tx)?;
+        let proof = check(self, tx)?;
         if matches!(
             self.original_assignment.independent_review,
             Some(IndependentReview::Plan { .. })
-        ) {
-            // Native plan review creates a fresh session after a restart. A settled result
-            // from the discarded reviewer remains receipt-only for that original session.
-            no_prior_effect(self, tx)?;
+        ) && matches!(proof, ManagedRestartEffects::ContinuingSession(_))
+        {
+            return Err(StorageError::ScopeDenied);
         }
-        check(self, tx)
+        Ok(proof)
     }
 
     fn resume_child(
@@ -159,7 +186,7 @@ impl ManagedProfile {
 fn no_prior_effect(
     profile: &ManagedProfile,
     tx: &mut dyn WriteTransaction,
-) -> Result<(), StorageError> {
+) -> Result<ManagedRestartEffects, StorageError> {
     let key = profile.key();
     let marker = format!("managed/attempts/{}", key.digest()?.as_str());
     if tx
@@ -169,7 +196,7 @@ fn no_prior_effect(
     {
         return Err(StorageError::ScopeDenied);
     }
-    Ok(())
+    Ok(ManagedRestartEffects::unsent(&"no-attempts"))
 }
 
 pub(super) fn rebound_receipt(
@@ -310,5 +337,105 @@ impl ManagedAssignments {
         })
         .await?;
         Arc::try_unwrap(verify).map_err(|_| StorageError::Busy)
+    }
+}
+
+/// Native identities on either side of one authenticated private restart. The effect
+/// owner uses the recorded authorization and journal digest to verify a pre-send alias.
+#[derive(Debug, Clone)]
+pub struct ManagedRestartLineage {
+    pub authorization: Digest,
+    pub journal: Digest,
+    pub previous_activation: Id,
+    pub previous_session: Id,
+    pub previous_assignment: AssignmentId,
+    pub activation: Id,
+    pub session: Id,
+    pub assignment: AssignmentId,
+}
+impl ManagedProfile {
+    pub fn restart_lineage(
+        &self,
+        tx: &mut dyn WriteTransaction,
+    ) -> Result<Option<ManagedRestartLineage>, StorageError> {
+        use devworks_core::ports::storage::{BlockerState, read_snapshot};
+        self.authorize_parent(tx)?;
+        let local = read_snapshot(&*self.opened.store, &Default::default(), |s| {
+            let row = s
+                .configuration()
+                .current(&ConfigScope::Workspace, "eval.managed.profile")?
+                .ok_or(StorageError::ScopeDenied)?;
+            if row.body["local"] != json!(self.local) {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(row.body.get("restart").cloned())
+        })?;
+        let Some(link) = local else {
+            return Ok(None);
+        };
+        let key = self.key();
+        let base = format!("managed/inputs/{}", key.digest()?.as_str());
+        let read = |tx: &mut dyn WriteTransaction, tag: &str| -> Result<Value, StorageError> {
+            tx.evals()
+                .eval_evidence(&key.project, &key.campaign, tag)?
+                .ok_or(StorageError::ScopeDenied)
+        };
+        let current = InputReceipt::decode(read(
+            tx,
+            &format!("{base}/{}", self.local.activation.as_str()),
+        )?)?;
+        rebound_receipt(tx, key, &link, &current, &base)?;
+        let authorization: Digest = serde_json::from_value(link["authorization"].clone())
+            .map_err(|_| StorageError::ScopeDenied)?;
+        let signed = read(tx, &format!("managed/restart/{}", authorization.as_str()))?;
+        let target: RestartRequest =
+            serde_json::from_value(signed["authorization"]["request"].clone())
+                .map_err(|_| StorageError::ScopeDenied)?;
+        let journal = serde_json::from_value(signed["authorization"]["journal"].clone())
+            .map_err(|_| StorageError::ScopeDenied)?;
+        let first = InputReceipt::decode(read(tx, &base)?)?;
+        let previous = if first.activation == target.previous_activation {
+            first
+        } else {
+            InputReceipt::decode(read(
+                tx,
+                &format!("{base}/{}", target.previous_activation.as_str()),
+            )?)?
+        };
+        let host = self.opened.store.info().host_actor;
+        read_snapshot(&*self.opened.store, &Default::default(), |s| {
+            let hold = s
+                .runs()
+                .blocker(&target.hold.hold_id.0)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let grant_id =
+                serde_json::from_value(hold.clearance["clearedWith"]["resumeGrant"].clone())
+                    .map_err(|_| StorageError::ScopeDenied)?;
+            let grant = s
+                .grants()
+                .grant(&grant_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if hold.state != BlockerState::Cleared
+                || hold.cleared_by.as_ref() != Some(&host)
+                || grant.actor != host
+                || grant.root_id != target.root
+                || grant.active
+                || grant.uses_remaining != Some(0)
+                || grant.authority_source != format!("managed-restart:{}", authorization.as_str())
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(())
+        })?;
+        Ok(Some(ManagedRestartLineage {
+            authorization,
+            journal,
+            previous_activation: previous.activation,
+            previous_session: previous.session,
+            previous_assignment: previous.assignment,
+            activation: current.activation,
+            session: current.session,
+            assignment: current.assignment,
+        }))
     }
 }
