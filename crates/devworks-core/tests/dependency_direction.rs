@@ -319,191 +319,63 @@ fn service_helpers_and_git_client_have_one_neutral_home() {
     );
 }
 
-/// Services files that still call the standard library's file system, environment or clocks.
-/// Each entry gives the number of lines per kind (`KINDS` order: `std::fs`, `std::env`,
-/// `Instant::now`, `SystemTime::now`) so a swap between kinds is caught, and the reason the
-/// call is not routed through a port.
-///
-/// No monotonic clock port exists; `Clock` is wall-clock ms. Every `Instant::now` below
-/// measures a monotonic deadline or elapsed time around blocking work, which a wall clock
-/// cannot do (it can step backwards), so those stay on the standard library.
-const ALLOWED: &[(&str, [usize; 4], &str)] = &[
-    (
-        "services/agents.rs",
-        [0, 0, 2, 0],
-        "monotonic deadline of a bounded wait for new messages",
-    ),
-    (
-        "services/browser/cdp.rs",
-        [0, 0, 4, 0],
-        "monotonic deadline of one Chrome DevTools exchange",
-    ),
-    (
-        "services/browser/egress.rs",
-        [0, 0, 1, 0],
-        "monotonic window of the per-page request budget",
-    ),
+/// Services files that still call the standard library for filesystem, environment or
+/// wall-clock access. The counts are in `KINDS` order. Monotonic reads use the clock port.
+const ALLOWED: &[(&str, [usize; 5], &str)] = &[
     (
         "services/browser/live.rs",
-        [0, 0, 5, 1],
-        "monotonic navigation and settle deadlines; one SystemTime read only seeds the \
-         unguessable token with extra entropy, never a stored time",
+        [0, 0, 0, 1, 0],
+        "one SystemTime read only seeds the browser token with extra entropy, never a stored time",
     ),
     (
         "services/containers/build_context.rs",
-        [4, 0, 0, 0],
+        [4, 0, 0, 0, 0],
         "reads the build-context directory it digests, which has no port: it is the user's \
          own tree, read-only, never written",
     ),
     (
-        "services/containers/runner.rs",
-        [0, 0, 2, 0],
-        "monotonic deadlines of the container command runner",
-    ),
-    (
-        "services/containers/shutdown.rs",
-        [0, 0, 6, 0],
-        "monotonic deadline of the bounded container shutdown",
-    ),
-    (
-        "services/database/mutation.rs",
-        [0, 0, 1, 0],
-        "monotonic timeout for a guarded native database mutation",
-    ),
-    (
-        "services/database/read.rs",
-        [0, 0, 1, 0],
-        "monotonic timeout for a bounded native database read",
-    ),
-    (
-        "services/diagnostics/mod.rs",
-        [0, 0, 3, 0],
-        "monotonic elapsed time and export-claim wait deadline",
-    ),
-    (
-        "services/documents/extraction.rs",
-        [0, 0, 1, 0],
-        "monotonic deadline check of a bounded document extraction",
-    ),
-    (
-        "services/documents/indexing/routed_vision.rs",
-        [0, 0, 2, 0],
-        "monotonic deadlines of document vision rendering and routed vision reading",
-    ),
-    (
-        "services/documents/indexing.rs",
-        [0, 0, 1, 0],
-        "monotonic deadline of a document's direct text extraction",
-    ),
-    (
-        "services/git/helper.rs",
-        [0, 0, 1, 0],
-        "monotonic elapsed time of one helper process",
-    ),
-    (
-        "services/git/mod.rs",
-        [0, 0, 1, 0],
-        "monotonic elapsed time of a Git use case",
-    ),
-    (
-        "services/graph/budget.rs",
-        [0, 0, 1, 0],
-        "monotonic start of a query's time budget",
-    ),
-    (
-        "services/graph/repository_analysis/deterministic.rs",
-        [0, 0, 1, 0],
-        "monotonic start of the deterministic analysis phase budget",
-    ),
-    (
-        "services/graph/repository_analysis/paid.rs",
-        [0, 0, 1, 0],
-        "monotonic deadline of bounded analysis prompt preparation",
-    ),
-    (
-        "services/graph/repository_analysis/security/advisories.rs",
-        [0, 0, 2, 0],
-        "monotonic bounds for advisory response reads and individual requests",
-    ),
-    (
-        "services/graph/repository_analysis/vitals/report.rs",
-        [0, 0, 1, 0],
-        "monotonic deadline shared by all Git history reads in one report",
-    ),
-    (
-        "services/graph/service.rs",
-        [0, 0, 1, 0],
-        "monotonic start of a query's time budget",
-    ),
-    (
-        "services/indexing/assigned.rs",
-        [0, 0, 1, 0],
-        "monotonic time limit for an assigned graph read waiting on its overlay",
-    ),
-    (
-        "services/mcp/content.rs",
-        [0, 0, 3, 0],
-        "monotonic deadline of an MCP content read",
-    ),
-    (
         "services/process/executables.rs",
-        [1, 2, 0, 0],
+        [1, 2, 0, 0, 0],
         "resolves a program on the host PATH (an environment read and a file-metadata \
          probe); the PATH source is injectable (`from_settings_on`) and tests use it",
     ),
     (
         "services/process/tool_modules/execute.rs",
-        [3, 3, 2, 0],
+        [3, 3, 0, 0, 0],
         "toolchain detection reads the project's manifests and the host PATH, RUSTUP_HOME and \
          HOME to build a tool's environment, and creates the scratch directory it runs in; \
-         each read is bounded and none writes outside that directory; plus monotonic \
-         deadlines of a tool run",
+         each read is bounded and none writes outside that directory",
     ),
     (
         "services/process/tool_modules/install_safety.rs",
-        [13, 0, 0, 0],
+        [13, 0, 0, 0, 0],
         "the script-free install safety checks read repository manifests and lockfiles \
          (package.json, .yarnrc.yml, lockfiles) and the ancestor directories' rc files, which \
          are filesystem reads of the checked-out repository with no port to go through; each \
          read is bounded and none writes",
     ),
     (
-        "services/process.rs",
-        [0, 0, 8, 0],
-        "monotonic timers of the process owner's bounded waits",
-    ),
-    (
         "services/watch/file_scan.rs",
-        [3, 0, 0, 0],
+        [3, 0, 0, 0, 0],
         "bounded reads and identity checks for a user-selected regular file outside the \
          port roots, opened without following symlinks or blocking on a FIFO on Unix",
     ),
-    (
-        "services/watch/mod.rs",
-        [0, 0, 2, 0],
-        "monotonic deadlines for watcher passes",
-    ),
-    (
-        "services/web/fetch.rs",
-        [0, 0, 2, 0],
-        "monotonic deadline of a fetch",
-    ),
-    (
-        "services/web/mod.rs",
-        [0, 0, 2, 0],
-        "monotonic deadline of a web request",
-    ),
 ];
 
-/// Lines that call the standard library, per kind: file system, environment,
-/// `Instant::now`, `SystemTime::now`.
-const KINDS: [&str; 4] = ["std::fs", "std::env", "Instant::now", "SystemTime::now"];
+/// Direct I/O and time reads, including implicit clock reads through `Instant::elapsed`.
+const KINDS: [&str; 5] = [
+    "std::fs",
+    "std::env",
+    "Instant::now",
+    "SystemTime::now",
+    ".elapsed(",
+];
 
-fn counted_text(text: &str) -> [usize; 4] {
-    let mut counts = [0; 4];
+fn counted_text(text: &str) -> [usize; 5] {
+    let mut counts = [0; 5];
     for (_, line) in production_text(text) {
         for (count, kind) in counts.iter_mut().zip(KINDS) {
-            if line.contains(kind) {
+            if line.contains(kind) || (kind == ".elapsed(" && line.contains("Instant::elapsed")) {
                 *count += 1;
             }
         }
@@ -513,7 +385,7 @@ fn counted_text(text: &str) -> [usize; 4] {
 
 #[test]
 fn services_reach_files_environment_and_clocks_only_where_listed() {
-    let allowed: BTreeMap<&str, [usize; 4]> = ALLOWED.iter().map(|(f, n, _)| (*f, *n)).collect();
+    let allowed: BTreeMap<&str, [usize; 5]> = ALLOWED.iter().map(|(f, n, _)| (*f, *n)).collect();
     assert!(
         ALLOWED.iter().all(|(_, _, reason)| reason.len() > 20),
         "every allowlist entry states its reason"
@@ -524,7 +396,7 @@ fn services_reach_files_environment_and_clocks_only_where_listed() {
         let text = fs::read_to_string(&path).expect("read source");
         let found = counted_text(&text);
         match allowed.get(name.as_str()) {
-            None if found != [0; 4] => problems.push(format!(
+            None if found != [0; 5] => problems.push(format!(
                 "{name}: direct calls {found:?} ({KINDS:?}); route them through a port or add \
                  the file to ALLOWED with a reason"
             )),
@@ -621,10 +493,14 @@ fn scanner_treats_only_test_gates_as_test_only() {
     );
     assert_eq!(
         counted_text("#[cfg(not(test))]\nfn f() { std::env::var(\"A\"); }"),
-        [0, 1, 0, 0]
+        [0, 1, 0, 0, 0]
     );
     assert_eq!(
         counted_text("#[cfg(test)]\nfn f() { std::env::var(\"A\"); }"),
-        [0; 4]
+        [0; 5]
+    );
+    assert_eq!(
+        counted_text("let start = Instant::now();\nstart.elapsed();\nInstant::elapsed(&start);"),
+        [0, 0, 1, 0, 2]
     );
 }

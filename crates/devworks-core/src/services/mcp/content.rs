@@ -92,9 +92,9 @@ impl McpClientService {
             .deadline_ms
             .map(|until| {
                 let now = env.write(|tx| Ok(tx.now_ms()))?;
-                Ok::<_, StorageError>(Instant::now().checked_add(Duration::from_millis(
-                    until.saturating_sub(now).max(0) as u64,
-                )))
+                Ok::<_, StorageError>(self.clock.monotonic_now().checked_add(
+                    Duration::from_millis(until.saturating_sub(now).max(0) as u64),
+                ))
             })
             .transpose()
             .map_err(|error| self.fault(error))?
@@ -337,7 +337,7 @@ impl McpClientService {
     ) -> Result<Duration, DomainFault> {
         env.read(|_| Ok(())).map_err(|error| self.fault(error))?;
         let remaining = deadline.map_or(Duration::from_secs(15), |until| {
-            until.saturating_duration_since(Instant::now())
+            self.clock.remaining_until(until)
         });
         if remaining.is_zero() {
             return Err(self.fault(StorageError::Cancelled));
@@ -457,6 +457,7 @@ impl McpClientService {
         let capability_id = cap.id.clone();
         let cancellation = env.cancellation.cloned();
         let deadline_ms = env.deadline_ms;
+        let clock = self.clock.clone();
         let observed = Observed {
             project: ctx
                 .project_id()
@@ -480,7 +481,7 @@ impl McpClientService {
                     if cancellation
                         .as_ref()
                         .is_some_and(crate::ports::storage::Cancellation::is_cancelled)
-                        || deadline.is_some_and(|until| Instant::now() >= until)
+                        || deadline.is_some_and(|until| clock.monotonic_now() >= until)
                         || deadline_ms.is_some_and(|until| tx.now_ms() >= until)
                     {
                         return Err(StorageError::Cancelled);

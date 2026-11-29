@@ -6,7 +6,7 @@ use crate::ports::browser::{BrowserFault, CdpTransport};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Most buffered events. Beyond it the oldest evidence-only event is dropped (and counted); a
 /// lifecycle event (see [`lifecycle`]) is dropped only when nothing else is buffered, and that
@@ -100,6 +100,7 @@ pub struct ServedPage {
 
 pub struct Cdp {
     transport: Box<dyn CdpTransport>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     next_id: u64,
     events: VecDeque<(CdpEvent, usize)>,
     event_bytes: usize,
@@ -116,6 +117,7 @@ impl Cdp {
     pub fn new(transport: Box<dyn CdpTransport>) -> Self {
         Self {
             transport,
+            clock: Arc::new(crate::ports::SystemMonotonicClock),
             next_id: 0,
             events: VecDeque::new(),
             event_bytes: 0,
@@ -125,6 +127,18 @@ impl Cdp {
             served: VecDeque::new(),
             gate: Arc::new(RefuseAll),
         }
+    }
+
+    pub(super) fn with_monotonic_clock(
+        mut self,
+        clock: Arc<dyn crate::ports::MonotonicClock>,
+    ) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub(super) fn monotonic_clock(&self) -> &dyn crate::ports::MonotonicClock {
+        self.clock.as_ref()
     }
 
     /// Admits intercepted requests through `gate` (without one, every request is refused).
@@ -313,9 +327,9 @@ impl Cdp {
             self.closed = true;
             return Err(CdpError::Transport(e));
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = self.clock.monotonic_now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = self.clock.remaining_until(deadline);
             if left.is_zero() {
                 return Err(CdpError::Timeout(method.to_owned()));
             }
@@ -344,9 +358,9 @@ impl Cdp {
     /// Reads whatever arrives within `budget` (events only), returning early once nothing more
     /// arrives within `quiet`.
     pub fn pump(&mut self, budget: Duration, quiet: Duration) -> Result<(), CdpError> {
-        let deadline = Instant::now() + budget;
+        let deadline = self.clock.monotonic_now() + budget;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = self.clock.remaining_until(deadline);
             if left.is_zero() {
                 return Ok(());
             }

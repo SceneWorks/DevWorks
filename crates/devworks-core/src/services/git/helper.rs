@@ -14,7 +14,7 @@ use crate::services::process::{
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Bounds of one helper call.
 #[derive(Clone, Copy, Debug)]
@@ -312,7 +312,7 @@ impl SupervisedHelpers {
         let overflow = Arc::new(AtomicBool::new(false));
         let out = reader(out, limits.max_stdout, overflow.clone());
         let err = reader(err, STDERR_BOUND, Arc::new(AtomicBool::new(false)));
-        let started = Instant::now();
+        let started = self.supervisor.monotonic_clock().monotonic_now();
         // One kill path for every early end: cancellation, the deadline and runaway output.
         let kill = |why: HelperFault| -> HelperFault {
             match self.supervisor.cancel(&owned, Duration::ZERO, STOP_BOUND) {
@@ -334,7 +334,7 @@ impl SupervisedHelpers {
             if stop() {
                 return Err(kill(HelperFault::Cancelled));
             }
-            if started.elapsed() >= limits.deadline {
+            if self.supervisor.monotonic_clock().elapsed_since(started) >= limits.deadline {
                 return Err(kill(HelperFault::TimedOut));
             }
             if overflow.load(Ordering::SeqCst) {

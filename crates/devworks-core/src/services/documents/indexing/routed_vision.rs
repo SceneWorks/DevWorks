@@ -32,11 +32,7 @@ use crate::{
     },
 };
 use serde_json::json;
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub(super) const OUTCOME_UNKNOWN: &str = "VisionOutcomeUnknown";
 
@@ -230,7 +226,8 @@ impl DocumentIndexer {
             };
             let control = ExtractionControl {
                 cancelled: &|| cancellation.is_cancelled(),
-                deadline: Instant::now() + Duration::from_secs(60),
+                deadline: self.clock.monotonic_now() + Duration::from_secs(60),
+                clock: self.clock.as_ref(),
             };
             self.extractor.render_vision(
                 ExtractionInput {
@@ -500,7 +497,8 @@ impl DocumentIndexer {
             .collect::<Vec<_>>();
         let control = ExtractionControl {
             cancelled: &|| cancellation.is_cancelled(),
-            deadline: Instant::now() + Duration::from_secs(30),
+            deadline: self.clock.monotonic_now() + Duration::from_secs(30),
+            clock: self.clock.as_ref(),
         };
         let mut gaps = checkpoint.coverage.gaps.clone();
         let mut complete = true;

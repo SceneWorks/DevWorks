@@ -26,7 +26,7 @@ use crate::services::schemas::data;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const EFFECT_CONSUMER: &str = "DatabaseMutation";
 const KIND: &str = "DatabaseMutation";
@@ -479,7 +479,7 @@ impl DataExecutor {
             .parameters(&context, &order, &input.params)
             .map_err(native_storage)?;
         let limits = DataLimits {
-            deadline: Instant::now()
+            deadline: self.clock.monotonic_now()
                 + Duration::from_millis(input.timeout_ms.clamp(1, 30_000) as u64),
             rows: 0,
             bytes: 0,

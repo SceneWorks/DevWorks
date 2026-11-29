@@ -62,6 +62,7 @@ fn run(worker: &PdfWorker, bytes: &[u8], command: PdfOperation) -> Result<PdfRes
         },
         command,
         &ExtractionControl {
+            clock: &devworks_core::ports::SystemMonotonicClock,
             deadline: Instant::now() + Duration::from_secs(10),
             cancelled: &|| false,
         },
@@ -161,6 +162,7 @@ fn source_identity_size_and_missing_worker_fail_before_publication() {
     let worker = worker();
     let bad = exact(ENCRYPTED);
     let control = ExtractionControl {
+        clock: &devworks_core::ports::SystemMonotonicClock,
         deadline: Instant::now() + Duration::from_secs(10),
         cancelled: &|| false,
     };
@@ -322,6 +324,7 @@ fn native_crash_timeout_and_cancel_reap_the_worker() {
             10_000
         };
         let control = ExtractionControl {
+            clock: &devworks_core::ports::SystemMonotonicClock,
             deadline: Instant::now() + Duration::from_millis(timeout),
             cancelled: &cancelled,
         };

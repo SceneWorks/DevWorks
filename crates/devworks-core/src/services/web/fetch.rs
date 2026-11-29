@@ -372,7 +372,7 @@ impl WebService {
             if self.stopped(env) {
                 return Err(Stop::net(&NetFault::Cancelled { sent: false }, &shown));
             }
-            if Instant::now() >= deadline {
+            if self.clock.monotonic_now() >= deadline {
                 return Err(Stop::net(
                     &NetFault::NotSent {
                         reason: "the time limit passed".into(),
@@ -617,7 +617,7 @@ impl WebService {
             if self.stopped(env) {
                 return Err(Stop::net(&NetFault::Cancelled { sent: true }, shown));
             }
-            if Instant::now() >= deadline {
+            if self.clock.monotonic_now() >= deadline {
                 return Err(Stop::net(
                     &NetFault::AfterSend {
                         reason: "the time limit passed while reading the body".into(),

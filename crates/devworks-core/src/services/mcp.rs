@@ -357,6 +357,7 @@ fn list_binding(
 
 pub struct McpClientService {
     ids: Arc<dyn IdSource>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     native: OnceLock<Native>,
 }
 
@@ -382,8 +383,14 @@ impl McpClientService {
     pub fn new(ids: Arc<dyn IdSource>) -> Self {
         Self {
             ids,
+            clock: Arc::new(crate::ports::SystemMonotonicClock),
             native: OnceLock::new(),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn crate::ports::MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Attach the one native connection owner after boot creates ProcessSupervisor. The gateway

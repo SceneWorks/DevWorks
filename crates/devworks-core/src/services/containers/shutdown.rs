@@ -122,7 +122,7 @@ impl ContainerService {
             .shutdown_context(row)
             .map_err(|error| format!("shutdown identity unavailable: {error}"))?;
         let backend = Backend::parse(&row.engine).ok_or("stored container backend invalid")?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = self.runner.monotonic_clock().remaining_until(deadline);
         if remaining.is_zero() {
             return Err("container shutdown deadline elapsed".into());
         }
@@ -143,7 +143,7 @@ impl ContainerService {
                 .map_err(|_| "container shutdown target invalid")?;
             let spec = bound_spec(&self.bindings, backend, args, None)
                 .map_err(|_| "container executable changed before shutdown")?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = self.runner.monotonic_clock().remaining_until(deadline);
             if remaining.is_zero() {
                 return Err("container shutdown deadline elapsed".into());
             }
@@ -162,7 +162,7 @@ impl ContainerService {
                 return Err("container shutdown CLI outcome needs inspection".into());
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = self.runner.monotonic_clock().remaining_until(deadline);
         if remaining.is_zero() {
             return Err("container shutdown deadline elapsed".into());
         }
@@ -203,7 +203,7 @@ impl ContainerService {
         revoked_only: bool,
         root: Option<&RootId>,
     ) -> ShutdownReport {
-        let deadline = Instant::now() + bound;
+        let deadline = self.runner.monotonic_clock().monotonic_now() + bound;
         let mut report = ShutdownReport::default();
         let mut after: Option<Id> = None;
         loop {
@@ -360,11 +360,11 @@ impl ContainerService {
                     }
                 }
             }
-            if Instant::now() >= deadline && full {
+            if self.runner.monotonic_clock().monotonic_now() >= deadline && full {
                 report.read_error =
                     Some("container shutdown deadline elapsed before inventory completed".into());
             }
-            if !full || Instant::now() >= deadline {
+            if !full || self.runner.monotonic_clock().monotonic_now() >= deadline {
                 break;
             }
         }

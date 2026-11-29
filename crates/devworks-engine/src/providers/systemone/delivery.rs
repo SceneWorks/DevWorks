@@ -35,10 +35,11 @@ use devworks_core::services::usage::{
 use devworks_core::services::web::{DecisionMedia, WebService};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) struct SystemOne {
     pub store: Arc<dyn ApplicationStore>,
+    pub clock: Arc<dyn devworks_core::ports::MonotonicClock>,
     pub artifacts: Arc<ArtifactService>,
     pub router: Arc<InferenceRouter>,
     pub decisions: Arc<DecisionService>,
@@ -98,7 +99,7 @@ impl SystemOne {
                 "SystemOne decision cancelled before dispatch".into(),
             ));
         }
-        let deadline = Instant::now()
+        let deadline = self.clock.monotonic_now()
             + Duration::from_millis(
                 intent
                     .input
@@ -285,9 +286,7 @@ impl SystemOne {
                 AccessCredential::ApiKey(key) => Some(key),
                 AccessCredential::Bearer { .. } => return Err(StorageError::ScopeDenied),
             };
-            let timeout = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
+            let timeout = self.clock.remaining_until(deadline).as_millis() as u64;
             if timeout == 0 {
                 return Ok(EffectOutcome::Failed(
                     "SystemOne decision deadline expired before dispatch".into(),

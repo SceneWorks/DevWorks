@@ -10,7 +10,7 @@ use crate::services::process::{
     LaunchRequest, ProcessSupervisor,
 };
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliError {
@@ -43,6 +43,10 @@ impl ContainerRunner {
             filesystem,
             protected_roots,
         }
+    }
+
+    pub(super) fn monotonic_clock(&self) -> &dyn crate::ports::MonotonicClock {
+        self.processes.monotonic_clock()
     }
 
     pub fn run(
@@ -84,7 +88,7 @@ impl ContainerRunner {
         if timeout.is_zero() || timeout > Duration::from_secs(3600) || max_output > 1_048_576 {
             return Err(CliError::Refused("container CLI bounds are invalid".into()));
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = self.processes.monotonic_clock().monotonic_now() + timeout;
         let policy = LaunchPolicy {
             fs: &*self.filesystem,
             roots: &self.protected_roots,
@@ -112,7 +116,7 @@ impl ContainerRunner {
             let _ = self.processes.cancel(
                 &process,
                 Duration::ZERO,
-                deadline.saturating_duration_since(Instant::now()),
+                self.processes.monotonic_clock().remaining_until(deadline),
             );
             return Err(CliError::Unknown("container CLI output unavailable".into()));
         };

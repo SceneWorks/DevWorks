@@ -324,6 +324,7 @@ pub struct ProcessSupervisor {
     store: Arc<dyn ApplicationStore>,
     host: Arc<dyn ProcessHost>,
     resources: Arc<ResourceService>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     live: Mutex<HashMap<String, Arc<Mutex<Live>>>>,
     /// Cancellation can arrive after the durable launch intent but before native registration.
     /// Access this while holding `live`, so registration cannot slip between lookup and marking.
@@ -346,9 +347,19 @@ impl ProcessSupervisor {
             store,
             host,
             resources,
+            clock: Arc::new(crate::ports::SystemMonotonicClock),
             live: Mutex::new(HashMap::new()),
             pending_cancel: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn crate::ports::MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub(crate) fn monotonic_clock(&self) -> &dyn crate::ports::MonotonicClock {
+        self.clock.as_ref()
     }
 
     fn entry(&self, id: &Id) -> Option<Arc<Mutex<Live>>> {
@@ -660,12 +671,12 @@ impl ProcessSupervisor {
             if let Ok(Some(outcome)) = self.poll(p) {
                 break outcome;
             }
-            if Instant::now() >= policy.stop_at {
+            if self.clock.monotonic_now() >= policy.stop_at {
                 timed_out = true;
                 match self.cancel(
                     p,
                     policy.term_grace,
-                    policy.stop_wait.remaining(Instant::now()),
+                    policy.stop_wait.remaining(self.clock.monotonic_now()),
                 ) {
                     Ok(outcome) => break outcome,
                     Err(failure) => return Err(CaptureFault::StopNotRecorded(failure.error)),
@@ -673,7 +684,7 @@ impl ProcessSupervisor {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let exited_at = Instant::now();
+        let exited_at = self.clock.monotonic_now();
         let (exit_code, signal) = match outcome {
             StopOutcome::Reaped {
                 exit_code, signal, ..
@@ -684,7 +695,7 @@ impl ProcessSupervisor {
         // a worker blocked forever; its tree remains under the process owner.
         for _ in 0..2 {
             if drained_rx
-                .recv_timeout(policy.drain_wait.remaining(Instant::now()))
+                .recv_timeout(policy.drain_wait.remaining(self.clock.monotonic_now()))
                 .is_err()
             {
                 let _ = self.cancel(p, Duration::ZERO, policy.drain_stop_wait);
@@ -758,12 +769,12 @@ impl ProcessSupervisor {
         p: &OwnedProcess,
         timeout: Duration,
     ) -> Result<Option<StopOutcome>, StorageError> {
-        let start = Instant::now();
+        let start = self.clock.monotonic_now();
         loop {
             if let Some(o) = self.poll(p)? {
                 return Ok(Some(o));
             }
-            if start.elapsed() >= timeout {
+            if self.clock.elapsed_since(start) >= timeout {
                 return Ok(None);
             }
             std::thread::sleep(POLL);
@@ -784,7 +795,7 @@ impl ProcessSupervisor {
         grace: Duration,
         bound: Duration,
     ) -> Result<StopOutcome, StopFailure> {
-        let start = Instant::now();
+        let start = self.clock.monotonic_now();
         let entry = {
             let live = self.live.locked();
             let entry = live.get(p.id.as_str()).cloned();
@@ -851,7 +862,7 @@ impl ProcessSupervisor {
                 Ok(_) => {}
                 Err(e) => observed = e.to_string(),
             }
-            let now = Instant::now();
+            let now = self.clock.monotonic_now();
             if killed || now >= grace_until || matches!(cooperative, Ok(false)) {
                 // The forced stop is repeated while the tree is not empty: a member that forked
                 // as the previous signal was delivered may have a child it missed.
@@ -931,7 +942,7 @@ impl ProcessSupervisor {
     /// serving one lease. Every matching tree is stopped natively even when recording an earlier
     /// one failed; each result is reported as for [`Self::cancel`].
     pub fn stop(&self, scope: &StopScope, grace: Duration, bound: Duration) -> Vec<StopResult> {
-        let start = Instant::now();
+        let start = self.clock.monotonic_now();
         let matching: Vec<Id> = {
             let map = self.live.locked();
             let mut ids: Vec<Id> = map
@@ -958,7 +969,7 @@ impl ProcessSupervisor {
         };
         let mut out = Vec::new();
         for id in matching {
-            let remaining = bound.saturating_sub(start.elapsed());
+            let remaining = bound.saturating_sub(self.clock.elapsed_since(start));
             let p = OwnedProcess {
                 id: id.clone(),
                 identity: NativeIdentity {

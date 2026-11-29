@@ -45,6 +45,7 @@ fn run_stories(bytes: &[u8], edition: &str) -> Result<WordDocument, DocxError> {
             bytes,
         },
         &ExtractionControl {
+            clock: &devworks_core::ports::SystemMonotonicClock,
             deadline: Instant::now() + Duration::from_secs(30),
             cancelled: &|| false,
         },

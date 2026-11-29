@@ -157,7 +157,7 @@ impl WebService {
         .map_err(|_| unavailable())?;
         let deadline = input
             .deadline
-            .min(Instant::now() + Duration::from_millis(policy.timeout_ms));
+            .min(self.clock.monotonic_now() + Duration::from_millis(policy.timeout_ms));
         let cancels = vec![self.shutdown.clone(), input.cancellation.clone()];
         let request = egress::Outgoing {
             method: "GET",
@@ -321,7 +321,7 @@ impl WebService {
 
     /// The end of the request: `limit` from now, earlier when the caller's deadline is.
     fn deadline(&self, env: &Preparation<'_>, limit: Duration) -> Instant {
-        let now = Instant::now();
+        let now = self.clock.monotonic_now();
         let mut end = now + limit;
         if let Some(d) = env.deadline_ms {
             let left = d.saturating_sub(self.clock.now_ms().get()).max(0) as u64;

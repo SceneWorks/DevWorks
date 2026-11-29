@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, RwLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const CONSUMER: &str = "document_index";
@@ -390,6 +390,7 @@ pub struct DocumentIndexer {
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     extractor: Arc<dyn DocumentProcessor>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     embeddings: Option<Arc<IndexService>>,
     vision: RwLock<Option<Arc<dyn super::vision::DocumentVision>>>,
 }
@@ -418,9 +419,15 @@ impl DocumentIndexer {
             store,
             artifacts,
             extractor,
+            clock: Arc::new(crate::ports::SystemMonotonicClock),
             embeddings: None,
             vision: RwLock::new(None),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn crate::ports::MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn with_embeddings(mut self, embeddings: Arc<IndexService>) -> Self {
@@ -673,7 +680,8 @@ impl DocumentIndexer {
                 };
             let control = ExtractionControl {
                 cancelled: &|| cancellation.is_cancelled(),
-                deadline: Instant::now() + Duration::from_secs(30),
+                deadline: self.clock.monotonic_now() + Duration::from_secs(30),
+                clock: self.clock.as_ref(),
             };
             let output = self.extractor.extract(
                 ExtractionInput {

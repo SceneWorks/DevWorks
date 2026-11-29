@@ -632,7 +632,7 @@ impl WatchService {
         let mut after: Option<Id> = None;
         loop {
             // Bounded by the shutdown: what is left is observed by the next boot instead.
-            if std::time::Instant::now() >= deadline {
+            if self.clock.monotonic_now() >= deadline {
                 return Ok(changed);
             }
             let page = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
@@ -649,7 +649,7 @@ impl WatchService {
                     .process_operation_id
                     .as_ref()
                     .is_some_and(|run| stopped.contains(&run.0))
-                    || std::time::Instant::now() >= deadline
+                    || self.clock.monotonic_now() >= deadline
                 {
                     continue;
                 }

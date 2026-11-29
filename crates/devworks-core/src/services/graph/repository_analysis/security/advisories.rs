@@ -89,16 +89,19 @@ pub(in crate::services::graph::repository_analysis) struct RequestBudget {
     remaining: usize,
     deadline: Instant,
     cancel: Cancellation,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
 }
 impl RequestBudget {
     pub(in crate::services::graph::repository_analysis) fn new(
         cancel: Cancellation,
         deadline: Instant,
+        clock: Arc<dyn crate::ports::MonotonicClock>,
     ) -> Self {
         Self {
             remaining: MAX_FEED_RESPONSES,
             deadline,
             cancel,
+            clock,
         }
     }
 }
@@ -228,12 +231,14 @@ impl Feed {
         if budget.remaining == 0 {
             return Err("AdvisoryResponseLimit");
         }
-        if budget.cancel.is_cancelled() || Instant::now() >= budget.deadline {
+        if budget.cancel.is_cancelled() || budget.clock.monotonic_now() >= budget.deadline {
             return Err("AdvisoryDeadline");
         }
         let url = fixed_page(url, prefix)?;
         budget.remaining -= 1;
-        let deadline = budget.deadline.min(Instant::now() + Duration::from_secs(5));
+        let deadline = budget
+            .deadline
+            .min(budget.clock.monotonic_now() + Duration::from_secs(5));
         let cancel = vec![budget.cancel.clone()];
         let port = egress::port(&url);
         let egress::Admission::Allowed { addrs, .. } =
@@ -424,6 +429,7 @@ mod tests {
         let mut requests = RequestBudget::new(
             Cancellation::new(),
             Instant::now() + Duration::from_secs(10),
+            Arc::new(crate::ports::SystemMonotonicClock),
         );
         assert!(matches!(
             feed.check(&package, 1, &mut || true, &mut requests),

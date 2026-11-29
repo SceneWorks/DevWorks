@@ -57,10 +57,11 @@ impl PdfWorker {
         operation: PdfOperation,
         control: &ExtractionControl<'_>,
     ) -> Result<PdfResult, PdfFailure> {
-        let cap = Instant::now() + Duration::from_secs(WORKER_SECONDS);
+        let cap = control.clock.monotonic_now() + Duration::from_secs(WORKER_SECONDS);
         let control = ExtractionControl {
             cancelled: control.cancelled,
             deadline: control.deadline.min(cap),
+            clock: control.clock,
         };
         check(&control)?;
         if self.worker_unconfirmed.load(Ordering::Acquire) {
@@ -236,7 +237,7 @@ fn wait_for_reply(
         {
             return Ok(reply);
         }
-        thread::sleep(POLL.min(control.deadline.saturating_duration_since(Instant::now())));
+        thread::sleep(POLL.min(control.clock.remaining_until(control.deadline)));
     }
 }
 
@@ -322,6 +323,7 @@ mod tests {
         // The transport fails before the first poll sees the tree end.
         send.send(Err(transport)).unwrap();
         let control = ExtractionControl {
+            clock: &devworks_core::ports::SystemMonotonicClock,
             deadline: Instant::now() + Duration::from_secs(10),
             cancelled: &|| false,
         };
