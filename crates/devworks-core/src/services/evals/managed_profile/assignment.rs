@@ -43,12 +43,22 @@ pub struct FrozenRedirect {
     pub attachment_scopes: Vec<(i64, i64)>,
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct PlanAdoption {
+    proposal: Id,
+    reviewed_revision: i64,
+    actor: crate::protocol::ActorId,
+    time_ms: i64,
+    content: Digest,
+    reviewed_snapshot: Digest,
+}
+#[derive(Clone, Debug, Serialize)]
 pub enum IndependentReview {
     Plan {
         revision: i64,
         digest: String,
         draft: crate::protocol::records::PlanDraft,
         pending: bool,
+        adoption: Option<PlanAdoption>,
         attempt: crate::kernel::work_plan::PlanReview,
         repositories: Vec<(Id, i64, Option<(Id, i64, String)>)>,
     },
@@ -147,6 +157,12 @@ impl SourceRead<'_> {
         match self {
             Self::Snapshot(s) => s.work(),
             Self::Transaction(tx) => tx.work(),
+        }
+    }
+    fn decisions(&mut self) -> &dyn DecisionRead {
+        match self {
+            Self::Snapshot(s) => s.decisions(),
+            Self::Transaction(tx) => tx.decisions(),
         }
     }
     fn operations(&mut self) -> &dyn OperationRead {
@@ -373,11 +389,58 @@ impl FrozenAssignment {
                 if current_views != review.source_views {
                     return Err(StorageError::ScopeDenied);
                 }
+                let adoption = if target.pending {
+                    None
+                } else {
+                    let slot = s
+                        .work()
+                        .feature_plan(&root.id)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    let active = crate::kernel::work_plan::active_of(slot.approved.as_ref())
+                        .ok_or(StorageError::ScopeDenied)?;
+                    let proposal = s
+                        .work()
+                        .proposal(&active.proposal_id)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    let decision = s
+                        .decisions()
+                        .human_decision(ApprovalSource::FeaturePlan, &proposal.id)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    if active.digest != target.digest
+                        || active.plan_revision != target.revision
+                        || proposal.feature_id != root.id
+                        || proposal.plan_digest != target.digest
+                        || proposal.plan_revision != target.revision
+                        || proposal.state != "Approved"
+                        || decision.reviewed_proposal_revision + 1 != proposal.revision
+                        || decision.decision != "Approved"
+                        || decision.content_digest != target.digest
+                        || Some(&decision.actor) != proposal.decided_by.as_ref()
+                        || proposal.decided_by != slot.approved_by
+                        || proposal.decided_at_ms != slot.approved_at_ms
+                        || s.actors().actor_kind(&decision.actor)? != Some(PrincipalKind::Human)
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    Some(PlanAdoption {
+                        proposal: proposal.id,
+                        reviewed_revision: decision.reviewed_proposal_revision,
+                        actor: decision.actor,
+                        time_ms: decision.at_ms,
+                        content: Digest::try_from(decision.content_digest)
+                            .map_err(|_| invalid())?,
+                        reviewed_snapshot: Digest(
+                            crate::fingerprint::canonical_digest(&decision.reviewed_snapshot)
+                                .map_err(|_| invalid())?,
+                        ),
+                    })
+                };
                 Some(IndependentReview::Plan {
                     revision: target.revision,
                     digest: target.digest,
                     draft: target.draft,
                     pending: target.pending,
+                    adoption,
                     attempt: review,
                     repositories,
                 })

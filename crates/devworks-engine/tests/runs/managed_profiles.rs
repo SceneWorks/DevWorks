@@ -474,7 +474,12 @@ fn check_plan_profile(change: PlanChange) {
             None,
         )
     });
-    applied(&f.start(&f.user, "root-f", 1, 1));
+    if matches!(change, PlanChange::AccountDrift) {
+        let proposal=applied(&app.command(&person,"features.request_plan_approval",json!({"mode":"Command","protocol":PROTOCOL,"requestKey":f.key(),"body":{"kind":"features.request_plan_approval","featureId":"root-f","expectedRevision":"1","planRevision":"1","planDigest":digest}}).to_string().as_bytes()).unwrap());
+        applied(&app.record_human_decision(&person,json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),"body":{"kind":"approvals.record_human_decision","proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],"decision":"Approve","rationale":"Approve the exact retained invoice plan."}}).to_string().as_bytes()).unwrap());
+    }
+    let work = read(&*f.store, |s| s.work().work(&id("root-f"))).unwrap();
+    applied(&f.start(&f.user, "root-f", work.revision, 1));
     let act = f.launch("source-supervisor");
     let agents = Arc::new(AgentService::new(f.h.ids.clone(), f.service.clone()));
     let child = f.tx({
@@ -552,6 +557,13 @@ fn check_plan_profile(change: PlanChange) {
             ))
             .unwrap();
         if matches!(change, PlanChange::AccountDrift) {
+            let slot = read(&**p.store(), |s| {
+                s.work().feature_plan(&p.actor().root_id().unwrap().0)
+            })
+            .unwrap();
+            assert!(
+                slot.approved.is_none() && slot.approved_by.is_none() && slot.pending.is_some()
+            );
             let generation = p
                 .selection()
                 .connection_generation(&id("watch-connection"))
