@@ -518,23 +518,13 @@ fn rule_sources(
     if let DreamProposalChange::Merge { other } = action {
         targets.push(other.clone());
     }
-    let threshold = if matches!(action, DreamProposalChange::Merge { .. }) {
-        let ds = crate::protocol::data::DataScope::from(&row.scope);
-        let scope = KnowledgeScope::from(&ds);
-        let config = match read {
-            Reader::Snapshot(s) => s.configuration(),
-            Reader::Write(tx) => {
-                tx.configuration() as &dyn crate::ports::storage::ConfigurationRead
-            }
-        };
-        u16::try_from(
-            crate::services::knowledge::thresholds(config, std::slice::from_ref(&scope))?
-                [&scope.key()],
-        )
-        .map_err(|_| StorageError::ViewUnavailable)?
-    } else {
-        0
+    let scope = KnowledgeScope::from(&crate::protocol::data::DataScope::from(&row.scope));
+    let config = match read {
+        Reader::Snapshot(s) => s.configuration(),
+        Reader::Write(tx) => tx.configuration() as &dyn crate::ports::storage::ConfigurationRead,
     };
+    let threshold =
+        crate::services::knowledge::thresholds(config, std::slice::from_ref(&scope))?[&scope.key()];
     let knowledge = match read {
         Reader::Snapshot(s) => s.knowledge(),
         Reader::Write(tx) => tx.knowledge() as &dyn crate::ports::storage::KnowledgeRead,
@@ -545,12 +535,20 @@ fn rule_sources(
             .knowledge_claim(&target.id)?
             .filter(|c| ConfigScope::from(&c.scope) == row.scope)
             .ok_or(StorageError::ScopeDenied)?;
-        if claim.lesson.is_none() {
+        let Some(lesson) = &claim.lesson else {
             return Ok(None);
-        }
-        let history = knowledge
+        };
+        let mut history = knowledge
             .knowledge_history_at(&claim.id, claim.revision)?
             .ok_or(StorageError::ViewUnavailable)?;
+        let events = knowledge.knowledge_lesson_event_count(&claim.id)?;
+        let (state, _) = crate::services::knowledge::model::effective_rule_state(
+            &lesson.rule_state,
+            claim.body.lesson_effect.as_deref(),
+            events,
+            threshold,
+        );
+        history.snapshot["lesson"]["ruleState"] = json!(state);
         snapshots.push((claim, history.snapshot));
     }
     if !snapshots
@@ -565,7 +563,10 @@ fn rule_sources(
         .map(|(_, s)| crate::services::knowledge::dream_rule_material(s))
         .collect::<Vec<_>>();
     let prospective_rules = crate::services::knowledge::prospective_dream_rules(
-        knowledge, &snapshots, action, threshold,
+        knowledge,
+        &snapshots,
+        action,
+        u16::try_from(threshold).map_err(|_| StorageError::ViewUnavailable)?,
     )?;
     let mut changes = Vec::new();
     for (claim, snapshot) in &snapshots {

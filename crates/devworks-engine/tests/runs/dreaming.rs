@@ -1468,7 +1468,25 @@ fn effective_rule_retraction_supersession_and_merge_require_the_exact_decisions_
         let targets=saved["claimIds"].as_array().unwrap().iter().map(|v|id(v.as_str().unwrap())).collect::<Vec<_>>();
         *wire.entity.lock().unwrap()=Some(read(&*fx.store,|r|r.knowledge().knowledge_claim(&targets[0])).unwrap().subject_id);
         *wire.targets.lock().unwrap()=targets.clone();
-        for target in &targets[..3]{
+        // Two distinct events were below the threshold when the last claim revision was
+        // written. Lowering the scope threshold serves it without a new claim revision.
+        let mut recurrence=claims[0].clone();
+        recurrence["lesson"]["sameAs"]=json!(targets[0]);
+        recurrence["lesson"]["sourceRef"]=json!("second-release-event");
+        cmds("knowledge.record",json!({"kind":"knowledge.record","scope":scope_wire,"batch":{"entities":[],"claims":[recurrence],"evidence":[]}}));
+        fx.tx(|_,tx|{
+            use devworks_core::settings::{catalog::descriptor,model};
+            let scope=ConfigScope::Workspace;
+            let key=devworks_core::services::knowledge::THRESHOLD_KEY;
+            let current=model::current_layer(tx.configuration(),&scope)?;
+            let assignment=serde_json::from_value(json!({"key":key,"value":{"schema":descriptor(key).unwrap().schema_ref(),"value":2}})).unwrap();
+            let plan=model::plan(&current,&[assignment]);
+            let body=model::body(&plan,&ActorId(id("user-a")),tx.now_ms(),json!({"kind":"test"}));
+            tx.configuration().append_revision(&scope,model::NAMESPACE,current.revision,model::BODY_SCHEMA_VERSION,body)?;
+            Ok(())
+        });
+        assert_eq!(read(&*fx.store,|r|r.knowledge().knowledge_history_at(&targets[0],2)).unwrap().snapshot["lesson"]["ruleState"],"Candidate");
+        for target in &targets[1..3]{
             cmds("knowledge.promote",json!({"kind":"knowledge.promote","destination":scope_wire,"claimId":target,"expectedRevision":"1"}));
         }
         run(&app,&fx,"project-a",2);

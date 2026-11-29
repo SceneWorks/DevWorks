@@ -247,13 +247,8 @@ impl<'a> Writer<'a> {
             .map_err(|e| StorageError::InvalidRecord(format!("claim snapshot: {e}")))?;
         // The revisions of the entities this revision names, so a read of it shows them as
         // they were (not as later revisions changed them).
-        let mut entities = serde_json::Map::new();
-        for id in std::iter::once(&stored.subject_id).chain(stored.object_id.iter()) {
-            if let Some(e) = self.k().knowledge_entity(id)? {
-                entities.insert(e.id.as_str().to_owned(), json!(e.revision));
-            }
-        }
-        snapshot[super::SNAPSHOT_ENTITIES] = Value::Object(entities);
+        snapshot[super::SNAPSHOT_ENTITIES] =
+            snapshot_entities(self.k(), &stored.subject_id, stored.object_id.as_ref())?;
         crate::services::evals::adoption::knowledge::lesson(
             self.tx,
             self.ctx.principal(),
@@ -3800,6 +3795,20 @@ pub(crate) fn reverse_dream_changes(
     writer.finish(scope)
 }
 
+fn snapshot_entities(
+    read: &dyn KnowledgeRead,
+    subject: &Id,
+    object: Option<&Id>,
+) -> Result<Value, StorageError> {
+    let mut entities = serde_json::Map::new();
+    for id in std::iter::once(subject).chain(object) {
+        if let Some(entity) = read.knowledge_entity(id)? {
+            entities.insert(entity.id.as_str().to_owned(), json!(entity.revision));
+        }
+    }
+    Ok(Value::Object(entities))
+}
+
 /// Project only the applicable rule material. The proposal remains pending and this reader
 /// never writes a Knowledge event, loads a hook, installs a skill or runs a proposed test.
 pub(crate) fn dream_rule_material(snapshot: &Value) -> Value {
@@ -3816,12 +3825,8 @@ pub(crate) fn prospective_dream_rules(
     threshold: u16,
 ) -> Result<Vec<Value>, StorageError> {
     use crate::protocol::records::DreamProposalChange::*;
-    let effective = |c: &StoredClaim| {
-        c.lifecycle == "Active"
-            && c.lesson
-                .as_ref()
-                .is_some_and(|l| l.rule_state == "Effective")
-    };
+    let effective =
+        |s: &Value| s["lifecycle"] == "Active" && s["lesson"]["ruleState"] == "Effective";
     let Some((primary, _)) = claims.first() else {
         return Err(StorageError::ViewUnavailable);
     };
@@ -3853,8 +3858,13 @@ pub(crate) fn prospective_dream_rules(
                 .as_ref()
                 .map(|l| model::fold_applicability(&l.applicability))
                 .unwrap_or_else(no_applicability);
+            let entity_revisions = snapshot_entities(
+                read,
+                &replacement.subject_id,
+                replacement.object_id.as_ref(),
+            )?;
             Ok(vec![
-                json!({"scope":crate::protocol::data::DataScope::from(&primary.scope),"subject":replacement.subject_id,"predicate":fold(&replacement.predicate.0),
+                json!({"scope":crate::protocol::data::DataScope::from(&primary.scope),"subject":replacement.subject_id,"predicate":replacement.predicate, "entityRevisions":entity_revisions,
                 "object":replacement.object_id,"value":replacement.value,"valueJson":replacement.value_json,"normalizedText":replacement.normalized_text,"applicability":applicability}),
             ])
         }
@@ -3866,7 +3876,7 @@ pub(crate) fn prospective_dream_rules(
                 .ok_or(StorageError::ViewUnavailable)?;
             let inherits = user_effect(primary).is_some()
                 && takes_user_effect(&lesson.rule_state, target.body.lesson_effect.as_deref());
-            let mut serves = effective(target) || inherits;
+            let mut serves = effective(snapshot) || inherits;
             if !serves && matches!(lesson.rule_state.as_str(), "Candidate" | "Proposed") {
                 // If either claim already has at least the threshold, its union does too.
                 // Otherwise both complete key sets fit in this threshold-bounded read.
@@ -3891,7 +3901,7 @@ pub(crate) fn prospective_dream_rules(
         }
         SkillDraft {} | HookDraft {} | TestDraft {} => Ok(claims
             .iter()
-            .filter(|(c, _)| effective(c))
+            .filter(|(_, s)| effective(s))
             .map(|(_, s)| dream_rule_material(s))
             .collect()),
     }
