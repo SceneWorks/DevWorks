@@ -97,10 +97,10 @@ pub fn prepared_sources(
     for (item, standing) in &catalog {
         match standing {
             Standing::Effective => {
-                effective.insert(item.name.to_ascii_lowercase(), &item.id);
+                effective.insert(item.name.to_lowercase(), &item.id);
             }
             Standing::Conflict => {
-                conflicts.insert(item.name.to_ascii_lowercase());
+                conflicts.insert(item.name.to_lowercase());
             }
             _ => {}
         }
@@ -113,7 +113,7 @@ pub fn prepared_sources(
         {
             continue;
         }
-        let name = item.name.to_ascii_lowercase();
+        let name = item.name.to_lowercase();
         if conflicts.contains(&name) {
             return Ok(None);
         }

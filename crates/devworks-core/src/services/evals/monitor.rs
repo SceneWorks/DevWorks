@@ -373,6 +373,7 @@ fn skill_enablement(
     {
         return Ok(conflict("Skill enablement or its ownership changed"));
     }
+    let folded = item.name.to_lowercase();
     for (enabled, expected, version) in [
         (
             item.enabled,
@@ -393,7 +394,7 @@ fn skill_enablement(
         )?;
         let named = rows
             .iter()
-            .filter(|(other, _)| other.name.eq_ignore_ascii_case(&item.name));
+            .filter(|(other, _)| other.name.to_lowercase() == folded);
         if named
             .clone()
             .any(|(_, status)| *status == Standing::Conflict)
