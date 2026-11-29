@@ -14,6 +14,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 use std::{error::Error, path::Path, sync::Arc};
 
+#[path = "validation_workload_profiles/retrieval.rs"]
+mod retrieval;
 #[path = "validation_workload_profiles/transcript.rs"]
 mod transcript;
 
@@ -147,14 +149,17 @@ fn count(conn: &Connection, query: &str) -> rusqlite::Result<i64> {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [case, scale, path] = args.as_slice() else {
-        return Err("expected W02|W03|W08 preflight|full NEW_PROFILE_PATH".into());
+        return Err("expected W02|W03|W07|W08 preflight|full NEW_PROFILE_PATH".into());
     };
-    if !matches!(case.as_str(), "W02" | "W03" | "W08")
+    if !matches!(case.as_str(), "W02" | "W03" | "W07" | "W08")
         || !matches!(scale.as_str(), "preflight" | "full")
     {
-        return Err("expected W02|W03|W08 and preflight|full".into());
+        return Err("expected W02|W03|W07|W08 and preflight|full".into());
     }
     let path = Path::new(path);
+    if case == "W07" {
+        return retrieval::verify(path, scale == "full");
+    }
     std::fs::create_dir(path)?;
     let mut config = SqliteConfig::new(
         path,
@@ -211,6 +216,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "consumers": count(&conn, "SELECT count(DISTINCT consumer) FROM queue_entries")?,
             "orderedPartitionsPerConsumer": count(&conn, "SELECT count(DISTINCT partition_key) FROM queue_entries WHERE consumer = 'w08-fixture-0'")?,
             "independentDeliveries": count(&conn, "SELECT count(*) FROM queue_entries WHERE partition_key IS NULL")?,
+            "readyAtMs": count(&conn, "SELECT CASE WHEN MIN(ready_at) = MAX(ready_at) THEN MIN(ready_at) ELSE -1 END FROM queue_entries WHERE state = 'Ready'")?,
         })
     };
     println!("{observed}");

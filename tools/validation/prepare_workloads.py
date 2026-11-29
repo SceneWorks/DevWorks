@@ -5,7 +5,7 @@ from collections import Counter
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -15,20 +15,24 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = "docs/architecture/validation-workloads.json"
+GENERATOR = "tools/validation/prepare_workloads.py"
 SPEC_SHA256 = "62c76bba3f262331403a5a38fa3d1aa1c7dc649737e36369ca4736780cfc3dcf"
 ARCHITECTURE = "docs/architecture/devworks-architecture.md"
 NATIVE_SEED = "crates/devworks-adapters/examples/validation_workload_profiles.rs"
+NATIVE_RETRIEVAL = "crates/devworks-adapters/examples/validation_workload_profiles/retrieval.rs"
 NATIVE_TRANSCRIPT = "crates/devworks-adapters/examples/validation_workload_profiles/transcript.rs"
 NATIVE_STORAGE = "crates/devworks-adapters/src/storage/sqlite"
 TEST_SUPPORT = "crates/devworks-test-support/src"
 ENGINE_TESTS = "crates/devworks-engine/tests"
 FIXTURES = "crates/devworks-desktop/tests/fixtures"
+DOTNET_SDK = "crates/devworks-dotnet-pack/global.json"
 DOCUMENTS = {
     "pdf": f"{FIXTURES}/pdf/mixed.pdf",
     "docx": f"{FIXTURES}/docx/mixed-vision.docx",
     "png": f"{FIXTURES}/pdf/pdfium-7881-scan.png",
 }
 SEED = 487
+FIXTURE_TIME_MS = 1_700_000_000_000
 FORMAT = 1
 MANIFEST = "manifest.json"
 MANIFEST_DIGEST = "manifest.sha256"
@@ -39,9 +43,9 @@ NATIVE_CASES = {
     ),
     "W08": (
         dict(events=100, pendingDeliveries=400, consumers=4,
-             orderedPartitionsPerConsumer=32, independentDeliveries=200),
+             orderedPartitionsPerConsumer=32, independentDeliveries=200, readyAtMs=FIXTURE_TIME_MS),
         dict(events=100_000, pendingDeliveries=400_000, consumers=4,
-             orderedPartitionsPerConsumer=32, independentDeliveries=200_000),
+             orderedPartitionsPerConsumer=32, independentDeliveries=200_000, readyAtMs=FIXTURE_TIME_MS),
     ),
 }
 
@@ -116,16 +120,42 @@ def inventory(root, exclude=()):
     return result
 
 
+def source_path(relative):
+    path = PurePosixPath(relative)
+    if (not path.parts or path.is_absolute() or path.as_posix() != relative
+            or ".." in path.parts or "\\" in relative or ":" in relative):
+        raise ValueError(f"invalid repository source path: {relative}")
+    candidate = (ROOT / Path(*path.parts)).resolve()
+    if not candidate.is_relative_to(ROOT.resolve()):
+        raise ValueError(f"repository source escapes checkout: {relative}")
+    return candidate
+
+
 def sourced(paths):
-    return {path: fingerprint(ROOT / path) for path in sorted(set(paths))}
+    return {path: fingerprint(source_path(path)) for path in sorted(set(paths))}
 
 
-def result(expected, prepared, observed, missing, sources=(), **details):
+def verify_sources(label, recorded, expected):
+    if not isinstance(recorded, dict):
+        raise ValueError(f"missing repository provenance for {label}")
+    for relative in recorded:
+        source_path(relative)
+    required = set(expected)
+    if recorded.keys() != required:
+        missing = sorted(required - recorded.keys())
+        unexpected = sorted(recorded.keys() - required)
+        raise ValueError(f"incorrect repository provenance for {label}. Missing {missing}. Unexpected {unexpected}.")
+    changed = [path for path, current in sourced(required).items() if recorded[path] != current]
+    if changed:
+        raise ValueError(f"repository inputs changed: {', '.join(changed[:8])}")
+
+
+def result(expected, prepared, observed, missing, **details):
     for key, count in observed.items():
         if prepared.get(key) != count:
             raise ValueError(f"{key} expected {prepared.get(key)}, observed {count}")
     return dict(expectedCounts=expected, preparedCounts=prepared, observedCounts=observed,
-                missing=missing, reusedSources=sourced(sources), **details)
+                missing=missing, **details)
 
 
 def clean_install(case, full, native):
@@ -147,7 +177,7 @@ def prepare_native(case, full, native, expected):
 
 
 def native_sources():
-    return [NATIVE_SEED, NATIVE_TRANSCRIPT, f"{TEST_SUPPORT}/clock.rs", f"{TEST_SUPPORT}/seed.rs",
+    return [NATIVE_SEED, NATIVE_TRANSCRIPT, NATIVE_RETRIEVAL, f"{TEST_SUPPORT}/clock.rs", f"{TEST_SUPPORT}/seed.rs",
             f"{NATIVE_STORAGE}/mod.rs", f"{NATIVE_STORAGE}/repos.rs",
             f"{NATIVE_STORAGE}/migrations.rs", f"{NATIVE_STORAGE}/seed.rs",
             f"{NATIVE_STORAGE}/repos/queue.rs", "Cargo.lock", *(
@@ -168,13 +198,27 @@ def native_profile(case, full, native):
     if case.name == "W02":
         missing.append("Run the page, filter, edit, history and simultaneous scope cases through the installed app.")
     else:
-        prepared["failureEventIds"] = prepared["events"] // 100
-        expected = {**expected, "failureEventIds": expected["events"] // 100}
-        failed = range(SEED % 100, prepared["events"], 100)
-        observed["failureEventIds"] = ndjson(case / "fail-once.jsonl",
-                                             ({"eventId": f"w08-event-{i}"} for i in failed))
+        base = SEED % 100
+        failed = [bucket * 100 + base - base % 2 + (SEED + bucket) % 2
+                  for bucket in range(prepared["events"] // 100)]
+        expected = {**expected, "failureEventIds": 1000, "orderedFailureEvents": 500,
+                    "independentFailureEvents": 500}
+        prepared.update(failureEventIds=1000, orderedFailureEvents=500, independentFailureEvents=500)
+        if not full:
+            prepared.update(failureEventIds=1, orderedFailureEvents=0, independentFailureEvents=1)
+            missing.append("The 100-event preflight has one fail-once event in an independent partition. Use full scale for both classes.")
+        observed["failureEventIds"] = ndjson(case / "fail-once.jsonl", (
+            {"eventId": f"w08-event-{i}", "ordered": i % 2 == 0} for i in failed
+        ))
+        observed["orderedFailureEvents"] = sum(i % 2 == 0 for i in failed)
+        observed["independentFailureEvents"] = sum(i % 2 != 0 for i in failed)
+        put(case / "queue-clock.json", {
+            "seedClock": "devworks_test_support::FixedClock",
+            "fixtureReadyAtMs": FIXTURE_TIME_MS,
+            "runClock": "Record the installed runtime clock when the workload starts. Subtract runStartMs - fixtureReadyAtMs from age readings for the seeded cohort.",
+        })
         missing.append("Register four controlled fixture consumers in the installed runtime and bind fail-once/restart controls.")
-    return result(expected, prepared, observed, missing, native_sources())
+    return result(expected, prepared, observed, missing)
 
 
 def transcript(case, full, native):
@@ -214,10 +258,7 @@ def transcript(case, full, native):
         }))
     else:
         missing.append("Native SQLite profile and retained attachment are absent. Prepare with --native-seed.")
-    return result(expected, prepared, observed, missing,
-                  [*native_sources(), DOCUMENTS["pdf"], "crates/devworks-desktop/tests/virtualization.rs",
-                   f"{ENGINE_TESTS}/providers/content_order.rs",
-                   "crates/devworks-core/src/services/sessions/transcript.rs"])
+    return result(expected, prepared, observed, missing)
 
 
 LANGUAGES = {
@@ -234,7 +275,6 @@ def extraction(case, full, native):
     adopted = (500, 10_000)
     scales = adopted if full else (100,)
     counts = {}
-    dotnet_sdk = "crates/devworks-dotnet-pack/global.json"
     for size in scales:
         dest = case / str(size)
         changes = {"edit": [], "rename": [], "delete": []}
@@ -280,7 +320,7 @@ def extraction(case, full, native):
         }
         for relative, content in configs.items():
             (dest / relative).write_bytes(content.encode())
-        shutil.copyfile(ROOT / dotnet_sdk, dest / "dotnet/global.json")
+        shutil.copyfile(ROOT / DOTNET_SDK, dest / "dotnet/global.json")
         put(dest / "incremental.json", changes)
         counts[str(size)] = dict(sourceFiles=sum(path.is_file() for path in source_paths),
                                  sourceLines=sum(lines.values()), edits=len(changes["edit"]),
@@ -292,8 +332,6 @@ def extraction(case, full, native):
                                 renames=max(1, size // 500), deletes=max(1, size // 500)) for size in values}
     return result(sizes(adopted), sizes(scales), counts,
                   ["Run structural extraction and each configured semantic pack through the installed app. Apply edits, renames and deletes as separate variants."],
-                  [dotnet_sdk, *(f"{ENGINE_TESTS}/packages/{pack}_pack.rs"
-                                 for pack in ("rust", "typescript", "dotnet", "swift"))],
                   semanticPacks=["Rust", "TypeScript", ".NET", "Swift"],
                   sourceFileCounting="Counts include the Rust module root and Swift package source. Non-source project descriptors are separate.",
                   incrementalTargets="Renames and deletes target standalone translation units without breaking Rust module declarations.")
@@ -352,7 +390,6 @@ def graph(case, full, native):
         return {str(size): dict(nodes=size, edges=5 * size) for size in values}
     return result(sizes(adopted), sizes(scales), counts,
                   ["Load the graph into the installed build's native graph store through its publication path and record the resulting view pins."],
-                  [f"{ENGINE_TESTS}/indexing/graph_reads.rs", "docs/architecture/contracts/graph-read-request.r3.schema.json"],
                   topology=dict(directed=True, meanOutgoingEdges=5, projects=2, repositoriesPerProject=4,
                                 perRepositoryHubs=8, edgeKinds=GRAPH_KINDS,
                                 crossRepository="Inside a project only; the second project is an independent scope control.",
@@ -428,7 +465,6 @@ def overlay(case, full, native):
         raise ValueError("unexpected overlay changed file count")
     return result(expected, expected, observed,
                   ["Create ten Git worktrees from the verified refs, register them, and advance baseline during installed-app publication."],
-                  [f"{ENGINE_TESTS}/indexing/graph_impact.rs", "docs/architecture/validation/git-fixture-isolation.md"],
                   observedCountMeaning="Ten temporary Git worktrees verified against one baseline. The portable import stream and commit IDs recreate them for each installed-app run.")
 
 
@@ -474,7 +510,7 @@ def retrieval(case, full, native):
                 yield dict(id=n, documentId=doc["id"], project=doc["project"],
                            page=1 if doc["format"] == "pdf" else None,
                            ordinal=n % per_doc, vectorBasis=topic if relevant else TOPICS + topic,
-                           text=(f"workload_topic_{topic:02} label" if relevant else "background passage")
+                           text=(f"workloadtopic{topic:02}relevant" if relevant else "background passage")
                                 + f" for document {doc['id']} chunk {n % per_doc}")
 
         n_chunks = ndjson(dest / "chunks.jsonl", chunk_rows())
@@ -488,7 +524,7 @@ def retrieval(case, full, native):
                     out.write(basic[json.loads(row)["vectorBasis"]])
             vector_counts[str(dim)] = path.stat().st_size // fmt.size
         queries = [
-            dict(project=project, query=f"workload_topic_{topic:02}", vectorBasis=topic,
+            dict(project=project, query=f"workloadtopic{topic:02}relevant", vectorBasis=topic,
                  relevantChunks=labels[project * TOPICS + topic],
                  forbiddenChunks=labels[(1 - project) * TOPICS + topic])
             for project in range(2) for topic in range(TOPICS)
@@ -504,9 +540,12 @@ def retrieval(case, full, native):
                                 vectorRows={str(dim): chunks[size] for dim in DOCUMENT_DIMENSIONS},
                                 labeledQueries=2 * TOPICS, relevanceLabels=2 * TOPICS * 10)
                 for size in values}
+    if native:
+        subprocess.run([str(native), "W07", "full" if full else "preflight", str(case)], check=True)
     return result(sizes(adopted), sizes(scales), counts,
                   ["Ingest documents through the installed app and bind the scripted extraction and vectors to the resulting native chunk IDs. Qualify scanned extraction separately using the reused page."],
-                  DOCUMENTS.values(), vectorDimensions=DOCUMENT_DIMENSIONS, topK=10,
+                  vectorDimensions=DOCUMENT_DIMENSIONS, topK=10,
+                  nativeLexicalInputCheck="verified" if native else "native seed unavailable",
                   vectorEncoding="Row-major little-endian float32, 1 at vectorBasis and 0 elsewhere. Query vectors use the same format.",
                   labelMeaning="Synthetic lexical and vector ground truth with out-of-scope controls. Scripted chunk text does not assert the extraction semantics of the underlying files.")
 
@@ -538,7 +577,6 @@ def combined_load(case, full, native):
     return result(expected, prepared,
                   dict(workRoots=len(roots), streams=len(streams), toolCalls=len(calls), queuedJobs=jobs),
                   ["Create ten independently scoped roots in the signed app, admit the controlled jobs, start the live indexing and graph reads, and hold the fixture streams and calls at the requested concurrency."],
-                  [f"{ENGINE_TESTS}/indexing.rs", f"{ENGINE_TESTS}/runs.rs", f"{ENGINE_TESTS}/jobs.rs"],
                   observedCountMeaning="Input requests and root/fixture bindings. Active calls and queued jobs require the installed app.")
 
 
@@ -559,9 +597,7 @@ def fault_plan(case, full, native):
     put(case / "faults.json", {"killPoints": fault_points, "pressureStates": pressures})
     expected = dict(killPoints=5, pressureStates=4)
     return result(expected, expected, dict(killPoints=len(fault_points), pressureStates=len(pressures)),
-                  ["Bind exact fault boundaries to the integrated candidate and use the native process, fixture effect, volume, helper and secret-store controls."],
-                  ["crates/devworks-core/src/ports/storage/contract.rs", f"{ENGINE_TESTS}/indexing/graph_impact.rs",
-                   f"{ENGINE_TESTS}/runs.rs", f"{ENGINE_TESTS}/providers.rs"])
+                  ["Bind exact fault boundaries to the integrated candidate and use the native process, fixture effect, volume, helper and secret-store controls."])
 
 
 CONTRIBUTION_SOURCES = {
@@ -576,21 +612,25 @@ CONTRIBUTION_SOURCES = {
 }
 
 
+PACKAGE_CONTRACT = "crates/devworks-extension-protocol/src/package.rs"
+PACKAGE_FIXTURES = [
+    "docs/architecture/contracts/provider-package-fixtures.json",
+    "docs/architecture/validation/provider-package-contracts/actual-frame-fixtures.json",
+]
+PACKAGE_ROUTER = "crates/devworks-engine/src/package_host/events.rs"
+MCP_SOURCES = {
+    "localStdio": ["crates/devworks-adapters/tests/mcp_stdio.rs"],
+    "remoteHttp": ["crates/devworks-adapters/src/mcp.rs", f"{ENGINE_TESTS}/providers/mcp_end_to_end.rs"],
+}
+REPLAY_SCHEMA = "devworks/package-availability-changed"
+
+
 def package_inputs(case, full, native):
-    contract = "crates/devworks-extension-protocol/src/package.rs"
-    variants = (ROOT / contract).read_text().split("pub enum Contribution {", 1)[1].split("\n}", 1)[0]
+    variants = (ROOT / PACKAGE_CONTRACT).read_text().split("pub enum Contribution {", 1)[1].split("\n}", 1)[0]
     if set(re.findall(r"^    (\w+) \{", variants, re.MULTILINE)) != CONTRIBUTION_SOURCES.keys():
         raise ValueError("package contribution inventory changed; update the workload inputs")
-    mcp = {"localStdio": ["crates/devworks-adapters/tests/mcp_stdio.rs"],
-           "remoteHttp": ["crates/devworks-adapters/src/mcp.rs",
-                          f"{ENGINE_TESTS}/providers/mcp_end_to_end.rs"]}
-    fixture_source = "crates/devworks-engine/src/bin/devworks-package-fixture.rs"
-    fixture_paths = [
-        "docs/architecture/contracts/provider-package-fixtures.json",
-        "docs/architecture/validation/provider-package-contracts/actual-frame-fixtures.json",
-    ]
     fixture_counts = {}
-    for path in fixture_paths:
+    for path in PACKAGE_FIXTURES:
         copied = case / Path(path).name
         shutil.copyfile(ROOT / path, copied)
         fixture_counts[copied.name] = len(json.loads(copied.read_bytes()))
@@ -600,29 +640,37 @@ def package_inputs(case, full, native):
                    and row["schemaValid"] for row in manifest_fixtures):
             raise ValueError(f"recorded contribution fixture is missing for {kind}")
     kinds = sorted(CONTRIBUTION_SOURCES)
-    expected = dict(contributionKinds=len(kinds), mcpTransports=2, instances=20, replayEvents=10_000)
-    prepared = expected if full else {**expected, "replayEvents": 100}
+    expected = dict(contributionKinds=len(kinds), mcpTransports=2, instances=20,
+                    sourceEvents=10_000, subscribingHandlers=3, plannedDeliveries=30_000)
+    prepared = expected if full else {**expected, "sourceEvents": 100, "plannedDeliveries": 300}
     instances = [
-        {"slot": n, "contributionKind": kinds[n % len(kinds)]}
+        {"slot": n, "packageId": f"w11-package-{n}", "contributionKind": kinds[n % len(kinds)]}
         for n in range(prepared["instances"])
     ]
+    subscribers = [instance["slot"] for instance in instances if instance["contributionKind"] == "EventHandler"]
+    subjects = [instance["packageId"] for instance in instances if instance["slot"] not in subscribers]
     put(case / "fixture-sources.json", {
-        "contributions": CONTRIBUTION_SOURCES, "mcp": mcp, "instances": instances,
+        "contributions": CONTRIBUTION_SOURCES, "mcp": MCP_SOURCES, "instances": instances,
+        "replaySchemaId": REPLAY_SCHEMA, "subscribingHandlerSlots": subscribers,
         "branches": ["required hook fails", "optional hook fails", "update succeeds", "update fails"],
     })
     events = ndjson(case / "replay-events.jsonl", (
-        {"id": f"w11-event-{i}", "instance": i % len(instances),
-         "fixture": "durable event replay"}
-        for i in range(prepared["replayEvents"])
+        {"id": f"w11-event-{n}", "kind": "PackageAvailabilityChanged", "schemaId": REPLAY_SCHEMA,
+         "payload": {"packageId": subjects[n % len(subjects)], "fromVersion": None, "toVersion": None,
+                     "fromDigest": None, "toDigest": None,
+                     "fromAvailability": "Disabled", "toAvailability": "NotInstalled",
+                     "reason": "Validation fixture", "detail": None, "registryRevision": n + 1}}
+        for n in range(prepared["sourceEvents"])
     ))
     return result(expected, prepared,
-                  dict(contributionKinds=len(kinds), mcpTransports=len(mcp),
-                       instances=len(instances), replayEvents=events),
-                  ["Build and register native contribution fixture bundles and local/remote MCP endpoints against the signed host. Submit replay/required/optional/update scenarios using its existing services."],
-                  [contract, fixture_source, *fixture_paths,
-                   *(path for paths in (*mcp.values(), *CONTRIBUTION_SOURCES.values()) for path in paths)],
+                  dict(contributionKinds=len(kinds), mcpTransports=len(MCP_SOURCES),
+                       instances=len(instances), sourceEvents=events, subscribingHandlers=len(subscribers),
+                       plannedDeliveries=events * len(subscribers)),
+                  ["Build approved native contribution fixture bundles and the owned stdio endpoint against the signed host.",
+                   "Supply a runnable Streamable HTTP MCP endpoint for the installed-app test. The source fixtures describe its transport and provider integration.",
+                   "Replay the prepared source announcements through the package event router and run the required/optional/update cases."],
                   reusedWireFixtureEntries=fixture_counts,
-                  observedCountMeaning="Known contribution/MCP fixture sources, requested slots and replay input. No instance or MCP session is started.")
+                  observedCountMeaning="Staged source announcements and fanout planned for three enabled, approved EventHandler subscriptions. Activations and delivery receipts belong to DW-60.")
 
 
 def platform_inputs(case, full, native):
@@ -642,7 +690,6 @@ def platform_inputs(case, full, native):
     return result(expected, expected, dict(installerTargets=len(targets), osCpuDisplayRows=len(rows),
                                           optionalCapabilityCases=len(CAPABILITIES)),
                   ["Record each actually used host and installed artifact. Apply the exact-host desktop waiver while retaining CI/package checks. Probe applicable optional capabilities separately."],
-                  [ARCHITECTURE, "docs/architecture/app-update-release.md", "tools/ci/test-installed-devworks.ps1"],
                   policySource="DW-59 owner-approved packaging and desktop qualification scope.",
                   observedCountMeaning="Matrix entries emitted. Native hosts and capabilities are identified by their evidence records.")
 
@@ -652,6 +699,35 @@ CASES = {
     "W05": graph, "W06": overlay, "W07": retrieval, "W08": native_profile,
     "W09": combined_load, "W10": fault_plan, "W11": package_inputs, "W12": platform_inputs,
 }
+def case_sources(case):
+    native = native_sources() if case in ("W02", "W03", "W08") else []
+    required = {
+        "W01": (),
+        "W02": native,
+        "W03": [*native, DOCUMENTS["pdf"], "crates/devworks-desktop/tests/virtualization.rs",
+                f"{ENGINE_TESTS}/providers/content_order.rs",
+                "crates/devworks-core/src/services/sessions/transcript.rs"],
+        "W04": [DOTNET_SDK, *(f"{ENGINE_TESTS}/packages/{pack}_pack.rs" for pack in
+                                ("rust", "typescript", "dotnet", "swift"))],
+        "W05": [f"{ENGINE_TESTS}/indexing/graph_reads.rs", "docs/architecture/contracts/graph-read-request.r3.schema.json"],
+        "W06": [f"{ENGINE_TESTS}/indexing/graph_impact.rs", "docs/architecture/validation/git-fixture-isolation.md"],
+        "W07": [*DOCUMENTS.values(), NATIVE_SEED, NATIVE_RETRIEVAL,
+                "crates/devworks-core/src/services/knowledge/model.rs", f"{NATIVE_STORAGE}/documents.rs",
+                f"{NATIVE_STORAGE}/migrations/0074_document_lexical.sql"],
+        "W08": native,
+        "W09": [f"{ENGINE_TESTS}/indexing.rs", f"{ENGINE_TESTS}/runs.rs", f"{ENGINE_TESTS}/jobs.rs"],
+        "W10": ["crates/devworks-core/src/ports/storage/contract.rs", f"{ENGINE_TESTS}/indexing/graph_impact.rs",
+                f"{ENGINE_TESTS}/runs.rs", f"{ENGINE_TESTS}/providers.rs"],
+        "W11": [PACKAGE_CONTRACT, PACKAGE_ROUTER, *PACKAGE_FIXTURES,
+                "crates/devworks-engine/src/bin/devworks-package-fixture.rs",
+                "crates/devworks-core/src/services/packages/index.rs",
+                f"{ENGINE_TESTS}/packages/person_and_event_dispatch.rs",
+                *(path for paths in (*MCP_SOURCES.values(), *CONTRIBUTION_SOURCES.values()) for path in paths)],
+        "W12": [ARCHITECTURE, "docs/architecture/app-update-release.md", "tools/ci/test-installed-devworks.ps1"],
+    }
+    return required[case]
+
+
 CANDIDATE_FIELDS = ("sourceCommit", "version", "installerSha256", "executableSha256", "dependencyInventorySha256")
 HOST_FIELDS = ("hostId", "target", "osVersion", "osBuild", "cpu", "physicalCores", "logicalCores",
                "ramBytes", "ssd", "power", "gpu", "display")
@@ -705,7 +781,7 @@ def disposable_output(path):
 
 
 def case_specifications():
-    payload = (ROOT / SPEC).read_bytes()
+    payload = source_path(SPEC).read_bytes()
     if hashlib.sha256(payload).hexdigest() != SPEC_SHA256:
         raise ValueError("adopted workload definitions changed; review the preparation scales")
     specs = json.loads(payload)
@@ -720,7 +796,7 @@ def prepare(args):
     native = args.native_seed.resolve(strict=True) if args.native_seed else None
     source = case_specifications()
     context = evidence_context(args.context)
-    generator = sourced([Path(__file__).relative_to(ROOT).as_posix(), SPEC])
+    generator = sourced([GENERATOR, SPEC])
     native_digest = fingerprint(native) if native else None
     out.mkdir()
     cases = []
@@ -729,10 +805,11 @@ def prepare(args):
         print(f"Preparing {identifier} {spec['title']}", file=sys.stderr, flush=True)
         case = out / identifier
         case.mkdir()
+        reused = sourced(case_sources(identifier))
         data = CASES[identifier](case, args.scale == "full", native)
         cases.append({
             "id": identifier, "adopted": spec, "evidenceId": f"DW-60/{identifier}",
-            **data,
+            "reusedSources": reused, **data,
         })
     context_missing = {section: [key for key, value in fields.items() if value is None]
                        for section, fields in context.items()}
@@ -759,7 +836,8 @@ def verify(args):
             or manifest["scale"] not in ("preflight", "full")):
         raise ValueError("unknown manifest version, seed or scale")
     source = case_specifications()
-    if [case["adopted"] for case in manifest["cases"]] != source["workloads"]:
+    if ([case.get("id") for case in manifest["cases"]] != list(CASES)
+            or [case.get("adopted") for case in manifest["cases"]] != source["workloads"]):
         raise ValueError("adopted workload definitions changed")
     if manifest["measurementPolicy"] != source["measurementPolicy"]:
         raise ValueError("adopted measurement policy changed")
@@ -769,13 +847,9 @@ def verify(args):
         changed = sorted(path for path in current.keys() | recorded.keys()
                          if current.get(path) != recorded.get(path))
         raise ValueError(f"workload files changed: {', '.join(changed[:8])}")
-    sources = dict(manifest["generatorSources"])
+    verify_sources("generator", manifest.get("generatorSources"), [GENERATOR, SPEC])
     for case in manifest["cases"]:
-        sources.update(case["reusedSources"])
-    changed = [path for path, expected in sorted(sources.items())
-               if fingerprint(ROOT / path) != expected]
-    if changed:
-        raise ValueError(f"repository inputs changed: {', '.join(changed[:8])}")
+        verify_sources(case["id"], case.get("reusedSources"), case_sources(case["id"]))
     if any((out / "W01/empty-workspace").iterdir()):
         raise ValueError("expected an empty W01 workspace")
     print(f"Verified {digest}  {out / MANIFEST}")
