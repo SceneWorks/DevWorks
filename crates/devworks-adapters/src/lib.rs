@@ -1,5 +1,6 @@
 //! DevWorks infrastructure adapters.
 pub mod browser;
+pub mod build_trial;
 pub mod containers;
 pub mod database;
 pub mod desktop;

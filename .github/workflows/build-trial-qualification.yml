@@ -9,6 +9,9 @@ on:
       - crates/devworks-desktop/src/main.rs
       - crates/devworks-engine/src/trials/**
       - crates/devworks-engine/tests/providers/build_trials.rs
+      - crates/devworks-adapters/src/build_trial/**
+      - crates/devworks-adapters/build.rs
+      - crates/devworks-core/src/ports/build_trials.rs
 permissions:
   contents: read
 concurrency:
@@ -36,5 +39,5 @@ jobs:
         with:
           shared-key: test-desktop
           save-if: 'false'
-      - name: Exercise the worker and benign kernel confinement canaries
+      - name: Run the two managed binaries through native trials and paired comparison
         run: python3 -I tools/ci/build-trial/qualify.py

@@ -10,7 +10,7 @@ use devworks_core::{
     },
     services::{
         artifacts::evidence::Evidence,
-        evals::trial::{BuildArm, SubjectRevision, load_step},
+        evals::trial::{BuildArm, load_step},
     },
 };
 use devworks_engine::trials::{
@@ -46,6 +46,7 @@ impl BuildBoundary for Boundary {
                     &bytes
                 }),
                 profile: self.profile.clone(),
+                environment: self.profile.clone(),
                 worker: Box::new(Channel { turn: 1 }),
             })
         })
@@ -99,10 +100,19 @@ fn sum(bytes: &[u8]) -> Digest {
 
 #[test]
 fn build_pair_requires_authorized_visible_images_and_seals_parent_observations_once() {
-    runtime().block_on(exercise_pair());
+    runtime().block_on(exercise_pair(None));
 }
 
-async fn exercise_pair() {
+#[test]
+#[ignore = "requires the two immutable native Ubuntu qualification artifacts"]
+fn native_build_pair_runs_through_trial_and_comparison_owners() {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("DEVWORKS_TRIAL_QUALIFICATION").expect("qualification artifact directory"),
+    );
+    runtime().block_on(exercise_pair(Some(&dir)));
+}
+
+async fn exercise_pair(native: Option<&std::path::Path>) {
     let f = Fx::new("CompatibleChat", Script::sse(""), false);
     seed_root(f.store.as_ref(), "work");
     let project = ProjectId(id("project-a"));
@@ -152,9 +162,30 @@ async fn exercise_pair() {
             .unwrap()
             .0
     };
-    let images = [artifact(b"baseline bytes"), artifact(b"candidate bytes")];
+    let input = |role: &str, placeholder: &[u8]| {
+        if let Some(root) = native {
+            (
+                std::fs::read(root.join(role)).unwrap(),
+                std::fs::read_to_string(root.join(format!("{role}.commit"))).unwrap(),
+            )
+        } else {
+            (
+                placeholder.to_vec(),
+                if role == "baseline" {
+                    "a".repeat(40)
+                } else {
+                    "b".repeat(40)
+                },
+            )
+        }
+    };
+    let (baseline, baseline_source) = input("baseline", b"baseline bytes");
+    let (candidate, candidate_source) = input("candidate", b"candidate bytes");
+    let images = [artifact(&baseline), artifact(&candidate)];
+    assert_ne!(images[0].sha256, images[1].sha256);
+    drop((baseline, candidate));
     let pin = |image: &ArtifactRef, commit: &str| ReleaseImage {
-        source_commit: commit.repeat(40),
+        source_commit: commit.to_owned(),
         revision: SubjectRevision {
             revision: Revision::new(1).unwrap(),
             content: image.sha256.clone(),
@@ -170,8 +201,8 @@ async fn exercise_pair() {
         operating_system: std::env::consts::OS.into(),
         architecture: std::env::consts::ARCH.into(),
         worker_protocol: 1,
-        baseline: pin(&images[0], "a"),
-        candidate: pin(&images[1], "b"),
+        baseline: pin(&images[0], &baseline_source),
+        candidate: pin(&images[1], &candidate_source),
     };
     let key = SigningKey::from_bytes(&[7; 32]);
     let signed = serde_json::to_vec(&grant).unwrap();
@@ -184,7 +215,7 @@ async fn exercise_pair() {
     assert!(verify(&sum(&signed), &signed, &[0; 64]).is_err());
     let launches = Arc::new(AtomicUsize::new(0));
     let service = |substitute| {
-        executor().with_scripted_builds(BuildTrials::scripted(
+        executor().with_builds(BuildTrials::scripted(
             auth.clone(),
             sum(b"test boundary"),
             Arc::new(Boundary {
@@ -212,6 +243,19 @@ async fn exercise_pair() {
         },
     })
     .unwrap();
+    use devworks_core::services::evals::comparison::*;
+    let measurement = MeasurementRevision {
+        suite_id: id("development-suite"),
+        suite_revision: Revision::new(1).unwrap(),
+        suite_content: sum(b"development-suite-1"),
+        cases: case.case_identity(),
+        fixtures: case.fixture_digest(),
+        grader: case.measurement_digest(&id("completion")),
+        judge: None,
+        accepted_exceptions: sum(b"[]"),
+        session_evaluator: sum(b"development native evaluation"),
+        mcp_evaluator: None,
+    };
     let arm = TrialArm {
         id: id("experiment-a"),
         subject: id("devworks-app"),
@@ -222,9 +266,16 @@ async fn exercise_pair() {
         max_tokens: 256,
         temperature: None,
         check_id: id("completion"),
-        measurement_binding: Some(sum(b"pinned suite")),
+        measurement_binding: Some(measurement.binding().unwrap()),
     };
-    let srv = service(false);
+    let srv = if native.is_some() {
+        executor().with_builds(BuildTrials::native(
+            auth.clone(),
+            Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
+        ))
+    } else {
+        service(false)
+    };
     assert!(
         executor()
             .begin_build_pair(&owner, arm.clone(), images.clone(), &case, 1)
@@ -254,14 +305,39 @@ async fn exercise_pair() {
         .begin_build_pair(&owner, arm.clone(), images.clone(), &case, 1)
         .await
         .unwrap();
-    assert!(
-        service(true)
-            .repetition(&owner, &ids[0], 1, Cancellation::new())
-            .await
-            .is_err()
+    let mut substituted_controls = arm.clone();
+    substituted_controls.id = id("substitution-test");
+    let substituted = srv
+        .begin_build_pair(&owner, substituted_controls, images.clone(), &case, 1)
+        .await
+        .unwrap();
+    let refused = service(true)
+        .repetition(&owner, &substituted[0], 1, Cancellation::new())
+        .await
+        .unwrap();
+    assert!(!refused.isolation_verified);
+    assert_eq!(
+        refused.unavailable.as_deref(),
+        Some("opened image or enforced confinement mismatch")
     );
     assert_eq!(f.http.lock().unwrap().requests.lock().unwrap().len(), 0);
-    f.http.lock().unwrap().repeat_body=Some(format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"index":0,"delta":{"content":r#"{"answer":"echo"}"#},"finish_reason":"stop"}]})).into_bytes());
+    let reply = |action: &str| {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":action},"finish_reason":"stop"}]})
+        )
+        .into_bytes()
+    };
+    if native.is_some() {
+        f.http.lock().unwrap().responses =
+            [r#"{"describe":"process.execute"}"#, r#"{"answer":"echo"}"#]
+                .repeat(2)
+                .iter()
+                .map(|s| reply(s))
+                .collect();
+    } else {
+        f.http.lock().unwrap().repeat_body = Some(reply(r#"{"answer":"echo"}"#));
+    }
     let mut receipts = Vec::new();
     for (i, role) in [BuildArm::Baseline, BuildArm::Candidate]
         .into_iter()
@@ -275,13 +351,19 @@ async fn exercise_pair() {
         let recorded = receipt.build.as_ref().unwrap();
         assert_eq!(recorded.role, role);
         assert_eq!(recorded.authorization, sum(&signed));
+        if native.is_some() {
+            assert!(receipt.isolation_verified, "{:?}", receipt.unavailable);
+            assert_eq!(receipt.passed, Some(false));
+            assert!(receipt.unavailable.is_none());
+        } else {
+            assert_eq!(receipt.passed, None);
+            assert!(!receipt.isolation_verified);
+            assert_eq!(
+                receipt.unavailable.as_deref(),
+                Some("scripted build boundary")
+            );
+        }
         assert_eq!(receipt.steps.len(), 2);
-        assert_eq!(receipt.passed, None);
-        assert!(!receipt.isolation_verified);
-        assert_eq!(
-            receipt.unavailable.as_deref(),
-            Some("scripted build boundary")
-        );
         let step = read(f.store.as_ref(), |s| {
             load_step(s.evals(), &project, &receipt.id, &receipt.steps[0])
         })
@@ -300,11 +382,84 @@ async fn exercise_pair() {
     assert_eq!(receipts[0].settings, receipts[1].settings);
     assert_eq!(receipts[0].snapshot, receipts[1].snapshot);
     assert_ne!(receipts[0].id, receipts[1].id);
+    if native.is_some() {
+        use devworks_core::protocol::{
+            records::{EvalSubjectKind, EvalSubjectRef},
+            support::{BoundedText, Probability},
+        };
+        let check = id("completion");
+        let definition = ComparisonDefinition {
+            subject: SubjectComparison {
+                subject: EvalSubjectRef {
+                    kind: EvalSubjectKind::Build,
+                    name: BoundedText("DevWorks".into()),
+                },
+                source_id: id("devworks-app"),
+                baseline: grant.baseline.revision.clone(),
+                candidate: grant.candidate.revision.clone(),
+            },
+            measurement,
+            target_metric: check.clone(),
+            metrics: vec![MetricDefinition {
+                check_id: check,
+                source: MetricSource::RecordedCheck,
+                direction: MetricDirection::HigherIsBetter,
+                method: MetricMethod::DifferenceInMeanRunPassRates,
+                uncertainty: UncertaintyMethod::Hoeffding,
+                confidence: Probability::new(0.95).unwrap(),
+                minimum_effect: Probability::new(0.1).unwrap(),
+                minimum_sample: 2,
+                minimum_coverage: Probability::new(1.).unwrap(),
+                provisional: false,
+                require_held_out_cases: false,
+            }],
+            design: ComparisonDesign::MatchedTrials {
+                settings: receipts[0].settings.clone(),
+                cases: vec![FrozenCase {
+                    id: id("public-case"),
+                    snapshot: receipts[0].snapshot.clone(),
+                    fixture: case.fixture_digest(),
+                    origin: CaseOrigin::Independent,
+                    trial_measurement: Some(case.measurement_digest(&id("completion"))),
+                    case_identity: Some(case.case_identity()),
+                }],
+            },
+        };
+        let evidence = read(f.store.as_ref(), |s| {
+            compare_recorded(
+                s,
+                definition,
+                &ComparisonCohorts::NativeTrials {
+                    project_id: project.clone(),
+                    pairs: vec![NativeTrialPair {
+                        case_id: id("public-case"),
+                        baseline_run: receipts[0].id.clone(),
+                        candidate_run: receipts[1].id.clone(),
+                    }],
+                },
+            )
+        });
+        for arm in [
+            &evidence.metrics()[0].baseline,
+            &evidence.metrics()[0].candidate,
+        ] {
+            assert_eq!(arm.coverage.graded.get(), 1);
+            assert_eq!(arm.coverage.passed.get(), 0);
+        }
+        for arm in &receipts {
+            println!(
+                "native build receipt {}",
+                serde_json::to_string(arm).unwrap()
+            );
+        }
+        assert_eq!(f.http.lock().unwrap().requests.lock().unwrap().len(), 4);
+        return;
+    }
     let mut changed = grant;
     changed.candidate.source_commit = "c".repeat(40);
     let changed = serde_json::to_vec(&changed).unwrap();
     let changed_auth = verify(&sum(&changed), &changed, &key.sign(&changed).to_bytes()).unwrap();
-    let changed_service = executor().with_scripted_builds(BuildTrials::scripted(
+    let changed_service = executor().with_builds(BuildTrials::scripted(
         changed_auth,
         sum(b"test boundary"),
         Arc::new(Boundary {

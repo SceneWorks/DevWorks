@@ -282,52 +282,63 @@ fn production_attribution(
         let Some(step) = &instance.source else {
             continue;
         };
-        if !matches!(subject.subject.kind, EvalSubjectKind::Build)
-            && !matches!(instance.revision, EvalRevisionContext::Exact { .. })
-        {
-            matched = false;
-            continue;
-        }
+        let build = matches!(subject.subject.kind, EvalSubjectKind::Build);
+        let sources = match &instance.revision {
+            EvalRevisionContext::Exact { sources, .. } => &sources.0,
+            EvalRevisionContext::Mixed { sources, .. } if build => &sources.0,
+            _ => {
+                matched = false;
+                continue;
+            }
+        };
+        found = true;
+        record_revisions(observed, sources);
         let key = (step.sequence.get(), step.entry_id.clone());
         let verified_step = if let Some(verified_step) = verified.get(&key) {
             *verified_step
         } else {
             let entry = super::paired::transcript_step(read.sessions(), step)?;
-            let image_matches = if matches!(subject.subject.kind, EvalSubjectKind::Build) {
-                let image = match &entry {
-                    Some(entry) => super::super::attribution::running_image(read, entry)?,
-                    None => None,
-                };
-                let known = image.as_ref() == Some(&revision.content);
-                running_images.insert(step.sequence.get(), image);
-                known
+            let valid = if let Some(entry) = entry.filter(|e| e.session_id == session.id) {
+                if build {
+                    let image = super::super::attribution::running_image(read, &entry)?;
+                    let matched = matches_running_build(subject, revision, image.as_ref());
+                    running_images.insert(step.sequence.get(), image);
+                    matched
+                } else {
+                    let (_, material) = super::super::attribution::revision_evidence(
+                        read.sessions(),
+                        &session,
+                        &entry,
+                    )?;
+                    matches_material(&material, subject, revision)
+                }
             } else {
-                true
-            };
-            let valid = if let Some(entry) = entry {
-                let (_, material) = super::super::attribution::revision_evidence(
-                    read.sessions(),
-                    &session,
-                    &entry,
-                )?;
-                image_matches && matches_material(&material, subject, revision)
-            } else {
+                if build {
+                    running_images.insert(step.sequence.get(), None);
+                }
                 false
             };
             verified.insert(key, valid);
             valid
         };
-        let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
-            matched = false;
-            missing_identity |= !verified_step;
-            continue;
-        };
-        found = true;
-        record_revisions(observed, &sources.0);
         matched &= verified_step;
         missing_identity |= !verified_step;
     }
     Ok((found && matched, missing_identity || !found))
+}
+
+/// The installed application's revision namespace is stable. The binary bytes distinguish
+/// builds, even within one display version. Other context sources describe cohort differences.
+pub(super) fn matches_running_build(
+    subject: &SubjectComparison,
+    revision: &SubjectRevision,
+    image: Option<&Digest>,
+) -> bool {
+    matches!(subject.subject.kind, EvalSubjectKind::Build)
+        && subject.subject.name.0 == "DevWorks"
+        && subject.source_id.as_str() == "devworks-app"
+        && revision.revision.get() == 1
+        && image == Some(&revision.content)
 }
 
 pub(super) fn matches_material(

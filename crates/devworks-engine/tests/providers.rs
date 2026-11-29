@@ -79,6 +79,7 @@ struct Script {
     statuses: VecDeque<u16>,
     body: VecDeque<Vec<u8>>,
     repeat_body: Option<Vec<u8>>,
+    responses: VecDeque<Vec<u8>>,
     content_type: &'static str,
     requests: Arc<Mutex<Vec<HttpRequest>>>,
     closed: Arc<AtomicBool>,
@@ -97,6 +98,7 @@ impl Script {
             statuses: VecDeque::new(),
             body: VecDeque::from([body.as_bytes().to_vec()]),
             repeat_body: None,
+            responses: VecDeque::new(),
             content_type: "text/event-stream",
             requests: Default::default(),
             closed: Default::default(),
@@ -140,8 +142,12 @@ impl StreamingHttp for ScriptHttp {
         if let Some(f) = &script.after_open {
             f();
         }
-        let body = match &script.repeat_body {
-            Some(body) => VecDeque::from([body.clone()]),
+        let body = match script
+            .responses
+            .pop_front()
+            .or_else(|| script.repeat_body.clone())
+        {
+            Some(body) => VecDeque::from([body]),
             None => std::mem::take(&mut script.body),
         };
         let status = script.statuses.pop_front().unwrap_or(script.status);

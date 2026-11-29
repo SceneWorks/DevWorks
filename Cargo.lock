@@ -1196,6 +1196,7 @@ version = "0.1.0"
 dependencies = [
  "atspi",
  "base64 0.22.1",
+ "cc",
  "core-foundation 0.9.4",
  "devworks-adapters",
  "devworks-core",
@@ -5911,6 +5912,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

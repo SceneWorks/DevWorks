@@ -239,8 +239,7 @@ impl NativeTrials {
         self.begin_arms(ctx, arms, case, repetitions).await?;
         Ok(ids)
     }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_scripted_builds(mut self, builds: build::BuildTrials) -> Self {
+    pub fn with_builds(mut self, builds: build::BuildTrials) -> Self {
         self.builds = Some(builds);
         self
     }
@@ -425,7 +424,7 @@ impl NativeTrials {
         {
             return Ok(old);
         }
-        let worker = match (&m.build, m.arm.subject_field) {
+        let opening = match (&m.build, m.arm.subject_field) {
             (Some(bound), SubjectField::Build) => {
                 let host = self
                     .builds
@@ -434,47 +433,63 @@ impl NativeTrials {
                 if host.authority.revision(bound.role).revision != m.arm.revision {
                     return Err(StorageError::ScopeDenied);
                 }
-                Some(
-                    host.open(
-                        self.store.clone(),
-                        self.artifacts.clone(),
-                        ctx.clone(),
-                        bound,
-                        &cancel,
-                    )
-                    .await
-                    .map_err(invalid)?,
+                host.open(
+                    self.store.clone(),
+                    self.artifacts.clone(),
+                    ctx.clone(),
+                    bound,
+                    &cancel,
                 )
+                .await
+                .map(Some)
             }
-            (None, SubjectField::Instructions | SubjectField::Model) => None,
+            (None, SubjectField::Instructions | SubjectField::Model) => Ok(None),
             _ => return Err(invalid("missing or incompatible build arm authorization")),
         };
-        // Grant creation is a human-scoped accounting operation. Trial tools receive no
-        // store, project authority, provider connection, credential, or host filesystem.
-        let (store, owner, op) = (
-            self.store.clone(),
-            ctx.clone(),
-            OperationId(ctx.invocation_id().clone()),
-        );
-        let grant = tokio::task::spawn_blocking(move || person_grant(store.as_ref(), &owner, &op))
-            .await
-            .map_err(|_| invalid("trial inference session unavailable"))?
-            .map_err(|_| StorageError::ScopeDenied)?;
-        let agent = Agent {
-            owner: self,
-            grant,
-            arm: &m.arm,
+        let enforced = opening
+            .as_ref()
+            .ok()
+            .and_then(|w| w.as_ref())
+            .map(|w| w.environment.clone());
+        let run = match opening {
+            Err(reason) => TrialRun {
+                repetition,
+                steps: vec![],
+                score: None,
+                passed: None,
+                unavailable: Some(reason.into()),
+                git_version: None,
+            },
+            Ok(worker) => {
+                // Grant creation is a human-scoped accounting operation. Trial tools receive no
+                // store, project authority, provider connection, credential, or host filesystem.
+                let (store, owner, op) = (
+                    self.store.clone(),
+                    ctx.clone(),
+                    OperationId(ctx.invocation_id().clone()),
+                );
+                let grant =
+                    tokio::task::spawn_blocking(move || person_grant(store.as_ref(), &owner, &op))
+                        .await
+                        .map_err(|_| invalid("trial inference session unavailable"))?
+                        .map_err(|_| StorageError::ScopeDenied)?;
+                let agent = Agent {
+                    owner: self,
+                    grant,
+                    arm: &m.arm,
+                };
+                run_one_with_worker(
+                    &campaign,
+                    case,
+                    repetition,
+                    self.workspace.clone(),
+                    &agent,
+                    &cancel,
+                    worker.map(|w| w.worker),
+                )
+                .await
+            }
         };
-        let run = run_one_with_worker(
-            &campaign,
-            case,
-            repetition,
-            self.workspace.clone(),
-            &agent,
-            &cancel,
-            worker,
-        )
-        .await;
         let mut receipt = receipt(m, case, &run, id)?;
         if let Some(build) = &m.build {
             let host = self
@@ -487,12 +502,17 @@ impl NativeTrials {
                 &build.authorization,
                 worker::ARG,
             ));
-            // A scripted channel may exercise the whole producer but can never qualify an arm.
-            receipt.isolation_verified = false;
-            receipt.passed = None;
-            receipt.score = None;
-            if receipt.unavailable.is_none() {
-                receipt.unavailable = Some("scripted build boundary".into());
+            receipt.settings.environment = digest(&(&receipt.settings.environment, &enforced));
+            receipt.isolation_verified = host.native
+                && enforced.is_some()
+                && run.git_version.is_some()
+                && run.unavailable.is_none();
+            if !receipt.isolation_verified {
+                receipt.passed = None;
+                receipt.score = None;
+                if receipt.unavailable.is_none() {
+                    receipt.unavailable = Some("scripted build boundary".into());
+                }
             }
         }
         let project = m.project.clone();

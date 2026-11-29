@@ -35,9 +35,7 @@ pub struct ReleasePair {
     pub candidate: ReleaseImage,
 }
 
-/// Made only by verifying signature bytes with a key supplied by the trusted host.
-/// The caller also pins the exact envelope digest; replaying a different still-signed
-/// pair cannot change the active baseline or candidate.
+/// The host binds exact arm identities to a verified release selection or signed import.
 #[derive(Clone)]
 pub struct AuthorizedPair {
     pair: ReleasePair,
@@ -60,6 +58,32 @@ impl AuthorizedPair {
             devworks_core::framing::parse(signed).map_err(|_| "invalid build authorization")?,
         )
         .map_err(|_| "invalid build authorization")?;
+        Self::checked(pair, expected.clone())
+    }
+
+    /// This in-process constructor is for the trusted UpdateService caller after it
+    /// revalidates the staged signed release and the running installation. It does
+    /// not ask the publisher to sign a project-specific experiment.
+    pub fn from_verified_update(
+        pair: ReleasePair,
+        proposal: &Id,
+        prepared: &str,
+        staged_manifest: &Digest,
+    ) -> Result<Self, &'static str> {
+        if !devworks_core::fingerprint::is_sha256_hex(prepared) {
+            return Err("invalid update preparation");
+        }
+        let identity = digest(&(
+            "verified-update-build-trial-v1",
+            proposal,
+            prepared,
+            staged_manifest,
+            &pair,
+        ));
+        Self::checked(pair, identity)
+    }
+
+    fn checked(pair: ReleasePair, identity: Digest) -> Result<Self, &'static str> {
         if pair.schema != "devworks-build-trial-pair/v1"
             || pair.repository != "SceneWorks/DevWorks"
             || pair.subject.as_str() != "devworks-app"
@@ -69,6 +93,7 @@ impl AuthorizedPair {
             || pair.baseline.revision.content == pair.candidate.revision.content
             || [&pair.baseline, &pair.candidate].iter().any(|pin| {
                 !devworks_core::fingerprint::is_lower_hex(&pin.source_commit, 40)
+                    || pin.revision.revision.get() != 1
                     || pin.media_type.is_empty()
                     || pin.media_type.len() > 128
                     || !(1..=1_073_741_824).contains(&pin.byte_length)
@@ -76,10 +101,7 @@ impl AuthorizedPair {
         {
             return Err("incompatible build authorization");
         }
-        Ok(Self {
-            pair,
-            identity: expected.clone(),
-        })
+        Ok(Self { pair, identity })
     }
 
     fn image(&self, role: BuildArm) -> &ReleaseImage {
@@ -131,6 +153,7 @@ pub struct OpenedWorker {
     /// Measured by the outside launcher from the protected opened image, never from stdout.
     pub executable: Digest,
     pub profile: Digest,
+    pub environment: Digest,
     pub worker: Box<dyn BuildWorker>,
 }
 pub trait BuildBoundary: Send + Sync {
@@ -142,9 +165,8 @@ pub struct BuildTrials {
     pub(super) authority: AuthorizedPair,
     boundary: Arc<dyn BuildBoundary>,
     pub(super) profile: Digest,
+    pub(super) native: bool,
 }
-// No native composition may enable qualifying evidence before a real backend has been
-// validated. Tests can exercise the full host protocol and accounting as scripted evidence.
 #[cfg(any(test, feature = "test-support"))]
 impl BuildTrials {
     pub fn scripted(
@@ -154,8 +176,62 @@ impl BuildTrials {
     ) -> Self {
         Self {
             authority,
+            native: false,
             boundary,
             profile,
+        }
+    }
+}
+
+struct NativeBoundary(Arc<dyn devworks_core::ports::build_trials::ExecutionBoundary>);
+struct NativeWorker(Box<dyn devworks_core::ports::build_trials::ConfinedProcess>);
+impl BuildBoundary for NativeBoundary {
+    fn launch(&self, bytes: Box<[u8]>, cancel: Cancellation) -> Reply<'_, OpenedWorker> {
+        Box::pin(async move {
+            let opened = self.0.open(bytes, cancel).await?;
+            Ok(OpenedWorker {
+                executable: opened.executable,
+                profile: self.0.policy(),
+                environment: opened.environment,
+                worker: Box::new(NativeWorker(opened.process)),
+            })
+        })
+    }
+}
+impl BuildWorker for NativeWorker {
+    fn exchange(
+        &mut self,
+        message: Option<worker::HostMessage>,
+    ) -> Reply<'_, worker::WorkerMessage> {
+        Box::pin(async move {
+            let frame = message
+                .map(|m| serde_json::to_vec(&m))
+                .transpose()
+                .map_err(|_| "invalid trial worker input")?;
+            let output = self.0.exchange(frame).await?;
+            let data =
+                devworks_core::framing::parse(&output).map_err(|_| "invalid trial worker frame")?;
+            serde_json::from_value(data).map_err(|_| "incompatible trial worker message")
+        })
+    }
+    fn finish(self: Box<Self>) -> Reply<'static, ()> {
+        self.0
+            .finish(serde_json::to_vec(&worker::HostMessage::Finish).expect("fixed host message"))
+    }
+}
+impl BuildTrials {
+    /// The desktop supplies its native process owner. Every launch must pass the live
+    /// kernel canaries and the immutable image handshake before a result can qualify.
+    pub fn native(
+        authority: AuthorizedPair,
+        boundary: Arc<dyn devworks_core::ports::build_trials::ExecutionBoundary>,
+    ) -> Self {
+        let profile = boundary.policy();
+        Self {
+            authority,
+            profile,
+            native: true,
+            boundary: Arc::new(NativeBoundary(boundary)),
         }
     }
 }
@@ -199,7 +275,7 @@ impl BuildTrials {
         ctx: InvocationContext,
         evidence: &BuildEvidence,
         cancel: &Cancellation,
-    ) -> Result<Box<dyn BuildWorker>, &'static str> {
+    ) -> Result<OpenedWorker, &'static str> {
         let reference = evidence.artifact.clone();
         let stopping = cancel.clone();
         let bytes = tokio::task::spawn_blocking(move || {
@@ -244,7 +320,7 @@ impl BuildTrials {
         ) {
             return Err("incompatible trial worker");
         }
-        Ok(launched.worker)
+        Ok(launched)
     }
 }
 
