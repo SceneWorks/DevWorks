@@ -3,6 +3,8 @@
 mod common;
 #[path = "providers/repository_analysis.rs"]
 mod repository_analysis;
+#[path = "providers/rubric.rs"]
+mod rubric;
 #[path = "providers/systemone.rs"]
 mod systemone;
 use common::*;

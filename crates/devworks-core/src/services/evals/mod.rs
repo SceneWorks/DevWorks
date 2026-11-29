@@ -5,6 +5,7 @@ pub mod attribution;
 pub mod automatic;
 mod mcp;
 pub mod records;
+pub mod rubric;
 
 use crate::context::InvocationContext;
 use crate::fingerprint::sha256_hex;

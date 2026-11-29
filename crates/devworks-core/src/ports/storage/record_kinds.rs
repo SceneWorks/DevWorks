@@ -76,6 +76,7 @@ record_kinds! {
     DiagnosticRetention,
     EffectiveConfiguration,
     EmbeddingSpaces,
+    EvalEvidence,
     EvalRuns,
     Events,
     Executions,

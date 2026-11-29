@@ -161,6 +161,34 @@ fn mcp_runs<P: rusqlite::Params>(
 macro_rules! eval_reads {
     ($type:ty) => {
         impl EvalRead for $type {
+            fn eval_evidence(
+                &self,
+                project: &ProjectId,
+                run: &Id,
+                key: &str,
+            ) -> Result<Option<serde_json::Value>, StorageError> {
+                let body: Option<String> = db(self.conn.query_row(
+                    "SELECT body FROM eval_evidence WHERE project_id=?1 AND run_id=?2 AND evidence_key=?3",
+                    params![project.0.as_str(), run.as_str(), key],
+                    |row| row.get(0),
+                ).optional())?;
+                body.map(|s| serde_json::from_str(&s).map_err(|_| corrupt("rubric evidence")))
+                    .transpose()
+            }
+
+            fn rubric_agreement(
+                &self,
+                project: &ProjectId,
+                configuration: &str,
+            ) -> Result<(i64, i64, i64), StorageError> {
+                db(self.conn.query_row(
+                    "SELECT COALESCE(SUM(agreed),0), COUNT(*), COALESCE(SUM(blind),0)
+                     FROM eval_evidence WHERE project_id=?1 AND configuration=?2",
+                    params![project.0.as_str(), configuration],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ))
+            }
+
             fn mcp_command_event(
                 &self,
                 project: &ProjectId,
@@ -288,6 +316,15 @@ eval_reads!(Snapshot<'_>);
 eval_reads!(Unit<'_>);
 
 impl EvalRepository for Unit<'_> {
+    fn insert_eval_evidence(&mut self, row: &EvalEvidence) -> Result<(), StorageError> {
+        let (configuration, agreed, blind) = match &row.calibration {
+            Some((config, agreed, blind)) => (Some(config.as_str()), Some(*agreed), Some(*blind)),
+            None => (None, None, None),
+        };
+        db(self.conn.execute("INSERT INTO eval_evidence(project_id,run_id,evidence_key,body,configuration,agreed,blind)
+            VALUES (?1,?2,?3,?4,?5,?6,?7)", params![row.project_id.0.as_str(),row.run_id.as_str(),row.key,row.body.to_string(),configuration,agreed,blind]))?;
+        Ok(())
+    }
     fn insert_mcp_eval_run(&mut self, run: &StoredMcpEvalRun) -> Result<(), StorageError> {
         let report = serde_json::to_string(&run.report)
             .map_err(|_| invalid("cannot serialize MCP eval report"))?;

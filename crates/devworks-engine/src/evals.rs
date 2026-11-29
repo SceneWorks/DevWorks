@@ -1,6 +1,7 @@
 //! Automatic recorded grading over host-authorized immutable suites. The durable session and
 //! activation state is the queue: boot and periodic keyset sweeps repair lost wakeups. No
 //! provider or inference port is available here. Suite selection/activation belongs to DW-72.
+pub mod rubric;
 use crate::store;
 use crate::workers::Ticker;
 use devworks_core::locks::RwLockExt;

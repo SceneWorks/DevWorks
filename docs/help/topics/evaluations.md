@@ -40,6 +40,12 @@ The suite list shows the package version, manifest digest, contribution ID and b
 
 Only a person can accept an exception, with `evals.accept_exception`. It names the check, the matched instance (session, sequence, entry and kind) and a reason. DevWorks records the exception with the person as its approver in a new approved, active revision. An exception for an unknown check, or a second exception for the same instance, is refused. An agent's later draft keeps the accepted exceptions unchanged.
 
-Live model judges, rubric calibration, inference trials and runtime gate activation are separate capabilities. Their schemas or planned UI do not make them available. Ordinary unit/integration tests must not execute learned model inference. A real inference trial needs its explicitly authorized isolated runtime and evidence; Help does not dispatch one.
+## Model-graded rubrics
+
+An explicit rubric run sends each vote through the configured judge model. Its report identifies the rubric revision, judge settings, sampled population and vote split. Read the reasons for each output alongside the split. A missing or malformed ballot leaves the instance ineligible for an approval gate.
+
+The judge sees the outputs in a random order that DevWorks records for each instance. Human calibration uses the same presentation. The report shows how many human labels agreed with the judge, how many were collected, and how many people gave their verdict blind. A change to the rubric, judge model or settings needs its own calibration. A model verdict with visible producer identity remains available for inspection and cannot gate approval.
+
+Recorded automatic grading does not run live votes. Unit and integration tests use scripted model responses.
 
 See [Git and delivery](help:git-delivery), [Readiness](help:features), [History](help:overview), and [Capability reference](help:capability-reference).
