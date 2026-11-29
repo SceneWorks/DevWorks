@@ -51,8 +51,10 @@ jobs:
         with:
           # A pull_request checkout is the PR's merge commit; HEAD^1 is its base.
           fetch-depth: 2
-      - name: Test the scope rules
-        run: bash tools/ci/test_test_scope.sh
+      - name: Test the scope and macOS cache rules
+        run: |
+          bash tools/ci/test_test_scope.sh
+          python3 -I tools/ci/test_mac_build_cache.py
       - id: scope
         env:
           EVENT: ${{ github.event_name }}
@@ -280,18 +282,29 @@ jobs:
       NEXTEST_TEST_THREADS: "4"
       # The packages the test scope selected; every package when it did not run.
       PACKAGES: ${{ needs.test_scope.outputs.packages || '--workspace' }}
+      # Retain at most 80 GiB per runner between jobs. Require 64 GiB available before building.
+      MACOS_CACHE_MAX_KIB: "83886080"
+      MACOS_CACHE_MIN_FREE_KIB: "67108864"
     outputs:
       clippy: ${{ steps.clippy.outcome }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       # checkout runs git clean -ffdx, so build output kept between runs lives outside the
       # workspace. The runner service keeps the PATH from its configuration, which may predate rustup.
-      - name: Keep build output between runs on a self-hosted Mac
+      - name: Prepare the persistent build cache on a self-hosted Mac
+        id: prepare_mac_cache
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
+          case "$RUNNER_NAME" in
+            ''|*[!a-zA-Z0-9_-]*)
+              echo "::error::macOS build cache requires a safe runner name"
+              exit 1
+              ;;
+          esac
           dir="$HOME/.cache/devworks-ci/$RUNNER_NAME/target-macos" # dev-host: allow-path devworks-mac runners build DevWorks only and keep their own build folder (DW-282 decision)
-          rm -rf "$dir/tmp"
+          python3 -I tools/ci/mac-build-cache.py prepare "$dir" "$MACOS_CACHE_MAX_KIB" "$MACOS_CACHE_MIN_FREE_KIB"
+          echo "target=$dir" >> "$GITHUB_OUTPUT"
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV" # dev-host: allow-path devworks-mac runners build DevWorks only and keep their own build folder (DW-282 decision)
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH" # dev-host: allow-path rustup tool folder, not machine state
       - name: Install toolchain from rust-toolchain.toml
@@ -338,13 +351,13 @@ jobs:
         id: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (runner.environment != 'self-hosted' || steps.prepare_mac_cache.outcome == 'success') }}
         shell: bash
         run: |
           read -ra packages <<<"$PACKAGES"
           TMPDIR="$TEST_TMPDIR" cargo nextest run "${packages[@]}" --locked --no-fail-fast
       - name: Run doctests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (runner.environment != 'self-hosted' || steps.prepare_mac_cache.outcome == 'success') }}
         shell: bash
         run: |
           read -ra packages <<<"$PACKAGES"
@@ -357,6 +370,13 @@ jobs:
             df -h "$TEST_VOLUME"
             hdiutil detach -force "$TEST_VOLUME"
           fi
+      - name: Bound the retained build cache on a self-hosted Mac
+        if: ${{ always() && runner.environment == 'self-hosted' && steps.prepare_mac_cache.outcome == 'success' }}
+        env:
+          PREPARED_MACOS_TARGET: ${{ steps.prepare_mac_cache.outputs.target }}
+        shell: bash
+        run: |
+          python3 -I tools/ci/mac-build-cache.py finish "$PREPARED_MACOS_TARGET" "$MACOS_CACHE_MAX_KIB" "$MACOS_CACHE_MIN_FREE_KIB"
 
   macos_clippy:
     name: clippy (macos-latest)
