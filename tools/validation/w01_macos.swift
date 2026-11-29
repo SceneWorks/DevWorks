@@ -174,7 +174,7 @@ final class Desktop {
         return AXUIElementPerformAction(value as! AXUIElement, kAXPressAction as CFString) == .success
     }
 
-    func close() throws {
+    func close(expectedBoots: Int) throws {
         guard let window, Self.closeWindow(window) else {
             throw MeasurementError(description: "Could not request native window close")
         }
@@ -185,11 +185,21 @@ final class Desktop {
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             throw MeasurementError(description: "Desktop did not exit successfully")
         }
-        guard try runtimeLog().contains(where: { line in
-            line.hasPrefix("devworks: window closed (Runtime stopped:") &&
-                line.hasSuffix("resource reconciliation recorded.)")
-        }) else {
+        let lines = try runtimeLog()
+        let acknowledged = lines.contains {
+            $0.hasPrefix("devworks: window closed (Runtime stopped:") &&
+                $0.hasSuffix("resource reconciliation recorded.)")
+        }
+        let closesOnExit = lines.contains("devworks: window closed (the runtime shutdown completes as the process exits)")
+        guard acknowledged || closesOnExit else {
             throw MeasurementError(description: "Desktop exited without a clean runtime close receipt")
+        }
+        let database = profile.appendingPathComponent("workspace.sqlite")
+        let bootCounts = try run("/usr/bin/sqlite3", ["-batch", "-readonly",
+            database.absoluteString + "?mode=ro&immutable=1",
+            "SELECT count(*) || '|' || sum(shutdown_state = 'Clean' AND stopped_at IS NOT NULL) FROM app_boots"])
+        guard bootCounts == "\(expectedBoots)|\(expectedBoots)" else {
+            throw MeasurementError(description: "The exact disposable profile did not persist \(expectedBoots) clean boots")
         }
     }
 }
@@ -262,7 +272,7 @@ func measure() throws {
     for repetition in 1...20 {
         let desktop = try Desktop.launch(executable: executable, profile: profile, logs: evidence,
                                          runName: "launch-\(repetition)", guardSeconds: 60)
-        try desktop.close()
+        try desktop.close(expectedBoots: repetition)
         try writeJSON([
             "repetition": repetition, "pid": desktop.process.processIdentifier,
             "freshProfile": repetition == 1, "interactiveUpperBoundMs": desktop.launchedAfterMilliseconds,
@@ -289,7 +299,7 @@ func measure() throws {
         ], to: samples)
         if elapsed < 600 { Thread.sleep(forTimeInterval: min(2, 600 - elapsed)) }
     } while elapsed < 600
-    try idle.close()
+    try idle.close(expectedBoots: 21)
     try writeJSON(["idleExitedCleanly": true], to: samples)
 }
 
