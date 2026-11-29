@@ -2958,6 +2958,7 @@ fn native_skill_delivery_records_the_sent_catalog_and_exact_read_target() {
         EvalService,
         skill_delivery::{SkillDeliveryPeriod, SkillDeliveryScope},
     };
+    use devworks_core::services::instructions::{InstructionService, SkillAccess, SkillRoots};
 
     runtime().block_on(async {
         let arguments = r#"{"instructionId":"skill-a","revision":"2"}"#;
@@ -2967,7 +2968,29 @@ fn native_skill_delivery_records_the_sent_catalog_and_exact_read_target() {
         let wire = format!(
             "data: {event}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
         );
-        let f = Fx::new("CompatibleChat", Script::sse(&wire), false);
+        let mut f = Fx::new("CompatibleChat", Script::sse(&wire), false);
+        let skill_root = f.h.root.join("skills");
+        let instructions = Arc::new(InstructionService::new(
+            f.store.clone(),
+            f.artifacts.clone(),
+            SkillAccess {
+                source: Arc::new(NativeSourceTree::new()),
+                files: Arc::new(devworks_adapters::fs::skills::NativeSkillFiles::new(&skill_root)),
+                roots: SkillRoots { shared: None, harness: skill_root },
+                suites: None,
+            },
+            f.h.ids.clone(),
+            Arc::new(devworks_core::authority::HostRoles { store: f.store.clone() }),
+            f.h.clock(),
+        ));
+        let schemas = Arc::new(RegisteredSchemas::new(
+            f.store.clone(), UseCases::new().with_instructions(instructions),
+            None, f.artifacts.clone(),
+        ));
+        f.driver = NativeProviders::new(
+            f.store.clone(), f.artifacts.clone(), f.connections.clone(), f.usage.clone(),
+            schemas, ProviderComposition::new(f.http.clone()),
+        );
         let tool = f.driver.schemas().builtin("skills.read", Mode::Query, SchemaRevision(1), "read_skill").unwrap();
         let mut request = f.generation(vec![tool]);
         let InferenceInput::Generation { context, .. } = &mut request.input else {
