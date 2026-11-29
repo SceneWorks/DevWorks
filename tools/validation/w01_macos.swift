@@ -10,6 +10,12 @@ func monotonic() -> Double {
     Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
 }
 
+func hostLoad() -> [Double] {
+    var values = [Double](repeating: 0, count: 3)
+    let recorded = getloadavg(&values, 3)
+    return recorded > 0 ? Array(values.prefix(Int(recorded))) : []
+}
+
 func run(_ executable: String, _ arguments: [String]) throws -> String {
     let process = Process()
     let output = Pipe()
@@ -235,15 +241,20 @@ func measure() throws {
     _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.path])
     let hardware = try run("/usr/sbin/sysctl", ["machdep.cpu.brand_string", "hw.physicalcpu", "hw.logicalcpu", "hw.memsize"])
     let dependencies = try run("/usr/bin/otool", ["-L", executable.path])
-    let rss = try run("/usr/bin/du", ["-sk", bundle.path])
+    let allocation = try run("/usr/bin/du", ["-sk", bundle.path])
+    guard let first = allocation.split(whereSeparator: \.isWhitespace).first,
+          let installedKiB = Int(first), installedKiB > 0 else {
+        throw MeasurementError(description: "Could not measure the installed app allocation")
+    }
     let metadata = try openLog(evidence.appendingPathComponent("environment.jsonl"))
     try writeJSON([
         "os": try run("/usr/bin/sw_vers", []), "hardware": hardware,
         "host": ProcessInfo.processInfo.hostName, "power": try run("/usr/bin/pmset", ["-g", "batt"]),
         "installer": try run("/usr/bin/shasum", ["-a", "256", installer.path]),
         "executable": try run("/usr/bin/shasum", ["-a", "256", executable.path]),
-        "installedAllocatedBytes": (Int(rss.split(whereSeparator: \.isWhitespace).first ?? "") ?? 0) * 1024,
+        "installedAllocatedBytes": installedKiB * 1024,
         "dependencies": dependencies, "cache": "ambient OS filesystem cache",
+        "ambientLoadAverages": hostLoad(),
         "timer": "monotonic launch call to acknowledged Notifications state change",
     ], to: metadata)
     let profile = evidence.appendingPathComponent("profile", isDirectory: true)
@@ -255,7 +266,7 @@ func measure() throws {
         try writeJSON([
             "repetition": repetition, "pid": desktop.process.processIdentifier,
             "freshProfile": repetition == 1, "interactiveUpperBoundMs": desktop.launchedAfterMilliseconds,
-            "exitedCleanly": true,
+            "exitedCleanly": true, "ambientLoadAverages": hostLoad(),
         ], to: launches)
     }
     let idle = try Desktop.launch(executable: executable, profile: profile, logs: evidence,
@@ -272,7 +283,7 @@ func measure() throws {
         firstSample = origin
         elapsed = sampled - origin
         try writeJSON([
-            "elapsedSeconds": elapsed,
+            "elapsedSeconds": elapsed, "ambientLoadAverages": hostLoad(),
             "processes": tree.map { ["pid": $0.pid, "parent": $0.parent, "rssKiB": $0.rssKiB,
                                      "cumulativeCpuSeconds": $0.cpuSeconds] as [String: Any] },
         ], to: samples)
