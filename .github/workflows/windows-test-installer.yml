@@ -12,6 +12,10 @@ on:
         type: choice
         options: [x64, arm64]
         default: x64
+      embed_update_key:
+        description: Embed the public release identity in the qualification binaries
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/windows-test-installer.yml'
@@ -157,6 +161,7 @@ jobs:
           ACCEPTED_DW417: b52af93099e00ff1e9131996cf78a0d3c66450d0
           APPROVED_LOCAL_TEST: 0418d15a7401fe254a4a7434325f12e79a3ec6a9
           ACCEPTED_DW62: 23751f08d9c7f2a1d8bb793ef9463b9faa4599bc
+          REVIEWED_F12_UPDATER: b7f5e1f7b23ed1b1cc0d9439e7d2edb5d3ba7b2b
         run: |
           set -euo pipefail
           case "$ARCHITECTURE:$SOURCE_SHA" in
@@ -164,6 +169,8 @@ jobs:
               branch=feature/dw-f12; schema=76; incoming_mcp=false ;;
             "x64:$ACCEPTED_DW62") branch=codex/dw-62-composed-analysis; schema=78; incoming_mcp=true ;;
             "x64:$APPROVED_LOCAL_TEST") branch=codex/devworks-local-test-installers; schema=80; incoming_mcp=false ;;
+            "x64:$REVIEWED_F12_UPDATER"|"arm64:$REVIEWED_F12_UPDATER")
+              branch=feature/dw-f12; schema=79; incoming_mcp=false ;;
             *) echo 'The requested source is not approved for this installer.' >&2; exit 1 ;;
           esac
           published="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)"
@@ -217,9 +224,19 @@ jobs:
       - name: Build production executables and stage the approved inputs
         working-directory: candidate
         shell: pwsh
+        env:
+          EMBED_UPDATE_KEY: ${{ inputs.embed_update_key }}
+          DEVWORKS_RELEASE_PUBLIC_KEY: ${{ vars.DEVWORKS_RELEASE_PUBLIC_KEY }}
         run: |
           . "$env:GITHUB_WORKSPACE/trusted/tools/ci/windows-test-installer.ps1"
           if ((git rev-parse HEAD) -cne $env:DEVWORKS_RELEASE_BUILD) { throw 'Wrong source checkout' }
+          if ($env:EMBED_UPDATE_KEY -eq 'true') {
+            if ($env:DEVWORKS_RELEASE_PUBLIC_KEY -cnotmatch '\A[0-9a-f]{64}\z') {
+              throw 'Configure a DevWorks release public key before building an update-capable candidate'
+            }
+            $env:DEVWORKS_RELEASE_PUBLIC_KEYS = $env:DEVWORKS_RELEASE_PUBLIC_KEY
+            $env:DEVWORKS_WINDOWS_SIGNING_PROFILE_OID = $script:profileEku
+          }
           $target = Get-TestInstallerTarget $env:ARCHITECTURE
           $runtime = [Runtime.InteropServices.RuntimeInformation]
           if ($runtime::OSArchitecture.ToString() -ine $env:ARCHITECTURE -or

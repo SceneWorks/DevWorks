@@ -101,7 +101,7 @@ profile, release = (Path(value) for value in sys.argv[1:3])
 schema = int(sys.argv[3])
 expected = json.loads(release.read_text(encoding="utf-8"))["migrations"]
 database = sqlite3.connect((profile / "workspace.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
-reader = {76: 68, 78: 68, 80: 80}[schema]
+reader = {76: 68, 78: 68, 79: 68, 80: 80}[schema]
 assert database.execute("SELECT schema_version, minimum_writer, minimum_reader FROM store_meta").fetchone() == (schema, schema, reader)
 assert database.execute("PRAGMA user_version").fetchone() == (schema,)
 assert database.execute("SELECT version, checksum FROM schema_migrations ORDER BY version").fetchall() == [
