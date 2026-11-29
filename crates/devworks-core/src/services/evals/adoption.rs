@@ -4,9 +4,7 @@ pub(crate) mod instructions;
 pub mod knowledge;
 pub mod routing;
 pub mod settings;
-use super::comparison::{
-    ComparisonDefinition, ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision,
-};
+use super::comparison::{ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision};
 use crate::fingerprint::canonical_digest_or_text as digest;
 use crate::ports::{IdKind, storage::*};
 use crate::protocol::{ActorId, EventId, Id, Revision, provider::Digest, records::EvalSubjectRef};
@@ -21,6 +19,13 @@ pub struct Change {
     pub baseline: Option<SubjectRevision>,
     pub candidate: SubjectRevision,
 }
+/// Immutable baseline identity for a skill name with no effective instruction material.
+pub fn absent_skill_revision(
+    item: &StoredInstructionItem,
+) -> Result<SubjectRevision, StorageError> {
+    instructions::absent_skill(item)
+}
+
 pub fn revision(number: i64, content: &str) -> Result<SubjectRevision, StorageError> {
     Ok(SubjectRevision {
         revision: Revision::new(number).map_err(|e| StorageError::InvalidRecord(e.into()))?,
@@ -57,7 +62,7 @@ impl Reader<'_> {
             }
         }
     }
-    fn config(&mut self) -> &dyn ConfigurationRead {
+    pub(crate) fn config(&mut self) -> &dyn ConfigurationRead {
         match self {
             Self::Snapshot(s) => s.configuration(),
             Self::Write(t) => t.configuration(),
@@ -227,6 +232,7 @@ fn fingerprint(
         None
     };
     Ok(digest(&json!([
+        "eval-adoption-v2",
         scope.key(),
         change,
         baseline_id,
@@ -306,8 +312,43 @@ pub fn attach_comparison(
         matches!(&report.source,super::comparison::WorkSource::NativeTrial{project_id,..} if project_id==trial_project)
             && native.proposal_preparation.as_deref()==Some(prepared) && json!(subject)==json!(change.subject)
     });
-    let eligible =
-        owner_verified && measurement_matches(trial_project, item, revision, definition)?;
+    let skill_access = if matches!(
+        change.subject.kind,
+        crate::protocol::records::EvalSubjectKind::Skill
+    ) {
+        use super::trial::TrialSkillEvidence;
+        let item = tx
+            .instructions()
+            .instruction_item(&change.source_id)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let expected_baseline = match instructions::effective_skill(tx.instructions(), &item)? {
+            Some((instruction_id, _)) => TrialSkillEvidence::Read { instruction_id },
+            None => TrialSkillEvidence::Absent,
+        };
+        let expected_candidate = TrialSkillEvidence::Read {
+            instruction_id: item.id.clone(),
+        };
+        item.enabled
+            && evidence.baseline().reports.iter().all(|report| {
+                report
+                    .native_trial
+                    .as_ref()
+                    .and_then(|native| native.skill_evidence.as_ref())
+                    == Some(&expected_baseline)
+            })
+            && evidence.candidate().reports.iter().all(|report| {
+                report
+                    .native_trial
+                    .as_ref()
+                    .and_then(|native| native.skill_evidence.as_ref())
+                    == Some(&expected_candidate)
+            })
+    } else {
+        true
+    };
+    let eligible = owner_verified
+        && skill_access
+        && measurement_matches(trial_project, item, revision, evidence)?;
     let label = if eligible {
         evidence.label_for(definition)?
     } else {
@@ -347,8 +388,9 @@ fn measurement_matches(
     motivation: &crate::protocol::ProjectId,
     item: &StoredInstructionItem,
     revision: &StoredInstructionRevision,
-    definition: &ComparisonDefinition,
+    evidence: &ComparisonEvidence,
 ) -> Result<bool, StorageError> {
+    let definition = evidence.definition();
     let Some(suite) = super::measurement::resolve(item, revision)? else {
         return Ok(false);
     };
@@ -364,6 +406,9 @@ fn measurement_matches(
                 case.case_identity.as_ref() == Some(&approved.case_identity)
                     && approved.snapshot.as_ref() == Some(&case.snapshot)
                     && approved.fixture.as_ref() == Some(&case.fixture)
+                    && approved.check_id.is_some()
+                    && approved.scorer_digest.is_some()
+                    && approved.scorer_digest == case.trial_measurement
                     && match case.origin {
                         super::comparison::CaseOrigin::Motivating => {
                             &approved.project == motivation
@@ -374,10 +419,65 @@ fn measurement_matches(
                     }
             })
         });
+    let exact_reports = evidence
+        .baseline()
+        .reports
+        .iter()
+        .chain(&evidence.candidate().reports)
+        .all(|report| {
+            let (Some(native), Some(scorer)) = (&report.native_trial, &report.measurement) else {
+                return false;
+            };
+            suite.case_projects.values().any(|approved| {
+                native.case_identity.as_ref() == Some(&approved.case_identity)
+                    && approved.snapshot.as_ref() == Some(&native.snapshot)
+                    && approved.fixture.as_ref() == Some(&native.fixture)
+                    && approved.permits(&native.check_id, scorer)
+            })
+        });
     Ok(exact_cases
+        && exact_reports
         && suite.measurement == definition.measurement
         && suite.target_metric == definition.target_metric
         && json!(suite.metrics) == json!(definition.metrics))
+}
+
+/// Admission checks the actual frozen scorer against the active suite independently of
+/// the arm's asserted check or measurement. A suite-free proposal can run a contrast.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_trial_case(
+    read: &dyn ReadSnapshot,
+    scope: &ConfigScope,
+    subject: &EvalSubjectRef,
+    binding: Option<&Digest>,
+    case: &Digest,
+    snapshot: &Digest,
+    fixture: &Digest,
+    check: &Id,
+    scorer: &Digest,
+) -> Result<(), StorageError> {
+    let suites = applicable_suites(read, scope, subject)?;
+    if binding.is_none() && suites.is_empty() {
+        return Ok(());
+    }
+    for (item, revision) in suites {
+        let Some(suite) = super::measurement::resolve(&item, &revision)? else {
+            continue;
+        };
+        if binding == Some(&suite.measurement.binding()?)
+            && suite.case_projects.values().any(|approved| {
+                &approved.case_identity == case
+                    && approved.snapshot.as_ref() == Some(snapshot)
+                    && approved.fixture.as_ref() == Some(fixture)
+                    && approved.permits(check, scorer)
+            })
+        {
+            return Ok(());
+        }
+    }
+    Err(StorageError::InvalidRecord(
+        "trial case or scorer is outside the approved measurement".into(),
+    ))
 }
 
 pub fn attach_contrast(
