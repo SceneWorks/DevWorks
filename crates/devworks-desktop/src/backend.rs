@@ -35,6 +35,11 @@ pub struct BuildEvaluationInput {
     pub max_output_tokens: u32,
 }
 
+pub enum EvalRollbackOutcome {
+    Submitted,
+    Dreaming(devworks_core::protocol::records::DreamRevertOutcome),
+}
+
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
     fn assess_eval_failure(
@@ -63,7 +68,7 @@ pub trait Backend: Send + Sync {
         _id: &Id,
         _reviewed: &serde_json::Value,
         _received: ControlEpoch,
-    ) -> Result<(), String> {
+    ) -> Result<EvalRollbackOutcome, String> {
         Err("Evaluation monitor unavailable".into())
     }
 
@@ -691,6 +696,7 @@ pub enum TaskOutput {
     AnalysisEvidence(String),
     EvalRegression(serde_json::Value),
     RepositoryDocumentation(String),
+    EvalRollback(EvalRollbackOutcome),
     SystemOneCompletion(Box<Option<devworks_core::protocol::results::OperationCompletion>>),
     /// What deleting a repository's folder would remove, for the person to review.
     RepositoryDeletionPreview(Box<devworks_core::authority::deletion::DeletionPreview>),

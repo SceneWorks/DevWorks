@@ -32,6 +32,7 @@ pub struct DecisionsUi {
     pub notification_error: Option<String>,
     pub(crate) regression: Option<(String, serde_json::Value)>,
     pub(crate) regression_id: Option<String>,
+    pub(crate) rollback_result: Option<devworks_core::protocol::records::DreamRevertOutcome>,
     pub(crate) failure_editor: eval_failures::ReviewEditor,
     pub notification_project: Option<String>,
     pub unread_only: bool,
@@ -1156,5 +1157,77 @@ mod artifact_review_tests {
             );
         }
         assert!(required_approval_text(&proposal("git.commit")).is_some());
+    }
+}
+
+pub(crate) fn dreaming_rollback_result(
+    ui: &mut Ui,
+    result: &devworks_core::protocol::records::DreamRevertOutcome,
+) {
+    ui.heading("Dreaming rollback");
+    if result.applied.0.is_empty() {
+        if result.conflicts.0.is_empty() {
+            ui.label("No Dreaming actions needed to be reverted.");
+        } else {
+            ui.label("No Dreaming actions were reverted.");
+        }
+    } else {
+        for action in &result.applied.0 {
+            ui.label(format!("Reverted action {}", action.as_str()));
+        }
+    }
+    if !result.conflicts.0.is_empty() {
+        ui.label(format!("Remaining conflicts ({})", result.remaining.get()));
+        for conflict in &result.conflicts.0 {
+            let observed = conflict.current_revision.as_ref().map_or_else(
+                || "the target is missing".to_owned(),
+                |revision| format!("found revision {}", revision.get()),
+            );
+            ui.label(format!(
+                "Action {} could not revert {} (expected revision {}, {}).",
+                conflict.action_id.as_str(),
+                conflict.target_id.as_str(),
+                conflict.expected_revision.get(),
+                observed,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod rollback_result_tests {
+    use super::dreaming_rollback_result;
+    use devworks_core::protocol::records::{DreamRevertConflict, DreamRevertOutcome};
+    use devworks_core::protocol::support::BoundedList;
+    use devworks_core::protocol::{Counter, Id, Revision};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn renders_dreaming_noop_and_partial_rollback() {
+        let id = |value| Id::new(value).unwrap();
+        let mut outcome = DreamRevertOutcome {
+            run_id: id("run"),
+            applied: BoundedList(Vec::new()),
+            conflicts: BoundedList(Vec::new()),
+            remaining: Counter::new(0).unwrap(),
+        };
+        let noop = outcome.clone();
+        let h = Harness::new_ui(move |ui| dreaming_rollback_result(ui, &noop));
+        h.get_by_label("No Dreaming actions needed to be reverted.");
+
+        outcome.applied.0.push(id("reverted"));
+        outcome.conflicts.0.push(DreamRevertConflict {
+            action_id: id("conflicting"),
+            target_id: id("edited"),
+            expected_revision: Revision::new(1).unwrap(),
+            current_revision: Some(Revision::new(2).unwrap()),
+        });
+        outcome.remaining = Counter::new(1).unwrap();
+        let h = Harness::new_ui(move |ui| dreaming_rollback_result(ui, &outcome));
+        h.get_by_label("Reverted action reverted");
+        h.get_by_label("Remaining conflicts (1)");
+        h.get_by_label(
+            "Action conflicting could not revert edited (expected revision 1, found revision 2).",
+        );
     }
 }

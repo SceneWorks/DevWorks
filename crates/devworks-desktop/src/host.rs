@@ -1347,7 +1347,9 @@ impl Backend for DesktopBackend {
         id: &Id,
         reviewed: &serde_json::Value,
         received: ControlEpoch,
-    ) -> Result<(), String> {
+    ) -> Result<crate::backend::EvalRollbackOutcome, String> {
+        use crate::backend::EvalRollbackOutcome;
+        use devworks_core::protocol::{records::DreamRevertResult, results::OperationResult};
         if !self.host.runtime.control_quiet_since(received) {
             return Err("Release desktop control and review this rollback again.".into());
         }
@@ -1358,18 +1360,26 @@ impl Backend for DesktopBackend {
             .confirm_eval_rollback(&self.host.ctx, id, reviewed)
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("{e:?}"))?;
-        match result {
-            CommandReply::Recorded { receipt, .. }
-                if matches!(
-                    receipt.decision,
-                    DomainDecision::Applied { .. }
-                        | DomainDecision::Accepted { .. }
-                        | DomainDecision::NoChange { .. }
-                ) =>
-            {
-                Ok(())
+        let CommandReply::Recorded { receipt, .. } = result else {
+            return Err(format!("The owning service returned {result:?}"));
+        };
+        match receipt.decision {
+            DomainDecision::Applied {
+                result:
+                    OperationResult::DreamingRevert {
+                        value: DreamRevertResult::Current(value),
+                    },
             }
-            other => Err(format!("The owning service returned {other:?}")),
+            | DomainDecision::NoChange {
+                result:
+                    OperationResult::DreamingRevert {
+                        value: DreamRevertResult::Current(value),
+                    },
+            } => Ok(EvalRollbackOutcome::Dreaming(value)),
+            DomainDecision::Applied { .. }
+            | DomainDecision::Accepted { .. }
+            | DomainDecision::NoChange { .. } => Ok(EvalRollbackOutcome::Submitted),
+            decision => Err(format!("The owning service returned {decision:?}")),
         }
     }
 

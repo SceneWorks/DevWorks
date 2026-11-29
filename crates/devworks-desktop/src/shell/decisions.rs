@@ -668,10 +668,19 @@ impl DecisionsCtl<'_, '_> {
             }
             (DecisionsSlot::ConfirmEvalRollback(id), Reply::Task(result)) => {
                 if self.decisions.regression_id.as_ref() == Some(&id) {
-                    self.decisions.notification_error = Some(match result {
-                        Ok(_) => "The owning service accepted your request.".into(),
-                        Err(e) => e,
-                    });
+                    use crate::backend::{EvalRollbackOutcome, TaskOutput};
+                    match result {
+                        Ok(TaskOutput::EvalRollback(EvalRollbackOutcome::Dreaming(value))) => {
+                            self.decisions.rollback_result = Some(value);
+                            self.decisions.notification_error = None;
+                        }
+                        Ok(TaskOutput::EvalRollback(EvalRollbackOutcome::Submitted)) => {
+                            self.decisions.notification_error =
+                                Some("The owning service accepted your request.".into());
+                        }
+                        Err(error) => self.decisions.notification_error = Some(error),
+                        _ => {}
+                    }
                     self.decisions.regression = None;
                 }
             }
@@ -714,8 +723,8 @@ impl DecisionsCtl<'_, '_> {
                             DecisionsSlot::ConfirmEvalRollback(id).into(),
                             "Submitting your reviewed rollback",
                             move |b| {
-                                b.confirm_eval_rollback(&target, &reviewed, received)?;
-                                Ok(crate::backend::TaskOutput::Refreshed)
+                                b.confirm_eval_rollback(&target, &reviewed, received)
+                                    .map(crate::backend::TaskOutput::EvalRollback)
                             },
                         );
                     }
@@ -841,6 +850,7 @@ impl DecisionsCtl<'_, '_> {
                     self.decisions.failure_editor = Default::default();
                     self.decisions.notifications_open = true;
                     self.decisions.regression = None;
+                    self.decisions.rollback_result = None;
                     self.decisions.regression_id = Some(id.as_str().into());
                     if let Some(c) = &mut self.client {
                         c.task(
@@ -1165,6 +1175,10 @@ impl DecisionsCtl<'_, '_> {
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, TOOLBAR + 4.0))
             .show(ctx, |ui| {
                 let d = &mut self.decisions;
+                if let Some(result) = &d.rollback_result {
+                    dreaming_rollback_result(ui, result);
+                    ui.separator();
+                }
                 if let Some((id,evidence))=&d.regression && evidence.get("inspected").is_some(){d.failure_editor.draw(ui,id,evidence,&mut actions);}
                 if let Some((id,evidence))=&d.regression && evidence.get("comparison").is_some() {
                     ui.heading("Evaluation regression");
