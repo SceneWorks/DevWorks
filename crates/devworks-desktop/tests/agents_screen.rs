@@ -276,7 +276,7 @@ fn the_agents_screen_lists_a_coordinator_and_workers_and_opens_their_transcripts
     stale["schemaRevision"] = json!(33);
     let result = ops::appended(b.command("sessions.append_message", stale.to_string().as_bytes()));
     assert!(matches!(result, Err(ops::Failure::Refused(fault))
-        if fault.target_kind.is_some_and(|target| target.0 == "assignment_retired")));
+        if fault.target_kind.as_ref().is_some_and(|target| target.0 == "assignment_retired")));
 
     assert!(
         h.get_by_role_and_label(Role::Button, ATTACH_LABEL)
