@@ -244,6 +244,8 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         assert!(!actual.contains("Untrusted caller prompt"));
         drop(inspect);
         let logical = skill.id.clone();
+        let live_folder = resource.parent().unwrap();
+        std::fs::rename(live_folder, live_folder.with_file_name(".captured-skill-fixture")).unwrap();
         let existing = read(&*f.store, |s| s.instructions().instruction_item(&logical)).unwrap();
         let mut staged = existing.clone();
         staged.active_revision = None;
