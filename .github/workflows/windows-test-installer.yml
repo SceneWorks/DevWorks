@@ -172,7 +172,8 @@ jobs:
             "x64:$APPROVED_LOCAL_TEST") branch=codex/devworks-local-test-installers; schema=80; incoming_mcp=false ;;
             "x64:$REVIEWED_F12_UPDATER"|"arm64:$REVIEWED_F12_UPDATER")
               branch=feature/dw-f12; schema=79; incoming_mcp=false ;;
-            "x64:$RECONCILED_F12_TEST") branch=feature/dw-f12; schema=82; incoming_mcp=false ;;
+            "x64:$RECONCILED_F12_TEST"|"arm64:$RECONCILED_F12_TEST")
+              branch=feature/dw-f12; schema=82; incoming_mcp=false ;;
             *) echo 'The requested source is not approved for this installer.' >&2; exit 1 ;;
           esac
           published="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)"
