@@ -207,20 +207,6 @@ fn put(
         calibration: None,
     })
 }
-fn evidence_chunks(source: &str) -> Vec<String> {
-    // Row limits apply to encoded JSON. UTF-8-safe pieces fit even after JSON escaping.
-    let mut chunks = Vec::new();
-    let mut offset = 0;
-    while offset < source.len() {
-        let mut end = (offset + 64 * 1024).min(source.len());
-        while !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        chunks.push(source[offset..end].to_string());
-        offset = end;
-    }
-    chunks
-}
 fn saved_manifest(
     read: &dyn EvalRead,
     project: &ProjectId,
