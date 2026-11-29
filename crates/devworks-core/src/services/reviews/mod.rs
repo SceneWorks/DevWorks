@@ -9,7 +9,9 @@ mod local;
 mod local_fix;
 mod managed_profile;
 pub(crate) use local::frozen_local_review;
-pub use local::{CodeReviewReport, FrozenLocalReview, LocalReviewInput, bound_local_review};
+pub use local::{
+    CodeReviewReport, FrozenLocalReview, LocalReviewInput, bound_local_review, schedule_local,
+};
 pub use managed_profile::start_frozen_local_review;
 pub mod policy;
 mod queries;

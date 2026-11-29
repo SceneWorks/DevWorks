@@ -211,7 +211,8 @@ pub(crate) fn frozen_local_review(
     }))
 }
 
-pub(super) fn schedule_local(
+/// Bind the next eligible native local review to an independent child assignment.
+pub fn schedule_local(
     tx: &mut dyn WriteTransaction,
     agents: &AgentService,
     coordinator: &InvocationContext,

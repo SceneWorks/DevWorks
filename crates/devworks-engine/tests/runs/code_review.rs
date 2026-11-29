@@ -3,12 +3,11 @@ use super::*;
 use devworks_core::services::runs::root_assignments;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "managed_code_review.rs"]
 mod managed_code_review;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ProjectionChange {
     Superseded,
     Misattributed,
@@ -16,18 +15,10 @@ enum ProjectionChange {
     Revoked,
 }
 
-struct ReviewGate(Arc<AtomicBool>);
-impl Drop for ReviewGate {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 struct CodeReviewWire {
     reviews: Mutex<Vec<Value>>,
     requests: Mutex<Vec<Value>>,
     report_finding: bool,
-    hold: Option<Arc<AtomicBool>>,
 }
 impl StreamingHttp for CodeReviewWire {
     fn open(
@@ -51,12 +42,6 @@ impl StreamingHttp for CodeReviewWire {
                 "reviewer is read only"
             );
             self.reviews.lock().unwrap().push(payload);
-            if let Some(gate) = &self.hold {
-                let deadline = std::time::Instant::now() + Duration::from_secs(15);
-                while gate.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
         }
         let content = if reviewed && self.report_finding {
             r#"{"findings":[{"summary":"The runtime fixture must check the corrected marker.","location":"lib.rs:1","severity":"Major","repositoryId":"review-git-repository"}]}"#
@@ -175,7 +160,9 @@ fn local_review_case(report_finding: bool, projection: Option<(bool, Option<Proj
               let now = tx.now_ms();
               tx.projects().insert_repository(&StoredRepository {
                 id: repo.clone(), location: std::fs::canonicalize(&source).unwrap().to_string_lossy().into_owned(),
-                name:"Review fixture".into(), remote_url:None, primary:true, lifecycle:"Active".into(),
+                name:"Review fixture".into(), remote_url:projection.is_some_and(|(fallback,_)| fallback)
+                    .then(|| format!("https://github.com/fixture/{}.git",repo.as_str())),
+                primary:true, lifecycle:"Active".into(),
                 languages:vec!["rust".into()], revision:1, registered_at_ms:now,
               })?;
               tx.projects().set_members(&project, std::slice::from_ref(&repo))?;
@@ -194,11 +181,10 @@ fn local_review_case(report_finding: bool, projection: Option<(bool, Option<Proj
             }
         }).unwrap();
         let mut projected_diffs = vec![(repo.clone(), tree.clone(), base.clone(), head.clone())];
-        if projection.is_some() {
-            projected_diffs.extend(managed_code_review::add_second(&fx, &source, &worktrees, &tree, &base));
+        if let Some((fallback, _)) = projection {
+            projected_diffs.extend(managed_code_review::add_second(&fx, &source, &worktrees, &tree, &base, fallback));
         }
-        let hold = projection.map(|_| ReviewGate(Arc::new(AtomicBool::new(true))));
-        let wire = Arc::new(CodeReviewWire { reviews: Mutex::new(Vec::new()), requests: Mutex::default(), report_finding, hold: hold.as_ref().map(|hold| hold.0.clone()) });
+        let wire = Arc::new(CodeReviewWire { reviews: Mutex::new(Vec::new()), requests: Mutex::default(), report_finding });
         let mut composed = composition_with(
             &fx, None, Arc::new(FakePower::default()),
             Arc::new(HostAuthorityForTest { store: fx.store.clone(), clock: fx.h.clock() }),
@@ -250,10 +236,12 @@ fn local_review_case(report_finding: bool, projection: Option<(bool, Option<Proj
         };
         composed.config.providers = Some(devworks_engine::providers::driver::ProviderComposition::new(wire.clone()));
         let app = Arc::new(boot(composed).await.unwrap());
+        if projection.is_none() {
         app.runs().install_launcher(Arc::new(AgentLauncher::new(
             fx.store.clone(), fx.h.ids.clone(), app.agents().clone(),
             Arc::new(NativeAgentTurnExecutor::new(&app)),
         ))).unwrap();
+        }
         seed_local_route(&fx);
         applied(&app.command(&fx.user, "router.configure", json!({
             "mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":"code-review-routing",
@@ -282,16 +270,14 @@ fn local_review_case(report_finding: bool, projection: Option<(bool, Option<Proj
             },
             other => panic!("review admission {other:?}"),
         };
+        if projection.is_some_and(|(fallback, _)| fallback) {
+            managed_code_review::await_native_fallback(&fx, &operation).await;
+        }
         applied(&app.command(&fx.user, "runs.start", json!({"protocol":PROTOCOL,"requestKey":"start-code-review","command":{"kind":"runs.start","rootId":"root-f","expectedWorkRevision":"1","expectedControlRevision":"1"}}).to_string().as_bytes()).unwrap());
         if let Some((fallback, change)) = projection {
-            within("the native bound code reviewer reaches its scripted first request", async {
-                while wire.reviews.lock().unwrap().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }).await;
+            managed_code_review::activate_native_reviewer(&fx, app.agents());
             managed_code_review::prove_projection(&fx, app.artifacts(), fallback, change).await;
-            assert_eq!(wire.reviews.lock().unwrap().len(), 1, "the disposable profiles send no effects");
-            drop(hold);
+            assert!(wire.requests.lock().unwrap().is_empty(), "profile preparation sends no effects");
             app.shutdown().await;
             return;
         }
