@@ -4,8 +4,7 @@ use devworks_core::protocol::{ProjectId, records::EvalMeasurementKind};
 use devworks_core::services::evals::rubric::*;
 use devworks_engine::evals::rubric::{RubricJudges, RubricReviews};
 
-fn ballot(pass: bool) -> String {
-    let verdict = if pass { "pass" } else { "fail" };
+fn ballot(verdict: &str) -> String {
     let content = json!([{"verdict":verdict,"reason":"Observed behavior in first output"},
         {"verdict":verdict,"reason":"Observed behavior in second output"}])
     .to_string();
@@ -96,7 +95,8 @@ fn routed_blind_votes_replay_calibration_and_measurement_changes() {
         };
         for index in 0..2 {
             for ordinal in 0..3 {
-                f.http.lock().unwrap().repeat_body = Some(ballot(ordinal != 1).into_bytes());
+                f.http.lock().unwrap().repeat_body =
+                    Some(ballot(if ordinal == 1 { "fail" } else { "pass" }).into_bytes());
                 let v = judges
                     .vote(&owner, &spec.id, index, ordinal, Cancellation::new())
                     .await
@@ -246,6 +246,66 @@ fn routed_blind_votes_replay_calibration_and_measurement_changes() {
                 .blind(0)
                 .unwrap()
         );
+        for (name, votes, compared) in [
+            ("no-consensus", ["pass", "fail", "unclear"], 2),
+            ("unclear-majority", ["unclear", "unclear", "pass"], 3),
+        ] {
+            let mut r = spec.clone();
+            r.id = id(name);
+            judges.begin(&owner, r.clone()).await.unwrap();
+            for (n, v) in votes.iter().enumerate() {
+                f.http.lock().unwrap().repeat_body = Some(ballot(v).into_bytes());
+                judges
+                    .vote(&owner, &r.id, 0, n as u8, Cancellation::new())
+                    .await
+                    .unwrap();
+            }
+            review
+                .label(
+                    &owner,
+                    r.id.clone(),
+                    0,
+                    HumanLabel {
+                        position: 0,
+                        judgment: Judgment {
+                            verdict: Verdict::Unclear,
+                            reason: "Ambiguous".into(),
+                        },
+                        given_blind: true,
+                    },
+                )
+                .await
+                .unwrap();
+            let result = instance_report(&r.id, 0);
+            assert_eq!(result.calibration.labeled, compared);
+            assert_eq!(result.calibration.agreed, compared - 1);
+            assert!(!result.gate_eligible);
+        }
+        let mut failed = spec.clone();
+        failed.id = id("terminal-provider-failure");
+        judges.begin(&owner, failed.clone()).await.unwrap();
+        let count = || f.http.lock().unwrap().requests.lock().unwrap().len();
+        let before_failure = count();
+        f.http.lock().unwrap().status = 400;
+        let v = judges
+            .vote(&owner, &failed.id, 0, 0, Cancellation::new())
+            .await
+            .unwrap();
+        assert!(v.judgments.is_empty());
+        assert_eq!(
+            v.grader_error.as_deref(),
+            Some("Judge inference ended with Failed")
+        );
+        assert_eq!(
+            judges
+                .vote(&owner, &failed.id, 0, 0, Cancellation::new())
+                .await
+                .unwrap()
+                .attempt,
+            v.attempt
+        );
+        assert_eq!(count(), before_failure + 1);
+        assert!(!instance_report(&failed.id, 0).gate_eligible);
         let cancel = Cancellation::new();
         cancel.cancel();
         assert!(matches!(
@@ -253,4 +313,39 @@ fn routed_blind_votes_replay_calibration_and_measurement_changes() {
             Err(StorageError::Cancelled)
         ));
     });
+}
+
+#[test]
+fn short_arm_and_revision_labels_require_an_identity_marker() {
+    let f = Fx::new("CompatibleChat", Script::sse(""), false);
+    let ctx = principal(f.store.as_ref(), "reader", PrincipalKind::Human).with_lineage(
+        Some(ProjectId(id("project-a"))),
+        None,
+        None,
+    );
+    let mut m = Manifest {
+        owner: ctx.principal().clone(),
+        run: run(&ctx),
+        reversed: vec![false, true],
+    };
+    let pair = &mut m.run.sample[0].outputs;
+    pair[0].arm = Some("A".into());
+    pair[1].arm = Some("B".into());
+    pair[0].revision = Some("1".into());
+    pair[1].revision = Some("2".into());
+    pair[0].text = "A buyer ordered 12 items. Output 1 uses a table.".into();
+    pair[1].text = "There are 2 items. Revisions in general can improve them.".into();
+    assert!(m.blind(0).unwrap());
+    for source in [
+        "Arm: A",
+        "Revision 2",
+        "From proposal-secret",
+        "Output ID: output-source-one",
+    ] {
+        m.run.sample[0].outputs[0].text = source.into();
+        assert!(!m.blind(0).unwrap(), "{source}");
+    }
+    m.run.sample[0].outputs[0].text =
+        "The task mentions proposed changes and a proposal-secretary.".into();
+    assert!(m.blind(0).unwrap());
 }

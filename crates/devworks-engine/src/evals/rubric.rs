@@ -7,8 +7,8 @@ use crate::{
 use devworks_core::context::{InvocationContext, PrincipalKind};
 use devworks_core::ports::mcp::{SamplingCall, SamplingMessage, SamplingRefusal};
 use devworks_core::ports::storage::{
-    ACTIVE, ApplicationStore, Cancellation, EvalEvidence, StorageError, WriteOptions,
-    WriteTransaction,
+    ACTIVE, ApplicationStore, Cancellation, EvalEvidence, StorageError, StoredInferenceAttempt,
+    WriteOptions, WriteTransaction,
 };
 use devworks_core::protocol::{Id, OperationId, ProjectId};
 use devworks_core::services::evals::rubric::*;
@@ -51,6 +51,47 @@ fn authorize(
     } else {
         Err(StorageError::ScopeDenied)
     }
+}
+
+/// Only a quiescent, terminal attempt from the accounting journal is a failed vote.
+fn terminal_failure(
+    tx: &mut dyn WriteTransaction,
+    request: &Id,
+) -> Result<Option<(StoredInferenceAttempt, String)>, StorageError> {
+    let Some(route) = tx.router().route_request(request)? else {
+        return Ok(None);
+    };
+    let operation = tx
+        .operations()
+        .operation(&route.operation_id)?
+        .ok_or_else(|| invalid("missing rubric operation"))?;
+    for journal in operation.attempts {
+        let Some(attempt) = tx.usage().inference_attempt(&journal.id.0)? else {
+            continue;
+        };
+        if accounting::snapshot(&attempt)?.admission_key != *request {
+            continue;
+        }
+        let Some(balance) = tx.usage().attempt_balance(&attempt.attempt_id)? else {
+            continue;
+        };
+        let outcome = accounting::summary(&balance)?.outcome;
+        if balance.local_quiescent
+            && let Some(
+                outcome @ ("Failed"
+                | "Cancelled"
+                | "CancelledBeforeDispatch"
+                | "UnknownTail"
+                | "ToolCallsReady"),
+            ) = outcome.as_deref()
+        {
+            return Ok(Some((
+                attempt,
+                format!("Judge inference ended with {outcome}"),
+            )));
+        }
+    }
+    Ok(None)
 }
 
 impl RubricJudges {
@@ -167,19 +208,9 @@ impl RubricJudges {
             request.clone(),
             judge.model.clone(),
         );
-        let (text, attempt, binding) = sampling
+        let sampled = sampling
             .sample_with_attempt(&grant, &call, Some(cancel.clone()))
-            .await
-            .map_err(|e| {
-                if cancel.is_cancelled() {
-                    return StorageError::Cancelled;
-                }
-                match e {
-                    SamplingRefusal::Unauthorized(_) => StorageError::ScopeDenied,
-                    SamplingRefusal::InvalidRequest(s) | SamplingRefusal::Failed(s) => invalid(s),
-                }
-            })?;
-        let attempt = attempt.ok_or_else(|| invalid("missing rubric attempt"))?.0;
+            .await;
         let run_id = run.clone();
         let ctx = ctx.clone();
         store::write(&self.store, WriteOptions::observed(), move |tx| {
@@ -188,15 +219,38 @@ impl RubricJudges {
             if let Some(existing) = recorded(tx.evals(), &project, &run_id, &key)? {
                 return Ok(existing);
             }
-            let stored = tx
-                .usage()
-                .inference_attempt(&attempt)?
-                .ok_or_else(|| invalid("missing accounted rubric vote"))?;
+            let (stored, text, account_revision, terminal_error) = match sampled {
+                Ok((text, attempt, binding)) => {
+                    let attempt = attempt.ok_or_else(|| invalid("missing rubric attempt"))?;
+                    let stored = tx
+                        .usage()
+                        .inference_attempt(&attempt.0)?
+                        .ok_or_else(|| invalid("missing accounted rubric vote"))?;
+                    if stored.catalog_model_id != binding.model_id {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    (stored, Some(text), Some(binding.account_revision), None)
+                }
+                Err(reason) => {
+                    let Some((stored, detail)) = terminal_failure(tx, &request)? else {
+                        return Err(if cancel.is_cancelled() {
+                            StorageError::Cancelled
+                        } else {
+                            match reason {
+                                SamplingRefusal::Unauthorized(_) => StorageError::ScopeDenied,
+                                SamplingRefusal::InvalidRequest(s) | SamplingRefusal::Failed(s) => {
+                                    invalid(s)
+                                }
+                            }
+                        });
+                    };
+                    (stored, None, None, Some(detail))
+                }
+            };
             if stored.request_id != request
                 || stored.actor_id != m.owner
                 || stored.project_id.as_ref() != Some(&project)
                 || stored.catalog_model_id != m.run.rubric.judge.model
-                || stored.catalog_model_id != binding.model_id
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -215,21 +269,23 @@ impl RubricJudges {
                 reported_model: stored.provider_model_id,
                 endpoint_profile: stored.endpoint_profile,
                 connection: stored.connection_id,
-                account_revision: binding.account_revision,
+                account_revision,
                 effective_effort,
             };
-            let parsed = serde_json::from_str::<Vec<Judgment>>(&text.text)
-                .ok()
-                .filter(|js| {
-                    js.len() == p.outputs.len()
-                        && js
-                            .iter()
-                            .all(|j| !j.reason.trim().is_empty() && j.reason.len() <= 4096)
-                });
-            let (mut judgments, grader_error) = match (text.truncated, parsed) {
-                (true, _) => (vec![], Some("Judge reached output limit".into())),
-                (false, None) => (vec![], Some("Invalid rubric ballot".into())),
-                (false, Some(js)) => (js, None),
+            let (mut judgments, grader_error) = match text {
+                Some(text) if text.truncated => (vec![], Some("Judge reached output limit".into())),
+                Some(text) => match serde_json::from_str::<Vec<Judgment>>(&text.text)
+                    .ok()
+                    .filter(|js| {
+                        js.len() == p.outputs.len()
+                            && js
+                                .iter()
+                                .all(|j| !j.reason.trim().is_empty() && j.reason.len() <= 4096)
+                    }) {
+                    Some(js) => (js, None),
+                    None => (vec![], Some("Invalid rubric ballot".into())),
+                },
+                None => (vec![], terminal_error),
             };
             if m.reversed[index] {
                 judgments.reverse();
@@ -237,7 +293,7 @@ impl RubricJudges {
             let voted = Vote {
                 blind: m.blind(index)?,
                 request,
-                attempt,
+                attempt: stored.attempt_id,
                 binding,
                 judgments,
                 grader_error,

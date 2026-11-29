@@ -135,32 +135,45 @@ impl Manifest {
     pub fn blind(&self, index: usize) -> Result<bool, StorageError> {
         let i = self.instance(index)?;
         let p = self.presentation(index)?;
-        let contains = |s: &str| {
-            !s.trim().is_empty()
-                && std::iter::once(&p.instructions)
-                    .chain(&p.outputs)
-                    .any(|text| text.to_lowercase().contains(&s.to_lowercase()))
+        let texts: Vec<_> = std::iter::once(&p.instructions)
+            .chain(&p.outputs)
+            .map(|s| s.to_lowercase())
+            .collect();
+        let contains = |s: &str, markers: &[&str]| {
+            let identity = s.trim().to_lowercase();
+            !identity.is_empty()
+                && texts
+                    .iter()
+                    .any(|text| reveals_identity(text, &identity, markers))
         };
         Ok(i.source_blind
             && !self
                 .run
                 .proposal
                 .as_ref()
-                .is_some_and(|id| contains(id.as_str()))
+                .is_some_and(|id| contains(id.as_str(), &["proposal"]))
             && !i.outputs.iter().any(|o| {
-                o.arm.iter().chain(&o.revision).any(|s| contains(s))
-                    || contains(o.id.as_str())
+                o.arm
+                    .as_deref()
+                    .is_some_and(|s| contains(s, &["arm", "variant"]))
+                    || o.revision
+                        .as_deref()
+                        .is_some_and(|s| contains(s, &["revision", "rev", "commit", "version"]))
+                    || contains(o.id.as_str(), &["output", "source"])
                     || o.subject_digest
                         .as_ref()
-                        .is_some_and(|d| contains(d.as_str()))
+                        .is_some_and(|d| contains(d.as_str(), &["digest", "sha256"]))
                     || match &o.source {
                         Some(OutputSource::Session { step }) => {
-                            contains(step.session_id.as_str()) || contains(step.entry_id.as_str())
+                            contains(step.session_id.as_str(), &["session"])
+                                || contains(step.entry_id.as_str(), &["entry"])
                         }
                         Some(OutputSource::Trial { run, step }) => {
-                            contains(run.as_str()) || contains(step.as_str())
+                            contains(run.as_str(), &["run"]) || contains(step.as_str(), &["step"])
                         }
-                        Some(OutputSource::Mcp { command, .. }) => contains(command.as_str()),
+                        Some(OutputSource::Mcp { command, .. }) => {
+                            contains(command.as_str(), &["command"])
+                        }
                         None => false,
                     }
             }))
@@ -179,6 +192,28 @@ impl Manifest {
     }
 }
 
+/// Compare whole identifiers. Opaque IDs and digests can disclose themselves, while short
+/// labels such as A/B or 1/2 need an explicit identity marker in the evidence.
+fn reveals_identity(text: &str, identity: &str, markers: &[&str]) -> bool {
+    let delimiter = |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'));
+    let opaque = (identity.len() >= 8 && identity.contains(['-', '_']))
+        || (identity.len() >= 7 && identity.bytes().all(|c| c.is_ascii_hexdigit()));
+    text.match_indices(identity).any(|(start, matched)| {
+        let before = &text[..start];
+        let after = &text[start + matched.len()..];
+        if before.ends_with(|c| !delimiter(c)) || after.starts_with(|c| !delimiter(c)) {
+            return false;
+        }
+        // Accept ordinary prose and serialized "arm": "A", revision=1 and proposal id X.
+        let mut words = before.rsplit(delimiter).filter(|s| !s.is_empty());
+        let marker = match words.next() {
+            Some("id") => words.next(),
+            word => word,
+        };
+        opaque || marker.is_some_and(|word| markers.contains(&word))
+    })
+}
+
 /// The concrete binding and effective options of the actual accounted attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JudgeBinding {
@@ -188,7 +223,7 @@ pub struct JudgeBinding {
     /// Concrete identity as reported by the provider, when supplied.
     pub reported_model: Option<String>,
     pub connection: Id,
-    pub account_revision: Revision,
+    pub account_revision: Option<Revision>,
     pub endpoint_profile: String,
     pub effective_effort: Option<String>,
 }
@@ -416,17 +451,15 @@ pub fn calibrate(
     let config = report
         .configuration
         .ok_or_else(|| invalid("rubric votes incomplete or incomparable"))?;
-    let majority = report.splits[output]
-        .majority(m.run.rubric.judge.votes)
-        .unwrap_or(Verdict::Unclear);
+    let majority = report.splits[output].majority(m.run.rubric.judge.votes);
     tx.evals().insert_eval_evidence(&EvalEvidence {
         run_id: run.clone(),
         project_id: project.clone(),
         key,
         body,
-        calibration: report
-            .blind
-            .then_some((config, majority == label.judgment.verdict, blind)),
+        calibration: majority
+            .filter(|_| report.blind)
+            .map(|verdict| (config, verdict == label.judgment.verdict, blind)),
     })
 }
 
