@@ -354,12 +354,6 @@ fn routed_head(
     let bound_scenario = scenario.is_some();
     let existing = tool_turn::recover_context_head(store, artifacts, actor, session)?;
     let already_published = existing.is_some();
-    if let Some((turn, prompt)) = scenario {
-        let body = write_sandbox_fact(profile, turn, &prompt)?;
-        if !already_published {
-            tool_turn::append_context_fact(&mut precursor, store, artifacts, actor, session, body)?;
-        }
-    }
     agent_turns::prepare_first_generation(
         &mut precursor,
         &binding.endpoint_profile,
@@ -370,16 +364,23 @@ fn routed_head(
         if current != binding {
             return Err(StorageError::ScopeDenied);
         }
-        if bound_scenario {
-            agent_turns::recover_generation_context(store, artifacts, actor)?.0
-        } else {
-            head
-        }
+        head
     } else {
         if source_enabled || binding.context_epoch.get() != 0 {
             return Err(StorageError::ScopeDenied);
         }
         tool_turn::publish_initial_context(store, artifacts, actor, session, &binding, &precursor)?
+    };
+    let head = if let Some((turn, prompt)) = scenario {
+        // Publish the ordinary native root before appending user input. Its initial cursor is
+        // zero. The native update builder then consumes the exact durable SessionWriter fact.
+        let body = write_sandbox_fact(profile, turn, &prompt)?;
+        if !already_published {
+            tool_turn::append_context_fact(&mut precursor, store, artifacts, actor, session, body)?;
+        }
+        agent_turns::recover_generation_context(store, artifacts, actor)?.0
+    } else {
+        head
     };
     let (bytes, _) = artifacts
         .read_exact(store, actor, &head, 8 * 1024 * 1024)
