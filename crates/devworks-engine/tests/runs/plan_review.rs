@@ -43,6 +43,8 @@ impl AuthorityPort for NativeAuthority {
 struct ReviewWire {
     requests: Mutex<Vec<Value>>,
     concurrent: Option<ConcurrentReview>,
+    routing: Option<Arc<dyn ApplicationStore>>,
+    review_pins: Mutex<Vec<Id>>,
 }
 
 struct ConcurrentReview {
@@ -71,6 +73,15 @@ impl StreamingHttp for ReviewWire {
         let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
         let body = payload.to_string();
         let isolated = body.contains("reviewedPlanDigest");
+        let classifier = body.contains("Rubric version") && body.contains("Return exactly one of Low");
+        if isolated && let Some(store) = &self.routing {
+            let pin = read(&**store, |s| {
+                let row = s.work().readiness(&id("root-f"))?.ok_or(StorageError::ScopeDenied)?;
+                let session = id(row.body["planReviews"][0]["session"].as_str().unwrap());
+                Ok(s.router().session_pin(&session)?.ok_or(StorageError::ScopeDenied)?.pin_id)
+            });
+            self.review_pins.lock().unwrap().push(pin);
+        }
         let first = {
             let mut requests = self.requests.lock().unwrap();
             let first = !requests
@@ -82,7 +93,9 @@ impl StreamingHttp for ReviewWire {
         if let Some(concurrent) = self.concurrent.as_ref().filter(|_| first) {
             concurrent.open(isolated);
         }
-        let (delta, finish_reason) = if !isolated {
+        let (delta, finish_reason) = if classifier {
+            (json!({"content": "High"}), "stop")
+        } else if !isolated {
             (json!({"content": "done"}), "stop")
         } else if self.concurrent.is_some() {
             (
@@ -91,7 +104,8 @@ impl StreamingHttp for ReviewWire {
             )
         } else if !body.contains("Use the allowed exact source views") {
             (
-                json!({"content": "{\"needsSource\":true,\"findings\":[]}"}),
+                json!({"reasoning_content":"native plan item before source",
+                    "content": "{\"needsSource\":true,\"findings\":[]}"}),
                 "stop",
             )
         } else if !body.contains(SOURCE) {
@@ -110,7 +124,7 @@ impl StreamingHttp for ReviewWire {
             let mut outside = arguments.clone();
             outside["view"]["viewIds"] = json!(["review-view-2"]);
             (
-                json!({"tool_calls": [
+                json!({"reasoning_content":"native source tool reasoning", "tool_calls": [
                     {"index": 0, "id": "review-outside-view", "type": "function",
                         "function": {"name": name, "arguments": outside.to_string()}},
                     {"index": 1, "id": "review-source", "type": "function",
@@ -286,10 +300,19 @@ pub(super) fn seed_source(fx: &Fx, app: &devworks_engine::Runtime) {
 
 #[test]
 fn native_plan_review_holds_until_routing_is_repaired_and_reviews_without_planning_context() {
+    native_plan_review_routing(false);
+}
+
+#[test]
+fn native_managed_plan_review_classifies_once_before_the_pinned_source_turn() {
+    native_plan_review_routing(true);
+}
+
+fn native_plan_review_routing(managed_auto: bool) {
     let _native_case = native_runtime_case();
     let fx = Fx::new();
     runtime().block_on(async {
-        let wire = Arc::new(ReviewWire::default());
+        let wire = Arc::new(ReviewWire { routing: Some(fx.store.clone()), ..Default::default() });
         let mut composed = composition_with(
             &fx, None, Arc::new(FakePower::default()),
             Arc::new(NativeAuthority { store: fx.store.clone(), clock: fx.h.clock() }),
@@ -445,10 +468,34 @@ fn native_plan_review_holds_until_routing_is_repaired_and_reviews_without_planni
             .with_activation(failed_activation, failed_epoch);
 
         route(&fx, &app);
+        if managed_auto {
+            fx.tx(|_, tx| {
+                let scope = ConfigScope::Workspace;
+                let current = tx.configuration().current(&scope, "settings")?.unwrap();
+                let mut settings = current.body;
+                for (key, value) in [
+                    ("routing.managedAuto", json!(true)),
+                    ("routing.tierLow.members", json!(["watch-model"])),
+                ] {
+                    settings["values"][key] = json!({
+                        "schema": devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref(),
+                        "value": value,
+                    });
+                }
+                tx.configuration().append_revision(&scope, "settings", current.revision, 1, settings)?;
+                Ok(())
+            });
+        }
         applied(&start(&fx.key(), fx.control("root-f").revision));
         within("A new review completes through native routing", async {
-            while review("outcome")["kind"] != "Complete" || fx.live("root-f").is_some() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+            while review("outcome")["kind"] != "Complete" || (!managed_auto && fx.live("root-f").is_some()) {
                 let outcome = review("outcome");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "review outcome {outcome}, live {:?}, requests {:?}",
+                    fx.live("root-f"), wire.requests.lock().unwrap(),
+                );
                 assert!(outcome["kind"] != "Failed" || review("session") == failed_session,
                     "retry failed: {outcome}; requests: {:?}", wire.requests.lock().unwrap());
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -460,6 +507,8 @@ fn native_plan_review_holds_until_routing_is_repaired_and_reviews_without_planni
             let requests = wire.requests.lock().unwrap();
             let reviewer: Vec<_> = requests.iter().filter(|r| r.to_string().contains("reviewedPlanDigest")).collect();
             assert_eq!(reviewer.len(), 3, "{reviewer:?}");
+            assert!(reviewer[1].to_string().contains("native plan item before source"));
+            assert!(reviewer[2].to_string().contains("native source tool reasoning"));
             assert!(reviewer[2].to_string().contains(SOURCE));
             assert!(reviewer[2].to_string().contains("domain_PermissionDenied"));
             for request in &reviewer {
@@ -479,6 +528,39 @@ fn native_plan_review_holds_until_routing_is_repaired_and_reviews_without_planni
 
         assert_eq!(fx.eligibility(&fx.user, "root", "root-f", "Implementation")["eligible"], false);
         let session = id(review("session").as_str().unwrap());
+        let (pin, automatic) = read(&*fx.store, |s| {
+            Ok((s.router().session_pin(&session)?.unwrap(), s.router().auto_route(&session)?))
+        });
+        assert_eq!(*wire.review_pins.lock().unwrap(), vec![pin.pin_id.clone(); 3]);
+        let transcript = read(&*fx.store, |s| s.sessions().entries(&session, 0, 100));
+        assert!(transcript.iter().any(|entry| entry.kind == "NativeItem"));
+        assert!(transcript.iter().any(|entry| entry.kind == "ToolCallRecorded"));
+        assert!(transcript.iter().any(|entry| entry.kind == "ToolResponseRecorded"));
+        let requests = wire.requests.lock().unwrap();
+        let classifiers: Vec<_> = requests.iter().filter(|r| {
+            let body = r.to_string();
+            body.contains("Assigned role: PlanReviewer") && body.contains("Rubric version")
+        }).collect();
+        assert_eq!(classifiers.len(), usize::from(managed_auto));
+        if managed_auto {
+            let source = serde_json::from_value::<devworks_core::services::router::auto_routing::Source>(
+                automatic.as_ref().unwrap().source.clone()
+            ).unwrap();
+            let actual = app.artifacts().read_exact(&*fx.store, &principal(&*fx.store, "host", PrincipalKind::Host),
+                &source.material, 64 * 1024).unwrap().0;
+            let context = String::from_utf8(actual).unwrap();
+            assert!(context.contains("Assigned role: PlanReviewer") && context.contains("Rubric version"));
+            assert!(context.contains("Project:") && context.contains("Work:"));
+            assert!(!context.contains("reviewedPlanDigest") && !context.contains("Allowed view IDs:"));
+            assert_eq!(automatic.unwrap().decision.unwrap()["tier"], "High");
+        } else {
+            assert!(automatic.is_none());
+            assert_eq!(serde_json::from_str::<Value>(&pin.intent).unwrap(), json!({"kind":"Tier", "tier":"High"}));
+        }
+        drop(requests);
+        if managed_auto {
+            return;
+        }
         assert!(!read(&*fx.store, |s| s.artifacts().links(&id("prior-attachment")))
             .iter().any(|link| link.subject == SubjectKey::session(&session)));
         let status = read(&*fx.store, |snapshot| snapshot.work().work(&id("root-f"))).unwrap();
@@ -586,6 +668,7 @@ fn native_pending_review_keeps_current_legacy_work_dispatchable() {
         let wire = Arc::new(ReviewWire {
             requests: Mutex::default(),
             concurrent: Some(ConcurrentReview { opened, release: Mutex::new(released) }),
+            ..Default::default()
         });
         let mut composed = composition_with(
             &fx, None, Arc::new(FakePower::default()),

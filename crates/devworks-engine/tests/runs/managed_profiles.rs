@@ -478,6 +478,9 @@ fn check_managed_assignment(probe: AssignmentProbe) {
     }
 }
 
+#[path = "managed_review_witness.rs"]
+mod managed_review_witness;
+
 fn request_source(
     tx: &mut dyn WriteTransaction,
     who: &InvocationContext,
@@ -729,6 +732,12 @@ fn check_plan_profile(change: PlanChange) {
         );
         assert!(!context.contains("private plan grade"));
         assert_ne!(p.agent_input(), p.classifier_input());
+        let classifier = run.block_on(p.classifier_rendered_context()).unwrap();
+        let classifier = json!(classifier).to_string();
+        assert!(classifier.contains("Rubric version") && classifier.contains("Assigned role: PlanReviewer"));
+        assert!(classifier.contains("Project:") && classifier.contains("Work:"));
+        assert!(!classifier.contains("private plan grade") && !classifier.contains("reviewedPlanDigest"));
+        assert_ne!(p.classifier_rendered_input(), p.classifier_input());
         run.block_on(p.revalidate()).unwrap();
         profiles.push(Arc::new(p));
     }
@@ -844,29 +853,32 @@ fn check_plan_profile(change: PlanChange) {
     });
     for p in &profiles {
         assert!(run.block_on(p.enable_plan_sources()).is_err());
-        let actor = p.actor().clone();
-        write(&**p.store(), move |tx| request_source(tx, &actor)).unwrap();
+        managed_review_witness::pin(p);
+        let (first, first_digest) = run.block_on(p.outbound_task(0)).unwrap();
+        assert!(first.tools.is_empty());
+        assert_eq!(first.response_headroom, 4_000);
+        assert_eq!(first.context.parameters.max_output_tokens, Some(4_000));
+        assert_ne!(&first_digest, p.agent_input());
+        managed_review_witness::record_report(p, &first, true);
         run.block_on(p.enable_plan_sources()).unwrap();
-        let (context, phase_digest) = run.block_on(p.current_task_context()).unwrap();
+        let (continued, outbound_digest) = run.block_on(p.outbound_task(0)).unwrap();
+        assert_eq!(first.pin, continued.pin);
+        assert_eq!(first.binding, continued.binding);
+        assert_ne!(first.head, continued.head);
+        assert_eq!(continued.tools.len(), 1);
+        assert_eq!(continued.tools[0].wire_name, "code_source_query");
+        assert!(continued.context.messages.iter().flat_map(|m| &m.content).any(|item|
+            matches!(item, devworks_core::providers::context::ContentBlock::Native { binding, .. }
+                if binding == &first.binding)));
         let current = p.clone();
         f.tx(move |_, tx| {
-            assert!(
-                current
-                    .authorize_task_context(tx, current.agent_input())
-                    .is_err()
-            );
-            current.authorize_task_context(tx, &phase_digest)
+            assert!(current.authorize_outbound_task(tx, &first_digest).is_err());
+            current.authorize_outbound_task(tx, &outbound_digest)
         });
-        assert!(
-            json!(context)
-                .to_string()
-                .contains("Allowed view IDs: review-view-1")
-        );
-        assert!(
-            json!(context)
-                .to_string()
-                .contains("Preserve the committed invoice.")
-        );
+        assert!(json!(&continued.context).to_string().contains("Allowed view IDs: review-view-1"));
+        assert!(json!(&continued.context).to_string().contains("Preserve the committed invoice."));
+        assert_eq!(run.block_on(p.outbound_task(0)).unwrap().0.head, continued.head);
+        managed_review_witness::record_report(p, &continued, false);
         let query=serde_json::from_value(json!({"protocol":PROTOCOL,"queryId":"managed-review-source","scope":{"kind":"Project","projectId":p.actor().project_id()},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":"lib.rs","startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}})).unwrap();
         let mut unrelated = serde_json::to_value(&query).unwrap();
         unrelated["query"]["selection"]["path"] = json!("internal.rs");
@@ -913,6 +925,21 @@ fn check_plan_profile(change: PlanChange) {
     // Normal completion in the child prevents another send. The parent still accepts its
     // settled effect evidence until the independent source owner changes.
     let child = profiles[0].clone();
+    run.block_on(child.settle_plan_review()).unwrap();
+    let parent_view_remains_external = read(&**child.store(), |s| {
+        s.indexing().published(&id("review-repository"))
+    });
+    assert!(parent_view_remains_external.is_none());
+    let outcome = read(&**child.store(), |s| {
+        Ok(devworks_core::services::work::plan_review::target_for_assignment(
+            s.work(),
+            &child.actor().root_id().unwrap().0,
+            child.actor().assignment_id().unwrap(),
+        )?.unwrap().0.outcome)
+    });
+    assert!(matches!(outcome, devworks_core::services::work::plan_review::ReviewOutcome::Complete {
+        findings: 0, ..
+    }));
     let completed = child.clone();
     let local_host = principal(
         &**child.store(),
@@ -1001,6 +1028,7 @@ fn check_plan_profile(change: PlanChange) {
     });
     for p in profiles {
         assert!(run.block_on(p.revalidate()).is_err());
+        assert!(run.block_on(p.settle_plan_review()).is_err());
         f.tx(move |_, tx| {
             assert!(p.authorize_parent(tx).is_err());
             Ok(())
