@@ -129,6 +129,7 @@ pub enum EvalWriteFence {
     Draft {
         project: crate::protocol::ProjectId,
         assessments: Vec<(String, Id)>,
+        drafter: Option<(crate::protocol::ActorId, i64)>,
         subjects: Vec<(Value, Value)>,
     },
 }
@@ -146,6 +147,7 @@ impl EvalWriteFence {
         project: &crate::protocol::ProjectId,
         reviews: &[super::failure_review::ReviewedFailure],
         subjects: &[crate::protocol::records::EvalSubjectRef],
+        drafter: Option<(crate::protocol::ActorId, i64)>,
     ) -> Result<Self, StorageError> {
         let scope = ConfigScope::Project(project.clone());
         let mut bindings = Vec::new();
@@ -157,6 +159,7 @@ impl EvalWriteFence {
         }
         Ok(Self::Draft {
             project: project.clone(),
+            drafter,
             assessments: reviews
                 .iter()
                 .map(|r| (r.fingerprint.as_str().to_owned(), r.id.clone()))
@@ -170,11 +173,13 @@ impl EvalWriteFence {
         ctx: &crate::context::InvocationContext,
         operation: &str,
     ) -> Result<bool, StorageError> {
-        if ctx.principal_kind() != crate::context::PrincipalKind::Human || ctx.root_id().is_some() {
-            return Ok(false);
-        }
+        let human =
+            ctx.principal_kind() == crate::context::PrincipalKind::Human && ctx.root_id().is_none();
         match self {
             Self::Rollback(id) => {
+                if !human {
+                    return Ok(false);
+                }
                 let Some(event) = tx.history().event(id)? else {
                     return Ok(false);
                 };
@@ -208,7 +213,21 @@ impl EvalWriteFence {
                 project,
                 assessments,
                 subjects,
+                drafter,
             } => {
+                match drafter {
+                    None if human => {}
+                    Some((actor, revision))
+                        if ctx.principal_kind() == crate::context::PrincipalKind::Agent
+                            && ctx.principal() == actor
+                            && ctx.project_id() == Some(project)
+                            && tx.authority().principal(actor)?.is_some_and(|binding| {
+                                binding.active
+                                    && binding.revision == *revision
+                                    && binding.project_id.as_ref().is_none_or(|p| p == project)
+                            }) => {}
+                    _ => return Ok(false),
+                }
                 if operation != "knowledge.record" || ctx.project_id().is_some_and(|p| p != project)
                 {
                     return Ok(false);

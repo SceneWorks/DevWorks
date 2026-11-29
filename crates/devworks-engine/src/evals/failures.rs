@@ -2,7 +2,7 @@
 use super::{EvalSupervisor, scope};
 use crate::{runtime::Runtime, store};
 use devworks_core::{
-    context::InvocationContext,
+    context::{InvocationContext, PrincipalKind},
     fingerprint::canonical_digest,
     gateway::CommandOutcome,
     ports::storage::{ConfigScope, StorageError, WriteOptions, read_snapshot},
@@ -105,6 +105,77 @@ pub struct ImprovementDrafts {
 }
 
 impl Runtime {
+    /// Bound agents use their ordinary selected result queries for these particular sources.
+    /// Knowledge still authorizes each resulting write as the same agent.
+    fn authorize_drafting_agent(
+        &self,
+        ctx: &InvocationContext,
+        drafts: &ImprovementDrafts,
+    ) -> Result<i64, StorageError> {
+        use devworks_core::{
+            protocol::results::DomainQueryReply, services::evals::comparison::WorkSource,
+        };
+        let (revision, sources) = read_snapshot(&**self.store(), &Default::default(), |read| {
+            if ctx.project_id() != Some(&drafts.project)
+                || ctx.store_id() != &read.stamp().store_id
+                || ctx.restore_epoch().get() != read.stamp().restore_epoch
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let binding = read
+                .authority()
+                .principal(ctx.principal())?
+                .filter(|b| {
+                    b.active
+                        && b.kind == PrincipalKind::Agent
+                        && b.project_id.as_ref().is_none_or(|p| p == &drafts.project)
+                })
+                .ok_or(StorageError::ScopeDenied)?;
+            let mut sources = Vec::new();
+            for id in &drafts.reviews {
+                let row = read
+                    .evals()
+                    .eval_evidence(&drafts.project, id, "failure/review")?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let stored: ReviewedFailure =
+                    serde_json::from_value(row).map_err(|_| StorageError::ScopeDenied)?;
+                if stored.id != *id || stored.project != drafts.project {
+                    return Err(StorageError::ScopeDenied);
+                }
+                sources.push(stored.selection.source);
+            }
+            Ok((binding.revision, sources))
+        })?;
+        for source in sources {
+            let (op, mut body) = match source {
+                WorkSource::Session { session_id } => {
+                    ("evals.results", json!({"sessionId":session_id}))
+                }
+                WorkSource::McpCommand {
+                    project_id,
+                    command_id,
+                } => (
+                    "evals.mcp_results",
+                    json!({"projectId":project_id,"commandId":command_id}),
+                ),
+                WorkSource::NativeTrial { .. } => return Err(StorageError::ScopeDenied),
+            };
+            body["kind"] = json!(op);
+            body["page"] = json!({"limit":1});
+            let revision = devworks_core::registry::find(op)
+                .and_then(|r| r.revisions.iter().max())
+                .ok_or(StorageError::ScopeDenied)?;
+            let query = json!({"protocol":"1.0-draft.1","schemaRevision":revision.0,"mode":"Query","queryId":"eval-failure-draft-source","body":body});
+            if !matches!(
+                self.query(ctx, op, query.to_string().as_bytes()),
+                Ok(DomainQueryReply::Result { .. })
+            ) {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
+        Ok(revision)
+    }
+
     /// Native drafting action. Each command is idempotent, so retry after either delivery
     /// returns the same two Knowledge receipts. Project-confined actors cannot read foreign
     /// validation runs. Neither draft changes the measured subject.
@@ -134,9 +205,19 @@ impl Runtime {
                 "recurrence requires sampled failures and separate general instruction and project Knowledge or convention drafts",
             ));
         }
+        let drafter = match ctx.principal_kind() {
+            PrincipalKind::Human => None,
+            PrincipalKind::Agent => Some((
+                ctx.principal().clone(),
+                self.authorize_drafting_agent(ctx, &drafts)?,
+            )),
+            _ => return Err(StorageError::ScopeDenied),
+        };
         let frames = read_snapshot(&**self.store(), &Default::default(), |read| {
-            scope::authorize(read, ctx)?;
-            scope::project(read, ctx, &drafts.project)?;
+            if drafter.is_none() {
+                scope::authorize(read, ctx)?;
+                scope::project(read, ctx, &drafts.project)?;
+            }
             let mut reviews = Vec::new();
             let mut sources = std::collections::BTreeSet::new();
             let mut common = None;
@@ -195,7 +276,13 @@ impl Runtime {
             }
             let prepare = |draft: &CandidateDraft, general, receipts: &[(ProjectId, Id)]| {
                 for (project, _) in receipts {
-                    scope::project(read, ctx, project)?
+                    if drafter.is_some() {
+                        if project != &drafts.project {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                    } else {
+                        scope::project(read, ctx, project)?;
+                    }
                 }
                 let mut draft = draft.clone();
                 if let Some((project, id)) = receipts.first() {
@@ -310,7 +397,13 @@ impl Runtime {
                 }
                 Ok::<_, StorageError>((
                     frame,
-                    monitor::EvalWriteFence::draft(read, &drafts.project, &reviews, &subjects)?,
+                    monitor::EvalWriteFence::draft(
+                        read,
+                        &drafts.project,
+                        &reviews,
+                        &subjects,
+                        drafter.clone(),
+                    )?,
                 ))
             };
             Ok([

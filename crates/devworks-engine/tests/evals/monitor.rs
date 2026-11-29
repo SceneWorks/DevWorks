@@ -248,7 +248,15 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
     runtime().block_on(async {
         let store=h.open();
         let ctx=setup(&h,&*store,false);
-        let app=boot(composition(&h,store.clone(),vec![])).await.unwrap();
+        struct NativeAuthority(Arc<dyn ApplicationStore>,Arc<dyn devworks_core::ports::Clock>);
+        impl devworks_core::ports::AuthorityPort for NativeAuthority {
+            fn authorize(&self,ctx:&InvocationContext,req:&devworks_core::ports::AuthorityRequest<'_>)->Result<devworks_core::ports::Authorization,devworks_core::ports::AuthorityDenial>{
+                devworks_core::authority::HostAuthority{store:&*self.0,clock:&*self.1,protected_branches:&[]}.authorize(ctx,req)
+            }
+        }
+        let mut ports=composition(&h,store.clone(),vec![]);
+        ports.authority=Arc::new(NativeAuthority(store.clone(),h.clock()));
+        let app=boot(ports).await.unwrap();
         app.evals().tick().await.unwrap();
         let project=ProjectId(id("project"));
         let binding = read(&*store, |read| {
@@ -284,6 +292,26 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
             let reply=outcome.unwrap();
             assert!(matches!(reply,devworks_core::protocol::CommandReply::Recorded{ref receipt,..}
                 if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
+        }
+        let agent=principal(&*store,"project-drafter",PrincipalKind::Agent).with_lineage(Some(project.clone()),None,None);
+        let writer=ctx.clone();
+        let bind=|families:Vec<String>,expected|{
+            let actor=agent.principal().clone();
+            let project=project.clone();
+            let owner=writer.clone();
+            write(&*store,move|tx| devworks_core::authority::service::bind_principal(tx,&owner,NewPrincipalBinding{
+                actor,kind:PrincipalKind::Agent,role:Some(devworks_core::settings::catalog::AgentRole::FeatureCoordinator),project_id:Some(project),tool_families:Some(families),bound_by:owner.principal().clone()
+            },expected).map_err(|e|StorageError::InvalidRecord(format!("{e:?}")))).unwrap()
+        };
+        let limited=bind(vec!["knowledge".into()],None);
+        assert!(app.draft_eval_improvements(&agent,make(reviews[..2].to_vec())).is_err());
+        bind(vec!["knowledge".into(),"evals".into()],Some(limited.revision));
+        let mut agent_drafts=make(reviews[..2].to_vec());
+        agent_drafts.general.rationale="The same evidence supports a cross-project instruction.".into();
+        agent_drafts.local.rationale="This wording belongs to the reviewed project.".into();
+        for command in app.draft_eval_improvements(&agent,agent_drafts).unwrap(){
+            let reply=command.unwrap();
+            assert!(matches!(&reply,devworks_core::protocol::CommandReply::Recorded{receipt,..} if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
         }
         // A newly active suite actually holds a case from a different project. Validate
         // the general edit there under the exact current suite and preserve the case origin.
