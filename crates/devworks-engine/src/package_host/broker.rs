@@ -748,10 +748,10 @@ pub(super) fn journal(
             None,
         )?;
         use devworks_core::services::evals::skill_delivery as skill_eval;
-        let skill_session = (name == "skills.read")
-            .then(|| principal.as_ref().and_then(|p| p.session_id()))
-            .flatten()
-            .cloned();
+        let skill_session = match principal.as_ref().and_then(|p| p.session_id()) {
+            Some(session) if name == "skills.read" => tx.sessions().session(session)?,
+            _ => None,
+        };
         let event = EventId(tx.new_id(IdKind::Event));
         tx.history().append(NewEvent {
             id: event,
@@ -766,18 +766,16 @@ pub(super) fn journal(
             payload: json!({"operation": name, "actionKey": action,
                 "invocationOperationId": invocation, "evalLinked": skill_session.is_some()}),
         })?;
-        if let Some(session) = skill_session
-            && let Some(session_row) = tx.sessions().session(&session)?
-        {
+        if let Some(session) = skill_session {
             let event = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
                 id: event,
                 actor,
-                project_id: session_row.project_id,
-                root_id: session_row.root_id,
+                project_id: session.project_id,
+                root_id: session.root_id,
                 operation_id: Some(operation.clone()),
                 aggregate_kind: skill_eval::EVAL_SESSION_AGGREGATE.into(),
-                aggregate_id: session.as_str().into(),
+                aggregate_id: session.id.as_str().into(),
                 aggregate_revision: 1,
                 kind: skill_eval::PACKAGE_SKILL_READ_KIND.into(),
                 payload: json!({(skill_eval::SKILL_READ_FIELD): observed_target}),

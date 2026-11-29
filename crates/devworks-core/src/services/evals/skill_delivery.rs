@@ -112,6 +112,8 @@ pub struct RecordedProviderContext {
     pub sources: Vec<RecordedSkillSource>,
     pub token_estimate: u64,
     pub role_instruction_digest: String,
+    #[serde(default)]
+    pub repository_revisions: Vec<(Id, String)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -168,6 +170,11 @@ impl RecordedProviderContext {
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
             role_instruction_digest,
+            repository_revisions: context
+                .instruction_stamps
+                .iter()
+                .map(|stamp| (stamp.repository_id.clone(), stamp.revision.clone()))
+                .collect(),
         }
     }
 }
@@ -315,8 +322,10 @@ impl SessionEvidence {
             && let Some(role_revision) = revisions.role_revision
         {
             let identity = crate::fingerprint::canonical_digest(&serde_json::json!({
-                "skills": skills, "route": revisions.routing_revision, "app": revisions.app_revision,
-            })).map_err(|_| invalid("recorded context revision identity"))?;
+                "skills": skills, "repositories": delivery.repository_revisions,
+                "route": revisions.routing_revision, "app": revisions.app_revision,
+            }))
+            .map_err(|_| invalid("recorded context revision identity"))?;
             self.add_context(role, role_revision, identity, delivery.token_estimate);
         } else {
             self.context_complete = false;

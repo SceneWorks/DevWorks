@@ -2955,6 +2955,7 @@ fn qualifies_recorded_skill(
 ) -> Arc<devworks_core::services::instructions::InstructionService> {
     use devworks_core::services::instructions::{InstructionService, SkillAccess, SkillRoots};
     let skill_root = f.h.root.join("skills");
+    let source_root = f.h.root.join("external-skills-fixture");
     let content = f.bytes(b"Measured skill text");
     write(f.store.as_ref(), move |tx| {
         let project = devworks_core::protocol::ProjectId(id("skill-project"));
@@ -2980,16 +2981,16 @@ fn qualifies_recorded_skill(
                 ConfigScope::Project(project),
             ),
         ] {
-            let item = StoredInstructionItem {
+            let mut item = StoredInstructionItem {
                 id: id(key),
                 kind: InstructionKind::Skill,
                 name: name.into(),
                 scope,
                 origin: InstructionOrigin::Shared,
-                root_path: None,
-                source_path: None,
-                latest_revision: 2,
-                active_revision: Some(2),
+                root_path: Some(source_root.to_string_lossy().into_owned()),
+                source_path: Some(source_root.join(key).to_string_lossy().into_owned()),
+                latest_revision: 0,
+                active_revision: None,
                 enabled: true,
                 materialized_digest: None,
                 observed_digest: None,
@@ -3000,22 +3001,28 @@ fn qualifies_recorded_skill(
                 confined_project: None,
             };
             tx.instructions().insert_instruction_item(&item)?;
-            tx.instructions()
-                .insert_instruction_revision(&StoredInstructionRevision {
-                    instruction_id: item.id,
-                    revision: 2,
-                    content: json!(content),
-                    content_digest: "b".repeat(64),
-                    state: InstructionRevisionState::Approved,
-                    author: ActorId(id("host")),
-                    origin: json!({"kind":"HumanSaved"}),
-                    resources: json!([]),
-                    applicability: vec![],
-                    approval_id: None,
-                    created_at_ms: T0,
-                    decided_at_ms: Some(T0),
-                    confined_project: None,
-                })?;
+            for revision in 1..=2 {
+                tx.instructions()
+                    .insert_instruction_revision(&StoredInstructionRevision {
+                        instruction_id: item.id.clone(),
+                        revision,
+                        content: json!(content),
+                        content_digest: "b".repeat(64),
+                        state: InstructionRevisionState::Approved,
+                        author: ActorId(id("host")),
+                        origin: json!({"kind":"HumanSaved"}),
+                        resources: json!([]),
+                        applicability: vec![],
+                        approval_id: None,
+                        created_at_ms: T0,
+                        decided_at_ms: Some(T0),
+                        confined_project: None,
+                    })?;
+                item.latest_revision = revision;
+                item.active_revision = Some(revision);
+                item.version += 1;
+                tx.instructions().update_instruction_item(&item)?;
+            }
         }
         Ok(())
     })
