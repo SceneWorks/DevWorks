@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -17,5 +18,13 @@ int main(int argc, char **argv) {
     if (socket(AF_UNIX, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 5;
     // A deliberately opened host descriptor must have been closed before worker exec.
     if (fcntl(80, F_GETFD) != -1 || errno != EBADF) return 6;
-    return write(STDOUT_FILENO, "isolated", 8) == 8 ? 0 : 7;
+    int public_fd = open("/public", O_RDONLY);
+    char mode[4];
+    if (public_fd < 0 || read(public_fd, mode, sizeof(mode)) != sizeof(mode)) return 7;
+    close(public_fd);
+    if (!memcmp(mode, "wait", 4)) {
+        if (write(STDOUT_FILENO, "waiting", 7) != 7) return 8;
+        for (;;) poll(NULL, 0, -1);
+    }
+    return write(STDOUT_FILENO, "isolated", 8) == 8 ? 0 : 9;
 }

@@ -138,7 +138,7 @@ def limits():
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_IMAGE, MAX_IMAGE))
 
 
-def execute(image, public, input_bytes, max_output, *, timeout=25):
+def execute(image, public, input_bytes, max_output, *, timeout=25, cancel_on=None):
     with syscall_filter() as policy:
         command = [BWRAP, "--die-with-parent", "--new-session", "--unshare-user",
                    "--disable-userns", "--unshare-ipc", "--unshare-net", "--unshare-pid",
@@ -173,6 +173,13 @@ def execute(image, public, input_bytes, max_output, *, timeout=25):
                     output.extend(chunk)
                     if len(output) > max_output:
                         raise ValueError("trial worker exceeded its output bound")
+                    if cancel_on is not None and output == cancel_on:
+                        child.kill()
+                        child.wait(timeout=3)
+                        # A surviving worker with its output descriptor would keep this pipe open.
+                        if not selector.select(3) or os.read(child.stdout.fileno(), 1):
+                            raise RuntimeError("cancelled worker failed teardown")
+                        return bytes(output)
             if child.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
                 raise RuntimeError("native confinement or worker unavailable")
         finally:
@@ -268,6 +275,12 @@ def main():
                 with sealed("canary", canary, sha(canary)) as image:
                     if execute(image, public_fd, b"", 8) != b"isolated":
                         raise RuntimeError("sandbox canary did not verify")
+                    wait_control = root / "wait-control"
+                    wait_control.write_bytes(b"wait")
+                    image.seek(0)
+                    with wait_control.open("rb") as control:
+                        if execute(image, control, b"", 7, cancel_on=b"waiting") != b"waiting":
+                            raise RuntimeError("cancellation canary unavailable")
                 results = []
                 digest = sha(desktop)
                 with sealed("candidate", desktop, digest) as image:
