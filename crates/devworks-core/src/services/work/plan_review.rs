@@ -909,6 +909,10 @@ pub fn report_in(
     }
     let text =
         last.ok_or_else(|| StorageError::InvalidRecord("the reviewer returned no report".into()))?;
+    parse_report(&text)
+}
+
+pub fn parse_report(text: &str) -> Result<Report, StorageError> {
     let report: Report = serde_json::from_str(text.trim()).map_err(|_| {
         StorageError::InvalidRecord(
             "the reviewer did not return the requested structured report".into(),

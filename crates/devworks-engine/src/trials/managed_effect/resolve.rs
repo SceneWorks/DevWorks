@@ -37,17 +37,26 @@ impl NativeTrials {
                             .ok_or(StorageError::ScopeDenied)?,
                     )
                 })?;
-            let (outbound, phase) = Box::pin(profile.outbound_sandbox_task(
-                super::managed_assignment::ManagedSandboxInput {
-                    campaign: &key.campaign,
-                    case_identity: &key.case_identity,
-                    snapshot: &key.snapshot,
-                    repetition: key.repetition,
-                    turn: u8::try_from(*turn).map_err(|_| StorageError::ScopeDenied)?,
-                    prompt: &witness.public_prompt,
-                },
-            ))
-            .await?;
+            // Poll the private renderer on the executor independently of the complete signed
+            // task/parent-transport call chain. Rendering revalidates the full source assignment.
+            let child = profile.clone();
+            let prompt = witness.public_prompt.clone();
+            let ordinal = *turn;
+            let (outbound, phase) = tokio::spawn(async move {
+                let k = child.key();
+                child
+                    .outbound_sandbox_task(super::managed_assignment::ManagedSandboxInput {
+                        campaign: &k.campaign,
+                        case_identity: &k.case_identity,
+                        snapshot: &k.snapshot,
+                        repetition: k.repetition,
+                        turn: u8::try_from(ordinal).map_err(|_| StorageError::ScopeDenied)?,
+                        prompt: &prompt,
+                    })
+                    .await
+            })
+            .await
+            .map_err(|_| StorageError::ViewUnavailable)??;
             if outbound.pin != *pin_id || outbound.response_headroom > i64::from(witness.max_tokens)
             {
                 return Err(StorageError::ScopeDenied);

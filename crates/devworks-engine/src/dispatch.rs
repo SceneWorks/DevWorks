@@ -1365,30 +1365,24 @@ impl Dispatcher {
             if let Some(step) = root_gate(tx, gate.as_ref(), &e)? {
                 return Ok(Begin::Done(step));
             }
-            let fence = e.fence().ok_or_else(|| invalid("claimed entry without fence"))?;
-            let op_id = e.operation_id.clone().ok_or_else(|| invalid("effect without operation"))?;
-            let op = tx.operations().operation(&op_id)?.ok_or(StorageError::NotFound {
-                kind: "operation",
-                id: op_id.0.as_str().to_owned(),
-            })?;
+            let fence = e
+                .fence()
+                .ok_or_else(|| invalid("claimed entry without fence"))?;
+            let op_id = e
+                .operation_id
+                .clone()
+                .ok_or_else(|| invalid("effect without operation"))?;
+            let op = tx
+                .operations()
+                .operation(&op_id)?
+                .ok_or(StorageError::NotFound {
+                    kind: "operation",
+                    id: op_id.0.as_str().to_owned(),
+                })?;
             use OperationState::*;
             match op.state {
                 IntentRecorded | RetryPending => {
-                    let attempt = tx.operations().begin_attempt(
-                        &op.id,
-                        op.revision,
-                        AttemptBinding {
-                            owner_generation: Some(e.generation),
-                            ..AttemptBinding::default()
-                        },
-                    )?;
-                    let rec = tx.operations().transition(
-                        &op.id,
-                        op.revision + 1,
-                        Some(&attempt.fence()),
-                        Dispatching,
-                        Some(json!({"dispatcher": owner.as_str(), "deliveryGeneration": e.generation})),
-                    )?;
+                    let rec = begin_claimed_effect(tx, &op, &e, &owner)?;
                     Ok(Begin::Dispatch(Box::new(rec)))
                 }
                 // Already established (for example by reconciliation): never dispatch again.
@@ -1760,4 +1754,28 @@ fn apply(
         }
     };
     Ok(Step::Settled(after.state))
+}
+
+pub(crate) fn begin_claimed_effect(
+    tx: &mut dyn WriteTransaction,
+    op: &OperationRecord,
+    e: &QueueEntry,
+    owner: &Id,
+) -> Result<OperationRecord, StorageError> {
+    let attempt = tx.operations().begin_attempt(
+        &op.id,
+        op.revision,
+        AttemptBinding {
+            owner_generation: Some(e.generation),
+            ..AttemptBinding::default()
+        },
+    )?;
+    let rec = tx.operations().transition(
+        &op.id,
+        op.revision + 1,
+        Some(&attempt.fence()),
+        OperationState::Dispatching,
+        Some(json!({"dispatcher": owner.as_str(), "deliveryGeneration": e.generation})),
+    )?;
+    Ok(rec)
 }

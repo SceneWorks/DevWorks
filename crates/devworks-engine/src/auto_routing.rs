@@ -157,8 +157,69 @@ pub(crate) async fn assign(
     if let Some(classification) =
         classify_systemone(engine, ctx, &source, &text, &media, cancel, capacity).await?
     {
-        return commit_assignment(engine, ctx, &source, classification, cancel);
+        return commit_assignment(
+            engine.store().as_ref(),
+            ctx,
+            &source,
+            classification,
+            cancel,
+        );
     }
+    let router = engine
+        .inference_router
+        .clone()
+        .ok_or(StorageError::ScopeDenied)?;
+    assign_low(
+        engine.store(),
+        engine.clock.as_ref(),
+        &router,
+        engine,
+        ctx,
+        &source,
+        !media.is_empty(),
+        cancel,
+    )
+    .await
+}
+
+/// Direct and isolated assignments use the same Low pool, physical cursor, cooldowns and
+/// decision commit. Only custody of the charged classifier request differs.
+pub(crate) trait LowClassifier: Sync {
+    fn classify(
+        &self,
+        ctx: &InvocationContext,
+        source: &Source,
+        candidate: &LowCandidate,
+        required: &[String],
+        has_images: bool,
+        cancel: &Cancellation,
+    ) -> impl std::future::Future<Output = Result<LowResult, TurnError>> + Send;
+}
+impl LowClassifier for TurnEngine {
+    async fn classify(
+        &self,
+        ctx: &InvocationContext,
+        source: &Source,
+        candidate: &LowCandidate,
+        required: &[String],
+        has_images: bool,
+        cancel: &Cancellation,
+    ) -> Result<LowResult, TurnError> {
+        classify_low(self, ctx, source, candidate, required, has_images, cancel).await
+    }
+}
+
+pub(crate) async fn assign_low(
+    store: &std::sync::Arc<dyn ApplicationStore>,
+    clock: &dyn devworks_core::ports::Clock,
+    router: &std::sync::Arc<devworks_core::services::router::InferenceRouter>,
+    transport: &impl LowClassifier,
+    ctx: &InvocationContext,
+    source: &Source,
+    has_images: bool,
+    cancel: &Cancellation,
+) -> Result<(), TurnError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     let mut required = vec![format!(
         "context:{}",
         source
@@ -167,13 +228,9 @@ pub(crate) async fn assign(
             .get()
             .saturating_add(OUTPUT_TOKENS)
     )];
-    if !media.is_empty() {
+    if has_images {
         required.push("vision".into());
     }
-    let router = engine
-        .inference_router
-        .clone()
-        .ok_or(StorageError::ScopeDenied)?;
     let candidates = loop {
         check_cancel(cancel)?;
         let (ctx, session, required, router) = (
@@ -182,7 +239,7 @@ pub(crate) async fn assign(
             required.clone(),
             router.clone(),
         );
-        let plan = crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
+        let plan = crate::store::write(store, WriteOptions::observed(), move |tx| {
             auto_routing::current_authority(tx, &ctx)?;
             router.auto_low_candidates(tx, &session, &required, false, &[])
         })
@@ -191,7 +248,7 @@ pub(crate) async fn assign(
             Ok(plan) => break plan,
             Err(blocked) => match blocked.unavailable {
                 devworks_core::services::router::select::Unavailable::Cooling(until) => {
-                    wait_until(engine, until, cancel).await?;
+                    wait_until_clock(clock, until, cancel).await?;
                 }
                 _ => {
                     return Err(failure(
@@ -208,7 +265,7 @@ pub(crate) async fn assign(
         let candidates = match next.take() {
             Some(candidates) => candidates,
             None => {
-                let now = engine.clock.now_ms().get();
+                let now = clock.now_ms().get();
                 let elapsed = cooling
                     .iter()
                     .filter(|(_, until)| **until <= now)
@@ -220,12 +277,11 @@ pub(crate) async fn assign(
                     required.clone(),
                     router.clone(),
                 );
-                let plan =
-                    crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
-                        auto_routing::current_authority(tx, &ctx)?;
-                        router.auto_low_candidates(tx, &session, &required, true, &elapsed)
-                    })
-                    .await?;
+                let plan = crate::store::write(store, WriteOptions::observed(), move |tx| {
+                    auto_routing::current_authority(tx, &ctx)?;
+                    router.auto_low_candidates(tx, &session, &required, true, &elapsed)
+                })
+                .await?;
                 match plan {
                     Ok(plan) if !plan.is_empty() => plan,
                     other => {
@@ -241,7 +297,7 @@ pub(crate) async fn assign(
                             .chain(cooling.values().copied().filter(|until| *until > now))
                             .min();
                         if let Some(until) = earliest {
-                            wait_until(engine, until, cancel).await?;
+                            wait_until_clock(clock, until, cancel).await?;
                             continue;
                         }
                         break;
@@ -254,19 +310,12 @@ pub(crate) async fn assign(
             if candidate.ordinal != 0 {
                 cooling.remove(&candidate.model_id);
             }
-            match classify_low(
-                engine,
-                ctx,
-                &source,
-                &candidate,
-                &required,
-                !media.is_empty(),
-                cancel,
-            )
-            .await?
+            match transport
+                .classify(ctx, source, &candidate, &required, has_images, cancel)
+                .await?
             {
                 LowResult::Assigned(classification) => {
-                    return commit_assignment(engine, ctx, &source, classification, cancel);
+                    return commit_assignment(store.as_ref(), ctx, source, classification, cancel);
                 }
                 LowResult::Cooling(until) if candidate.ordinal == 0 => {
                     cooling.insert(candidate.model_id, until);
@@ -275,7 +324,7 @@ pub(crate) async fn assign(
             }
         }
     }
-    if read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+    if read_snapshot(store.as_ref(), &ReadOptions::default(), |read| {
         Ok(read
             .router()
             .auto_route(session)?
@@ -650,7 +699,7 @@ pub(crate) fn tier_at(value: &Value) -> Option<TierName> {
         .and_then(auto_routing::parse_tier)
 }
 
-fn assignment(
+pub(crate) fn assignment(
     source: &Source,
     tier: TierName,
     classifier: ClassifierKind,
@@ -667,46 +716,47 @@ fn assignment(
     }
 }
 
-fn commit_assignment(
-    engine: &TurnEngine,
+pub(crate) fn commit_assignment(
+    store: &dyn ApplicationStore,
     ctx: &InvocationContext,
     source: &Source,
     decision: Assignment,
     cancel: &Cancellation,
 ) -> Result<(), TurnError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
-    let encoded = serde_json::to_value(decision).map_err(invalid)?;
-    let (ctx, session, material, cancelling) = (
-        ctx.clone(),
-        session.clone(),
-        source.material.clone(),
-        cancel.clone(),
-    );
-    run_write(
-        engine.store().as_ref(),
-        WriteOptions::observed(),
-        move |tx| {
-            if cancelling.is_cancelled() {
-                return Err(StorageError::Cancelled);
-            }
-            auto_routing::current_authority(tx, &ctx)?;
-            let current = tx
-                .router()
-                .auto_route(&session)?
-                .ok_or(StorageError::ScopeDenied)?;
-            let saved: Source = serde_json::from_value(current.source).map_err(invalid)?;
-            if material.sha256 != saved.material.sha256 {
-                return Err(StorageError::ScopeDenied);
-            }
-            tx.router().finish_auto_route(&session, &encoded)?;
-            Ok(())
-        },
-    )?;
+    let (ctx, source, cancelling) = (ctx.clone(), source.clone(), cancel.clone());
+    run_write(store, WriteOptions::observed(), move |tx| {
+        commit_assignment_in(tx, &ctx, &source, &decision, &cancelling)
+    })?;
     // Cancellation after the decision commits must still stop the generation of this request.
     check_cancel(cancel)
 }
 
-enum LowResult {
+pub(crate) fn commit_assignment_in(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    source: &Source,
+    decision: &Assignment,
+    cancel: &Cancellation,
+) -> Result<(), StorageError> {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled);
+    }
+    auto_routing::current_authority(tx, ctx)?;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let current = tx
+        .router()
+        .auto_route(session)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let saved: Source = serde_json::from_value(current.source).map_err(invalid)?;
+    if source.material.sha256 != saved.material.sha256 {
+        return Err(StorageError::ScopeDenied);
+    }
+    tx.router()
+        .finish_auto_route(session, &serde_json::to_value(decision).map_err(invalid)?)?;
+    Ok(())
+}
+
+pub(crate) enum LowResult {
     Assigned(Assignment),
     Cooling(i64),
     Unusable,
@@ -1076,18 +1126,15 @@ fn low_invocation(
     })
 }
 
-pub(crate) fn cooldown(
-    engine: &TurnEngine,
+pub(crate) fn cooldown_for(
+    store: &dyn ApplicationStore,
+    router: &devworks_core::services::router::InferenceRouter,
     session: &Id,
     intent: &RouteIntent,
     effort: &EffortName,
     required: &[String],
 ) -> Result<Option<i64>, StorageError> {
-    let router = engine
-        .inference_router
-        .as_ref()
-        .ok_or(StorageError::ScopeDenied)?;
-    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+    read_snapshot(store, &ReadOptions::default(), |read| {
         let pin = read.router().session_pin(session)?;
         let capabilities: Vec<_> = required.iter().map(String::as_str).collect();
         router
@@ -1109,7 +1156,15 @@ pub(crate) async fn wait_until(
     until_ms: i64,
     cancel: &Cancellation,
 ) -> Result<(), TurnError> {
-    let now = engine.clock.now_ms().get();
+    wait_until_clock(engine.clock.as_ref(), until_ms, cancel).await
+}
+
+async fn wait_until_clock(
+    clock: &dyn devworks_core::ports::Clock,
+    until_ms: i64,
+    cancel: &Cancellation,
+) -> Result<(), TurnError> {
+    let now = clock.now_ms().get();
     let delay = Duration::from_millis(until_ms.saturating_sub(now).max(1) as u64);
     let wake = std::sync::Arc::new(Wake::default());
     cancel.wake_on_cancel(&wake);

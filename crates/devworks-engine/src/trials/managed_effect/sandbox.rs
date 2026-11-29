@@ -117,3 +117,57 @@ impl TrialTurn {
         })
     }
 }
+
+impl TrialTurn {
+    /// Bind the actual signed worker turn before consuming a previous native phase or sending
+    /// the next one. Reviewer source phases can require several provider requests per worker turn.
+    pub(in crate::trials) async fn managed_reference(
+        &self,
+        trials: &NativeTrials,
+        profile: Arc<ManagedProfile>,
+        public_turn: u8,
+    ) -> Result<ManagedEffectRef, StorageError> {
+        let key = profile.key();
+        if self.campaign != key.campaign
+            || self.case_identity != key.case_identity
+            || self.snapshot != key.snapshot
+            || self.repetition != key.repetition
+            || public_turn == 0
+            || public_turn > self.turn
+            || self.turn > MAX_TURNS
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let request = Effect::request(&profile, &Stage::Conversation(self.turn.into()));
+        let tag = format!("managed/worker-turn/{}", request.as_str());
+        let witness = json!({"profile":key.digest()?,"turn":public_turn,"request":self.request_id,"prompt":digest(&self.prompt)});
+        let p = profile.clone();
+        let saved = store::write(&trials.store, WriteOptions::host_state(), move |tx| {
+            p.authorize_effect(tx)?;
+            let k = p.key();
+            match read_evidence(tx.evals(), &k.project, &k.campaign, &tag)? {
+                None => write_evidence(tx, &k.project, &k.campaign, tag, witness)?,
+                Some(body) if body == witness => {}
+                Some(_) => return Err(StorageError::ScopeDenied),
+            }
+            let prefix = format!("managed/effect/{}", request.as_str());
+            Ok(read_evidence(
+                tx.evals(),
+                &k.project,
+                &k.campaign,
+                &format!("{prefix}/claim"),
+            )?
+            .and_then(|v| v.get("effect").cloned()))
+        })
+        .await?;
+        if let Some(saved) = saved {
+            let reference: ManagedEffectRef = decoded(saved)?;
+            if matches!(&reference,ManagedEffectRef::Conversation{local_session,turn,..} if Some(local_session)==profile.actor().session_id() && *turn==u16::from(self.turn))
+            {
+                return Ok(reference);
+            }
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(self.attest_managed(profile).await?.reference)
+    }
+}
