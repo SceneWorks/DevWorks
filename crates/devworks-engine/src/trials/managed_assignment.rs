@@ -754,6 +754,7 @@ impl ManagedProfile {
             || manifest.snapshot != k.snapshot
             || manifest.project != k.project
             || k.repetition > manifest.repetitions
+            || manifest.arm.subject != k.proposal
             || manifest.arm.check_id != self.request.check
             || !(1..=4096).contains(&manifest.arm.max_tokens)
         {

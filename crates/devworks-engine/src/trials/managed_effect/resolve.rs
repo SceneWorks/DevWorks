@@ -1,0 +1,454 @@
+//! Resolve the child-owned selected model, source artifact and context head before parent admission.
+use super::*;
+
+impl NativeTrials {
+    pub(super) async fn resolve_managed(
+        &self,
+        profile: Arc<ManagedProfile>,
+        reference: ManagedEffectRef,
+    ) -> Result<Resolved, StorageError> {
+        if self.store.info().store_id != profile.key().parent_store {
+            return Err(StorageError::ScopeDenied);
+        }
+        let session = profile
+            .actor()
+            .session_id()
+            .ok_or(StorageError::ScopeDenied)?;
+        if let ManagedEffectRef::Conversation {
+            local_session,
+            pin_id,
+            turn,
+        } = &reference
+        {
+            if local_session != session || !(1..=u16::from(MAX_TURNS)).contains(turn) {
+                return Err(StorageError::ScopeDenied);
+            }
+            let stage = Stage::Conversation(*turn);
+            let row_key = format!(
+                "managed/effect/{}/sandbox",
+                Effect::request(&profile, &stage).as_str()
+            );
+            let key = profile.key();
+            let witness: SandboxWitness =
+                snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
+                    decoded(
+                        read_evidence(s.evals(), &key.project, &key.campaign, &row_key)?
+                            .ok_or(StorageError::ScopeDenied)?,
+                    )
+                })?;
+            let (material, phase) = profile.current_task_context().await?;
+            if witness.pin != *pin_id
+                || witness.session != *session
+                || witness.turn != *turn
+                || witness.profile != key.digest()?
+                || witness.input != phase
+                || witness.source != *profile.source_digest()
+                || witness.producer != *profile.assignment_producer()
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let (pin, head, route, requested) =
+                snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+                    let pin = s
+                        .router()
+                        .session_pin(session)?
+                        .filter(|p| p.pin_id == *pin_id)
+                        .ok_or(StorageError::ScopeDenied)?;
+                    let session_row = s
+                        .sessions()
+                        .session(session)?
+                        .ok_or(StorageError::ScopeDenied)?;
+                    let head = s
+                        .sessions()
+                        .provider_context_head(session)?
+                        .filter(|h| {
+                            h.context_epoch == session_row.context_epoch
+                                && h.observed_sequence == session_row.last_durable_sequence()
+                        })
+                        .ok_or(StorageError::ScopeDenied)?;
+                    Ok((
+                        pin,
+                        head,
+                        s.router().auto_route(session)?,
+                        crate::auto_routing::unpinned_selection(s, profile.actor(), session)?.0,
+                    ))
+                })?;
+            let decision = match (requested, route) {
+                (RouteIntent::DevWorksAuto {}, Some(record)) => {
+                    let assignment: Assignment =
+                        decoded(record.decision.ok_or(StorageError::ScopeDenied)?)?;
+                    let source: Source = decoded(record.source)?;
+                    if assignment.input_digest != source.material.sha256.as_str()
+                        || assignment.rubric_version
+                            != devworks_core::services::router::auto_routing::RUBRIC_VERSION
+                        || source.rubric_version != assignment.rubric_version
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    Some(assignment)
+                }
+                (
+                    RouteIntent::Tier {
+                        tier: TierName::High,
+                    },
+                    None,
+                ) => None,
+                _ => return Err(StorageError::ScopeDenied),
+            };
+            let tier = decision.as_ref().map_or(TierName::High, |a| a.tier.clone());
+            let pinned: RouteIntent =
+                serde_json::from_str(&pin.intent).map_err(|_| invalid("managed native pin"))?;
+            match (&pinned, &decision) {
+                (RouteIntent::DevWorksAuto {}, Some(_)) => {}
+                (RouteIntent::Tier { tier: t }, _) if json!(t) == json!(tier) => {}
+                _ => return Err(StorageError::ScopeDenied),
+            }
+            let binding: devworks_core::protocol::provider::NativeBinding = decoded(head.binding)?;
+            let account = profile
+                .selection()
+                .connection_generation(&pin.connection_id)
+                .ok_or(StorageError::ScopeDenied)?;
+            if binding.connection_id != pin.connection_id
+                || binding.model_id != pin.model_id
+                || binding.account_revision.get() != account.account
+                || json!(binding.endpoint_profile) != json!(account.profile)
+                || binding.context_epoch.get() != head.context_epoch
+                || pin.endpoint_profile.as_ref() != Some(&account.profile)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let material = with_scenario(material, witness.public_prompt);
+            let artifact: ArtifactRef = decoded(head.artifact)?;
+            let (recorded, _) = profile
+                .artifacts()
+                .read_exact(
+                    profile.store().as_ref(),
+                    profile.actor(),
+                    &artifact,
+                    8 * 1024 * 1024,
+                )
+                .map_err(|_| StorageError::ScopeDenied)?;
+            let from_head: ProviderContext =
+                serde_json::from_slice(&recorded).map_err(|_| invalid("managed context head"))?;
+            if digest(&material) != digest(&from_head) {
+                return Err(StorageError::ScopeDenied);
+            }
+            let effect = Arc::new(Effect::new(
+                profile,
+                stage,
+                reference,
+                pin.model_id.clone(),
+                pin.connection_id.clone(),
+                digest(&material),
+                Some(phase),
+                #[cfg(feature = "test-support")]
+                self.managed_interruptions.clone(),
+            ));
+            let route = AuxiliaryRoute {
+                model_id: pin.model_id,
+                connection_id: pin.connection_id,
+                upstream_model_id: pin.upstream_model_id.ok_or(StorageError::ScopeDenied)?,
+                endpoint_profile: pin.endpoint_profile.ok_or(StorageError::ScopeDenied)?,
+                requested_effort: pin.requested_effort,
+                effective_effort: pin.effective_effort,
+                pin_id: None,
+            };
+            return Ok(Resolved {
+                effect,
+                material,
+                path: Path::Conversation {
+                    route,
+                    intent: RouteIntent::Tier { tier },
+                    capabilities: pin.required_capabilities,
+                    capacity: witness.max_tokens,
+                    decision,
+                },
+            });
+        }
+        let (record, operation) =
+            snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+                let record = s
+                    .router()
+                    .auto_route(session)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let operation = record
+                    .systemone_operation
+                    .as_ref()
+                    .map(|id| {
+                        s.operations()
+                            .operation(id)?
+                            .ok_or(StorageError::ScopeDenied)
+                    })
+                    .transpose()?;
+                Ok((record, operation))
+            })?;
+        let source: Source = decoded(record.source)?;
+        let material = classifier_material(
+            profile.store().as_ref(),
+            profile.actor(),
+            profile.classifier_context().await?,
+        )?;
+        let (bytes, _) = profile
+            .artifacts()
+            .read_exact(
+                profile.store().as_ref(),
+                profile.actor(),
+                &source.material,
+                8 * 1024 * 1024,
+            )
+            .map_err(|_| StorageError::ScopeDenied)?;
+        let recorded: ProviderContext =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("managed classifier source"))?;
+        use devworks_core::services::router::auto_routing::{
+            CLASSIFIER_INSTRUCTIONS, RUBRIC, RUBRIC_VERSION,
+        };
+        if digest(&recorded) != digest(&material)
+            || source.rubric_version != RUBRIC_VERSION
+            || source.classifier_instructions != CLASSIFIER_INSTRUCTIONS
+            || source.criteria
+                != RUBRIC
+                    .iter()
+                    .map(|(n, d)| (n.to_string(), d.to_string()))
+                    .collect::<Vec<_>>()
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let allocation = operation
+            .as_ref()
+            .map(devworks_core::services::router::decisions::allocated_candidates)
+            .transpose()?
+            .unwrap_or_default();
+        let (index, model, connection, path) = match &reference {
+            ManagedEffectRef::SystemOne {
+                local_operation,
+                candidate_id,
+                candidate_revision,
+            } => {
+                let operation = operation
+                    .filter(|op| {
+                        op.id == *local_operation
+                            && op.state == devworks_core::protocol::OperationState::Dispatching
+                            && op.capability
+                                == devworks_core::services::router::decisions::OPERATION
+                    })
+                    .ok_or(StorageError::ScopeDenied)?;
+                let intent: DecisionIntent = decoded(operation.payload.clone())?;
+                let (text, media) = material_for_decision(&material)?;
+                let expected = auto_decision_input(&source, &text, &media);
+                if json!(intent.requirements)
+                    != json!(
+                        devworks_core::providers::systemone::requirements(&expected)
+                            .map_err(|_| StorageError::ScopeDenied)?
+                    )
+                    || !intent.automatic_tier
+                    || intent.actor != *profile.actor().principal()
+                    || json!(intent.input) != json!(expected)
+                    || intent.source_context(&profile.store().info())?.session_id() != Some(session)
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let (index, candidate) = allocation
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| {
+                        c.model_id == *candidate_id && c.revision == candidate_revision.get()
+                    })
+                    .ok_or(StorageError::ScopeDenied)?;
+                let connection =
+                    snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+                        s.router()
+                            .decision_model(candidate_id)?
+                            .filter(|m| m.revision == candidate.revision)
+                            .map(|m| m.connection_id)
+                            .ok_or(StorageError::ScopeDenied)
+                    })?;
+                (
+                    index,
+                    candidate_id.clone(),
+                    connection,
+                    Path::SystemOne {
+                        operation,
+                        candidate: candidate.clone(),
+                    },
+                )
+            }
+            ManagedEffectRef::Low {
+                local_session,
+                candidate_id,
+                candidate_revision,
+                ordinal,
+            } => {
+                if local_session != session {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let candidates: Vec<LowCandidate> =
+                    decoded(record.low_plan.ok_or(StorageError::ScopeDenied)?)?;
+                let (i, candidate) = candidates
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, c)| {
+                        c.model_id == *candidate_id
+                            && c.model_revision == candidate_revision.get()
+                            && c.ordinal == *ordinal
+                    })
+                    .ok_or(StorageError::ScopeDenied)?;
+                (
+                    allocation.len() + i,
+                    candidate_id.clone(),
+                    candidate.connection_id.clone(),
+                    Path::Low { candidate },
+                )
+            }
+            _ => unreachable!(),
+        };
+        let stage = Stage::Classifier(index.try_into().map_err(|_| StorageError::ScopeDenied)?);
+        let effect = Arc::new(Effect::new(
+            profile,
+            stage,
+            reference,
+            model,
+            connection,
+            digest(&material),
+            None,
+            #[cfg(feature = "test-support")]
+            self.managed_interruptions.clone(),
+        ));
+        Ok(Resolved {
+            effect,
+            material,
+            path,
+        })
+    }
+}
+
+impl ManagedProfile {
+    /// Capture the normal immutable source before the private native owner allocates either
+    /// classifier. The same renderer and storage transaction serve ordinary managed turns.
+    pub async fn capture_classifier(&self, cancel: &Cancellation) -> Result<Source, StorageError> {
+        self.revalidate().await?;
+        let requested = snapshot(self.store().as_ref(), &ReadOptions::default(), |s| {
+            crate::auto_routing::unpinned_selection(
+                s,
+                self.actor(),
+                self.actor().session_id().ok_or(StorageError::ScopeDenied)?,
+            )
+        })?;
+        if !matches!(requested.0, RouteIntent::DevWorksAuto {}) {
+            return Err(StorageError::ScopeDenied);
+        }
+        let context = classifier_material(
+            self.store().as_ref(),
+            self.actor(),
+            self.classifier_context().await?,
+        )?;
+        crate::auto_routing::capture_source(
+            self.store().as_ref(),
+            self.artifacts(),
+            self.actor(),
+            "managed-assignment".into(),
+            context,
+            cancel,
+        )
+    }
+}
+
+impl ManagedProfile {
+    /// The native child decision owner enqueues the exact bounded choice and owns its
+    /// physical pool cursor. It cannot open the parent's provider or acquire a credential.
+    pub async fn enqueue_classifier(
+        &self,
+        cancel: &Cancellation,
+    ) -> Result<Option<OperationId>, StorageError> {
+        let source = self.capture_classifier(cancel).await?;
+        let context = classifier_material(
+            self.store().as_ref(),
+            self.actor(),
+            self.classifier_context().await?,
+        )?;
+        let (text, media) = material_for_decision(&context)?;
+        let request = auto_decision_input(&source, &text, &media);
+        let service = devworks_core::services::router::decisions::DecisionService::new(Arc::new(
+            self.local_router(),
+        ));
+        let actor = self.actor().clone();
+        store::write(self.store(), WriteOptions::observed(), move |tx| {
+            service.enqueue_auto(tx, &actor, &request)
+        })
+        .await
+    }
+}
+impl NativeTrials {
+    /// Called by the private operation dispatcher after it owns the actual child operation.
+    pub async fn allocate_managed_classifier(
+        &self,
+        profile: Arc<ManagedProfile>,
+        operation: OperationId,
+    ) -> Result<Vec<ManagedEffectRef>, StorageError> {
+        profile.revalidate().await?;
+        let session = profile
+            .actor()
+            .session_id()
+            .ok_or(StorageError::ScopeDenied)?;
+        let (source, op) = snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+            let row = s
+                .router()
+                .auto_route(session)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if row.systemone_operation.as_ref() != Some(&operation) {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok((
+                decoded::<Source>(row.source)?,
+                s.operations()
+                    .operation(&operation)?
+                    .ok_or(StorageError::ScopeDenied)?,
+            ))
+        })?;
+        let intent: DecisionIntent = decoded(op.payload.clone())?;
+        let ctx = classifier_material(
+            profile.store().as_ref(),
+            profile.actor(),
+            profile.classifier_context().await?,
+        )?;
+        let (text, media) = material_for_decision(&ctx)?;
+        let expected = auto_decision_input(&source, &text, &media);
+        if json!(expected) != json!(intent.input)
+            || !intent.automatic_tier
+            || intent.actor != *profile.actor().principal()
+            || json!(
+                devworks_core::providers::systemone::requirements(&expected)
+                    .map_err(|_| StorageError::ScopeDenied)?
+            ) != json!(intent.requirements)
+            || op.state != devworks_core::protocol::OperationState::Dispatching
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let owner = self
+            .providers
+            .managed_decisions
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(StorageError::ViewUnavailable)?;
+        let parent = profile.parent_person().clone();
+        let verify = profile.clone();
+        store::write(&self.store, WriteOptions::host_state(), move |tx| {
+            verify.authorize_effect(tx)
+        })
+        .await?;
+        let candidates =
+            tokio::task::spawn_blocking(move || owner.allocate_managed(&profile, op, &parent))
+                .await
+                .map_err(|_| StorageError::ViewUnavailable)??;
+        candidates
+            .into_iter()
+            .map(|c| {
+                Ok(ManagedEffectRef::SystemOne {
+                    local_operation: operation.clone(),
+                    candidate_id: c.model_id,
+                    candidate_revision: Revision::new(c.revision)
+                        .map_err(|_| invalid("decision revision"))?,
+                })
+            })
+            .collect()
+    }
+}

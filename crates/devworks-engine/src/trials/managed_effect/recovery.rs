@@ -149,6 +149,16 @@ impl ManagedProfile {
     ) -> Result<Vec<ManagedRecovery>, StorageError> {
         self.authorize_effect(tx)?;
         let key = self.key();
+        let marker = tx.evals().eval_evidence(
+            &key.project,
+            &key.campaign,
+            &format!("managed/attempts/{}", key.digest()?.as_str()),
+        )?;
+        if marker.is_some()
+            && marker != Some(json!({"profile":key,"child":self.store().info().store_id}))
+        {
+            return Err(StorageError::ScopeDenied);
+        }
         let mut effects = Vec::new();
         for classifier in [true, false] {
             let start = if classifier { 0 } else { 1 };
@@ -222,6 +232,9 @@ impl ManagedProfile {
                 };
                 effects.push(state);
             }
+        }
+        if marker.is_some() == effects.is_empty() {
+            return Err(StorageError::ScopeDenied);
         }
         Ok(effects)
     }
