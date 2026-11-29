@@ -40,13 +40,14 @@ impl NativeTrials {
             observed: Default::default(),
         };
         let key = profile.key();
-        let result = run_one(
+        let result = run_one_with_worker(
             &key.campaign,
             case,
             key.repetition,
             self.workspace.clone(),
             &observer,
             &Cancellation::new(),
+            None,
         )
         .await;
         observer
