@@ -225,12 +225,21 @@ impl ApprovalService {
             .filter(|p| project_visible(ctx, p.scope.project_id()))
             .ok_or_else(|| not_found("approval", id))?;
         let mut view = model::generic(&p, full, s.decisions().approval_resume(id)?.as_ref())?;
-        if full && p.state == "Pending" {
+        if full {
             use crate::services::evals::adoption::{Reader, instructions};
-            instructions::attach_view(
-                &mut view,
-                instructions::approved_review(&mut Reader::Snapshot(s), &p)?,
-            );
+            let evaluation = if p.state == "Pending" {
+                instructions::approved_review(&mut Reader::Snapshot(s), &p)?
+            } else {
+                s.decisions()
+                    .human_decision(ApprovalSource::Generic, id)?
+                    .and_then(|decision| {
+                        decision
+                            .reviewed_snapshot
+                            .pointer("/reviewedContent/evaluation")
+                            .cloned()
+                    })
+            };
+            instructions::attach_view(&mut view, evaluation);
         }
         if p.state == "Pending" && p.payload["content"]["kind"] == "FindingRisk" {
             let feature: Id = serde_json::from_value(p.payload["content"]["featureId"].clone())

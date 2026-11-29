@@ -425,16 +425,14 @@ impl ApprovalService {
                 }
             }
             let mut changed = p.clone();
-            if let Some(evaluation) = evaluation {
-                changed.payload["evaluation"] = evaluation;
-            }
             changed.revision += 1;
             changed.state = if approve { "Approved" } else { "Rejected" }.into();
             changed.decided_by = Some(ctx.principal().clone());
             changed.decided_at_ms = Some(tx.now_ms());
             changed.rationale = Some(i.rationale.0.clone());
             tx.decisions().put_approval(&changed, Some(p.revision))?;
-            let after = model::generic(&changed, true, None)?;
+            let mut after = model::generic(&changed, true, None)?;
+            instructions::attach_view(&mut after, evaluation);
             (ApprovalSource::Generic, before, after)
         };
         let at_ms = tx.now_ms();
