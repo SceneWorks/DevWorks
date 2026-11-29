@@ -673,18 +673,20 @@ impl DecisionsCtl<'_, '_> {
                     if let Ok(group) = devworks_core::protocol::Id::new(id.clone())
                         && let Some(c) = &mut self.client
                     {
+                        let received = c.control_epoch();
                         c.task(DecisionsSlot::AssessEvalFailure(id,index,assessment==devworks_core::services::evals::failure_review::Assessment::ObservedBehavior).into(),"Recording failure assessment",move|b|{
-                            b.assess_eval_failure(&group,index,digest,assessment,reason).map(|id|crate::backend::TaskOutput::EvalRegression(json!(id)))
+                            b.assess_eval_failure(&group,index,digest,assessment,reason,received).map(|id|crate::backend::TaskOutput::EvalRegression(json!(id)))
                         });
                     }
                 }
                 Action::DraftImprovements(id, drafts) => {
                     if let Some(c) = &mut self.client {
+                        let received = c.control_epoch();
                         c.task(
                             DecisionsSlot::DraftEvalImprovements(id).into(),
                             "Creating scoped Knowledge proposals",
                             move |b| {
-                                b.draft_eval_improvements(*drafts)?;
+                                b.draft_eval_improvements(*drafts, received)?;
                                 Ok(crate::backend::TaskOutput::Refreshed)
                             },
                         );
@@ -694,11 +696,12 @@ impl DecisionsCtl<'_, '_> {
                     if let Ok(target) = devworks_core::protocol::Id::new(id.clone())
                         && let Some(c) = &mut self.client
                     {
+                        let received = c.control_epoch();
                         c.task(
                             DecisionsSlot::ConfirmEvalRollback(id).into(),
                             "Submitting your reviewed rollback",
                             move |b| {
-                                b.confirm_eval_rollback(&target)?;
+                                b.confirm_eval_rollback(&target, received)?;
                                 Ok(crate::backend::TaskOutput::Refreshed)
                             },
                         );

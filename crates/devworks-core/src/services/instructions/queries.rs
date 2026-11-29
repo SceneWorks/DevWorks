@@ -51,6 +51,14 @@ pub(crate) fn skill_items_in(
     read: &dyn InstructionRead,
     project: Option<&ProjectId>,
 ) -> Result<Vec<(StoredInstructionItem, Standing)>, StorageError> {
+    skill_items_considering(read, project, None)
+}
+/// Determine the same native precedence after a proposed enablement, without changing it.
+pub(crate) fn skill_items_considering(
+    read: &dyn InstructionRead,
+    project: Option<&ProjectId>,
+    enabled: Option<(&Id, bool)>,
+) -> Result<Vec<(StoredInstructionItem, Standing)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     scopes.extend(project.map(|p| ConfigScope::Project(p.clone())));
     let mut all = Vec::new();
@@ -71,6 +79,11 @@ pub(crate) fn skill_items_in(
         if done {
             break;
         }
+    }
+    if let Some((id, enabled)) = enabled
+        && let Some(item) = all.iter_mut().find(|i| i.id == *id)
+    {
+        item.enabled = enabled;
     }
     let usable = |i: &StoredInstructionItem| i.present && i.enabled && i.active_revision.is_some();
     // A project's skill overrides a workspace skill of the same name, which overrides a shared

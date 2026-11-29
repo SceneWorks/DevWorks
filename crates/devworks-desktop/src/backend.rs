@@ -35,19 +35,21 @@ pub trait Backend: Send + Sync {
         _fingerprint: devworks_core::protocol::provider::Digest,
         _assessment: devworks_core::services::evals::failure_review::Assessment,
         _reason: String,
+        _received: ControlEpoch,
     ) -> Result<Id, String> {
         Err("Failure review unavailable".into())
     }
     fn draft_eval_improvements(
         &self,
         _drafts: devworks_engine::evals::failures::ImprovementDrafts,
+        _received: ControlEpoch,
     ) -> Result<(), String> {
         Err("Failure review unavailable".into())
     }
     fn eval_regression(&self, _id: &Id) -> Result<serde_json::Value, String> {
         Err("Evaluation monitor unavailable".into())
     }
-    fn confirm_eval_rollback(&self, _id: &Id) -> Result<(), String> {
+    fn confirm_eval_rollback(&self, _id: &Id, _received: ControlEpoch) -> Result<(), String> {
         Err("Evaluation monitor unavailable".into())
     }
 

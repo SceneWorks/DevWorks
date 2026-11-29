@@ -219,6 +219,23 @@ fn monitor_discloses_confounded_production_without_a_regression_notice() {
         );
         monitor.tick().await.unwrap();
         assert!(regressions(&*store).is_empty());
+        let observations = read(&*store, |s| {
+            s.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_monitor".into(),
+                    id: "skill".into(),
+                },
+                0,
+                20,
+            )
+        })
+        .events;
+        assert_eq!(observations.len(), 1);
+        assert!(
+            observations[0].payload["comparison"]["metrics"][0]["limitations"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
         monitor.drain().await;
     });
 }
@@ -258,6 +275,45 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
             assert!(matches!(reply,devworks_core::protocol::CommandReply::Recorded{ref receipt,..}
                 if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),"{reply:?}");
         }
+        // A newly active suite actually holds a case from a different project. Validate
+        // the general edit there under the exact current suite and preserve the case origin.
+        let cases=super::native_sources::cases(1);
+        let case=cases[0].clone();
+        write(&*store,move |tx|{
+            let check=suite();
+            let metrics=definition(&check,ComparisonDesign::Production).metrics;
+            let declared=json!({"suite":{"comparison":{"metrics":metrics,"targetMetric":"check","caseProjects":{"cases/held-out.json":{"project":"held-out-origin","caseIdentity":case.case_identity,"snapshot":case.snapshot,"fixture":case.fixture}}},"measures":[subject().subject],"checks":check.checks,"exceptions":[]}});
+            seed_revisions(tx,InstructionKind::Suite,"validation","Held-out validation",ConfigScope::Workspace,vec![(digest("initial suite"),declared.clone())])?;
+            let mut item=tx.instructions().instruction_item(&id("validation"))?.unwrap();
+            let mut latest=tx.instructions().instruction_revision(&item.id,1)?.unwrap();
+            latest.revision=2;
+            latest.content_digest=digest("actual approved case").as_str().to_owned();
+            latest.resources=json!([{"path":"cases/held-out.json","sha256":case.snapshot}]);
+            tx.instructions().insert_instruction_revision(&latest)?;
+            item.version+=1;item.active_revision=Some(2);item.latest_revision=2;
+            tx.instructions().update_instruction_item(&item)?;
+            Ok(())
+        }).unwrap();
+        let make_validated=||{
+            let mut request=make(reviews[..2].to_vec());
+            request.general.edit="revision-2".into();
+            request
+        };
+        assert!(app.draft_eval_improvements(&ctx,make_validated()).is_err());
+        let binding=read(&*store,|read|{
+            let owned=devworks_core::services::evals::monitor::applicable_suites(read,&ConfigScope::Project(project.clone()),&subject().subject)?;
+            owned.into_iter().find(|suite|suite.snapshot.id==id("validation")).unwrap().measurement.binding()
+        });
+        let pairs=super::native_sources::bound_native_receipts(&*store,&project,&cases,binding,Some("native preparation".into()),[false,true]);
+        let mut validated=make_validated();
+        validated.general_validation.push((project.clone(),pairs[0].candidate_run.clone()));
+        let result=app.draft_eval_improvements(&ctx,validated).unwrap();
+        let reply=result.into_iter().next().unwrap().unwrap();
+        let record=serde_json::to_value(&reply).unwrap();
+        let claim=record["receipt"]["decision"]["result"]["value"]["claimIds"][0].as_str().unwrap_or_else(|| panic!("{record}"));
+        let stored=read(&*store,|r|r.knowledge().knowledge_history_at(&id(claim),1)).unwrap();
+        assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["status"],"validated_on_other_project");
+        assert_eq!(stored.snapshot["valueJson"]["caseValidation"]["projects"],json!(["held-out-origin"]));
         app.shutdown().await;
     });
 }

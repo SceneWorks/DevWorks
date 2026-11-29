@@ -82,8 +82,57 @@ pub fn prepared_sources(
             &row.content_digest,
         );
     }
-    if delivery.sources.is_empty() {
-        out.push(absent("eval.skill"));
+    // A disabled item may expose a lower-precedence definition of the same name. Record
+    // what the native selection actually delivered for this logical source.
+    use crate::services::instructions::{Standing, skill_items_considering};
+    let catalog = skill_items_considering(read.instructions(), attempt.project_id.as_ref(), None)?;
+    for (item, status) in &catalog {
+        if *status != Standing::Inactive
+            || item.enabled
+            || !item.present
+            || item.confined_project.is_some()
+        {
+            continue;
+        }
+        let same_name = || {
+            catalog
+                .iter()
+                .filter(|(other, _)| other.name.eq_ignore_ascii_case(&item.name))
+        };
+        if same_name().any(|(_, status)| *status == Standing::Conflict) {
+            return Ok(None);
+        }
+        if let Some((effective, _)) = same_name().find(|(_, status)| *status == Standing::Effective)
+        {
+            let Some(selected) = delivery
+                .sources
+                .iter()
+                .find(|s| s.skill.instruction_id == effective.id)
+            else {
+                return Ok(None);
+            };
+            let n = selected.skill.revision.get();
+            let Some(actual) = read.instructions().instruction_revision(&effective.id, n)? else {
+                return Ok(None);
+            };
+            add(
+                &mut out,
+                "eval.skill",
+                item.id.clone(),
+                n,
+                &actual.content_digest,
+            );
+        } else {
+            let digest = canonical_digest(&serde_json::json!({"enabled":false,"item":item.id}))
+                .map_err(|_| super::invalid("disabled skill"))?;
+            add(
+                &mut out,
+                "eval.skill",
+                item.id.clone(),
+                item.version,
+                &digest,
+            );
+        }
     }
     if let Some(role) = role {
         let Ok(actual) = role_instructions(read.configuration(), role, attempt.project_id.as_ref())
@@ -108,23 +157,37 @@ pub fn prepared_sources(
         };
         // Instruction approval and a direct settings save can both mirror the same text.
         // The native owner journal distinguishes their independently numbered revisions.
-        let setting_digest=canonical_digest(&actual.source.value.value.0).map_err(|_|super::invalid("role material"))?;
-        let mut after=0;let mut latest=None;
-        loop{
-            let events=read.history().page(&crate::ports::storage::EventFilter::Aggregate{kind:"eval_adoption".into(),id:id.as_str().into()},after,100)?;
-            for event in events.events{
-                if event.kind=="EvalSubjectAdopted" && event.payload["scope"]==scope.key(){latest=Some(event.payload);}
+        let setting_digest = canonical_digest(&actual.source.value.value.0)
+            .map_err(|_| super::invalid("role material"))?;
+        let latest = read
+            .evals()
+            .current_eval_adoption(&id, &scope)?
+            .map(|e| e.payload);
+        let (rev, digest) = if let Some(event) = latest {
+            let candidate: super::comparison::SubjectRevision =
+                serde_json::from_value(event["subject"]["candidate"].clone())
+                    .map_err(|_| super::invalid("role adoption"))?;
+            let exact = if event["evidence"]["owner"] == "settings" {
+                candidate.revision.get() <= actual.source.revision.get()
+                    && candidate.content.as_str() == setting_digest
+            } else {
+                row.as_ref().is_some_and(|r| {
+                    r.revision == candidate.revision.get()
+                        && r.content_digest == candidate.content.as_str()
+                })
+            };
+            if !exact {
+                return Ok(None);
             }
-            if !events.has_more{break;}after=events.next_after;
-        }
-        let (rev,digest)=if let Some(event)=latest {
-            let candidate:super::comparison::SubjectRevision=serde_json::from_value(event["subject"]["candidate"].clone()).map_err(|_|super::invalid("role adoption"))?;
-            let exact=if event["evidence"]["owner"]=="settings"{
-                candidate.revision.get()<=actual.source.revision.get() && candidate.content.as_str()==setting_digest
-            }else{row.as_ref().is_some_and(|r|r.revision==candidate.revision.get() && r.content_digest==candidate.content.as_str())};
-            if !exact{return Ok(None);}
-            (candidate.revision.get(),candidate.content.as_str().to_owned())
-        }else if let Some(row)=row{(row.revision,row.content_digest)}else{(actual.source.revision.get(),setting_digest)};
+            (
+                candidate.revision.get(),
+                candidate.content.as_str().to_owned(),
+            )
+        } else if let Some(row) = row {
+            (row.revision, row.content_digest)
+        } else {
+            (actual.source.revision.get(), setting_digest)
+        };
         add(&mut out, "eval.role", id, rev, &digest);
     } else if delivery.role_instruction_digest == sha256_hex(b"") {
         out.push(absent("eval.role"));
@@ -175,7 +238,7 @@ pub fn prepared_sources(
             }
         }
     }
-    for kind in ["eval.convention", "eval.rule"] {
+    for kind in ["eval.skill", "eval.convention", "eval.rule"] {
         if !out.iter().any(|s| s.kind == kind) {
             out.push(absent(kind));
         }

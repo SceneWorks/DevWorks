@@ -1371,9 +1371,7 @@ impl NativeProviders {
                 .map_err(|_| invalid("admitted routing revision"))?;
             let route = devworks_core::fingerprint::canonical_digest(&serde_json::json!([
                 attempt.catalog_model_id,
-                model_revision,
                 connection.id,
-                connection.revision,
                 connection.account_revision,
                 prepared.identity.binding.endpoint_profile,
                 prepared.identity.upstream_model

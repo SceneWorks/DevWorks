@@ -1005,7 +1005,11 @@ impl Backend for DesktopBackend {
         fingerprint: devworks_core::protocol::provider::Digest,
         assessment: devworks_core::services::evals::failure_review::Assessment,
         reason: String,
+        received: ControlEpoch,
     ) -> Result<Id, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this failure again.".into());
+        }
         let detail = self.eval_regression(group)?;
         let decode = |key: &str| {
             detail
@@ -1035,7 +1039,11 @@ impl Backend for DesktopBackend {
     fn draft_eval_improvements(
         &self,
         drafts: devworks_engine::evals::failures::ImprovementDrafts,
+        received: ControlEpoch,
     ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review these proposals again.".into());
+        }
         use devworks_core::protocol::{CommandReply, results::DomainDecision};
         let outcomes = self
             .host
@@ -1061,7 +1069,10 @@ impl Backend for DesktopBackend {
             .eval_regression(&self.host.ctx, id)
             .map_err(|e| e.to_string())
     }
-    fn confirm_eval_rollback(&self, id: &Id) -> Result<(), String> {
+    fn confirm_eval_rollback(&self, id: &Id, received: ControlEpoch) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this rollback again.".into());
+        }
         use devworks_core::protocol::{CommandReply, results::DomainDecision};
         let result = self
             .host

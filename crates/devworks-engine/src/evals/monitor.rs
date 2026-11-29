@@ -96,16 +96,19 @@ impl EvalSupervisor {
                             cohorts.definition,
                             &cohorts.cohorts,
                         )?;
+                        if read
+                            .history()
+                            .event(&monitor::comparison_id(&adoption, &evidence)?)?
+                            .is_some()
+                        {
+                            return Ok(None);
+                        }
                         Ok(Some((evidence, read.stamp().committed_sequence)))
                     })?
                 else {
                     return Ok(());
                 };
-                if stopped()
-                    || !evidence.metrics().iter().any(|m| {
-                        m.label == comparison::EvidenceLabel::Regressed && m.limitations.is_empty()
-                    })
-                {
+                if stopped() {
                     return Ok(());
                 }
                 run_write(&*store, WriteOptions::observed(), move |tx| {
@@ -227,6 +230,8 @@ impl crate::Runtime {
             .ok_or(StorageError::ScopeDenied)?;
         let request = requests::frame(&op, revision.0, &args, id.as_str())
             .map_err(|_| StorageError::ScopeDenied)?;
-        Ok(self.command(ctx, &op, request.to_string().as_bytes()))
+        let reviewed =
+            ctx.with_eval_write_fence(monitor::EvalWriteFence::Rollback(EventId(id.clone())));
+        Ok(self.command(&reviewed, &op, request.to_string().as_bytes()))
     }
 }

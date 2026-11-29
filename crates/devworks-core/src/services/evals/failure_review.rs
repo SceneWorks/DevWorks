@@ -318,10 +318,16 @@ pub fn record_assessment(
             body: json!(review),
             calibration: None,
         })?;
-        let scope=ConfigScope::Project(project.clone());
-        let key=format!("eval.failure.assessment.{}",sample.fingerprint.as_str());
-        let current=tx.configuration().current(&scope,&key)?;
-        tx.configuration().append_revision(&scope,&key,current.map_or(1,|r|r.revision),1,json!({"review":review.id}))?;
+        let scope = ConfigScope::Project(project.clone());
+        let key = format!("eval.failure.assessment.{}", sample.fingerprint.as_str());
+        let current = tx.configuration().current(&scope, &key)?;
+        tx.configuration().append_revision(
+            &scope,
+            &key,
+            current.map_or(1, |r| r.revision),
+            1,
+            json!({"review":review.id}),
+        )?;
     }
     Ok(review)
 }
@@ -351,6 +357,7 @@ pub fn case_validation(
     read: &dyn EvalRead,
     motivating: &ProjectId,
     suites: &[ResolvedSuite],
+    unbound_cases: usize,
     draft: &CandidateDraft,
     receipts: &[(ProjectId, Id)],
 ) -> Result<CaseValidation, StorageError> {
@@ -361,7 +368,11 @@ pub fn case_validation(
         .iter()
         .flat_map(|s| s.case_projects.values())
         .any(|c| &c.project != motivating);
-    let unknown = suites.iter().map(|s| s.unknown_case_projects).sum();
+    let unknown = unbound_cases
+        + suites
+            .iter()
+            .map(|s| s.unknown_case_projects)
+            .sum::<usize>();
     for (project, id) in receipts {
         let receipt = super::trial::load_receipt(read, project, id)?
             .ok_or_else(|| invalid("unknown validation trial receipt"))?;

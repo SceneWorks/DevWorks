@@ -1,5 +1,5 @@
 //! Immutable eval reports, stored separately from the session and the work they measure.
-use super::{EventRecord, StorageError};
+use super::{ConfigScope, EventRecord, StorageError};
 use crate::protocol::records::IndexRunRecord;
 use crate::protocol::{Id, ProjectId};
 use serde_json::Value;
@@ -62,6 +62,11 @@ pub struct EvalMonitorSession {
 }
 
 pub trait EvalRead {
+    fn current_eval_adoption(
+        &self,
+        source: &Id,
+        scope: &ConfigScope,
+    ) -> Result<Option<EventRecord>, StorageError>;
     fn eval_adoptions(
         &self,
         after: i64,

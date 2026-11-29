@@ -28,7 +28,7 @@ fn native_receipts(
     bound_native_receipts(store, project, cases, binding, None, [false, true])
 }
 
-fn bound_native_receipts(
+pub(super) fn bound_native_receipts(
     store: &dyn ApplicationStore,
     project: &ProjectId,
     cases: &[FrozenCase],
@@ -130,7 +130,7 @@ fn text(candidate: bool) -> &'static str {
     }
 }
 
-fn cases(n: usize) -> Vec<FrozenCase> {
+pub(super) fn cases(n: usize) -> Vec<FrozenCase> {
     (0..n)
         .map(|index| FrozenCase {
             id: id(&format!("native-case-{index}")),

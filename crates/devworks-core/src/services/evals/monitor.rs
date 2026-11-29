@@ -59,50 +59,30 @@ pub fn applicable_suites(
     scope: &ConfigScope,
     subject: &crate::protocol::records::EvalSubjectRef,
 ) -> Result<Vec<ResolvedSuite>, StorageError> {
+    Ok(suites_and_unbound_cases(snapshot, scope, subject)?.0)
+}
+
+pub fn suites_and_unbound_cases(
+    snapshot: &dyn ReadSnapshot,
+    scope: &ConfigScope,
+    subject: &crate::protocol::records::EvalSubjectRef,
+) -> Result<(Vec<ResolvedSuite>, usize), StorageError> {
     let mut suites = Vec::new();
-    let mut scopes = vec![ConfigScope::Workspace];
-    if let Some(project) = scope.project_id() {
-        scopes.push(ConfigScope::Project(project.clone()));
-    }
-    if scope.repository_id().is_some() {
-        scopes.push(scope.clone());
-    }
-    let mut after = None;
-    loop {
-        let page = snapshot.instructions().instruction_items(
-            &InstructionFilter {
-                kind: Some(InstructionKind::Suite),
-                scopes: scopes.clone(),
-                name: None,
-            },
-            after.as_ref(),
-            MAX_PAGE,
-        )?;
-        let more = page.len() == usize::from(MAX_PAGE);
-        after = page.last().map(|item| item.id.clone());
-        for item in &page {
-            let Some(number) = item.active_revision else {
-                continue;
-            };
-            let Some(revision) = snapshot
-                .instructions()
-                .instruction_revision(&item.id, number)?
-            else {
-                continue;
-            };
-            if item.origin==InstructionOrigin::Package && !crate::services::instructions::package_suites::active_for_scope(snapshot.packages(),scope,&revision)?{continue;}
-            let Some(suite) = measurement::resolve(item, &revision)? else {
-                continue;
-            };
-            if suite.measures.iter().any(|s| json!(s) == json!(subject)) {
-                suites.push(suite)
-            }
-        }
-        if !more {
-            break;
+    let mut unknown = 0;
+    for (item, revision) in super::adoption::applicable_suites(snapshot, scope, subject)? {
+        if let Some(suite) = measurement::resolve(&item, &revision)? {
+            suites.push(suite);
+        } else {
+            unknown += revision
+                .resources
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["path"].as_str().is_some_and(|p| p.starts_with("cases/")))
+                .count();
         }
     }
-    Ok(suites)
+    Ok((suites, unknown))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,6 +121,126 @@ fn review(operation: &str, arguments: Value) -> RollbackProposal {
     }
 }
 
+/// Additional native command preconditions. The gateway performs the normal operation
+/// admission and verifies this evidence in the same writer transaction as the owning service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvalWriteFence {
+    Rollback(EventId),
+    Draft {
+        project: crate::protocol::ProjectId,
+        assessments: Vec<(String, Id)>,
+        subjects: Vec<(Value, Value)>,
+    },
+}
+
+fn suite_versions(rows: Vec<(StoredInstructionItem, StoredInstructionRevision)>) -> Value {
+    json!(
+        rows.into_iter()
+            .map(|(item, rev)| (item.id, rev.revision, rev.content_digest))
+            .collect::<Vec<_>>()
+    )
+}
+impl EvalWriteFence {
+    pub fn draft(
+        read: &dyn ReadSnapshot,
+        project: &crate::protocol::ProjectId,
+        reviews: &[super::failure_review::ReviewedFailure],
+        subjects: &[crate::protocol::records::EvalSubjectRef],
+    ) -> Result<Self, StorageError> {
+        let scope = ConfigScope::Project(project.clone());
+        let mut bindings = Vec::new();
+        for subject in subjects {
+            bindings.push((
+                json!(subject),
+                suite_versions(super::adoption::applicable_suites(read, &scope, subject)?),
+            ));
+        }
+        Ok(Self::Draft {
+            project: project.clone(),
+            assessments: reviews
+                .iter()
+                .map(|r| (r.fingerprint.as_str().to_owned(), r.id.clone()))
+                .collect(),
+            subjects: bindings,
+        })
+    }
+    pub(crate) fn holds(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        ctx: &crate::context::InvocationContext,
+        operation: &str,
+    ) -> Result<bool, StorageError> {
+        if ctx.principal_kind() != crate::context::PrincipalKind::Human || ctx.root_id().is_some() {
+            return Ok(false);
+        }
+        match self {
+            Self::Rollback(id) => {
+                let Some(event) = tx.history().event(id)? else {
+                    return Ok(false);
+                };
+                if event.aggregate_kind != "eval_regression"
+                    || event.kind != "EvalRegressionObserved"
+                    || ctx
+                        .project_id()
+                        .is_some_and(|scope| event.project_id.as_ref() != Some(scope))
+                {
+                    return Ok(false);
+                }
+                let adopted = serde_json::from_value(event.payload["adoption"].clone())
+                    .map_err(|_| invalid("regression adoption"))?;
+                let Some(journal) = tx.history().event(&adopted)? else {
+                    return Ok(false);
+                };
+                let Some(change) = Adoption::from_event(journal)? else {
+                    return Ok(false);
+                };
+                if tx
+                    .evals()
+                    .current_eval_adoption(&change.subject.source_id, &change.scope)?
+                    .is_none_or(|current| current.id != change.event.id)
+                {
+                    return Ok(false);
+                }
+                Ok(event.payload["rollback"]["operation"] == operation
+                    && json!(rollback_proposal(tx, &change)?) == event.payload["rollback"])
+            }
+            Self::Draft {
+                project,
+                assessments,
+                subjects,
+            } => {
+                if operation != "knowledge.record" || ctx.project_id().is_some_and(|p| p != project)
+                {
+                    return Ok(false);
+                }
+                let scope = ConfigScope::Project(project.clone());
+                for (key, id) in assessments {
+                    if !tx
+                        .configuration()
+                        .current(&scope, &format!("eval.failure.assessment.{key}"))?
+                        .is_some_and(|r| r.body["review"] == json!(id))
+                    {
+                        return Ok(false);
+                    }
+                }
+                for (subject, expected) in subjects {
+                    let subject = serde_json::from_value(subject.clone())
+                        .map_err(|_| invalid("reviewed suite subject"))?;
+                    if suite_versions(super::adoption::applicable(
+                        &mut super::adoption::Reader::Write(tx),
+                        &scope,
+                        &subject,
+                    )?) != *expected
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
 pub fn rollback_proposal(
     tx: &mut dyn WriteTransaction,
     a: &Adoption,
@@ -163,6 +263,14 @@ pub fn rollback_proposal(
             let Some(item) = tx.instructions().instruction_item(id)? else {
                 return Ok(conflict("Instruction is no longer present in this scope"));
             };
+            if item.kind == InstructionKind::Skill
+                && matches!(
+                    a.event.payload["provenance"].as_str(),
+                    Some("InstructionEnabled" | "InstructionDisabled")
+                )
+            {
+                return skill_enablement(tx, a, &item);
+            }
             let matches = match item.kind {
                 InstructionKind::Skill => matches!(subject.subject.kind, EvalSubjectKind::Skill),
                 InstructionKind::Role => matches!(subject.subject.kind, EvalSubjectKind::Role),
@@ -248,6 +356,82 @@ pub fn rollback_proposal(
             "The package owner has not supplied a guarded rollback for this contribution",
         ),
     })
+}
+
+fn skill_enablement(
+    tx: &mut dyn WriteTransaction,
+    a: &Adoption,
+    item: &StoredInstructionItem,
+) -> Result<RollbackProposal, StorageError> {
+    use crate::services::instructions::{Standing, skill_items_considering};
+    let observed = &a.event.payload["evidence"];
+    if item.scope != a.scope
+        || item.name != a.subject.subject.name.0
+        || !item.present
+        || item.confined_project.is_some()
+        || item.enabled != (a.event.payload["provenance"] == "InstructionEnabled")
+    {
+        return Ok(conflict("Skill enablement or its ownership changed"));
+    }
+    for (enabled, expected, version) in [
+        (
+            item.enabled,
+            &observed["activeInstruction"],
+            &a.subject.candidate,
+        ),
+        (
+            !item.enabled,
+            &observed["previousInstruction"],
+            &a.subject.baseline,
+        ),
+    ] {
+        let rows = skill_items_considering(
+            tx.instructions(),
+            item.scope.project_id(),
+            Some((&item.id, enabled)),
+        )?;
+        let named = rows
+            .iter()
+            .filter(|(other, _)| other.name.eq_ignore_ascii_case(&item.name));
+        if named
+            .clone()
+            .any(|(_, status)| *status == Standing::Conflict)
+        {
+            return Ok(conflict(
+                "The scoped skill name now has conflicting definitions",
+            ));
+        }
+        let selected = named
+            .filter(|(_, status)| *status == Standing::Effective)
+            .map(|(row, _)| row)
+            .next();
+        if let Some(row) = selected {
+            if json!(row.id) != *expected
+                || row.active_revision != Some(version.revision.get())
+                || !tx
+                    .instructions()
+                    .instruction_revision(&row.id, version.revision.get())?
+                    .is_some_and(|r| r.content_digest == version.content.as_str())
+            {
+                return Ok(conflict(
+                    "Changing enablement would select a different instruction revision",
+                ));
+            }
+        } else if !expected.is_null()
+            || enabled
+            || version.revision.get() != item.version
+            || canonical_digest(&json!({"enabled":false,"item":item.id})).as_deref()
+                != Ok(version.content.as_str())
+        {
+            return Ok(conflict(
+                "The disabled instruction differs from its reviewed state",
+            ));
+        }
+    }
+    Ok(review(
+        "skills.set_enabled",
+        json!({"instructionId":item.id,"enabled":!item.enabled,"expectedRevision":item.latest_revision.to_string()}),
+    ))
 }
 
 /// Restore only the single reviewed key, preserving both inheritance and unrelated edits in the layer.
@@ -459,6 +643,31 @@ fn lesson_proposal(
             "Stored rule content no longer matches the adoption",
         ));
     }
+    if old.snapshot["lifecycle"] == now.snapshot["lifecycle"]
+        && claim.lifecycle == "Active"
+        && old.snapshot["lesson"]["ruleState"] != now.snapshot["lesson"]["ruleState"]
+    {
+        let mut restored = now.snapshot.clone();
+        restored["lesson"]["ruleState"] = old.snapshot["lesson"]["ruleState"].clone();
+        if super::adoption::knowledge::rule_content(&restored) == subject.baseline.content.as_str()
+        {
+            let state = old.snapshot["lesson"]["ruleState"].as_str();
+            let action = match state {
+                Some("Effective") => Some("Effective"),
+                Some("Rejected") => Some("Reject"),
+                Some("Proposed") if now.snapshot["lesson"]["ruleState"] == "Candidate" => {
+                    Some("Propose")
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                return Ok(review(
+                    "knowledge.promote",
+                    json!({"claimId":id,"expectedRevision":claim.revision.to_string(),"destination":scope,"action":action,"reason":"Restore the reviewed lesson rule revision after a measured regression"}),
+                ));
+            }
+        }
+    }
     if old.snapshot["lifecycle"] != now.snapshot["lifecycle"]
         || old.snapshot["lesson"]["ruleState"] != now.snapshot["lesson"]["ruleState"]
     {
@@ -515,65 +724,86 @@ pub fn cohorts(
 ) -> Result<Option<MonitorCohorts>, StorageError> {
     let adopted = a.event.created_at_ms;
     let end = snapshot.stamp().now_ms;
-    let start = adopted.saturating_sub(end.saturating_sub(adopted)).max(0);
-    if start >= adopted || adopted >= end {
+    let mut duration = (end.saturating_sub(adopted))
+        .min(adopted)
+        .min(7 * 24 * 60 * 60 * 1000);
+    if duration <= 0 {
         return Ok(None);
     }
     let binding = suite.measurement.binding()?;
-    let mut ungraded = Vec::new();
-    let mut load = |from, until| -> Result<Option<ProductionCohort>, StorageError> {
-        let rows = snapshot.evals().eval_monitor_sessions(
+    if snapshot
+        .evals()
+        .current_eval_adoption(&a.subject.source_id, &a.scope)?
+        .is_none_or(|current| current.id != a.event.id)
+    {
+        return Ok(None);
+    }
+    let (before, after) = loop {
+        let before = snapshot.evals().eval_monitor_sessions(
             a.scope.project_id(),
-            from,
-            until,
+            adopted - duration,
+            adopted,
             binding.as_str(),
         )?;
-        if rows.len() > 1000 {
+        let after = snapshot.evals().eval_monitor_sessions(
+            a.scope.project_id(),
+            end - duration,
+            end,
+            binding.as_str(),
+        )?;
+        if before.len() <= 1000 && after.len() <= 1000 {
+            break (before, after);
+        }
+        duration /= 2;
+        if duration == 0 {
             return Ok(None);
         }
-        let mut runs = Vec::new();
-        for row in rows {
-            let Some(session) = snapshot.sessions().session(&row.session)? else {
-                return Err(invalid("unknown production session"));
-            };
-            if !super::automatic::automatically_eligible(snapshot.runs(), &session)? {
-                continue;
-            }
-            if let Some(repo) = a.scope.repository_id() {
-                if !snapshot
-                    .sessions()
-                    .session_repository_scope(&row.session)?
-                    .contains(repo)
-                {
+    };
+    let mut ungraded = Vec::new();
+    let mut load =
+        |from, until, rows: Vec<EvalMonitorSession>| -> Result<ProductionCohort, StorageError> {
+            let mut runs = Vec::new();
+            for row in rows {
+                let Some(session) = snapshot.sessions().session(&row.session)? else {
+                    return Err(invalid("unknown production session"));
+                };
+                if !super::automatic::automatically_eligible(snapshot.runs(), &session)? {
                     continue;
                 }
+                if let Some(repo) = a.scope.repository_id() {
+                    if !snapshot
+                        .sessions()
+                        .session_repository_scope(&row.session)?
+                        .contains(repo)
+                    {
+                        continue;
+                    }
+                }
+                if row.report.is_none() {
+                    ungraded.push(row.session.clone())
+                }
+                runs.push(ProductionRun {
+                    source: WorkSource::Session {
+                        session_id: row.session,
+                    },
+                    stratum: CohortStratum {
+                        task_kind: BoundedText(row.task_kind),
+                        task_size: BoundedText(format!("{} transcript steps", row.steps)),
+                        model: BoundedText(row.model),
+                        routing: BoundedText(row.routing),
+                    },
+                    report: row.report.map(|report_id| RecordedGrade { report_id }),
+                    prior_report: None,
+                });
             }
-            if row.report.is_none() {
-                ungraded.push(row.session.clone())
-            }
-            runs.push(ProductionRun {
-                source: WorkSource::Session {
-                    session_id: row.session,
-                },
-                stratum: CohortStratum {
-                    task_kind: BoundedText(row.task_kind),
-                    task_size: BoundedText(format!("{} transcript steps", row.steps)),
-                    model: BoundedText(row.model),
-                    routing: BoundedText(row.routing),
-                },
-                report: row.report.map(|report_id| RecordedGrade { report_id }),
-                prior_report: None,
-            });
-        }
-        Ok(Some(ProductionCohort {
-            from_ms: Counter::new(from).map_err(invalid)?,
-            until_ms: Counter::new(until).map_err(invalid)?,
-            runs,
-        }))
-    };
-    let (Some(baseline), Some(candidate)) = (load(start, adopted)?, load(adopted, end)?) else {
-        return Ok(None);
-    };
+            Ok(ProductionCohort {
+                from_ms: Counter::new(from).map_err(invalid)?,
+                until_ms: Counter::new(until).map_err(invalid)?,
+                runs,
+            })
+        };
+    let baseline = load(adopted - duration, adopted, before)?;
+    let candidate = load(end - duration, end, after)?;
     let overlap = if !matches!(a.subject.subject.kind, EvalSubjectKind::Routing)
         && !baseline.runs.is_empty()
         && !candidate.runs.is_empty()
@@ -607,12 +837,48 @@ pub fn cohorts(
     }))
 }
 
+/// Persist the first observed period for each distinct set of source reports, comparison
+/// strata and measurement outcomes. Merely moving the wall clock does not create history.
+pub fn comparison_id(a: &Adoption, e: &ComparisonEvidence) -> Result<EventId, StorageError> {
+    let key = canonical_digest(&json!([
+        "production-comparison",
+        a.event.id,
+        e.definition().binding()?,
+        e.baseline().reports,
+        e.candidate().reports,
+        e.baseline().strata,
+        e.candidate().strata,
+        e.metrics(),
+        e.overlapping_changes(),
+        e.recorded_revision_changes()
+    ]))
+    .map_err(|_| invalid("production comparison identity"))?;
+    Ok(EventId(Id::new(key).map_err(invalid)?))
+}
+
 pub fn publish(
     tx: &mut dyn WriteTransaction,
     a: &Adoption,
     suite: &ResolvedSuite,
     evidence: &ComparisonEvidence,
 ) -> Result<(), StorageError> {
+    let observed = comparison_id(a, evidence)?;
+    if tx.history().event(&observed)?.is_some() {
+        return Ok(());
+    }
+    let actor = tx.store().host_actor.clone();
+    tx.history().append(NewEvent {
+        id: observed.clone(),
+        actor,
+        project_id: a.event.project_id.clone(),
+        root_id: None,
+        operation_id: None,
+        aggregate_kind: "eval_monitor".into(),
+        aggregate_id: a.subject.source_id.as_str().into(),
+        aggregate_revision: a.subject.candidate.revision.get(),
+        kind: "EvalProductionComparisonObserved".into(),
+        payload: json!({"adoption":a.event.id,"comparison":evidence}),
+    })?;
     let regressed: Vec<_> = evidence
         .metrics()
         .iter()
@@ -644,7 +910,7 @@ pub fn publish(
             aggregate_id: a.subject.source_id.as_str().into(),
             aggregate_revision: a.subject.candidate.revision.get(),
             kind: "EvalRegressionObserved".into(),
-            payload: json!({"adoption":a.event.id,"comparison":evidence,"rollback":proposal}),
+            payload: json!({"adoption":a.event.id,"observation":observed,"comparison":evidence,"rollback":proposal}),
         })?;
     }
     notifications::publish(

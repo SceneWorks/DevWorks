@@ -79,7 +79,7 @@ pub fn applicable_suites(
     applicable(&mut Reader::Snapshot(read), scope, subject)
 }
 
-fn applicable(
+pub(super) fn applicable(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
     subject: &EvalSubjectRef,

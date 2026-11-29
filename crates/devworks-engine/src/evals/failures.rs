@@ -114,7 +114,11 @@ impl Runtime {
         drafts: ImprovementDrafts,
     ) -> Result<[CommandOutcome; 2], StorageError> {
         let bad = |s: &str| StorageError::InvalidRecord(s.to_owned());
-        if !(2..=32).contains(&drafts.reviews.len())
+        if [&drafts.general, &drafts.local].iter().any(|draft| {
+            draft.subject.name.0.trim().is_empty()
+                || draft.edit.trim().is_empty()
+                || draft.rationale.trim().is_empty()
+        }) || !(2..=32).contains(&drafts.reviews.len())
             || drafts.general_validation.len() > 128
             || drafts.local_validation.len() > 128
             || !matches!(
@@ -143,8 +147,16 @@ impl Runtime {
                     .ok_or(StorageError::ScopeDenied)?;
                 let review: ReviewedFailure =
                     serde_json::from_value(row).map_err(|_| bad("invalid stored review"))?;
-                let latest=read.configuration().current(&ConfigScope::Project(drafts.project.clone()),&format!("eval.failure.assessment.{}",review.fingerprint.as_str()))?;
-                if latest.as_ref().is_none_or(|entry|entry.body["review"]!=json!(id)){return Err(bad("A later failure assessment supersedes this review"));}
+                let latest = read.configuration().current(
+                    &ConfigScope::Project(drafts.project.clone()),
+                    &format!("eval.failure.assessment.{}", review.fingerprint.as_str()),
+                )?;
+                if latest
+                    .as_ref()
+                    .is_none_or(|entry| entry.body["review"] != json!(id))
+                {
+                    return Err(bad("A later failure assessment supersedes this review"));
+                }
                 if review.id != *id
                     || review.project != drafts.project
                     || review.assessment != Assessment::ObservedBehavior
@@ -224,15 +236,32 @@ impl Runtime {
                         }
                     }
                 }
-                let suites = monitor::applicable_suites(
+                let (mut suites, mut unknown) = monitor::suites_and_unbound_cases(
                     read,
                     &ConfigScope::Project(drafts.project.clone()),
                     &draft.subject,
                 )?;
+                if general
+                    && let Some(review) = reviews.first()
+                    && json!(review.subject) != json!(draft.subject)
+                {
+                    let (motivating_suites, unbound) = monitor::suites_and_unbound_cases(
+                        read,
+                        &ConfigScope::Project(drafts.project.clone()),
+                        &review.subject,
+                    )?;
+                    unknown += unbound;
+                    for suite in motivating_suites {
+                        if !suites.iter().any(|s| s.snapshot.id == suite.snapshot.id) {
+                            suites.push(suite);
+                        }
+                    }
+                }
                 let validation = failure_review::case_validation(
                     read.evals(),
                     &drafts.project,
                     &suites,
+                    unknown,
                     &draft,
                     receipts,
                 )?;
@@ -257,14 +286,30 @@ impl Runtime {
                 let binding = devworks_core::registry::find("knowledge.record")
                     .and_then(|d| d.revisions.iter().max())
                     .ok_or_else(|| bad("Knowledge command unavailable"))?;
-                requests::frame("knowledge.record", binding.0, &value, &key)
-                    .map_err(|_| bad("invalid knowledge draft request"))
+                let frame = requests::frame("knowledge.record", binding.0, &value, &key)
+                    .map_err(|_| bad("invalid knowledge draft request"))?;
+                let mut subjects = vec![draft.subject.clone()];
+                if let Some(review) = reviews.first()
+                    && json!(review.subject) != json!(draft.subject)
+                {
+                    subjects.push(review.subject.clone());
+                }
+                Ok::<_, StorageError>((
+                    frame,
+                    monitor::EvalWriteFence::draft(read, &drafts.project, &reviews, &subjects)?,
+                ))
             };
             Ok([
                 prepare(&drafts.general, true, &drafts.general_validation)?,
                 prepare(&drafts.local, false, &drafts.local_validation)?,
             ])
         })?;
-        Ok(frames.map(|frame| self.command(ctx, "knowledge.record", frame.to_string().as_bytes())))
+        Ok(frames.map(|(frame, fence)| {
+            self.command(
+                &ctx.with_eval_write_fence(fence),
+                "knowledge.record",
+                frame.to_string().as_bytes(),
+            )
+        }))
     }
 }

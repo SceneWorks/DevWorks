@@ -672,6 +672,15 @@ impl UseCases {
                     handler.clone(),
                     options,
                     Some(Arc::new(move |tx, ctx, input| {
+                        if let Some(fence) = ctx.eval_write_fence()
+                            && !fence.holds(tx, ctx, input.operation())?
+                        {
+                            return Ok(Some(crate::kernel::failure::Refusal::new(
+                                crate::protocol::DomainErrorCode::SourceChanged,
+                                "evaluation_review",
+                                None,
+                            )));
+                        }
                         runs::implementation_tool_refusal(tx, ctx, input, control.as_deref())
                     })),
                 );

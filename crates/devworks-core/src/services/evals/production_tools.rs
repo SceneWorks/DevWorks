@@ -100,7 +100,22 @@ pub fn record(
                 revision: knowledge::convention_revision(tx.conventions(), &actual)?,
             });
         }
-        OperationResult::SkillsRead { .. } => {}
+        OperationResult::SkillsRead { value } => {
+            let Some(row) = tx
+                .instructions()
+                .instruction_revision(&value.id, value.revision.get())?
+            else {
+                return Ok(());
+            };
+            if row.content != json!(value.content) {
+                return Ok(());
+            }
+            loaded.push(LoadedRevision {
+                category: "eval.skill".into(),
+                id: value.id.clone(),
+                revision: super::adoption::revision(row.revision, &row.content_digest)?,
+            });
+        }
         _ => return Ok(()),
     }
     for row in claims {

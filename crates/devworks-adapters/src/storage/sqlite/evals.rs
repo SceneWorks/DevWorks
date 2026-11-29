@@ -161,11 +161,17 @@ fn mcp_runs<P: rusqlite::Params>(
 macro_rules! eval_reads {
     ($type:ty) => {
         impl EvalRead for $type {
+            fn current_eval_adoption(&self, source: &Id, scope: &ConfigScope) -> Result<Option<EventRecord>, StorageError> {
+                let row=db(self.conn.query_row(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE aggregate_kind='eval_adoption' AND aggregate_id=?1 AND kind='EvalSubjectAdopted' AND json_extract(payload_json,'$.scope')=?2 ORDER BY seq DESC LIMIT 1"),params![source.as_str(),scope.key()],event_row).optional())?;
+                row.map(event_of).transpose()
+            }
             fn eval_adoptions(&self, after: i64, through: i64, limit: u16) -> Result<Vec<EventRecord>, StorageError> {
                 page_limit(limit)?;
                 let mut stmt = db(self.conn.prepare_cached(&format!(
                     "SELECT {EVENT_COLUMNS} FROM events WHERE aggregate_kind='eval_adoption'
-                     AND kind='EvalSubjectAdopted' AND seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
+                     AND kind='EvalSubjectAdopted' AND seq>?1 AND seq<=?2
+                     AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.aggregate_kind='eval_adoption' AND newer.aggregate_id=events.aggregate_id AND newer.kind='EvalSubjectAdopted' AND newer.seq>events.seq AND newer.seq<=?2 AND json_extract(newer.payload_json,'$.scope')=json_extract(events.payload_json,'$.scope'))
+                     ORDER BY seq LIMIT ?3"
                 )))?;
                 let rows = db(stmt.query_map(params![after,through,limit], event_row))?;
                 db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(event_of).collect()
