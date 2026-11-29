@@ -1065,6 +1065,24 @@ impl EmbeddingRepository for Unmodelled {
     }
 }
 impl EvalRead for Unmodelled {
+    fn session_eval_events(
+        &self,
+        _: &Id,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<EventRecord>, StorageError> {
+        unmodelled()
+    }
+    fn unlinked_package_skill_reads(
+        &self,
+        _: Option<&ProjectId>,
+        _: i64,
+        _: i64,
+    ) -> Result<bool, StorageError> {
+        unmodelled()
+    }
     fn mcp_command_event(
         &self,
         _: &ProjectId,
@@ -3564,6 +3582,28 @@ impl SessionRead for Unmodelled {
         unmodelled()
     }
     fn entries(&self, _: &Id, _: i64, _: u16) -> Result<Vec<StoredEntry>, StorageError> {
+        unmodelled()
+    }
+    fn eval_entries(
+        &self,
+        _: &Id,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<StoredEntry>, StorageError> {
+        unmodelled()
+    }
+    fn has_entry_in_period(&self, _: &Id, _: i64, _: i64) -> Result<bool, StorageError> {
+        unmodelled()
+    }
+    fn eval_context_boundary(
+        &self,
+        _: &Id,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<StoredContextSource>, StorageError> {
         unmodelled()
     }
     fn entry_exists(&self, _: &Id, _: &Id) -> Result<bool, StorageError> {

@@ -161,6 +161,31 @@ fn mcp_runs<P: rusqlite::Params>(
 macro_rules! eval_reads {
     ($type:ty) => {
         impl EvalRead for $type {
+            fn session_eval_events(
+                &self, session: &Id, start_ms: i64, end_ms: i64, after: i64, limit: u16,
+            ) -> Result<Vec<EventRecord>, StorageError> {
+                page_limit(limit)?;
+                let mut stmt = db(self.conn.prepare_cached(&format!(
+                    "SELECT {EVENT_COLUMNS} FROM events
+                     WHERE aggregate_kind='eval_session' AND aggregate_id=?1
+                       AND seq>?2 AND created_at>=?3 AND created_at<?4 ORDER BY seq LIMIT ?5",
+                )))?;
+                let rows = db(stmt.query_map(params![session.as_str(),after,start_ms,end_ms,limit], event_row))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(event_of).collect()
+            }
+
+            fn unlinked_package_skill_reads(
+                &self, project: Option<&ProjectId>, start_ms: i64, end_ms: i64,
+            ) -> Result<bool, StorageError> {
+                db(db(self.conn.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM events
+                     WHERE aggregate_kind='package' AND kind='PackageBrokerCallStarted'
+                       AND project_id IS ?1 AND created_at>=?2 AND created_at<?3
+                       AND json_extract(payload_json,'$.operation')='skills.read'
+                       AND json_extract(payload_json,'$.evalLinked') IS NOT 1 LIMIT 1)",
+                ))?.query_row(params![project.map(|project| project.0.as_str()),start_ms,end_ms], |row| row.get(0)))
+            }
+
             fn mcp_command_event(
                 &self,
                 project: &ProjectId,

@@ -2,11 +2,10 @@
 use super::{EvalService, attribution, invalid};
 use crate::ports::storage::{
     ApplicationStore, EventFilter, MAX_PAGE, ReadOptions, ReadSnapshot, SessionPosition,
-    SessionRead, SessionScope, StorageError, StoredContextSource, StoredEntry, StoredSession,
-    read_snapshot,
+    SessionScope, StorageError, StoredContextSource, StoredEntry, StoredSession, read_snapshot,
 };
 use crate::protocol::provider::{ArtifactRef, TranscriptBody};
-use crate::protocol::{Id, ProjectId, Revision};
+use crate::protocol::{EventId, Id, ProjectId, Revision};
 use crate::providers::context::ProviderContext;
 use crate::services::artifacts::ArtifactService;
 use crate::settings::catalog::AgentRole;
@@ -18,6 +17,20 @@ pub const PROVIDER_RESULT_AGGREGATE: &str = "provider_result";
 pub const PROVIDER_RESULT_KIND: &str = "ProviderResultRecorded";
 pub const SKILL_READ_FIELD: &str = "evalSkillRead";
 pub const CONTEXT_FIELD: &str = "evalContext";
+pub const ELIGIBILITY_FIELD: &str = "evalSkillEligibility";
+pub const REVISIONS_FIELD: &str = "evalRevisions";
+pub const EVAL_SESSION_AGGREGATE: &str = "eval_session";
+pub const NATIVE_CONTEXT_KIND: &str = "EvalNativeContextObserved";
+pub const PACKAGE_SKILL_READ_KIND: &str = "EvalPackageSkillReadObserved";
+
+/// The settings source applied to the loaded role, admitted route, and running build.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordedNativeRevisions {
+    pub role_revision: Option<String>,
+    pub routing_revision: String,
+    pub app_revision: String,
+}
 const PROVIDER_CONTEXT_LIMIT: u64 = 8 * 1024 * 1024;
 const SKILL_READ_LIMIT: u64 = 64 * 1024;
 
@@ -49,6 +62,34 @@ impl PartialOrd for SkillRevision {
     }
 }
 
+/// The scope and revisions independently qualified by the native instruction guard.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillEligibility {
+    pub project_id: Option<ProjectId>,
+    pub revisions: Vec<SkillRevision>,
+}
+
+impl SkillEligibility {
+    pub fn from_selection(
+        project_id: Option<ProjectId>,
+        stamp: Option<&crate::providers::instructions::SkillStamp>,
+    ) -> Self {
+        Self {
+            project_id,
+            revisions: stamp
+                .into_iter()
+                .flat_map(|stamp| &stamp.skills)
+                .map(|entry| SkillRevision {
+                    instruction_id: entry.instruction_id.clone(),
+                    revision: Revision::new(entry.revision)
+                        .expect("validated selected skill revision"),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordedSkillRead {
@@ -70,8 +111,7 @@ pub fn is_skill_read(capability: &str) -> bool {
 pub struct RecordedProviderContext {
     pub sources: Vec<RecordedSkillSource>,
     pub token_estimate: u64,
-    pub role_revision: String,
-    pub context_revision: String,
+    pub role_instruction_digest: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -90,8 +130,6 @@ pub enum SkillDisposition {
 
 impl RecordedProviderContext {
     pub fn from_material(context: &ProviderContext) -> Self {
-        use sha2::{Digest as _, Sha256};
-
         let guide_count: usize = context
             .instruction_stamps
             .iter()
@@ -102,20 +140,13 @@ impl RecordedProviderContext {
             .instructions
             .len()
             .saturating_sub(guide_count + usize::from(context.skill_stamp.is_some()));
-        let digest = |blocks: &[crate::providers::context::TextBlock], role_only| {
-            let mut hash = Sha256::new();
-            for block in blocks {
-                if role_only && block.text == crate::providers::instructions::TOOL_WINDOW_NOTICE {
-                    continue;
-                }
-                hash.update((block.text.len() as u64).to_be_bytes());
-                hash.update(block.text.as_bytes());
-            }
-            hash.finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
+        let prefix: Vec<_> = context.instructions[..prefix_count]
+            .iter()
+            .filter(|block| block.text != crate::providers::instructions::TOOL_WINDOW_NOTICE)
+            .map(|block| block.text.as_str())
+            .collect();
+        let role_instruction_digest =
+            crate::fingerprint::sha256_hex(prefix.join("\n\n").as_bytes());
         Self {
             sources: context
                 .skill_stamp
@@ -136,8 +167,7 @@ impl RecordedProviderContext {
                 .iter()
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
-            role_revision: digest(&context.instructions[..prefix_count], true),
-            context_revision: digest(&context.instructions, false),
+            role_instruction_digest,
         }
     }
 }
@@ -167,6 +197,7 @@ pub struct SkillDeliveryReport {
     pub scope: SkillDeliveryScope,
     pub source_watermark: i64,
     pub native_sessions: u64,
+    pub eligibility_evidence_unavailable: u64,
     // An external command is a durable coverage unit. DevWorks has no external session ID.
     pub external_mcp_records_evidence_unavailable: u64,
     pub delivery_evidence_unavailable: u64,
@@ -212,6 +243,7 @@ pub struct AlwaysOnContext {
 #[derive(Default)]
 struct SessionEvidence {
     eligible: BTreeSet<SkillRevision>,
+    eligibility_complete: bool,
     delivered: BTreeSet<SkillRevision>,
     opened: BTreeSet<SkillRevision>,
     unknown_opening: HashSet<Id>,
@@ -226,8 +258,24 @@ struct SessionEvidence {
 }
 
 impl SessionEvidence {
-    fn add_sources(&mut self, sources: impl IntoIterator<Item = RecordedSkillSource>) {
+    fn add_sources(
+        &mut self,
+        selection: Option<SkillEligibility>,
+        sources: impl IntoIterator<Item = RecordedSkillSource>,
+    ) {
+        self.eligibility_complete &= selection.is_some();
+        let eligible =
+            selection.map(|selection| selection.revisions.into_iter().collect::<BTreeSet<_>>());
+        if let Some(eligible) = &eligible {
+            self.eligible.extend(eligible.iter().cloned());
+        }
         for source in sources {
+            if eligible
+                .as_ref()
+                .is_some_and(|selected| !selected.contains(&source.skill))
+            {
+                continue;
+            }
             self.eligible.insert(source.skill.clone());
             if matches!(
                 source.disposition,
@@ -244,6 +292,36 @@ impl SessionEvidence {
             Some(previous) => previous.retain(|skill| omissions.contains(skill)),
             None => self.observed_omissions = Some(omissions),
         }
+    }
+
+    fn add_native_observation(
+        &mut self,
+        observation: ProviderObservation,
+    ) -> Result<(), StorageError> {
+        let Some(delivery) = observation.delivery else {
+            self.add_sources(observation.eligibility, []);
+            self.incomplete_delivery(BTreeSet::new());
+            self.context_complete = false;
+            return Ok(());
+        };
+        let mut skills: Vec<_> = delivery
+            .sources
+            .iter()
+            .map(|source| source.skill.clone())
+            .collect();
+        skills.sort_unstable();
+        self.add_sources(observation.eligibility, delivery.sources);
+        if let (Some(role), Some(revisions)) = (observation.role, observation.revisions)
+            && let Some(role_revision) = revisions.role_revision
+        {
+            let identity = crate::fingerprint::canonical_digest(&serde_json::json!({
+                "skills": skills, "route": revisions.routing_revision, "app": revisions.app_revision,
+            })).map_err(|_| invalid("recorded context revision identity"))?;
+            self.add_context(role, role_revision, identity, delivery.token_estimate);
+        } else {
+            self.context_complete = false;
+        }
+        Ok(())
     }
 
     fn add_context(
@@ -282,32 +360,37 @@ fn source_row(source: &StoredContextSource) -> Option<RecordedSkillSource> {
     })
 }
 
-fn recorded_source_rows(
-    read: &dyn SessionRead,
-    session: &Id,
-    epoch: i64,
-) -> Result<Vec<StoredContextSource>, StorageError> {
-    let mut after = 0;
-    let mut rows = Vec::new();
-    loop {
-        let page = read.context_sources(session, epoch, after, MAX_PAGE)?;
-        let Some(last) = page.last() else {
-            return Ok(rows);
-        };
-        if last.ordinal <= after {
-            return Err(invalid("context source cursor did not advance"));
-        }
-        after = last.ordinal;
-        let more = page.len() == usize::from(MAX_PAGE);
-        rows.extend(
-            page.into_iter().filter(|row| {
-                row.kind.starts_with("eval.") || row.kind == attribution::MANIFEST_KIND
-            }),
-        );
-        if !more {
-            return Ok(rows);
-        }
+struct ProviderObservation {
+    role: Option<Id>,
+    eligibility: Option<SkillEligibility>,
+    delivery: Option<RecordedProviderContext>,
+    revisions: Option<RecordedNativeRevisions>,
+}
+
+fn decode_provider_observation(
+    event: &crate::ports::storage::EventRecord,
+    session: &StoredSession,
+) -> Option<ProviderObservation> {
+    if event.kind != PROVIDER_RESULT_KIND
+        || event.project_id != session.project_id
+        || event.payload["sessionId"].as_str() != Some(session.id.as_str())
+    {
+        return None;
     }
+    let role = event.payload["evalRole"]
+        .as_str()
+        .and_then(|role| Id::new(role).ok());
+    let eligibility =
+        serde_json::from_value::<SkillEligibility>(event.payload[ELIGIBILITY_FIELD].clone())
+            .ok()
+            .filter(|selection| selection.project_id == session.project_id);
+    let delivery = serde_json::from_value(event.payload[CONTEXT_FIELD].clone()).ok();
+    Some(ProviderObservation {
+        role,
+        eligibility,
+        delivery,
+        revisions: serde_json::from_value(event.payload[REVISIONS_FIELD].clone()).ok(),
+    })
 }
 
 fn provider_context(
@@ -316,7 +399,7 @@ fn provider_context(
     entry: &StoredEntry,
     attempt: &Id,
     artifacts: Option<&ArtifactService>,
-) -> Result<Option<(Option<Id>, RecordedProviderContext)>, StorageError> {
+) -> Result<Option<ProviderObservation>, StorageError> {
     let page = snapshot.history().page(
         &EventFilter::Aggregate {
             kind: PROVIDER_RESULT_AGGREGATE.into(),
@@ -339,13 +422,8 @@ fn provider_context(
     }) else {
         return Ok(None);
     };
-    if event.payload["sessionId"].as_str() == Some(session.id.as_str())
-        && let Ok(context) = serde_json::from_value(event.payload[CONTEXT_FIELD].clone())
-    {
-        let role = event.payload["evalRole"]
-            .as_str()
-            .and_then(|role| Id::new(role).ok());
-        return Ok(Some((role, context)));
+    if let Some(observation) = decode_provider_observation(event, session) {
+        return Ok(Some(observation));
     }
 
     // Before compact projections were recorded, the provider result and the admission
@@ -382,10 +460,12 @@ fn provider_context(
     if context.validate().is_err() {
         return Ok(None);
     }
-    Ok(Some((
-        provider_role(&bound.role),
-        RecordedProviderContext::from_material(&context),
-    )))
+    Ok(Some(ProviderObservation {
+        role: provider_role(&bound.role),
+        eligibility: None,
+        delivery: Some(RecordedProviderContext::from_material(&context)),
+        revisions: None,
+    }))
 }
 
 fn recorded_bytes(
@@ -563,6 +643,120 @@ impl EvalService {
     }
 }
 
+impl EvalService {
+    pub(super) fn skill_delivery_query(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+        ctx: &crate::context::InvocationContext,
+        input: &crate::operations::evals::SkillDeliveryReportInput,
+    ) -> Result<(crate::protocol::results::OperationResult, i64), crate::services::kernel::Failure>
+    {
+        use crate::protocol::{
+            data::DataScope, records::*, results::OperationResult, support::Limit,
+        };
+        use crate::services::{
+            cursor::{CursorBinding, slice},
+            kernel::{counter, label, not_found, project_visible},
+        };
+
+        let (scope, scope_key, scope_revision) = match &input.scope {
+            DataScope::Workspace if project_visible(ctx, None) => {
+                (SkillDeliveryScope::Workspace, "workspace", 1)
+            }
+            DataScope::Workspace => return Err(StorageError::ScopeDenied.into()),
+            DataScope::Project { project_id } => {
+                let Some(revision) = snapshot
+                    .sessions()
+                    .project_scope_revision(project_id)?
+                    .filter(|_| project_visible(ctx, Some(project_id)))
+                else {
+                    return Err(not_found("project", &project_id.0).into());
+                };
+                (
+                    SkillDeliveryScope::Project(project_id.clone()),
+                    project_id.0.as_str(),
+                    revision,
+                )
+            }
+        };
+        let period = SkillDeliveryPeriod {
+            start_ms: input.start_ms.get(),
+            end_ms: input.end_ms.get(),
+        };
+        if period.start_ms >= period.end_ms {
+            return Err(invalid("skill delivery requires a nonempty period").into());
+        }
+        let report = report(snapshot, &scope, period, self.recorded_artifacts.as_deref())?;
+        let count = |value: u64| counter(value.min(i64::MAX as u64) as i64);
+        let coverage = EvalSkillDeliveryCoverage {
+            native_sessions: count(report.native_sessions),
+            eligibility_evidence_unavailable: count(report.eligibility_evidence_unavailable),
+            external_mcp_records_evidence_unavailable: count(
+                report.external_mcp_records_evidence_unavailable,
+            ),
+            delivery_evidence_unavailable: count(report.delivery_evidence_unavailable),
+            opening_evidence_unavailable: count(report.opening_evidence_unavailable),
+            always_on_evidence_unavailable: count(report.always_on_evidence_unavailable),
+        };
+        let skills = report
+            .skills
+            .into_iter()
+            .map(|row| EvalSkillDeliveryRow::Skill {
+                instruction_id: row.skill.instruction_id,
+                revision: row.skill.revision,
+                eligible_sessions: count(row.eligible_sessions),
+                delivery_observed_sessions: count(row.delivery_observed_sessions),
+                delivered_sessions: count(row.delivered_sessions),
+                opening_observed_sessions: count(row.opening_observed_sessions),
+                opened_sessions: count(row.opened_sessions),
+                unreachable: row.unreachable,
+                unused: row.unused,
+            });
+        let roles = report.always_on.into_iter().map(|row| {
+            let role_revision = match row.revision {
+                AlwaysOnRevision::Exact { revision } => Some(label(&revision, "unknown")),
+                AlwaysOnRevision::Mixed => None,
+            };
+            EvalSkillDeliveryRow::AlwaysOn {
+                role: row.role,
+                mixed: role_revision.is_none(),
+                role_revision,
+                session_count: count(row.session_count),
+                median_tokens_times_two: count((row.median_tokens * 2.0) as u64),
+                min_tokens: count(row.min_tokens),
+                max_tokens: count(row.max_tokens),
+            }
+        });
+        let watermark = report.source_watermark.to_string();
+        let start = period.start_ms.to_string();
+        let end = period.end_ms.to_string();
+        let binding = CursorBinding::new(
+            ctx,
+            "evals.skill_delivery_report",
+            &[scope_key, &watermark, &start, &end],
+            scope_revision,
+        );
+        let mut request = input.page.clone();
+        request.limit = Limit::new(request.limit.get().min(64)).expect("report page");
+        let page = slice(&binding, skills.chain(roles).collect(), &request)?;
+        Ok((
+            OperationResult::EvalsSkillDeliveryReport {
+                value: EvalSkillDeliveryPage {
+                    scope: input.scope.clone(),
+                    start_ms: input.start_ms.clone(),
+                    end_ms: input.end_ms.clone(),
+                    source_watermark: counter(report.source_watermark),
+                    coverage,
+                    items: page.items,
+                    next_cursor: page.next_cursor,
+                    has_more: page.has_more,
+                },
+            },
+            scope_revision,
+        ))
+    }
+}
+
 fn report(
     snapshot: &dyn ReadSnapshot,
     scope: &SkillDeliveryScope,
@@ -581,6 +775,7 @@ fn report(
         scope: scope.clone(),
         source_watermark: snapshot.stamp().committed_sequence,
         native_sessions: 0,
+        eligibility_evidence_unavailable: 0,
         external_mcp_records_evidence_unavailable: if workspace_only {
             0
         } else {
@@ -597,6 +792,7 @@ fn report(
     let mut skills = BTreeMap::<SkillRevision, SkillCounts>::new();
     let mut groups = BTreeMap::<(String, AlwaysOnRevision), Vec<u64>>::new();
     let mut after = None;
+    let mut legacy_package = BTreeMap::new();
     let read = snapshot.sessions();
     loop {
         let page = read.sessions(&native_scope, None, after.as_ref(), MAX_PAGE)?;
@@ -606,18 +802,32 @@ fn report(
             id: session.id.clone(),
         });
         for session in page {
-            if session.created_at_ms >= period.end_ms
-                || (session.created_at_ms < period.start_ms
-                    && read
-                        .last_entry_at_ms(&session.id)?
-                        .is_none_or(|time| time < period.start_ms))
-            {
+            if session.created_at_ms >= period.end_ms {
                 continue;
             }
-            let Some(evidence) = session_evidence(snapshot, &session, period, artifacts)? else {
+            let Some(mut evidence) = session_evidence(snapshot, &session, period, artifacts)?
+            else {
                 continue;
             };
+            let project_key = session
+                .project_id
+                .as_ref()
+                .map(|project| project.0.as_str().to_owned());
+            let unlinked_packages = match legacy_package.get(&project_key) {
+                Some(seen) => *seen,
+                None => {
+                    let seen = snapshot.evals().unlinked_package_skill_reads(
+                        session.project_id.as_ref(),
+                        period.start_ms,
+                        period.end_ms,
+                    )?;
+                    legacy_package.insert(project_key, seen);
+                    seen
+                }
+            };
+            evidence.unknown_opening_target |= unlinked_packages;
             result.native_sessions += 1;
+            result.eligibility_evidence_unavailable += u64::from(!evidence.eligibility_complete);
             result.delivery_evidence_unavailable += u64::from(!evidence.delivery_complete);
             result.opening_evidence_unavailable += u64::from(
                 !evidence.opening_complete
@@ -714,20 +924,92 @@ fn session_evidence(
 ) -> Result<Option<SessionEvidence>, StorageError> {
     let read = snapshot.sessions();
     let mut evidence = SessionEvidence {
+        eligibility_complete: true,
         delivery_complete: true,
         context_complete: true,
         opening_complete: true,
         ..Default::default()
     };
-    let mut active = period.contains(session.created_at_ms);
-    let mut after = 0;
-    let mut saw_turn = false;
+    let mut active = period.contains(session.created_at_ms)
+        || read.has_entry_in_period(&session.id, period.start_ms, period.end_ms)?;
     let mut attempts = HashSet::new();
-    let mut source_epoch = None;
-    let mut source_rows = Vec::new();
+    let mut saw_turn = false;
+    let mut after = 0;
+    loop {
+        let page = snapshot.evals().session_eval_events(
+            &session.id,
+            period.start_ms,
+            period.end_ms,
+            after,
+            MAX_PAGE,
+        )?;
+        let more = page.len() == usize::from(MAX_PAGE);
+        for event in page {
+            if event.sequence <= after {
+                return Err(invalid("session evaluation history cursor did not advance"));
+            }
+            after = event.sequence;
+            if event.project_id != session.project_id {
+                continue;
+            }
+            active = true;
+            if event.kind == NATIVE_CONTEXT_KIND {
+                saw_turn = true;
+                let attempt = event.payload["attemptId"]
+                    .as_str()
+                    .and_then(|id| Id::new(id).ok());
+                let result = event.payload["providerResultId"]
+                    .as_str()
+                    .and_then(|id| Id::new(id).ok());
+                if let (Some(attempt), Some(result)) = (attempt, result)
+                    && let Some(provider) = snapshot.history().event(&EventId(result))?
+                    && provider.operation_id == event.operation_id
+                    && provider.actor == event.actor
+                    && provider.aggregate_id == attempt.as_str()
+                    && let Some(observation) = decode_provider_observation(&provider, session)
+                    && attempts.insert(attempt)
+                {
+                    evidence.add_native_observation(observation)?;
+                } else {
+                    evidence.eligibility_complete = false;
+                    evidence.incomplete_delivery(BTreeSet::new());
+                    evidence.context_complete = false;
+                }
+            } else if event.kind == PACKAGE_SKILL_READ_KIND {
+                let mut observed = serde_json::from_value::<RecordedSkillRead>(
+                    event.payload[SKILL_READ_FIELD].clone(),
+                )
+                .ok();
+                if let Some(target) = observed.as_mut().filter(|target| target.revision.is_none())
+                    && let Some(operation) = event.operation_id
+                    && let Some(row) = snapshot.operations().operation(&operation)?
+                    && let Some(attempt) = row.latest_attempt()
+                {
+                    target.revision = attempt
+                        .observations
+                        .iter()
+                        .rev()
+                        .find_map(|value| {
+                            serde_json::from_value::<RecordedSkillRead>(
+                                value[SKILL_READ_FIELD].clone(),
+                            )
+                            .ok()
+                        })
+                        .filter(|result| result.instruction_id == target.instruction_id)
+                        .and_then(|result| result.revision);
+                }
+                record_opened(&mut evidence, observed);
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    after = 0;
     let mut recorded_boundaries = HashSet::new();
     loop {
-        let page = read.entries(&session.id, after, MAX_PAGE)?;
+        let page =
+            read.eval_entries(&session.id, period.start_ms, period.end_ms, after, MAX_PAGE)?;
         let Some(last) = page.last() else { break };
         if last.sequence <= after {
             return Err(invalid("transcript cursor did not advance"));
@@ -735,9 +1017,6 @@ fn session_evidence(
         after = last.sequence;
         let more = page.len() == usize::from(MAX_PAGE);
         for entry in page {
-            if !period.contains(entry.created_at_ms) {
-                continue;
-            }
             active = true;
             let attempt = match entry.kind.as_str() {
                 "AssistantAttempt" => entry.body["attemptId"].as_str(),
@@ -750,37 +1029,22 @@ fn session_evidence(
             {
                 saw_turn = true;
                 if let Some(attempt) = attempt
-                    && let Some((role, context)) =
+                    && let Some(observation) =
                         provider_context(snapshot, session, &entry, &attempt, artifacts)?
                 {
                     attempts.insert(attempt);
-                    evidence.add_sources(context.sources);
-                    if let Some(role) = role {
-                        evidence.add_context(
-                            role,
-                            context.role_revision,
-                            context.context_revision,
-                            context.token_estimate,
-                        );
-                    } else {
-                        evidence.context_complete = false;
-                    }
+                    evidence.add_native_observation(observation)?;
                 } else {
-                    if source_epoch != Some(entry.context_epoch) {
-                        source_rows = recorded_source_rows(read, &session.id, entry.context_epoch)?;
-                        source_epoch = Some(entry.context_epoch);
-                    }
-                    let effective = source_rows
-                        .iter()
-                        .filter(|row| row.sequence <= entry.sequence)
-                        .map(|row| row.sequence)
-                        .max();
+                    // A source boundary is never larger than the host append bound plus
+                    // one lookahead. This leaves oversized history explicitly unavailable.
+                    let rows = read.eval_context_boundary(
+                        &session.id,
+                        entry.context_epoch,
+                        entry.sequence,
+                        129,
+                    )?;
+                    let effective = rows.first().map(|row| row.sequence);
                     if recorded_boundaries.insert((entry.context_epoch, effective)) {
-                        let rows: Vec<_> = source_rows
-                            .iter()
-                            .filter(|row| Some(row.sequence) == effective)
-                            .cloned()
-                            .collect();
                         let skill_sources: Vec<_> = rows.iter().filter_map(source_row).collect();
                         let omissions = skill_sources
                             .iter()
@@ -789,7 +1053,7 @@ fn session_evidence(
                             })
                             .map(|source| source.skill.clone())
                             .collect();
-                        evidence.add_sources(skill_sources);
+                        evidence.add_sources(None, skill_sources);
                         use crate::protocol::records::EvalRevisionContext;
                         if let EvalRevisionContext::Exact { sources, .. } =
                             attribution::evaluate(&rows, entry.context_epoch)?
@@ -840,34 +1104,42 @@ fn session_evidence(
                 if !is_skill_read(tool_call.capability_id.as_str()) {
                     continue;
                 }
-                if let Some(mut observed) = skill_read(snapshot, session, &tool_call, artifacts)? {
-                    resolve_opened_revision(
-                        snapshot,
-                        session,
-                        &tool_call,
-                        &mut observed,
-                        artifacts,
-                    )?;
-                    if let Some(revision) = observed.revision {
-                        evidence.opened.insert(SkillRevision {
-                            instruction_id: observed.instruction_id,
-                            revision,
-                        });
-                    } else {
-                        evidence.unknown_opening.insert(observed.instruction_id);
-                    }
-                } else {
-                    evidence.unknown_opening_target = true;
+                let mut observed = skill_read(snapshot, session, &tool_call, artifacts)?;
+                if let Some(value) = &mut observed {
+                    resolve_opened_revision(snapshot, session, &tool_call, value, artifacts)?;
                 }
+                record_opened(&mut evidence, observed);
             }
         }
         if !more {
             break;
         }
     }
+    evidence.eligibility_complete &= saw_turn;
     evidence.delivery_complete &= saw_turn;
     evidence.context_complete &= saw_turn;
     // Without a witnessed native turn, silence in the transcript is not a proven absence.
     evidence.opening_complete &= saw_turn;
     Ok(active.then_some(evidence))
+}
+
+fn record_opened(evidence: &mut SessionEvidence, observed: Option<RecordedSkillRead>) {
+    match observed {
+        Some(RecordedSkillRead {
+            instruction_id,
+            revision: Some(revision),
+        }) => {
+            evidence.opened.insert(SkillRevision {
+                instruction_id,
+                revision,
+            });
+        }
+        Some(RecordedSkillRead {
+            instruction_id,
+            revision: None,
+        }) => {
+            evidence.unknown_opening.insert(instruction_id);
+        }
+        None => evidence.unknown_opening_target = true,
+    }
 }

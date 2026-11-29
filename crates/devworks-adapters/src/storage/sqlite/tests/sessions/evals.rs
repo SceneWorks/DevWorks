@@ -832,9 +832,13 @@ fn measured_turn(
         payload: json!({
             "sessionId": session, "attemptId": attempt, "binding": binding(),
             "turnStartSequence": first - 1, "evalRole": "worker",
+            "evalSkillEligibility": {"projectId":"project-a","revisions":
+                sources.iter().map(|(id, revision, _)| json!({
+                    "instructionId": id, "revision": revision,
+                })).collect::<Vec<_>>()},
+            "evalRevisions": {"roleRevision":"role-7","routingRevision":context_revision,"appRevision":"app-1"},
             "evalContext": {
-                "tokenEstimate": tokens, "roleRevision": "role-7",
-                "contextRevision": context_revision,
+                "tokenEstimate": tokens, "roleInstructionDigest": format!("prompt-{tokens}"),
                 "sources": sources.iter().map(|(id, revision, disposition)| json!({
                     "skill": {"instructionId": id, "revision": revision},
                     "disposition": disposition,
@@ -1144,4 +1148,136 @@ fn skill_delivery_report_uses_the_recorded_result_for_an_unversioned_read() {
     let new = &report.skills[1];
     assert_eq!(new.skill.revision.get(), 2);
     assert_eq!(new.opened_sessions, 1);
+}
+
+#[test]
+fn skill_delivery_query_is_authorized_bounded_and_ignores_out_of_period_payloads() {
+    use devworks_core::protocol::records::EvalSkillDeliveryRow;
+
+    let fx = fixture();
+    append_values(
+        &fx,
+        "old",
+        vec![assistant("outside the period", false)],
+        vec![],
+    );
+    // A bad historical payload outside the declared period must never be decoded by this query.
+    fx.store.with_writer_connection(|connection| {
+        super::super::super::conn::db(connection.execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             UPDATE transcript_chunks SET payload_json='invalid' WHERE session_id='session-a' AND seq=1;
+             PRAGMA ignore_check_constraints=OFF;",
+        ))
+    }).unwrap();
+    fx.h.set_now(T0 + 2);
+    measured_turn(
+        &fx,
+        "session-a",
+        "new",
+        "route-1",
+        10,
+        &[("skill-a", "1", "Included"), ("skill-b", "1", "Omitted")],
+        vec![],
+    );
+    let query = |ctx: &InvocationContext, project_id: &str, cursor: Option<&str>| {
+        let mut page = json!({"limit":1});
+        if let Some(cursor) = cursor {
+            page["cursor"] = json!(cursor);
+        }
+        fx.raw_query(ctx, "evals.skill_delivery_report", json!({
+            "protocol":"1.0-draft.1","mode":"Query","schemaRevision":36,"queryId":"report-query",
+            "body":{"kind":"evals.skill_delivery_report","scope":{"kind":"Project","projectId":project_id},
+                "startMs":(T0+1).to_string(),"endMs":(T0+3).to_string(),"page":page}
+        }))
+    };
+    let user = fx.user();
+    let worker = fx.worker("agent-p", "session-a");
+    for caller in [&user, &worker] {
+        let OperationResult::EvalsSkillDeliveryReport { value } =
+            result(query(caller, "project-a", None))
+        else {
+            panic!("expected skill delivery report")
+        };
+        assert_eq!(value.coverage.native_sessions.get(), 1);
+        assert_eq!(value.coverage.delivery_evidence_unavailable.get(), 0);
+        assert_eq!(value.items.0.len(), 1);
+        assert!(matches!(
+            value.items.0[0],
+            EvalSkillDeliveryRow::Skill { .. }
+        ));
+        assert!(value.has_more);
+        let cursor = value.next_cursor.as_ref().unwrap();
+        let OperationResult::EvalsSkillDeliveryReport { value: next } =
+            result(query(caller, "project-a", Some(&cursor.0)))
+        else {
+            panic!("expected next page")
+        };
+        assert_ne!(
+            serde_json::to_value(&value.items).unwrap(),
+            serde_json::to_value(next.items).unwrap()
+        );
+    }
+    assert!(matches!(
+        query(&worker, "project-b", None),
+        DomainQueryReply::Rejected { .. }
+    ));
+}
+
+#[test]
+fn skill_delivery_context_groups_use_route_and_app_witnesses_instead_of_prompt_bytes() {
+    use devworks_core::services::evals::skill_delivery::{
+        AlwaysOnRevision, SkillDeliveryPeriod, SkillDeliveryScope,
+    };
+
+    let fx = fixture();
+    fx.seed_session("session-app", "agent-a", Some("root-a"));
+    fx.seed_session("session-stable", "agent-a", Some("root-a"));
+    for (session, attempt, route, tokens) in [
+        ("session-a", "route-before", "route-1", 10),
+        ("session-a", "route-after", "route-2", 10),
+        ("session-app", "app-before", "route-1", 10),
+        ("session-app", "app-after", "route-1", 10),
+        ("session-stable", "prompt-short", "route-1", 10),
+        ("session-stable", "prompt-long", "route-1", 25),
+    ] {
+        measured_turn(
+            &fx,
+            session,
+            attempt,
+            route,
+            tokens,
+            &[("skill-a", "1", "Included")],
+            vec![],
+        );
+    }
+    fx.store.with_writer_connection(|connection| {
+        super::super::super::conn::db(connection.execute(
+            "UPDATE events SET payload_json=json_set(payload_json,'$.evalRevisions.appRevision','app-2') WHERE aggregate_kind='provider_result' AND aggregate_id='app-after'",
+            [],
+        ))
+    }).unwrap();
+    let report = EvalService::new(fx.h.ids.clone(), fx.h.clock.clone())
+        .skill_delivery_report(
+            fx.store.as_ref(),
+            &SkillDeliveryScope::Project(project("project-a")),
+            SkillDeliveryPeriod {
+                start_ms: T0,
+                end_ms: T0 + 1,
+            },
+            &ReadOptions::default(),
+        )
+        .unwrap();
+    let mixed = report
+        .always_on
+        .iter()
+        .find(|group| matches!(group.revision, AlwaysOnRevision::Mixed))
+        .unwrap();
+    assert_eq!(mixed.session_count, 2);
+    let exact = report
+        .always_on
+        .iter()
+        .find(|group| matches!(group.revision, AlwaysOnRevision::Exact { .. }))
+        .unwrap();
+    assert_eq!(exact.session_count, 1);
+    assert_eq!(exact.median_tokens, 25.0);
 }

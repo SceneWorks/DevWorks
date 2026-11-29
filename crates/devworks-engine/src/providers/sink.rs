@@ -845,15 +845,18 @@ impl OwnedInferenceSink for ProviderSink {
         let context = self.context.clone();
         let current = attempt.clone();
         let store = self.store.clone();
-        let eval_context = if self.detached == Detached::No
-            && self.last_sequence.is_some()
-            && (200..300).contains(&self.http_status)
-        {
-            self.prepared.recorded_context.clone()
+        let eval_context =
+            if self.detached == Detached::No && (200..300).contains(&self.http_status) {
+                self.prepared.recorded_context.clone()
+            } else {
+                None
+            };
+        let skill_eligibility = if self.detached == Detached::No {
+            self.prepared.skill_eligibility.clone()
         } else {
             None
         };
-        let role = if eval_context.is_none() {
+        let role = if eval_context.is_none() && skill_eligibility.is_none() {
             None
         } else if context.workspace_reply().is_some() {
             Some(
@@ -866,15 +869,16 @@ impl OwnedInferenceSink for ProviderSink {
             // Admission already bound this role to the caller's authority revision.
             skill_delivery::provider_role(&current.role)
         };
+        let eval_revisions = self.prepared.recorded_revisions.clone();
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &current)?;
             let event = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
-                id: event,
-                actor: current.actor_id,
-                project_id: current.project_id,
-                root_id: current.execution_root_id,
-                operation_id: Some(current.operation_id),
+                id: event.clone(),
+                actor: current.actor_id.clone(),
+                project_id: current.project_id.clone(),
+                root_id: current.execution_root_id.clone(),
+                operation_id: Some(current.operation_id.clone()),
                 aggregate_kind: skill_delivery::PROVIDER_RESULT_AGGREGATE.into(),
                 aggregate_id: current.attempt_id.as_str().into(),
                 aggregate_revision: 1,
@@ -885,6 +889,8 @@ impl OwnedInferenceSink for ProviderSink {
                     "sessionId": current.session_id,
                     "evalRole": role,
                     (skill_delivery::CONTEXT_FIELD): eval_context,
+                    (skill_delivery::ELIGIBILITY_FIELD): skill_eligibility,
+                    (skill_delivery::REVISIONS_FIELD): eval_revisions,
                     "binding": result.binding,
                     "turnStartSequence": result.turn_start_sequence,
                     "sourceContext": result.source_context,
@@ -895,6 +901,23 @@ impl OwnedInferenceSink for ProviderSink {
                     "retryAtMs": result.retry_at_ms
                 }),
             })?;
+            if let Some(session) = current.session_id
+                && (eval_context.is_some() || skill_eligibility.is_some())
+            {
+                let observation = EventId(tx.new_id(IdKind::Event));
+                tx.history().append(NewEvent {
+                    id: observation,
+                    actor: current.actor_id,
+                    project_id: current.project_id,
+                    root_id: current.execution_root_id,
+                    operation_id: Some(current.operation_id),
+                    aggregate_kind: skill_delivery::EVAL_SESSION_AGGREGATE.into(),
+                    aggregate_id: session.as_str().into(),
+                    aggregate_revision: 1,
+                    kind: skill_delivery::NATIVE_CONTEXT_KIND.into(),
+                    payload: json!({"providerResultId":event,"attemptId":current.attempt_id}),
+                })?;
+            }
             Ok(())
         })
     }

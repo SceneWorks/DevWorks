@@ -4904,6 +4904,55 @@
         "has_more": "bool"
       }
     },
+  "EvalSkillDeliveryCoverage": {
+    "kind": "record",
+    "fields": {
+      "native_sessions": "Counter",
+      "eligibility_evidence_unavailable": "Counter",
+      "external_mcp_records_evidence_unavailable": "Counter",
+      "delivery_evidence_unavailable": "Counter",
+      "opening_evidence_unavailable": "Counter",
+      "always_on_evidence_unavailable": "Counter"
+    }
+  },
+  "EvalSkillDeliveryRow": {
+    "kind": "union",
+    "variants": {
+      "Skill": {
+        "instruction_id": "Id",
+        "revision": "Revision",
+        "eligible_sessions": "Counter",
+        "delivery_observed_sessions": "Counter",
+        "delivered_sessions": "Counter",
+        "opening_observed_sessions": "Counter",
+        "opened_sessions": "Counter",
+        "unreachable": "bool",
+        "unused": "bool"
+      },
+      "AlwaysOn": {
+        "role": "Id",
+        "role_revision": "?Label",
+        "mixed": "bool",
+        "session_count": "Counter",
+        "median_tokens_times_two": "Counter",
+        "min_tokens": "Counter",
+        "max_tokens": "Counter"
+      }
+    }
+  },
+  "EvalSkillDeliveryPage": {
+    "kind": "record",
+    "fields": {
+      "scope": "DataScope",
+      "start_ms": "Counter",
+      "end_ms": "Counter",
+      "source_watermark": "Counter",
+      "coverage": "EvalSkillDeliveryCoverage",
+      "items": "Rows<EvalSkillDeliveryRow>",
+      "next_cursor": "?Cursor",
+      "has_more": "bool"
+    }
+  },
     "EvalMcpCommandSource": {
       "kind": "record",
       "fields": {
@@ -12437,6 +12486,21 @@
       "rules": "Grade a recorded incoming MCP command of the selected project from its committed decision and exact journal evidence. Retain explicit outcomes and coverage in an immutable report. Recheck the exact evidence and project access in the write transaction.",
       "introducedRevision": 35
     },
+  "evals.skill_delivery_report": {
+    "operation": "evals.skill_delivery_report",
+    "mode": "Query",
+    "fields": {
+      "scope": "DataScope",
+      "start_ms": "Counter",
+      "end_ms": "Counter",
+      "page": "PageRequest"
+    },
+    "result": "EvalSkillDeliveryPage",
+    "effect": "Local",
+    "authority": "Scoped",
+    "rules": "Measure recorded skill eligibility, delivery and reads, and always-on context estimates for one visible workspace or project during a half-open UTC period. Outputs are paged from one read-only history snapshot. Missing native evidence and external MCP command records remain visible in coverage. No inference.",
+    "introducedRevision": 36
+  },
     "evals.mcp_results": {
       "operation": "evals.mcp_results",
       "mode": "Query",
@@ -12813,6 +12877,9 @@
     ],
     "evals.grade_mcp_command": [
       35
+    ],
+    "evals.skill_delivery_report": [
+      36
     ],
     "evals.mcp_results": [
       35
@@ -14345,6 +14412,7 @@
     "evals.grade": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.grade_mcp_command": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.skill_delivery_report": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.mcp_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suites": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

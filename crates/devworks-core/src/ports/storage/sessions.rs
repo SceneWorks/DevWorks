@@ -363,6 +363,29 @@ pub trait SessionRead {
         after: i64,
         limit: u16,
     ) -> Result<Vec<StoredEntry>, StorageError>;
+    /// Pages only evaluable transcript kinds committed during the half-open time window.
+    fn eval_entries(
+        &self,
+        session: &Id,
+        start_ms: i64,
+        end_ms: i64,
+        after: i64,
+        limit: u16,
+    ) -> Result<Vec<StoredEntry>, StorageError>;
+    fn has_entry_in_period(
+        &self,
+        session: &Id,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<bool, StorageError>;
+    /// The latest applicable evaluation source boundary, with a bounded lookahead.
+    fn eval_context_boundary(
+        &self,
+        session: &Id,
+        epoch: i64,
+        through: i64,
+        limit: u16,
+    ) -> Result<Vec<StoredContextSource>, StorageError>;
     fn entry_exists(&self, session: &Id, entry_id: &Id) -> Result<bool, StorageError>;
     /// Commit time (store clock, UTC ms) of the session's latest transcript entry; `None` for
     /// an empty transcript.

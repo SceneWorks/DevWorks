@@ -198,6 +198,8 @@ pub fn prepare(
         tools,
         embedding_dimensions,
         recorded_context,
+        skill_eligibility: None,
+        recorded_revisions: None,
         session_key,
         artifact_refs: tracked.references.into_inner(),
     })

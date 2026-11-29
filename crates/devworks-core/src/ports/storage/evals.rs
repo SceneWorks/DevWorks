@@ -40,6 +40,23 @@ pub struct StoredMcpEvalRun {
 }
 
 pub trait EvalRead {
+    /// Native attempt and package skill read witnesses, indexed by the durable session.
+    fn session_eval_events(
+        &self,
+        session: &Id,
+        start_ms: i64,
+        end_ms: i64,
+        after: i64,
+        limit: u16,
+    ) -> Result<Vec<EventRecord>, StorageError>;
+    /// Older package broker records do not identify the originating session. When such a
+    /// record lies in the selected project/time, a native no-open claim lacks evidence.
+    fn unlinked_package_skill_reads(
+        &self,
+        project: Option<&ProjectId>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<bool, StorageError>;
     /// A decided command of a registered historical MCP client in the exact project.
     fn mcp_command_event(
         &self,

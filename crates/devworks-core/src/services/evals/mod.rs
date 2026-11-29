@@ -32,11 +32,12 @@ use crate::services::kernel::{
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
-pub const OPERATIONS: [&str; 4] = [
+pub const OPERATIONS: [&str; 5] = [
     "evals.grade",
     "evals.results",
     "evals.grade_mcp_command",
     "evals.mcp_results",
+    "evals.skill_delivery_report",
 ];
 /// Bounds retained evidence, never silently removes instances from coverage.
 const REPORT_BYTES: usize = 512 * 1024;
@@ -846,6 +847,9 @@ impl QueryHandler for EvalService {
         let result = (|| -> Result<_, Failure> {
             if let OperationInput::Evals(ops::Input::McpResults(input)) = query.input() {
                 return mcp::results(snapshot, ctx, input);
+            }
+            if let OperationInput::Evals(ops::Input::SkillDeliveryReport(input)) = query.input() {
+                return self.skill_delivery_query(snapshot, ctx, input);
             }
             let OperationInput::Evals(ops::Input::Results(input)) = query.input() else {
                 return Err(

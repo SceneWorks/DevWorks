@@ -4,6 +4,7 @@ use devworks_core::{
     ports::indexing::SourceTree,
     ports::storage::{ApplicationStore, StorageError, Unavailable},
     protocol::Id,
+    services::evals::skill_delivery::SkillEligibility,
 };
 use std::sync::Arc;
 
@@ -58,7 +59,7 @@ impl InstructionGuard {
         ctx: &InvocationContext,
         context: &devworks_core::providers::context::ProviderContext,
         expected: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Option<SkillEligibility>, StorageError> {
         context
             .validate()
             .map_err(|e| StorageError::InvalidRecord(format!("instruction context: {e:?}")))?;
@@ -71,7 +72,10 @@ impl InstructionGuard {
                 && expected.is_none_or(<[_]>::is_empty)
                 && ctx.worktree().is_none()
             {
-                Ok(())
+                Ok(Some(SkillEligibility::from_selection(
+                    ctx.project_id().cloned(),
+                    None,
+                )))
             } else {
                 Err(StorageError::ScopeDenied)
             };
@@ -162,14 +166,21 @@ impl InstructionGuard {
         }
         // Saved, approved or externally changed skills are adopted at a safe boundary: a context
         // bound to another skill set (or none while skills are in effect) is not dispatched.
-        if self.skills.is_some()
-            && context.skill_stamp != self.current_skills(skill_project.as_ref())?
-        {
-            return Err(StorageError::unavailable(
-                Unavailable::UnsupportedRuntime,
-                "skills changed before provider dispatch",
-            ));
-        }
+        let eligibility = if self.skills.is_some() {
+            let selected = self.current_skills(skill_project.as_ref())?;
+            if context.skill_stamp != selected {
+                return Err(StorageError::unavailable(
+                    Unavailable::UnsupportedRuntime,
+                    "skills changed before provider dispatch",
+                ));
+            }
+            Some(SkillEligibility::from_selection(
+                skill_project,
+                selected.as_ref(),
+            ))
+        } else {
+            None
+        };
         for stamp in &context.instruction_stamps {
             let current = self.resolve(ctx, &stamp.repository_id, &stamp.targets)?;
             if current.stamp() != *stamp {
@@ -179,7 +190,7 @@ impl InstructionGuard {
                 ));
             }
         }
-        Ok(())
+        Ok(eligibility)
     }
 
     pub(crate) fn resolve(

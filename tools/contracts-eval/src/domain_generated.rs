@@ -13332,6 +13332,134 @@ impl Check for EvalReportPage {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSkillDeliveryCoverage {
+    pub native_sessions: Counter,
+    pub eligibility_evidence_unavailable: Counter,
+    pub external_mcp_records_evidence_unavailable: Counter,
+    pub delivery_evidence_unavailable: Counter,
+    pub opening_evidence_unavailable: Counter,
+    pub always_on_evidence_unavailable: Counter,
+}
+impl Check for EvalSkillDeliveryCoverage {
+    fn check(&self) -> Result<(), String> {
+        self.native_sessions.check()?;
+        self.eligibility_evidence_unavailable.check()?;
+        self.external_mcp_records_evidence_unavailable.check()?;
+        self.delivery_evidence_unavailable.check()?;
+        self.opening_evidence_unavailable.check()?;
+        self.always_on_evidence_unavailable.check()?;
+        super::domain_rules::record(
+            "EvalSkillDeliveryCoverage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSkillDeliveryRow {
+    Skill {
+        instruction_id: Id,
+        revision: Revision,
+        eligible_sessions: Counter,
+        delivery_observed_sessions: Counter,
+        delivered_sessions: Counter,
+        opening_observed_sessions: Counter,
+        opened_sessions: Counter,
+        unreachable: bool,
+        unused: bool,
+    },
+    AlwaysOn {
+        role: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_revision: Option<Label>,
+        mixed: bool,
+        session_count: Counter,
+        median_tokens_times_two: Counter,
+        min_tokens: Counter,
+        max_tokens: Counter,
+    },
+}
+impl Check for EvalSkillDeliveryRow {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Skill {
+                instruction_id,
+                revision,
+                eligible_sessions,
+                delivery_observed_sessions,
+                delivered_sessions,
+                opening_observed_sessions,
+                opened_sessions,
+                unreachable,
+                unused,
+            } => {
+                instruction_id.check()?;
+                revision.check()?;
+                eligible_sessions.check()?;
+                delivery_observed_sessions.check()?;
+                delivered_sessions.check()?;
+                opening_observed_sessions.check()?;
+                opened_sessions.check()?;
+                unreachable.check()?;
+                unused.check()?;
+            }
+            Self::AlwaysOn {
+                role,
+                role_revision,
+                mixed,
+                session_count,
+                median_tokens_times_two,
+                min_tokens,
+                max_tokens,
+            } => {
+                role.check()?;
+                role_revision.check()?;
+                mixed.check()?;
+                session_count.check()?;
+                median_tokens_times_two.check()?;
+                min_tokens.check()?;
+                max_tokens.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSkillDeliveryPage {
+    pub scope: DataScope,
+    pub start_ms: Counter,
+    pub end_ms: Counter,
+    pub source_watermark: Counter,
+    pub coverage: EvalSkillDeliveryCoverage,
+    pub items: Rows<EvalSkillDeliveryRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalSkillDeliveryPage {
+    fn check(&self) -> Result<(), String> {
+        self.scope.check()?;
+        self.start_ms.check()?;
+        self.end_ms.check()?;
+        self.source_watermark.check()?;
+        self.coverage.check()?;
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        super::domain_rules::record(
+            "EvalSkillDeliveryPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvalMcpCommandSource {
     pub project_id: ProjectId,
     pub client_id: ActorId,
@@ -22632,6 +22760,14 @@ pub enum DomainQuery {
     McpServerClients { page: PageRequest },
     #[serde(rename = "evals.results")]
     EvalsResults { session_id: Id, page: PageRequest },
+    #[schemars(extend("x-since" = 36))]
+    #[serde(rename = "evals.skill_delivery_report")]
+    EvalsSkillDeliveryReport {
+        scope: DataScope,
+        start_ms: Counter,
+        end_ms: Counter,
+        page: PageRequest,
+    },
     #[schemars(extend("x-since" = 35))]
     #[serde(rename = "evals.mcp_results")]
     EvalsMcpResults {
@@ -22855,6 +22991,7 @@ impl DomainQuery {
             Self::McpServerStatus { .. } => "mcp_server.status",
             Self::McpServerClients { .. } => "mcp_server.clients",
             Self::EvalsResults { .. } => "evals.results",
+            Self::EvalsSkillDeliveryReport { .. } => "evals.skill_delivery_report",
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuites { .. } => "evals.suites",
             Self::EvalsSuite { .. } => "evals.suite",
@@ -24108,6 +24245,17 @@ impl Check for DomainQuery {
                 session_id.check()?;
                 page.check()?;
             }
+            Self::EvalsSkillDeliveryReport {
+                scope,
+                start_ms,
+                end_ms,
+                page,
+            } => {
+                scope.check()?;
+                start_ms.check()?;
+                end_ms.check()?;
+                page.check()?;
+            }
             Self::EvalsMcpResults {
                 project_id,
                 command_id,
@@ -24690,6 +24838,9 @@ impl Revisioned for DomainQuery {
                 Err("operation predates its introduction".into())
             }
             Self::AddonsInvocation { .. } if revision < 8 => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsSkillDeliveryReport { .. } if revision < 36 => {
                 Err("operation predates its introduction".into())
             }
             Self::EvalsMcpResults { .. } if revision < 35 => {
@@ -30508,6 +30659,9 @@ pub enum OperationResult {
     #[schemars(extend("x-since" = 35))]
     #[serde(rename = "evals.grade_mcp_command")]
     EvalsGradeMcpCommand { value: EvalMcpCommandReport },
+    #[schemars(extend("x-since" = 36))]
+    #[serde(rename = "evals.skill_delivery_report")]
+    EvalsSkillDeliveryReport { value: EvalSkillDeliveryPage },
     #[schemars(extend("x-since" = 35))]
     #[serde(rename = "evals.mcp_results")]
     EvalsMcpResults { value: EvalMcpCommandPage },
@@ -31011,6 +31165,7 @@ impl OperationResult {
             Self::EvalsGrade { .. } => "evals.grade",
             Self::EvalsResults { .. } => "evals.results",
             Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
+            Self::EvalsSkillDeliveryReport { .. } => "evals.skill_delivery_report",
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuites { .. } => "evals.suites",
             Self::EvalsSuite { .. } => "evals.suite",
@@ -31412,6 +31567,7 @@ impl Check for OperationResult {
             Self::EvalsGrade { value } => value.check()?,
             Self::EvalsResults { value } => value.check()?,
             Self::EvalsGradeMcpCommand { value } => value.check()?,
+            Self::EvalsSkillDeliveryReport { value } => value.check()?,
             Self::EvalsMcpResults { value } => value.check()?,
             Self::EvalsSuites { value } => value.check()?,
             Self::EvalsSuite { value } => value.check()?,
@@ -31789,6 +31945,9 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsGradeMcpCommand { .. } if revision < 35 => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSkillDeliveryReport { .. } if revision < 36 => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsMcpResults { .. } if revision < 35 => {

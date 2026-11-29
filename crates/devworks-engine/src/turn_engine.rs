@@ -772,6 +772,7 @@ impl TurnEngine {
         )
         .with_skills(self.instructions.clone())
         .verify(ctx, context, targets)
+        .map(|_| ())
     }
 
     /// The project whose skills an invocation is offered: its own, else its session's.

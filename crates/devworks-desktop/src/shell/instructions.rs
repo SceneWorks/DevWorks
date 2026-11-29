@@ -71,6 +71,7 @@ impl InstructionsCtl<'_, '_> {
     fn instruction_action(&mut self, action: InstructionAction) {
         match action {
             InstructionAction::Load => self.load_instructions(),
+            InstructionAction::MeasureSkillDelivery { next } => self.measure_skill_delivery(next),
             InstructionAction::LoadDetail => self.load_instruction_detail(),
             InstructionAction::View(revision) => self.view_instruction_revision(revision),
             InstructionAction::Save {
@@ -440,6 +441,69 @@ impl InstructionsCtl<'_, '_> {
         }
     }
 
+    fn measure_skill_delivery(&mut self, next: bool) {
+        use devworks_core::operations::{OperationInput, evals};
+        use devworks_core::protocol::{
+            Counter, data::DataScope, records::PageRequest, support::Limit,
+        };
+        let panel = self.panel();
+        if panel.skill_delivery_pending.is_some() {
+            return;
+        }
+        let (scope, start_ms, end_ms, cursor) = if next {
+            let Some(Ok(page)) = &panel.skill_delivery else {
+                return;
+            };
+            (
+                page.scope.clone(),
+                page.start_ms.clone(),
+                page.end_ms.clone(),
+                page.next_cursor.clone(),
+            )
+        } else {
+            let scope = panel
+                .selected
+                .as_ref()
+                .map_or(DataScope::Workspace, |selected| {
+                    selected.record.scope.clone()
+                });
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            let end_ms = Counter::new(now).expect("nonnegative clock");
+            let start_ms =
+                Counter::new(now.saturating_sub(7 * 86_400_000).max(0)).expect("nonnegative start");
+            (scope, start_ms, end_ms, None)
+        };
+        let token = panel.next_token();
+        let sent = self.cx.query(
+            InstructionsSlot::SkillDeliveryReport(token),
+            "Measuring recorded skill delivery",
+            "evals.skill_delivery_report",
+            move |b| {
+                iop::query(
+                    b,
+                    OperationInput::Evals(evals::Input::SkillDeliveryReport(
+                        evals::SkillDeliveryReportInput {
+                            scope,
+                            start_ms,
+                            end_ms,
+                            page: PageRequest {
+                                limit: Limit::new(32).expect("report page"),
+                                cursor,
+                            },
+                        },
+                    )),
+                )
+            },
+        );
+        if sent {
+            self.panel().skill_delivery_pending = Some(token);
+        }
+    }
+
     fn pending_for(&mut self, token: u64) -> Option<Pending> {
         self.panel().pending.clone().filter(|p| p.token == token)
     }
@@ -458,6 +522,17 @@ impl InstructionsCtl<'_, '_> {
         reply: Reply,
     ) -> Option<(InstructionsSlot, Reply)> {
         match (slot, reply) {
+            (InstructionsSlot::SkillDeliveryReport(token), Reply::Query(reply)) => {
+                let panel = self.panel();
+                if panel.skill_delivery_pending == Some(token) {
+                    panel.skill_delivery_pending = None;
+                    panel.skill_delivery = Some(match ops::query_result(reply) {
+                        Ok((devworks_core::protocol::results::OperationResult::EvalsSkillDeliveryReport { value }, _)) => Ok(value),
+                        _ => Err("Skill delivery history is unavailable. Measure again to refresh the period.".into()),
+                    });
+                }
+                return None;
+            }
             (InstructionsSlot::InstructionSkills(generation), Reply::Query(q)) => {
                 match iop::records_page(q) {
                     Ok(page) => {

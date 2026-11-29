@@ -8,12 +8,13 @@
 //! Domain-envelope inputs are the `/body` members other than the `kind` discriminator; the
 //! registry decodes a body only into the input of the operation and mode the host selected.
 //! Specialized envelopes keep their recorded candidate shape and selector.
+use crate::protocol::data::DataScope;
 use crate::protocol::provider::{ArtifactRef, Digest};
 #[allow(unused_imports)]
 use crate::protocol::records::*;
 #[allow(unused_imports)]
 use crate::protocol::support::*;
-use crate::protocol::{Id, ProjectId, Revision};
+use crate::protocol::{Counter, Id, ProjectId, Revision};
 use crate::registry::Mode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -253,6 +254,28 @@ impl Revisioned for McpResultsInput {
     fn retain_revision(&mut self, _: u32) {}
 }
 
+/// `evals.skill_delivery_report` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillDeliveryReportInput {
+    pub scope: DataScope,
+    pub start_ms: Counter,
+    pub end_ms: Counter,
+    pub page: PageRequest,
+}
+impl Check for SkillDeliveryReportInput {
+    fn check(&self) -> Result<(), String> {
+        self.scope.check()?;
+        self.start_ms.check()?;
+        self.end_ms.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SkillDeliveryReportInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
 /// An admitted input of the `evals` family, built only for the selected operation and mode.
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -278,6 +301,8 @@ pub enum Input {
     GradeMcpCommand(GradeMcpCommandInput),
     /// `evals.mcp_results` (Query).
     McpResults(McpResultsInput),
+    /// `evals.skill_delivery_report` (Query).
+    SkillDeliveryReport(SkillDeliveryReportInput),
 }
 impl Input {
     pub fn operation(&self) -> &'static str {
@@ -293,6 +318,7 @@ impl Input {
             Self::AcceptException(_) => "evals.accept_exception",
             Self::GradeMcpCommand(_) => "evals.grade_mcp_command",
             Self::McpResults(_) => "evals.mcp_results",
+            Self::SkillDeliveryReport(_) => "evals.skill_delivery_report",
         }
     }
     pub fn mode(&self) -> Mode {
@@ -308,6 +334,7 @@ impl Input {
             Self::AcceptException(_) => Mode::Command,
             Self::GradeMcpCommand(_) => Mode::Command,
             Self::McpResults(_) => Mode::Query,
+            Self::SkillDeliveryReport(_) => Mode::Query,
         }
     }
     /// The `/body` members of this input, without the `kind` discriminator.
@@ -324,6 +351,7 @@ impl Input {
             Self::AcceptException(i) => serde_json::to_value(i),
             Self::GradeMcpCommand(i) => serde_json::to_value(i),
             Self::McpResults(i) => serde_json::to_value(i),
+            Self::SkillDeliveryReport(i) => serde_json::to_value(i),
         }
     }
 }
