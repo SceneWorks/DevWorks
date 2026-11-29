@@ -60,6 +60,7 @@ pub(super) fn bound_native_receipts(
                 };
                 let receipt = TrialReceipt {
                     build: None,
+                    managed: None,
                     id: run.clone(),
                     project: project.clone(),
                     owner: ActorId(id("host")),

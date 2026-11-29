@@ -18,6 +18,16 @@ use devworks_engine::trials::{
 };
 
 #[test]
+fn managed_execution_code_reviewer_grades_the_real_report_over_both_repositories() {
+    for pull_fallback in [false, true] {
+        local_review_case(
+            false,
+            Some((pull_fallback, Some(ProjectionChange::Execute))),
+        );
+    }
+}
+
+#[test]
 fn managed_local_code_reviewer_preserves_two_real_ordered_patches() {
     local_review_case(false, Some((false, Some(ProjectionChange::Superseded))));
 }
@@ -459,10 +469,11 @@ pub(super) fn activate_native_reviewer(fx: &Fx, agents: &Arc<AgentService>) {
 
 pub(super) async fn prove_projection(
     fx: &Fx,
-    artifacts: &Arc<ArtifactService>,
+    app: &Arc<devworks_engine::Runtime>,
     fallback: bool,
     change: Option<ProjectionChange>,
 ) {
+    let artifacts = app.artifacts();
     let project = ProjectId(id("project-a"));
     let root = rid("root-f");
     let proposal = id("managed-code-review-change");
@@ -569,6 +580,18 @@ pub(super) async fn prove_projection(
         },
     })
     .unwrap();
+    if matches!(change, Some(ProjectionChange::Execute)) {
+        crate::managed_effects::execute_code_reviewer(
+            fx,
+            app.clone(),
+            &person,
+            &case,
+            proposal,
+            assignment,
+        )
+        .await;
+        return;
+    }
     let campaign = id("managed-code-review-fixture");
     let sealed = |digest: &Digest| {
         read(&*fx.store, |s| {
@@ -710,6 +733,7 @@ pub(super) async fn prove_projection(
         let selected = original.input.source_artifacts[0].reference.clone();
         let user = fx.user.clone();
         fx.tx(move |_, tx| match change {
+            ProjectionChange::Execute => unreachable!("the full execution returned above"),
             ProjectionChange::Superseded => {
                 let mut row = tx.git().code_review(&original.input.review_id)?.unwrap();
                 let prior = row.revision;

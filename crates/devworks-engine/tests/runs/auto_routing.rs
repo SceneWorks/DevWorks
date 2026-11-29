@@ -738,3 +738,34 @@ fn the_tier_survives_an_unavailable_generation_pool_and_reopen_without_reclassif
         app.shutdown().await;
     });
 }
+
+pub(super) fn price_decisions(f: &Fx) {
+    let clock = f.h.clock();
+    let auth = HostAuthority {
+        store: f.store.as_ref(),
+        clock: clock.as_ref(),
+        protected_branches: &[],
+    };
+    let gate = Gateway {
+        authority: &auth,
+        store: f.store.as_ref(),
+        ids: f.h.ids.as_ref(),
+    };
+    let cases = UseCases::new().with_prices(Arc::new(
+        devworks_core::services::prices::PriceService::new(f.h.ids.clone(), clock.clone(), false),
+    ));
+    for model in ["decision-a", "decision-b"] {
+        let prices=["Input","Output"].map(|kind|json!({"upstreamModelId":format!("{model}-upstream"),"modality":"Text","serviceTier":"Standard","chargeKind":kind,"unit":"Token","units":"1000000","amountUsd":"1"}));
+        let frame = json!({"protocol":PROTOCOL,"mode":"Command","schemaRevision":3,"requestKey":format!("test-price-{model}"),"body":{"kind":"router.price_override","modelId":model,"expectedRevision":"1","change":{"kind":"Set","tariffs":prices}}});
+        applied(
+            &cases
+                .command(
+                    &gate,
+                    &f.user,
+                    "router.price_override",
+                    frame.to_string().as_bytes(),
+                )
+                .unwrap(),
+        );
+    }
+}

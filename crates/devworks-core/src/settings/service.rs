@@ -707,6 +707,7 @@ fn stage(
         current,
         planned,
         ctx.principal_kind() == PrincipalKind::Human,
+        None,
     )? {
         doc["evaluation"] = review;
     }
@@ -795,7 +796,7 @@ pub fn approve_proposal(
     id: &Id,
     expected_revision: i64,
 ) -> Result<ProposalRecord, Failure> {
-    approve_reviewed(tx, ctx, id, expected_revision, None)
+    approve_reviewed(tx, ctx, id, expected_revision, None, None).map(|(proposal, _)| proposal)
 }
 pub(crate) fn approve_reviewed(
     tx: &mut dyn WriteTransaction,
@@ -803,7 +804,8 @@ pub(crate) fn approve_reviewed(
     id: &Id,
     expected_revision: i64,
     decision: Option<&crate::operations::approvals::RecordHumanDecisionInput>,
-) -> Result<ProposalRecord, Failure> {
+    artifacts: Option<&crate::services::artifacts::ArtifactService>,
+) -> Result<(ProposalRecord, Option<Value>), Failure> {
     require_human(tx, ctx)?;
     let p = pending(tx, id, expected_revision)?;
     let approver = ctx.principal().0.as_str();
@@ -826,11 +828,16 @@ pub(crate) fn approve_reviewed(
         &current,
         &planned,
         human,
+        Some(crate::services::evals::adoption::ManagedReview {
+            viewer: ctx,
+            proposal: &p.id,
+            artifacts,
+        }),
     )?;
-    if let Some(review) = eval
+    if let Some(review) = &eval
         && !decision.is_some_and(|i| {
             ctx.human_decision_matches(i)
-                && crate::services::evals::adoption::accepts(&review, &i.rationale.0)
+                && crate::services::evals::adoption::accepts(review, &i.rationale.0)
         })
     {
         return Err(denied("review_exact_eval_comparison"));
@@ -859,7 +866,7 @@ pub(crate) fn approve_reviewed(
         "SettingsProposalApproved",
         json!({"scope": p.scope.key(), "appliedRevision": saved.revision, "contentDigest": p.body["contentDigest"]}),
     )?;
-    Ok(decided)
+    Ok((decided, eval))
 }
 
 /// Rejects a pending proposal; the current configuration stays effective.
@@ -928,6 +935,7 @@ pub fn reconcile_proposal(
         &current,
         &planned,
         human,
+        None,
     )? {
         doc["evaluation"] = review;
     }

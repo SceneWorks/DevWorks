@@ -1329,6 +1329,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             control.clone(),
         )
         .with_catalog(ApprovalCatalog::qualified(&use_cases))
+        .with_artifacts(artifacts.clone())
         .with_owners(Arc::new(owners)),
     );
     let use_cases = use_cases

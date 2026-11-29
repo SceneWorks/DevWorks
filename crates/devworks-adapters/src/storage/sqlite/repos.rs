@@ -269,9 +269,13 @@ pub(crate) struct Snapshot<'c> {
     pub conn: &'c Connection,
     pub stamp: SnapshotStamp,
     pub host_actor: &'c ActorId,
+    pub running_image: Option<&'c devworks_core::protocol::provider::Digest>,
 }
 read_impls!(Snapshot<'_>);
 impl ReadSnapshot for Snapshot<'_> {
+    fn running_image(&self) -> Option<devworks_core::protocol::provider::Digest> {
+        self.running_image.cloned()
+    }
     fn stamp(&self) -> &SnapshotStamp {
         &self.stamp
     }

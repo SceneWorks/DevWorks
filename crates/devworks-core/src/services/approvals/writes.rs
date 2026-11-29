@@ -177,21 +177,33 @@ impl ApprovalService {
                 .current(&p.scope, "settings")?
                 .map_or(1, |c| c.revision);
             let mut before = model::settings(&p, current, true)?;
-            let human = tx.actors().actor_kind(&p.author)? == Some(PrincipalKind::Human);
-            let review = crate::services::evals::adoption::settings::review_for(
-                &mut crate::services::evals::adoption::Reader::Write(tx),
-                &p,
-                human,
-            )?;
-            crate::services::evals::adoption::instructions::attach_view(&mut before, review);
             check_review(&before, i)?;
-            let changed = if approve {
-                crate::settings::service::approve_reviewed(tx, ctx, id, expected, Some(i))
-                    .map_err(settings_failure)?
+            let (changed, evaluation) = if approve {
+                crate::settings::service::approve_reviewed(
+                    tx,
+                    ctx,
+                    id,
+                    expected,
+                    Some(i),
+                    self.artifacts.as_deref(),
+                )
+                .map_err(settings_failure)?
             } else {
-                crate::settings::service::reject_proposal(tx, ctx, id, expected)
-                    .map_err(settings_failure)?
+                let human = tx.actors().actor_kind(&p.author)? == Some(PrincipalKind::Human);
+                let evaluation = crate::services::evals::adoption::settings::review_for(
+                    &mut crate::services::evals::adoption::Reader::Write(tx),
+                    &p,
+                    human,
+                    ctx,
+                    self.artifacts.as_deref(),
+                )?;
+                (
+                    crate::settings::service::reject_proposal(tx, ctx, id, expected)
+                        .map_err(settings_failure)?,
+                    evaluation,
+                )
             };
+            crate::services::evals::adoption::instructions::attach_view(&mut before, evaluation);
             let after = model::settings(&changed, current, true)?;
             (ApprovalSource::Settings, before, after)
         } else if let Some(p) = tx.work().proposal(id)? {

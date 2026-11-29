@@ -123,11 +123,22 @@ def main():
                                       "sha256": hashlib.file_digest(image, "sha256").hexdigest()}), flush=True)
                 (root / (role + ".commit")).write_text(commit)
         if not sessions_only:
+            qualification = {**os.environ, "DEVWORKS_TRIAL_QUALIFICATION": str(root)}
             subprocess.run(["cargo", "test", "--locked", "-p", "devworks-engine",
                             "--test", "providers",
                             "build_trials::native_build_pair_runs_through_trial_and_comparison_owners",
                             "--", "--exact", "--ignored", "--nocapture"], check=True, cwd=sources[1],
-                           env={**os.environ, "DEVWORKS_TRIAL_QUALIFICATION": str(root)})
+                           env=qualification)
+            managed = subprocess.run(
+                ["cargo", "test", "--locked", "-p", "devworks-engine",
+                 "--features", "test-support", "--test", "runs",
+                 "managed_effects::managed_pair::native_managed_policy_pair_reaches_the_current_settings_approval",
+                 "--", "--exact", "--ignored", "--nocapture"],
+                check=False, cwd=sources[1], env=qualification, stdout=subprocess.PIPE, text=True)
+            print(managed.stdout, end="", flush=True)
+            managed.check_returncode()
+            if "native managed primary and delegated pairs reached settings approval" not in managed.stdout:
+                raise RuntimeError("native managed policy test did not execute")
         for source in sources:
             exercise_session(source, target, session, common_test)
 

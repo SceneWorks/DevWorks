@@ -301,6 +301,7 @@ pub struct SqliteStore {
     writer: Option<WriterHandle>,
     readers: ReadPool,
     info: StoreInfo,
+    running_image: Option<devworks_core::protocol::provider::Digest>,
     runtime: RuntimeIdentity,
     clock: Arc<dyn Clock>,
     build_schema_version: i64,
@@ -409,7 +410,7 @@ impl SqliteStore {
                     writer_conn,
                     lock,
                     WriterConfig {
-                        running_image: config.running_image,
+                        running_image: config.running_image.clone(),
                         capacity: config.mailbox_capacity,
                         bulk_share: config.bulk_share,
                         clock: config.clock.clone(),
@@ -429,6 +430,7 @@ impl SqliteStore {
                 wait: config.read_wait,
             },
             info,
+            running_image: config.running_image,
             runtime,
             clock: config.clock,
             build_schema_version: migrations.last().map_or(0, |m| m.version),
@@ -657,6 +659,7 @@ impl ApplicationStore for SqliteStore {
                 conn,
                 stamp,
                 host_actor: &self.info.host_actor,
+                running_image: self.running_image.as_ref(),
             };
             let pages = self.work_probe.as_ref().map(|_| page_fetches(conn));
             work(&snapshot)?;

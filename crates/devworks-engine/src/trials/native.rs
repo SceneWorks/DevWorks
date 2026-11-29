@@ -1,11 +1,15 @@
 //! The explicitly invoked, accounted live trial owner. Sealed snapshots and transcripts
 //! use private immutable evaluation evidence; agent tools have no read/write path to it.
+#[path = "native/managed.rs"]
+pub(super) mod managed;
 #[path = "managed_assignment.rs"]
 pub mod managed_assignment;
 #[path = "managed_code_review.rs"]
 pub(crate) mod managed_code_review;
 #[path = "managed_effect.rs"]
 pub mod managed_effect;
+#[path = "native/managed_pair.rs"]
+mod managed_pair;
 use super::*;
 use crate::{
     mcp_sampling::McpSampling, package_host::inference::person_grant,
@@ -64,6 +68,24 @@ struct Manifest {
     tier: Option<TierBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed: Option<devworks_core::services::evals::managed_profile::Arm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_trial: Option<ManagedBinding>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ManagedBinding {
+    campaign: Id,
+    assignment: devworks_core::protocol::AssignmentId,
+    policy: devworks_core::services::evals::managed_profile::Arm,
+    enabled: bool,
+    subject: Id,
+    setting: SubjectRevision,
+    preparation: Digest,
+    proposal_binding: Digest,
+    source: Digest,
+    routing: Digest,
+    evaluator: Digest,
+    task: BuildEvidence,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct TierBinding {
@@ -141,8 +163,11 @@ impl Repetitions {
     }
 }
 
+#[derive(Clone)]
 pub struct NativeTrials {
     builds: Option<build::BuildTrials>,
+    managed_assignments: Option<managed_assignment::ManagedAssignments>,
+    parent_runtime: Option<std::sync::Weak<crate::Runtime>>,
     #[cfg(feature = "test-support")]
     managed_interruptions: Arc<managed_effect::scripted::Interruptions>,
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
@@ -253,6 +278,40 @@ fn saved_manifest(
         .map(|v| serde_json::from_value(v).map_err(|_| invalid("invalid trial manifest")))
         .transpose()
 }
+
+fn managed_manifest_key(
+    policy: devworks_core::services::evals::managed_profile::Arm,
+) -> &'static str {
+    use devworks_core::services::evals::managed_profile::Arm;
+    match policy {
+        Arm::Baseline => "managed/trial/baseline",
+        Arm::Candidate => "managed/trial/candidate",
+    }
+}
+
+fn saved_managed_manifest(
+    read: &dyn EvalRead,
+    key: &devworks_core::services::evals::managed_profile::ProfileKey,
+) -> Result<Option<Manifest>, StorageError> {
+    let Some(link) =
+        read.eval_evidence(&key.project, &key.campaign, managed_manifest_key(key.arm))?
+    else {
+        return saved_manifest(read, &key.project, &key.campaign);
+    };
+    let arm: Id = serde_json::from_value(link).map_err(|_| StorageError::ScopeDenied)?;
+    let manifest = saved_manifest(read, &key.project, &arm)?;
+    if !manifest.as_ref().is_some_and(|m| {
+        m.arm.subject == key.proposal
+            && m.managed_trial.as_ref().is_some_and(|binding| {
+                binding.campaign == key.campaign
+                    && binding.policy == key.arm
+                    && binding.preparation == key.preparation
+            })
+    }) {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(manifest)
+}
 impl NativeTrials {
     pub fn new(
         store: Arc<dyn ApplicationStore>,
@@ -265,6 +324,8 @@ impl NativeTrials {
     ) -> Self {
         Self {
             builds: None,
+            managed_assignments: None,
+            parent_runtime: None,
             #[cfg(feature = "test-support")]
             managed_interruptions: Default::default(),
             instructions: None,
@@ -322,6 +383,144 @@ impl NativeTrials {
             Some(OwnerInput::Managed(policy)),
         )
         .await
+    }
+
+    /// Freeze both policies against one live assignment, exact setting proposal and
+    /// measurement, and one authorized task executable.
+    pub async fn begin_managed_pair(
+        &self,
+        ctx: &InvocationContext,
+        controls: TrialArm,
+        assignment: devworks_core::protocol::AssignmentId,
+        task: (BuildArm, devworks_core::protocol::provider::ArtifactRef),
+        case: &FrozenTrial,
+        repetitions: u16,
+    ) -> Result<[Id; 2], StorageError> {
+        use devworks_core::ports::storage::ConfigScope;
+        use devworks_core::services::evals::{adoption, managed_profile::Arm};
+        use devworks_core::settings::catalog::MANAGED_AUTO_KEY;
+        if controls.subject_field != SubjectField::Model
+            || controls.measurement_binding.is_none()
+            || self.managed_assignments.is_none()
+            || self
+                .parent_runtime
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_none()
+        {
+            return Err(StorageError::ViewUnavailable);
+        }
+        let host = self
+            .builds
+            .as_ref()
+            .filter(|host| host.native && host.authority.permits_public_case(&case.case_identity()))
+            .ok_or(StorageError::ViewUnavailable)?;
+        let project = project(ctx, self.store.as_ref())?;
+        let task = host.authority.bind(
+            &project,
+            &Id::new("devworks-app").expect("fixed build subject"),
+            task.0,
+            task.1,
+        )?;
+        let (subject, values, settings, preparation, proposal_binding, evaluator) =
+            store::read(&self.store, {
+                let (ctx, controls, case) = (ctx.clone(), controls.clone(), case.clone());
+                move |read| {
+                    let evaluator = read.running_image().ok_or(StorageError::ViewUnavailable)?;
+                    let (scope, change, baseline) = adoption::settings::trial_value(
+                        read,
+                        &ctx,
+                        &controls.subject,
+                        MANAGED_AUTO_KEY,
+                        false,
+                    )?;
+                    let (candidate_scope, _, candidate) = adoption::settings::trial_value(
+                        read,
+                        &ctx,
+                        &controls.subject,
+                        MANAGED_AUTO_KEY,
+                        true,
+                    )?;
+                    if scope != ConfigScope::Workspace
+                        || candidate_scope != scope
+                        || baseline == candidate
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    authorize_case(read, &scope, &change.subject, &controls, &case)?;
+                    let preparation =
+                        Digest::try_from(adoption::preparation(read, &scope, &change)?)
+                            .map_err(invalid)?;
+                    let proposal_binding = adoption::settings::managed_proposal_binding(
+                        read.configuration(),
+                        &controls.subject,
+                    )?
+                    .ok_or(StorageError::ScopeDenied)?;
+                    let values = [
+                        baseline.as_bool().ok_or(StorageError::ScopeDenied)?,
+                        candidate.as_bool().ok_or(StorageError::ScopeDenied)?,
+                    ];
+                    let settings = [
+                        change.baseline.ok_or(StorageError::ViewUnavailable)?,
+                        change.candidate,
+                    ];
+                    Ok((
+                        change.source_id,
+                        values,
+                        settings,
+                        preparation,
+                        proposal_binding,
+                        evaluator,
+                    ))
+                }
+            })
+            .await?;
+        let campaign = campaign(ctx, &controls.id);
+        let (source, routing, current_preparation) = self
+            .managed_assignments
+            .as_ref()
+            .ok_or(StorageError::ViewUnavailable)?
+            .prepare_pair(
+                ctx,
+                &campaign,
+                &controls.subject,
+                &assignment,
+                case,
+                &controls.check_id,
+            )
+            .await?;
+        if current_preparation != preparation {
+            return Err(StorageError::ViewUnavailable);
+        }
+        let policies = [Arm::Baseline, Arm::Candidate];
+        let ids = policies.map(|policy| opaque("managed-arm", &(&controls.id, policy)));
+        let arms = policies
+            .into_iter()
+            .zip(&ids)
+            .zip(values.into_iter().zip(settings))
+            .map(|((policy, id), (enabled, setting))| {
+                let mut arm = controls.clone();
+                arm.id = id.clone();
+                arm.revision = setting.revision.clone();
+                let binding = ManagedBinding {
+                    campaign: campaign.clone(),
+                    assignment: assignment.clone(),
+                    policy,
+                    enabled,
+                    subject: subject.clone(),
+                    setting,
+                    preparation: preparation.clone(),
+                    proposal_binding: proposal_binding.clone(),
+                    source: source.clone(),
+                    routing: routing.clone(),
+                    evaluator: evaluator.clone(),
+                    task: task.clone(),
+                };
+                (arm, None, Some(binding))
+            })
+            .collect();
+        self.begin_arms(ctx, arms, case, repetitions, None).await?;
+        Ok(ids)
     }
     /// Freeze the instruction owner's bytes, including each resource and execute flag.
     /// The trial receives the owner-resolved system prompt and can read only its captured resources.
@@ -660,7 +859,7 @@ impl NativeTrials {
         repetitions: u16,
         input: Option<OwnerInput>,
     ) -> Result<(), StorageError> {
-        self.begin_arms(ctx, vec![(arm, None)], case, repetitions, input)
+        self.begin_arms(ctx, vec![(arm, None, None)], case, repetitions, input)
             .await
     }
 
@@ -714,7 +913,7 @@ impl NativeTrials {
             arm.id = id.clone();
             arm.subject_field = SubjectField::Build;
             arm.revision = host.authority.revision(role).revision;
-            arms.push((arm, Some(bound)));
+            arms.push((arm, Some(bound), None));
         }
         self.begin_arms(ctx, arms, case, repetitions, None).await?;
         Ok(ids)
@@ -727,13 +926,13 @@ impl NativeTrials {
     async fn begin_arms(
         &self,
         ctx: &InvocationContext,
-        arms: Vec<(TrialArm, Option<BuildEvidence>)>,
+        arms: Vec<(TrialArm, Option<BuildEvidence>, Option<ManagedBinding>)>,
         case: &FrozenTrial,
         repetitions: u16,
         input: Option<OwnerInput>,
     ) -> Result<(), StorageError> {
         let arm = &arms[0].0;
-        let max = if matches!(&input, Some(OwnerInput::Managed(_))) {
+        let max = if arms[0].2.is_some() || matches!(&input, Some(OwnerInput::Managed(_))) {
             crate::agent_turns::output_headroom(None) as u32
         } else {
             4096
@@ -759,7 +958,7 @@ impl NativeTrials {
         };
         let manifests: Vec<_> = arms
             .into_iter()
-            .map(|(arm, build)| {
+            .map(|(arm, build, managed_trial)| {
                 (
                     campaign(ctx, &arm.id),
                     Manifest {
@@ -768,6 +967,7 @@ impl NativeTrials {
                         arm,
                         build,
                         managed: managed.clone(),
+                        managed_trial,
                         instruction: instruction.clone(),
                         tier: tier.clone(),
                         snapshot: case.identity.clone().try_into().expect("snapshot digest"),
@@ -781,6 +981,15 @@ impl NativeTrials {
         store::write(&self.store, WriteOptions::host_state(), move |tx| {
             authorize(tx, &ctx, &project)?;
             for (id, manifest) in manifests {
+                if let Some(binding) = &manifest.managed_trial {
+                    let key = managed_manifest_key(binding.policy);
+                    let link = json!(&id);
+                    match tx.evals().eval_evidence(&project, &binding.campaign, key)? {
+                        Some(old) if old == link => {}
+                        Some(_) => return Err(invalid("managed trial arm already bound")),
+                        None => put(tx, &project, &binding.campaign, key.into(), link)?,
+                    }
+                }
                 let body = json!(manifest);
                 if let Some(old) = tx.evals().eval_evidence(&project, &id, "trial/manifest")? {
                     if body != old {
@@ -916,6 +1125,10 @@ impl NativeTrials {
         .await?
         {
             return Ok(old);
+        }
+        if m.managed_trial.is_some() {
+            return Box::pin(self.execute_managed_repetition(ctx, m, case, repetition, id, cancel))
+                .await;
         }
         let mut workspace = self.workspace.clone();
         if let Some(bound) = &m.instruction
@@ -1109,12 +1322,35 @@ impl NativeTrials {
                 }
             }
         }
-        let project = m.project.clone();
+        self.persist_repetition(ctx, receipt, run, None).await
+    }
+
+    async fn persist_repetition(
+        &self,
+        ctx: &InvocationContext,
+        receipt: TrialReceipt,
+        run: TrialRun,
+        managed: Option<Arc<managed_assignment::ManagedProfile>>,
+    ) -> Result<TrialReceipt, StorageError> {
+        let project = receipt.project.clone();
         let ctx = ctx.clone();
         store::write(&self.store, WriteOptions::observed(), move |tx| {
             authorize(tx, &ctx, &project)?;
             if let Some(old) = load_receipt(tx.evals(), &project, &receipt.id)? {
                 return Ok(old);
+            }
+            if let Some(profile) = managed {
+                profile.authorize_parent(tx)?;
+                profile.authorize_measurement(tx)?;
+                if let Some(proof) = &receipt.managed {
+                    use devworks_core::services::evals::managed_profile::assignment::FrozenAssignment;
+                    let state = FrozenAssignment::capture_in(tx, &ctx, &proof.source_assignment)?;
+                    if state.digest()? != proof.source_state
+                        || tx.running_image().as_ref() != Some(&proof.evaluation_producer)
+                    {
+                        return Err(StorageError::ViewUnavailable);
+                    }
+                }
             }
             // An interrupted caller may have left the owned provider worker settling its
             // recorded attempt. The next owner must observe that completion on retry.
@@ -1464,6 +1700,7 @@ fn receipt(
         subject: arm.subject.clone(),
         subject_field: arm.subject_field,
         build: m.build.clone(),
+        managed: None,
         verified_subject: m
             .instruction
             .as_ref()
@@ -1521,6 +1758,18 @@ fn receipt(
 }
 
 impl crate::Runtime {
+    /// Open the same trial executor with the owning native Runtime available to managed roles.
+    pub fn managed_trial_executor(
+        self: &Arc<Self>,
+        git: PathBuf,
+        storage: Arc<dyn GitTransportFiles>,
+    ) -> Option<NativeTrials> {
+        self.managed_assignments()?;
+        let mut trials = self.trial_executor(git, storage)?;
+        trials.parent_runtime = Some(Arc::downgrade(self));
+        Some(trials)
+    }
+
     pub fn trial_executor(
         &self,
         git: PathBuf,
@@ -1536,6 +1785,7 @@ impl crate::Runtime {
             self.accounting().process_host()?,
         );
         trials.instructions = self.instructions().cloned();
+        trials.managed_assignments = self.managed_assignments().cloned();
         Some(trials)
     }
 }

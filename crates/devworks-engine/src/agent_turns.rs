@@ -1963,8 +1963,33 @@ fn route_observed_head(
     tools_required: bool,
     needs_images: bool,
 ) -> Result<RouteChoice, TurnError> {
+    route_session_head(
+        engine.store().as_ref(),
+        engine.inference_router.as_deref(),
+        ctx,
+        session_id,
+        context_epoch,
+        head_digest,
+        tools_required,
+        needs_images,
+        |actor, frame| engine.command(actor, "router.route", frame),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_session_head(
+    store: &dyn devworks_core::ports::storage::ApplicationStore,
+    router: Option<&devworks_core::services::router::InferenceRouter>,
+    ctx: &InvocationContext,
+    session_id: &Id,
+    context_epoch: i64,
+    head_digest: Option<&str>,
+    tools_required: bool,
+    needs_images: bool,
+    command: impl FnOnce(&InvocationContext, &[u8]) -> devworks_core::gateway::CommandOutcome,
+) -> Result<RouteChoice, TurnError> {
     let (intent, effort, required, pin_revision, reviewer) =
-        read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+        read_snapshot(store, &ReadOptions::default(), |read| {
             let session = read
                 .sessions()
                 .session(session_id)?
@@ -2017,8 +2042,7 @@ fn route_observed_head(
         // A prior routing refusal must never mask freshly available members of the saved tier.
         static ROUTE_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let attempt = ROUTE_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let boot = engine
-            .store()
+        let boot = store
             .info()
             .boot_id
             .as_ref()
@@ -2046,8 +2070,8 @@ fn route_observed_head(
     // Reviewers cannot issue Commands. Routing is host bookkeeping for their own validated
     // session; their later selected tool inventory still uses the read-only reviewer principal.
     let route_ctx = if reviewer {
-        let info = engine.store().info();
-        let mut host = HostIngress::new(engine.store().as_ref())
+        let info = store.info();
+        let mut host = HostIngress::new(store)
             .context(
                 info.host_actor,
                 PrincipalKind::Host,
@@ -2070,8 +2094,7 @@ fn route_observed_head(
         ctx.clone()
     };
     let refused = |detail: String, retry| TurnError::Command { detail, retry };
-    let reply = engine
-        .command(&route_ctx, "router.route", &frame)
+    let reply = command(&route_ctx, &frame)
         .map_err(|error| refused(format!("agent route gateway: {error}"), RetryAdvice::Never))?;
     let choice = match reply {
         CommandReply::Recorded { receipt, .. } => match receipt.decision {
@@ -2093,8 +2116,13 @@ fn route_observed_head(
                 let auto = matches!(intent, RouteIntent::DevWorksAuto {});
                 if auto
                     && fault.code == devworks_core::protocol::DomainErrorCode::CapacityWait
-                    && let Some(until_ms) = crate::auto_routing::cooldown(
-                        engine, session_id, &intent, &effort, &required,
+                    && let Some(until_ms) = crate::auto_routing::cooldown_for(
+                        store,
+                        router.ok_or(StorageError::ScopeDenied)?,
+                        session_id,
+                        &intent,
+                        &effort,
+                        &required,
                     )?
                 {
                     return Err(TurnError::Cooling { until_ms });
@@ -2123,7 +2151,7 @@ fn route_observed_head(
             RetryAdvice::ResolveReceipt,
         )),
     }?;
-    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+    read_snapshot(store, &ReadOptions::default(), |read| {
         let pin = read
             .router()
             .session_pin(session_id)?

@@ -33,6 +33,7 @@ pub trait BuildBoundary: Send + Sync {
     fn launch(&self, bytes: Box<[u8]>, cancel: Cancellation) -> Reply<'_, OpenedWorker>;
 }
 
+#[derive(Clone)]
 pub struct BuildTrials {
     pub(super) authority: AuthorizedPair,
     boundary: Arc<dyn BuildBoundary>,

@@ -2,6 +2,7 @@
 //! The result publisher accepts evidence produced by the comparison owner only.
 pub(crate) mod instructions;
 pub mod knowledge;
+mod managed;
 pub mod routing;
 pub mod settings;
 use super::comparison::{ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision};
@@ -48,7 +49,85 @@ pub(crate) enum Reader<'a> {
     Snapshot(&'a dyn ReadSnapshot),
     Write(&'a mut dyn WriteTransaction),
 }
+#[derive(Clone, Copy)]
+pub(crate) struct ManagedReview<'a> {
+    pub viewer: &'a crate::context::InvocationContext,
+    pub proposal: &'a Id,
+    pub artifacts: Option<&'a crate::services::artifacts::ArtifactService>,
+}
 impl Reader<'_> {
+    fn running_image(&self) -> Option<Digest> {
+        match self {
+            Self::Snapshot(s) => s.running_image(),
+            Self::Write(t) => t.running_image(),
+        }
+    }
+    fn price_revision(&mut self) -> Result<i64, StorageError> {
+        match self {
+            Self::Snapshot(s) => s.usage().price_revision(),
+            Self::Write(t) => t.usage().price_revision(),
+        }
+    }
+    fn artifacts(&mut self) -> &dyn ArtifactRead {
+        match self {
+            Self::Snapshot(s) => s.artifacts(),
+            Self::Write(t) => t.artifacts(),
+        }
+    }
+    fn assignment_source(
+        &mut self,
+        owner: &crate::context::InvocationContext,
+        assignment: &crate::protocol::AssignmentId,
+        artifacts: Option<&crate::services::artifacts::ArtifactService>,
+    ) -> Result<Option<Digest>, StorageError> {
+        use super::managed_profile::assignment::{FrozenAssignment, IndependentReview};
+        let captured = match self {
+            Self::Snapshot(s) => FrozenAssignment::capture(*s, owner, assignment),
+            Self::Write(t) => FrozenAssignment::capture_in(*t, owner, assignment),
+        };
+        match captured {
+            Ok(source) => {
+                if let Some(files) = artifacts {
+                    let review: Box<dyn Iterator<Item = &_>> = match &source.independent_review {
+                        Some(IndependentReview::Plan { draft, .. }) => {
+                            Box::new(std::iter::once(&draft.content))
+                        }
+                        Some(IndependentReview::Code(code)) => Box::new(
+                            code.input
+                                .source_artifacts
+                                .iter()
+                                .map(|file| &file.reference),
+                        ),
+                        None => Box::new(std::iter::empty()),
+                    };
+                    let stored = self.artifacts();
+                    for reference in source
+                        .redirects
+                        .iter()
+                        .flat_map(|r| &r.attachments)
+                        .chain(
+                            source
+                                .ancestors
+                                .iter()
+                                .filter_map(|a| a.checkpoint.as_ref().map(|c| &c.record.content)),
+                        )
+                        .chain(review)
+                    {
+                        if !files.exact_bytes_available(stored, reference)? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                source.digest().map(Some)
+            }
+            Err(
+                StorageError::ScopeDenied
+                | StorageError::ViewUnavailable
+                | StorageError::NotFound { .. },
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     pub(crate) fn instructions(&mut self) -> &dyn InstructionRead {
         match self {
             Self::Snapshot(s) => s.instructions(),
@@ -82,6 +161,12 @@ impl Reader<'_> {
 
 fn namespace(change: &Change, suite: Option<&Id>) -> String {
     format!("eval.proposal.{}", digest(&json!([change, suite])))
+}
+fn managed_namespace(change: &Change, suite: &Id, proposal: &Id, binding: &Digest) -> String {
+    format!(
+        "eval.proposal.{}",
+        digest(&json!([change, suite, proposal, binding]))
+    )
 }
 
 // Only public active measurement revisions can contribute to approval. A draft or a
@@ -243,7 +328,7 @@ fn fingerprint(
     } else {
         None
     };
-    Ok(digest(&json!([
+    let preparation = digest(&json!([
         "eval-adoption-v2",
         scope.key(),
         change,
@@ -254,7 +339,16 @@ fn fingerprint(
             .iter()
             .map(|(i, r)| (&i.id, i.active_revision, &r.content_digest))
             .collect::<Vec<_>>()
-    ])))
+    ]));
+    if super::managed_profile::measures_managed_auto(&change.subject) {
+        return Ok(digest(&json!([
+            "eval-adoption-managed-auto-v2",
+            preparation,
+            read.running_image(),
+            read.price_revision()?
+        ])));
+    }
+    Ok(preparation)
 }
 
 fn authorize_publication(
@@ -358,9 +452,20 @@ pub fn attach_comparison(
     } else {
         true
     };
-    let eligible = owner_verified
+    let mut eligible = owner_verified
         && skill_access
         && measurement_matches(trial_project, item, revision, evidence)?;
+    let managed = if super::managed_profile::measures_managed_auto(&change.subject) {
+        let proof = if eligible {
+            managed::Proof::from_comparison(tx, owner, evidence)?
+        } else {
+            None
+        };
+        eligible &= proof.is_some();
+        proof
+    } else {
+        None
+    };
     let label = if eligible {
         evidence.label_for(definition)?
     } else {
@@ -386,14 +491,18 @@ pub fn attach_comparison(
         "label": if eligible {metric.label} else {super::comparison::EvidenceLabel::Unvalidated},
         "limitations":metric.limitations
     })).collect::<Vec<_>>();
-    save(
-        tx,
-        scope,
-        &namespace(change, Some(&item.id)),
-        json!({"preparation":prepared,
+    let mut body = json!({"preparation":prepared,
         "binding":definition.binding()?,"evidenceDigest":evidence.evidence_digest(),"measurement": definition.measurement,
-        "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label}),
-    )
+        "targetMetric":definition.target_metric,"settings":settings,"caseBinding":digest(&json!(cases)),"metrics":metrics,"label":label});
+    let namespace = if let Some(proof) = managed {
+        let key = managed_namespace(change, &item.id, proof.proposal(), proof.proposal_binding());
+        body["managedTrialProvenance"] = proof.displayed_provenance();
+        body["managedProof"] = json!(proof);
+        key
+    } else {
+        namespace(change, Some(&item.id))
+    };
+    save(tx, scope, &namespace, body)
 }
 
 fn measurement_matches(
@@ -566,16 +675,57 @@ pub(crate) fn evaluate(
     scope: &ConfigScope,
     change: &Change,
 ) -> Result<Value, StorageError> {
+    evaluate_for(read, scope, change, None)
+}
+
+pub(crate) fn evaluate_for(
+    read: &mut Reader<'_>,
+    scope: &ConfigScope,
+    change: &Change,
+    reviewed: Option<ManagedReview<'_>>,
+) -> Result<Value, StorageError> {
     let suites = applicable(read, scope, &change.subject)?;
     let prepared = fingerprint(read, scope, change, &suites)?;
+    let managed_subject = super::managed_profile::measures_managed_auto(&change.subject);
+    let managed_review = match reviewed {
+        Some(review) if managed_subject => {
+            settings::managed_proposal_binding(read.config(), review.proposal)?
+                .map(|binding| (review.proposal, binding))
+        }
+        _ => None,
+    };
     let mut results = Vec::new();
     for (item, rev) in &suites {
-        let stored = read
-            .config()
-            .current(scope, &namespace(change, Some(&item.id)))?;
-        let result = stored
+        let key = match &managed_review {
+            Some((proposal, binding)) => managed_namespace(change, &item.id, proposal, binding),
+            _ => namespace(change, Some(&item.id)),
+        };
+        let stored = read.config().current(scope, &key)?;
+        let mut result = stored
             .filter(|r| r.body["preparation"] == prepared)
             .map(|r| r.body);
+        if managed_subject {
+            let proof = result
+                .as_mut()
+                .and_then(|body| body.as_object_mut()?.remove("managedProof"));
+            let supported = match (reviewed, proof) {
+                (Some(review), Some(proof)) if review.artifacts.is_some() => {
+                    match serde_json::from_value::<managed::Proof>(proof) {
+                        Ok(proof) => proof.is_current(
+                            read,
+                            review.viewer,
+                            review.proposal,
+                            review.artifacts,
+                        )?,
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !supported {
+                result = None;
+            }
+        }
         results.push(json!({"id":item.id,"revision":rev.revision,"contentDigest":rev.content_digest,"label":result.as_ref().map_or("unvalidated",|r|r["label"].as_str().unwrap_or("unvalidated")),"comparison":result}));
     }
     let label = if results.is_empty() {
@@ -586,7 +736,7 @@ pub(crate) fn evaluate(
             .find(|s| results.iter().any(|r| r["label"] == *s))
             .unwrap_or("improved")
     };
-    let contrast = if results.is_empty() {
+    let contrast = if results.is_empty() && !managed_subject {
         read.config()
             .current(scope, &namespace(change, None))?
             .filter(|r| r.body["preparation"] == prepared)
@@ -608,9 +758,15 @@ pub(crate) fn review(results: Vec<Value>, agent_authored: bool) -> Option<Value>
         && results
             .iter()
             .any(|r| matches!(r["label"].as_str(), Some("regressed" | "unvalidated")));
-    Some(
-        json!({"binding":digest(&json!([agent_authored,results])),"overrideRequired":blocked,"agentAuthored":agent_authored,"subjects":results}),
-    )
+    let exact = results.iter().any(|result| {
+        result["subject"]["subject"]["kind"] == "Routing"
+            && result["subject"]["subject"]["name"] == crate::settings::catalog::MANAGED_AUTO_KEY
+    });
+    let mut review = json!({"binding":digest(&json!([agent_authored,results])),"overrideRequired":blocked,"agentAuthored":agent_authored,"subjects":results});
+    if exact {
+        review["exactComparison"] = json!(true);
+    }
+    Some(review)
 }
 
 /// The native decision ingress authenticates the entire rationale. Bind explicit override
@@ -619,7 +775,7 @@ pub fn decision_reason(review: &Value, reason: &str, accept_override: bool) -> O
     if reason.trim().is_empty() || (review["overrideRequired"] == true) != accept_override {
         return None;
     }
-    if review["agentAuthored"] == false {
+    if review["agentAuthored"] == false && review["exactComparison"] != true {
         // Human-authored proposals keep the normal decision rationale and an observation.
         return Some(reason.to_owned());
     }
@@ -635,7 +791,7 @@ pub fn decision_reason(review: &Value, reason: &str, accept_override: bool) -> O
     ))
 }
 pub(crate) fn accepts(review: &Value, reason: &str) -> bool {
-    if review["agentAuthored"] == false {
+    if review["agentAuthored"] == false && review["exactComparison"] != true {
         return !reason.trim().is_empty();
     }
     let Some((_, text)) = reason.split_once('\n') else {
@@ -673,6 +829,20 @@ mod tests {
             );
             assert!(accepts(&human, "Reviewed change"));
             assert!(!accepts(&human, " "));
+            let managed = |outcome| {
+                json!({
+                    "label": outcome,
+                    "subject": {"subject":{"kind":"Routing", "name":crate::settings::catalog::MANAGED_AUTO_KEY}},
+                })
+            };
+            let managed_human = review(vec![managed(label)], false).unwrap();
+            let bound = decision_reason(&managed_human, "Reviewed change", false).unwrap();
+            assert!(accepts(&managed_human, &bound));
+            assert!(!accepts(&managed_human, "Reviewed change"));
+            assert!(!accepts(
+                &review(vec![managed("changed")], false).unwrap(),
+                &bound
+            ));
             let agent = review(vec![result], true).unwrap();
             let needs_override = matches!(label, "regressed" | "unvalidated");
             let reason = decision_reason(&agent, "Reviewed change", needs_override).unwrap();

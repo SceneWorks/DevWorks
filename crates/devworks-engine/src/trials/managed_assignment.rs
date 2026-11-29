@@ -113,7 +113,7 @@ impl ManagedAssignments {
             r.assignment.clone(),
         );
         let (assignment, agent, routing, preparation, values) =
-            store::read(&self.parent, move |s| {
+            *store::read(&self.parent, move |s| {
                 let (scope, change, base) = adoption::settings::trial_value(
                     s,
                     &person,
@@ -137,13 +137,13 @@ impl ManagedAssignments {
                     return Err(StorageError::ScopeDenied);
                 }
                 let agent = source.agent(s)?;
-                Ok((
+                Ok(Box::new((
                     source,
                     agent,
                     router.freeze_managed_routing(s)?,
                     preparation,
                     values,
-                ))
+                )))
             })
             .await?;
         // The child's scenario cannot substitute a public task unrelated to the real source.
@@ -356,6 +356,28 @@ impl ManagedAssignments {
         })
     }
 
+    pub(super) async fn prepare_pair(
+        &self,
+        person: &InvocationContext,
+        campaign: &Id,
+        proposal: &Id,
+        assignment: &AssignmentId,
+        case: &FrozenTrial,
+        check: &Id,
+    ) -> Result<(Digest, Digest, Digest), StorageError> {
+        let input = self
+            .inputs(&Request {
+                person: person.clone(),
+                campaign: campaign.clone(),
+                proposal: proposal.clone(),
+                assignment: assignment.clone(),
+                case: case.clone(),
+                check: check.clone(),
+            })
+            .await?;
+        Ok((input.source, input.routing.digest, input.preparation))
+    }
+
     pub async fn open(
         &self,
         person: &InvocationContext,
@@ -434,6 +456,7 @@ impl ManagedAssignments {
             "sourceEnabled":matches!(&input.assignment.independent_review,Some(IndependentReview::Plan{attempt,..}) if attempt.source_phase)});
         let source = input.source.clone();
         let route = input.routing.digest.clone();
+        let (bound_key, bound_source, bound_route) = (key.clone(), source.clone(), route.clone());
         let frozen_at = input.routing.captured_at;
         let (person, campaign, project) = (person.clone(), r.campaign.clone(), project.clone());
         let expected_input = json!([
@@ -455,6 +478,14 @@ impl ManagedAssignments {
             store::write(&self.parent, WriteOptions::host_state(), move |tx| {
                 authorize(tx, &person, &project)?;
                 let producer = tx.running_image().ok_or(StorageError::ViewUnavailable)?;
+                if let Some(bound) = super::saved_managed_manifest(tx.evals(), &bound_key)?
+                    .and_then(|manifest| manifest.managed_trial)
+                    && (bound.source != bound_source
+                        || bound.routing != bound_route
+                        || bound.evaluator != producer)
+                {
+                    return Err(StorageError::ViewUnavailable);
+                }
                 let binding = json!([expected_input, producer]);
                 let at = if let Some(row) =
                     tx.evals().eval_evidence(&project, &campaign, &source_key)?
@@ -1351,6 +1382,79 @@ async fn provision(
 }
 
 impl ManagedProfile {
+    pub(super) fn local_ids(&self) -> Arc<dyn IdSource> {
+        self.opened.ids.clone()
+    }
+    pub(super) async fn begin_execution_turn(&self) -> Result<(), StorageError> {
+        self.revalidate().await?;
+        let control = ControlService::new(self.opened.ids.clone());
+        let actor = self.actor.clone();
+        let owner = self.key.digest()?;
+        store::write(self.store(), WriteOptions::host_state(), move |tx| {
+            let session = actor.session_id().ok_or(StorageError::ScopeDenied)?;
+            let assignment = actor.assignment_id().ok_or(StorageError::ScopeDenied)?;
+            let (activation, epoch) = actor.activation().ok_or(StorageError::ScopeDenied)?;
+            let tag = format!(
+                "eval.managed.turn.{}.{}.{}",
+                owner.as_str(),
+                activation.as_str(),
+                epoch
+            );
+            let scope = ConfigScope::Workspace;
+            if let Some(prior) = tx.configuration().current(&scope, &tag)? {
+                return if tx.runs().session_turn(session)?.is_some_and(|t| {
+                    &t.assignment_id == assignment
+                        && &t.execution_id == activation
+                        && t.owner_epoch == epoch
+                        && Some(&t.boot_id) == tx.store().boot_id.as_ref()
+                        && prior.body == json!({"turn":t.turn_id})
+                }) {
+                    Ok(())
+                } else {
+                    Err(StorageError::ScopeDenied)
+                };
+            }
+            let t = control
+                .begin_turn(tx, session, assignment, activation, epoch)?
+                .map_err(|_| StorageError::ScopeDenied)?;
+            tx.configuration()
+                .append_revision(&scope, &tag, 1, 1, json!({"turn":t.turn_id}))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn end_execution_turn(&self) -> Result<(), StorageError> {
+        let p = self.actor.clone();
+        let key = self.key.digest()?;
+        let control = ControlService::new(self.opened.ids.clone());
+        store::write(self.store(), WriteOptions::host_state(), move |tx| {
+            let session = p.session_id().ok_or(StorageError::ScopeDenied)?;
+            let Some(turn) = tx.runs().session_turn(session)? else {
+                return Ok(());
+            };
+            let tag = format!(
+                "eval.managed.turn.{}.{}.{}",
+                key.as_str(),
+                turn.execution_id.as_str(),
+                turn.owner_epoch
+            );
+            let owner = tx
+                .configuration()
+                .current(&ConfigScope::Workspace, &tag)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if owner.body != json!({"turn":turn.turn_id})
+                || p.assignment_id() != Some(&turn.assignment_id)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            control
+                .end_turn(tx, session, &turn.turn_id, true)?
+                .map_err(|_| StorageError::ScopeDenied)
+        })
+        .await
+    }
+
     pub fn local_router(&self) -> InferenceRouter {
         self.owner
             .router
@@ -1381,13 +1485,30 @@ impl ManagedProfile {
         tx: &mut dyn WriteTransaction,
     ) -> Result<(), StorageError> {
         let k = self.key();
-        let manifest = super::saved_manifest(tx.evals(), &k.project, &k.campaign)?
-            .ok_or(StorageError::ScopeDenied)?;
+        let manifest =
+            super::saved_managed_manifest(tx.evals(), k)?.ok_or(StorageError::ScopeDenied)?;
+        let scorer = self.request.case.measurement_digest(&self.request.check);
+        let paired = match &manifest.managed_trial {
+            Some(binding)
+                if binding.assignment == self.request.assignment
+                    && binding.evaluator == self.producer
+                    && binding.source == self.source
+                    && binding.routing == self.routing.digest =>
+            {
+                let proposal =
+                    adoption::settings::managed_proposal_binding(tx.configuration(), &k.proposal)?;
+                if proposal.as_ref() != Some(&binding.proposal_binding) {
+                    return Err(StorageError::ScopeDenied);
+                }
+                Some((&scorer, &binding.task))
+            }
+            None if manifest.managed == Some(k.arm) => None,
+            _ => return Err(StorageError::ScopeDenied),
+        };
         if manifest.owner != *self.parent_person().principal()
             || manifest.snapshot != k.snapshot
             || manifest.project != k.project
             || k.repetition > manifest.repetitions
-            || manifest.managed != Some(k.arm)
             || manifest.arm.subject != k.proposal
             || manifest.arm.check_id != self.request.check
             || !(1..=crate::agent_turns::output_headroom(None) as u32)
@@ -1405,6 +1526,7 @@ impl ManagedProfile {
             &self.request.check,
             k,
             &self.request.case.fixture_digest(),
+            paired,
         )
     }
 }

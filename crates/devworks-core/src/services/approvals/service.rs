@@ -75,6 +75,7 @@ pub struct ApprovalService {
     pub(crate) control: Arc<crate::services::runs::ControlService>,
     pub(crate) catalog: ApprovalCatalog,
     pub(crate) owners: Arc<dyn SavedOperationOwners>,
+    pub(crate) artifacts: Option<Arc<crate::services::artifacts::ArtifactService>>,
 }
 impl ApprovalService {
     pub fn new(
@@ -90,6 +91,7 @@ impl ApprovalService {
             control,
             catalog: ApprovalCatalog::default(),
             owners: Arc::new(NoOwners),
+            artifacts: None,
         }
     }
     pub fn with_catalog(mut self, catalog: ApprovalCatalog) -> Self {
@@ -98,6 +100,13 @@ impl ApprovalService {
     }
     pub fn with_owners(mut self, owners: Arc<dyn SavedOperationOwners>) -> Self {
         self.owners = owners;
+        self
+    }
+    pub fn with_artifacts(
+        mut self,
+        artifacts: Arc<crate::services::artifacts::ArtifactService>,
+    ) -> Self {
+        self.artifacts = Some(artifacts);
         self
     }
     pub fn publish_pending_notifications(
@@ -184,6 +193,8 @@ impl ApprovalService {
                     &mut crate::services::evals::adoption::Reader::Snapshot(s),
                     &p,
                     human,
+                    ctx,
+                    self.artifacts.as_deref(),
                 )?;
                 crate::services::evals::adoption::instructions::attach_view(&mut view, evaluation);
             }
