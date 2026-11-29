@@ -292,7 +292,7 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     let replacement = || {
         let (updater, other) =
             build_update_stage::select(&f, &workspace, &candidate, &grant, &proposal, true);
-        assert_eq!(other.change, selected.change);
+        assert_eq!(json!(other.change),json!(selected.change));
         assert_eq!(
             other.stage.manifest.archive,
             selected.stage.manifest.archive
