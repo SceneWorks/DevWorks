@@ -83,6 +83,10 @@ impl FrozenMeasurement {
             if expected.case_identity != frozen.case_identity()
                 || expected.snapshot.as_ref().map(Digest::as_str) != Some(frozen.identity())
                 || expected.fixture.as_ref() != Some(&frozen.fixture_digest())
+                || !expected.permits(
+                    &suite.target_metric,
+                    &frozen.measurement_digest(&suite.target_metric),
+                )
             {
                 return Err("The suite case differs from its approved snapshot.".into());
             }
