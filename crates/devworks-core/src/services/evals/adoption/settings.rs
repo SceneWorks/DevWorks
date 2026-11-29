@@ -88,15 +88,6 @@ pub fn trial_value(
     key: &str,
     candidate: bool,
 ) -> Result<(ConfigScope, Change, Value), StorageError> {
-    let p = snapshot
-        .configuration()
-        .proposal(id)?
-        .filter(|p| {
-            p.namespace == "settings"
-                && p.state == ProposalState::Pending
-                && crate::services::instructions::visible(ctx, &p.scope)
-        })
-        .ok_or(StorageError::ScopeDenied)?;
     if ctx.root_id().is_some()
         || ctx.principal_kind() != crate::context::PrincipalKind::Human
         || ctx.store_id() != &snapshot.stamp().store_id
@@ -106,12 +97,60 @@ pub fn trial_value(
     {
         return Err(StorageError::ScopeDenied);
     }
-    let current = model::current_layer(snapshot.configuration(), &p.scope)?;
+    resolve_trial_value(snapshot.configuration(), ctx, id, key, candidate)
+}
+
+/// Recheck a prepared settings subject inside the parent provider claim's transaction.
+pub fn validate_managed_preparation(
+    tx: &mut dyn WriteTransaction,
+    person: &crate::context::InvocationContext,
+    id: &Id,
+    expected: &Digest,
+) -> Result<(), StorageError> {
+    if person.root_id().is_some()
+        || person.store_id() != &tx.store().store_id
+        || person.restore_epoch().get() != tx.store().restore_epoch
+        || person.principal_kind() != crate::context::PrincipalKind::Human
+        || tx.actors().actor_kind(person.principal())? != Some(crate::context::PrincipalKind::Human)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let (scope, change, _) = resolve_trial_value(
+        tx.configuration(),
+        person,
+        id,
+        crate::settings::catalog::MANAGED_AUTO_KEY,
+        true,
+    )?;
+    if scope != ConfigScope::Workspace
+        || preparation_in(&mut Reader::Write(tx), &scope, &change)? != expected.as_str()
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
+}
+
+fn resolve_trial_value(
+    read: &dyn ConfigurationRead,
+    ctx: &crate::context::InvocationContext,
+    id: &Id,
+    key: &str,
+    candidate: bool,
+) -> Result<(ConfigScope, Change, Value), StorageError> {
+    let p = read
+        .proposal(id)?
+        .filter(|p| {
+            p.namespace == "settings"
+                && p.state == ProposalState::Pending
+                && crate::services::instructions::visible(ctx, &p.scope)
+        })
+        .ok_or(StorageError::ScopeDenied)?;
+    let current = model::current_layer(read, &p.scope)?;
     if current.revision != p.base_revision {
         return Err(StorageError::ViewUnavailable);
     }
     let plan = model::plan(&current, &crate::settings::service::proposal_entries(&p)?);
-    let change = changes(snapshot.configuration(), &current, &plan)?
+    let change = changes(read, &current, &plan)?
         .into_iter()
         .find(|c| match &c.subject.kind {
             EvalSubjectKind::Role => AgentRole::parse(&c.subject.name.0)
@@ -120,7 +159,7 @@ pub fn trial_value(
             _ => false,
         })
         .ok_or(StorageError::ViewUnavailable)?;
-    let mut layers = model::current_chain(snapshot.configuration(), &p.scope)?;
+    let mut layers = model::current_chain(read, &p.scope)?;
     if candidate {
         layers[0].values = plan.values;
     }

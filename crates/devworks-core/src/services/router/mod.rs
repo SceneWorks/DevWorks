@@ -60,6 +60,7 @@ pub mod decisions;
 pub mod embedding_spaces;
 pub mod latest;
 pub mod select;
+pub mod trial_profile;
 
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};

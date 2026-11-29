@@ -4,6 +4,8 @@
 //! deterministic with barriers on the single write owner; no inference, network or sleeps used
 //! as synchronization. Process trees are a scripted fake host (no OS processes).
 mod common;
+#[path = "runs/managed_profiles.rs"]
+mod managed_profiles;
 
 use common::*;
 use devworks_adapters::fs::NativeFilesystem;

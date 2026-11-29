@@ -646,7 +646,7 @@ async fn run_native_loop(
             None => {
                 if crate::auto_routing::needs_assignment(engine, ctx)? {
                     let material =
-                        initial_assignment_context(engine.store().as_ref(), ctx, agent, false)?;
+                        classifier_assignment_context(engine.store().as_ref(), ctx, agent)?;
                     crate::auto_routing::assign(
                         engine,
                         ctx,
@@ -2123,6 +2123,16 @@ pub fn initial_context(
     agent: &AgentRecord,
 ) -> Result<ProviderContext, StorageError> {
     initial_assignment_context(store, ctx, agent, true)
+}
+
+/// The classifier's first native assignment excludes subsequent redirects. The actual agent
+/// first-turn context below includes its entitled redirect attachments.
+pub(crate) fn classifier_assignment_context(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+    agent: &AgentRecord,
+) -> Result<ProviderContext, StorageError> {
+    initial_assignment_context(store, ctx, agent, false)
 }
 
 fn initial_assignment_context(

@@ -2220,7 +2220,7 @@ impl ControlService {
         })
     }
 
-    fn redirect(
+    pub(crate) fn redirect(
         &self,
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,

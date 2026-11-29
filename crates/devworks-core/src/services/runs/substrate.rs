@@ -412,6 +412,19 @@ impl ControlService {
         Ok(Some(claimed))
     }
 
+    /// Claim and start a ready activation under the supervisor's single write transaction.
+    pub fn claim_and_start_activation(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        owner: &Id,
+    ) -> Result<Option<StoredActivation>, StorageError> {
+        let Some(claimed) = self.claim_activation(tx, owner)? else {
+            return Ok(None);
+        };
+        self.start_activation(tx, &claimed.id, claimed.owner_epoch)
+            .map(|gate| gate.ok())
+    }
+
     /// Marks a claimed activation `Running` (it launched), adopts the active approved plan and
     /// rebinds the root's live assignments to it (a new owner generation each), so results of
     /// the previous activation are stale.

@@ -1,0 +1,697 @@
+//! The native parent owns admission, the immutable paired source and the exact private store.
+use super::*;
+use crate::agent_supervisor::AgentLauncher;
+use devworks_core::{
+    ports::{IdSource, storage::ConfigScope},
+    protocol::{AssignmentId, StoreId, records::AgentRecord},
+    services::{
+        agents::AgentService,
+        artifacts::version_ref,
+        evals::{
+            adoption,
+            managed_profile::{
+                Arm, OpenedProfile, ProfileKey, ProfileStores,
+                assignment::{FrozenAssignment, LocalWork, start_local},
+            },
+        },
+        router::trial_profile::FrozenRouting,
+        runs::ControlService,
+    },
+    settings::catalog::MANAGED_AUTO_KEY,
+};
+
+#[derive(Clone)]
+pub struct ManagedAssignments {
+    parent: Arc<dyn ApplicationStore>,
+    artifacts: Arc<ArtifactService>,
+    ids: Arc<dyn IdSource>,
+    router: Arc<InferenceRouter>,
+    profiles: Arc<dyn ProfileStores>,
+}
+
+impl NativeTrials {
+    /// The native composition supplies its private profile directory and ordinary ID source.
+    pub fn managed_assignments(
+        &self,
+        profiles: Arc<dyn ProfileStores>,
+        ids: Arc<dyn IdSource>,
+    ) -> ManagedAssignments {
+        ManagedAssignments::new(
+            self.store.clone(),
+            self.artifacts.clone(),
+            self.router.clone(),
+            profiles,
+            ids,
+        )
+    }
+}
+struct Inputs {
+    assignment: FrozenAssignment,
+    routing: FrozenRouting,
+    source: Digest,
+    preparation: Digest,
+    values: [bool; 2],
+    attachments: Vec<Vec<(Vec<u8>, Value)>>,
+}
+
+#[derive(Clone)]
+struct Request {
+    person: InvocationContext,
+    campaign: Id,
+    proposal: Id,
+    assignment: AssignmentId,
+    case: FrozenTrial,
+    check: Id,
+}
+
+impl ManagedAssignments {
+    pub fn new(
+        parent: Arc<dyn ApplicationStore>,
+        artifacts: Arc<ArtifactService>,
+        router: Arc<InferenceRouter>,
+        profiles: Arc<dyn ProfileStores>,
+        ids: Arc<dyn IdSource>,
+    ) -> Self {
+        Self {
+            parent,
+            artifacts,
+            router,
+            profiles,
+            ids,
+        }
+    }
+    async fn inputs(&self, r: &Request) -> Result<Inputs, StorageError> {
+        let (router, person, proposal, assignment) = (
+            self.router.clone(),
+            r.person.clone(),
+            r.proposal.clone(),
+            r.assignment.clone(),
+        );
+        let (assignment, agent, routing, preparation, values) =
+            store::read(&self.parent, move |s| {
+                let (scope, change, base) = adoption::settings::trial_value(
+                    s,
+                    &person,
+                    &proposal,
+                    MANAGED_AUTO_KEY,
+                    false,
+                )?;
+                let (_, _, next) =
+                    adoption::settings::trial_value(s, &person, &proposal, MANAGED_AUTO_KEY, true)?;
+                let values = [
+                    base.as_bool().ok_or(StorageError::ScopeDenied)?,
+                    next.as_bool().ok_or(StorageError::ScopeDenied)?,
+                ];
+                if values[0] == values[1] || scope != ConfigScope::Workspace {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let preparation = Digest::try_from(adoption::preparation(s, &scope, &change)?)
+                    .map_err(|_| invalid("managed preparation"))?;
+                let source = FrozenAssignment::capture(s, &person, &assignment)?;
+                if person.project_id() != Some(&source.project) {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let agent = source.agent(s)?;
+                Ok((
+                    source,
+                    agent,
+                    router.freeze_managed_routing(s)?,
+                    preparation,
+                    values,
+                ))
+            })
+            .await?;
+        // The child's scenario cannot substitute a public task unrelated to the real source.
+        if r.case.private_snapshot().task != assignment.brief {
+            return Err(StorageError::ScopeDenied);
+        }
+        let ctx = AgentLauncher::turn_context(
+            &*self.parent,
+            &*self.ids,
+            agent.1,
+            agent.0.assignment_id.clone(),
+            agent.2,
+            agent.3,
+        );
+        let (store, files, person, case, redirects) = (
+            self.parent.clone(),
+            self.artifacts.clone(),
+            r.person.clone(),
+            r.case.clone(),
+            assignment.redirects.clone(),
+        );
+        let attachments = tokio::task::spawn_blocking(move || {
+            let mut remaining = 4 * 1024 * 1024;
+            redirects
+                .iter()
+                .map(|redirect| {
+                    redirect
+                        .attachments
+                        .iter()
+                        .map(|reference| {
+                            for id in [&reference.artifact_id, &reference.version_id] {
+                                if case
+                                    .private_snapshot()
+                                    .grade
+                                    .private_resources
+                                    .contains(&Resource::Artifact(id.as_str().to_owned()))
+                                {
+                                    return Err(StorageError::ScopeDenied);
+                                }
+                            }
+                            let read = |who: &InvocationContext| {
+                                files
+                                    .read_exact(&*store, who, reference, remaining)
+                                    .map_err(|_| StorageError::ScopeDenied)
+                            };
+                            let (bytes, provenance) = read(&ctx)?;
+                            // A private agent attachment may not leak back across the experimental boundary.
+                            let other = read(&person)?;
+                            if other.1 != provenance || other.0 != bytes {
+                                return Err(StorageError::ScopeDenied);
+                            }
+                            remaining -= bytes.len() as u64;
+                            Ok((bytes, provenance))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|_| StorageError::ViewUnavailable)??;
+        let provenance = attachments
+            .iter()
+            .flatten()
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>();
+        let source = digest(&(
+            assignment.digest()?,
+            provenance,
+            r.case.case_identity(),
+            r.case.identity(),
+            r.case.measurement_digest(&r.check),
+        ));
+        Ok(Inputs {
+            assignment,
+            routing,
+            source,
+            preparation,
+            values,
+            attachments,
+        })
+    }
+
+    pub async fn open(
+        &self,
+        person: &InvocationContext,
+        campaign: Id,
+        proposal: Id,
+        assignment: AssignmentId,
+        case: &FrozenTrial,
+        check: Id,
+        arm: Arm,
+        repetition: u16,
+    ) -> Result<ManagedProfile, StorageError> {
+        let r = Request {
+            person: person.clone(),
+            campaign,
+            proposal,
+            assignment,
+            case: case.clone(),
+            check,
+        };
+        let project = super::project(person, &*self.parent)?;
+        let input = self.inputs(&r).await?;
+        let key = ProfileKey {
+            parent_store: person.store_id().clone(),
+            restore_epoch: person.restore_epoch().clone(),
+            project: project.clone(),
+            campaign: r.campaign.clone(),
+            proposal: r.proposal.clone(),
+            preparation: input.preparation.clone(),
+            case_identity: case.case_identity(),
+            snapshot: Digest::try_from(case.identity().to_owned())
+                .map_err(|_| invalid("managed snapshot"))?,
+            arm,
+            repetition,
+        };
+        let identity = key.digest()?;
+        let registry = format!("managed/profile/{}", identity.as_str());
+        let source_key = format!("managed/case/{}", case.case_identity().as_str());
+        let source = input.source.clone();
+        let route = input.routing.digest.clone();
+        let frozen_at = input.routing.captured_at;
+        let (person, campaign, project) = (person.clone(), r.campaign.clone(), project.clone());
+        let expected_input = json!([
+            person.principal(),
+            key.parent_store,
+            key.restore_epoch,
+            key.project,
+            key.campaign,
+            key.proposal,
+            key.preparation,
+            key.case_identity,
+            key.snapshot,
+            source,
+            route,
+            input.values
+        ]);
+        let (registry_query, seed, scope) = (registry.clone(), r.campaign.clone(), project.clone());
+        let (producer, frozen_at, expected) =
+            store::write(&self.parent, WriteOptions::host_state(), move |tx| {
+                authorize(tx, &person, &project)?;
+                let producer = tx.running_image().ok_or(StorageError::ViewUnavailable)?;
+                let binding = json!([expected_input, producer]);
+                let at = if let Some(row) =
+                    tx.evals().eval_evidence(&project, &campaign, &source_key)?
+                {
+                    if row["binding"] != binding {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    row["capturedAt"]
+                        .as_i64()
+                        .ok_or(StorageError::ViewUnavailable)?
+                } else {
+                    put(
+                        tx,
+                        &project,
+                        &campaign,
+                        source_key,
+                        json!({"binding":binding,"capturedAt":frozen_at}),
+                    )?;
+                    frozen_at
+                };
+                let expected = tx
+                    .evals()
+                    .eval_evidence(&project, &campaign, &registry_query)?
+                    .map(serde_json::from_value::<StoreId>)
+                    .transpose()
+                    .map_err(|_| invalid("managed child registry"))?;
+                Ok((producer, at, expected))
+            })
+            .await?;
+        let factory = self.profiles.clone();
+        let child_key = key.clone();
+        let opened =
+            tokio::task::spawn_blocking(move || factory.open(&child_key, expected.as_ref()))
+                .await
+                .map_err(|_| StorageError::ViewUnavailable)??;
+        let local = provision(&opened, &key, &input, &producer, frozen_at).await?;
+        let child = opened.store.info().store_id;
+        let (p, c) = (scope, seed);
+        let expected_producer = producer.clone();
+        store::write(&self.parent, WriteOptions::host_state(), move |tx| {
+            if tx.running_image().as_ref() != Some(&expected_producer) {
+                return Err(StorageError::ScopeDenied);
+            }
+            match tx.evals().eval_evidence(&p, &c, &registry)? {
+                Some(row) if row != json!(child) => Err(StorageError::ScopeDenied),
+                Some(_) => Ok(()),
+                None => put(tx, &p, &c, registry, json!(child)),
+            }
+        })
+        .await?;
+        let (local_agent, session, activation, epoch) = local_authority(&opened, &local).await?;
+        let actor = AgentLauncher::turn_context(
+            &*opened.store,
+            &*opened.ids,
+            session,
+            local_agent.assignment_id.clone(),
+            activation,
+            epoch,
+        );
+        let (classifier_material, actor_material) = material(&opened, &actor, &local.agent).await?;
+        let receipt_key = format!("managed/inputs/{}", key.digest()?.as_str());
+        let campaign = r.campaign.clone();
+        let p = key.project.clone();
+        let binding = json!([
+            opened.store.info().store_id,
+            local.root,
+            local.agent.assignment_id,
+            actor.principal(),
+            actor.session_id(),
+            local.activation,
+            local.epoch,
+            source,
+            input.routing.digest,
+            key.preparation,
+            producer,
+            classifier_material,
+            actor_material,
+            r.case.measurement_digest(&r.check)
+        ]);
+        store::write(&self.parent, WriteOptions::host_state(), move |tx| match tx
+            .evals()
+            .eval_evidence(&p, &campaign, &receipt_key)?
+        {
+            Some(previous) if previous != binding => Err(StorageError::ScopeDenied),
+            Some(_) => Ok(()),
+            None => put(tx, &p, &campaign, receipt_key, binding),
+        })
+        .await?;
+        let profile = ManagedProfile {
+            assignment_digest: input.assignment.digest()?,
+            classifier_material,
+            actor_material,
+            owner: self.clone(),
+            request: r,
+            key,
+            source,
+            routing: input.routing,
+            producer,
+            opened,
+            local,
+            actor,
+        };
+        profile.validate_binding().await?;
+        Ok(profile)
+    }
+}
+
+pub struct ManagedProfile {
+    assignment_digest: Digest,
+    classifier_material: Digest,
+    actor_material: Digest,
+    owner: ManagedAssignments,
+    request: Request,
+    key: ProfileKey,
+    source: Digest,
+    routing: FrozenRouting,
+    producer: Digest,
+    opened: OpenedProfile,
+    local: LocalWork,
+    actor: InvocationContext,
+}
+impl ManagedProfile {
+    /// Use in the very same native parent transaction that claims a bounded billable effect.
+    pub fn authorize_parent(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
+        let key = &self.key;
+        authorize(tx, &self.request.person, &key.project)?;
+        if tx.running_image().as_ref() != Some(&self.producer)
+            || tx.evals().eval_evidence(
+                &key.project,
+                &key.campaign,
+                &format!("managed/profile/{}", key.digest()?.as_str()),
+            )? != Some(json!(self.opened.store.info().store_id))
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        adoption::settings::validate_managed_preparation(
+            tx,
+            &self.request.person,
+            &key.proposal,
+            &key.preparation,
+        )?;
+        self.owner
+            .router
+            .validate_managed_selection(tx, &self.routing.digest)?;
+        if FrozenAssignment::capture_in(tx, &self.request.person, &self.request.assignment)?
+            .digest()?
+            != self.assignment_digest
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(())
+    }
+
+    pub fn classifier_input(&self) -> &Digest {
+        &self.classifier_material
+    }
+    pub fn agent_input(&self) -> &Digest {
+        &self.actor_material
+    }
+    pub fn key(&self) -> &ProfileKey {
+        &self.key
+    }
+    pub fn source_digest(&self) -> &Digest {
+        &self.source
+    }
+    pub fn routing_digest(&self) -> &Digest {
+        &self.routing.digest
+    }
+    pub fn selection(&self) -> &FrozenRouting {
+        &self.routing
+    }
+    pub fn assignment_producer(&self) -> &Digest {
+        &self.producer
+    }
+    pub fn actor(&self) -> &InvocationContext {
+        &self.actor
+    }
+    pub fn agent(&self) -> &AgentRecord {
+        &self.local.agent
+    }
+    pub fn store(&self) -> &Arc<dyn ApplicationStore> {
+        &self.opened.store
+    }
+    pub fn artifacts(&self) -> &Arc<ArtifactService> {
+        &self.opened.artifacts
+    }
+
+    /// A new provider side effect requires the active local supervisor in this boot.
+    /// Recovery can inspect a prior boot's retained bytes and journals without dispatching.
+    pub async fn revalidate(&self) -> Result<(), StorageError> {
+        self.validate_binding().await?;
+        let (activation, epoch, root) = (
+            self.local.activation.clone(),
+            self.local.epoch,
+            self.local.root.clone(),
+        );
+        store::read(&self.opened.store, move |s| {
+            let act = s
+                .runs()
+                .activation(&activation)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let control = devworks_core::services::runs::control_of(s.runs(), &root)?;
+            if Some(&act.boot_id) != s.stamp().boot_id.as_ref()
+                || act.owner_epoch != epoch
+                || act
+                    .lease_until_ms
+                    .is_none_or(|until| until <= s.stamp().now_ms)
+                || act.generation != control.generation
+                || control.desired != devworks_core::ports::storage::DesiredExecution::Enabled
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn validate_binding(&self) -> Result<(), StorageError> {
+        let current = self.owner.inputs(&self.request).await?;
+        if current.source != self.source
+            || current.routing.digest != self.routing.digest
+            || current.preparation != self.key.preparation
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let (producer, person, key, child) = (
+            self.producer.clone(),
+            self.request.person.clone(),
+            self.key.clone(),
+            self.opened.store.info().store_id,
+        );
+        store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
+            authorize(tx, &person, &key.project)?;
+            if tx.running_image() != Some(producer)
+                || tx.evals().eval_evidence(
+                    &key.project,
+                    &key.campaign,
+                    &format!("managed/profile/{}", key.digest()?.as_str()),
+                )? != Some(json!(child))
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(())
+        })
+        .await?;
+        local_authority(&self.opened, &self.local).await?;
+        let (classifier, agent) = material(&self.opened, &self.actor, &self.local.agent).await?;
+        if classifier != self.classifier_material || agent != self.actor_material {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(())
+    }
+}
+
+async fn material(
+    opened: &OpenedProfile,
+    actor: &InvocationContext,
+    agent: &AgentRecord,
+) -> Result<(Digest, Digest), StorageError> {
+    let (store, actor, agent) = (opened.store.clone(), actor.clone(), agent.clone());
+    tokio::task::spawn_blocking(move || {
+        let classifier =
+            crate::agent_turns::classifier_assignment_context(&*store, &actor, &agent)?;
+        let conversation = crate::agent_turns::initial_context(&*store, &actor, &agent)?;
+        Ok((digest(&classifier), digest(&conversation)))
+    })
+    .await
+    .map_err(|_| StorageError::ViewUnavailable)?
+}
+
+async fn local_authority(
+    opened: &OpenedProfile,
+    local: &LocalWork,
+) -> Result<
+    (
+        AgentRecord,
+        devworks_core::ports::storage::StoredSession,
+        Id,
+        i64,
+    ),
+    StorageError,
+> {
+    use devworks_core::ports::storage::{ActivationPhase, AssignmentState};
+    let local = local.clone();
+    store::read(&opened.store, move |s| {
+        let a = s
+            .runs()
+            .assignment(&local.agent.assignment_id)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let session = s
+            .sessions()
+            .session(&a.session_id)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let act = s
+            .runs()
+            .activation(&local.activation)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let principal = s
+            .authority()
+            .principal(&session.agent_id)?
+            .ok_or(StorageError::ScopeDenied)?;
+        if !principal.active
+            || principal.kind != PrincipalKind::Agent
+            || principal.role.map(|r| r.as_str()) != Some(local.agent.role_id.as_str())
+            || principal.project_id.as_ref() != Some(&local.project)
+            || a.state != AssignmentState::Active
+            || session.closed()
+            || a.execution_id.as_ref() != Some(&local.activation)
+            || a.root_id != local.root
+            || act.root_id != local.root
+            || act.owner_epoch != local.epoch
+            || act.phase != ActivationPhase::Running
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok((local.agent, session, act.id, act.owner_epoch))
+    })
+    .await
+}
+
+async fn provision(
+    opened: &OpenedProfile,
+    key: &ProfileKey,
+    input: &Inputs,
+    producer: &Digest,
+    frozen_at: i64,
+) -> Result<LocalWork, StorageError> {
+    const NS: &str = "eval.managed.profile";
+    let identity = json!([key, input.source, input.routing.digest, producer, frozen_at]);
+    fn existing(row: Value, identity: &Value) -> Result<LocalWork, StorageError> {
+        if &row["identity"] != identity {
+            return Err(StorageError::ScopeDenied);
+        }
+        serde_json::from_value(row["local"].clone()).map_err(|_| invalid("private managed profile"))
+    }
+    if let Some(row) = store::read(&opened.store, |s| {
+        s.configuration().current(&ConfigScope::Workspace, NS)
+    })
+    .await?
+    {
+        return existing(row.body, &identity);
+    }
+    let mut staged = Vec::new();
+    // Stage with the child's own filesystem/journal only after all parent entitlements resolve.
+    for (r, files) in input.assignment.redirects.iter().zip(&input.attachments) {
+        let mut references = Vec::new();
+        for (reference, (bytes, provenance)) in r.attachments.iter().zip(files) {
+            let (store, artifacts, b) = (
+                opened.store.clone(),
+                opened.artifacts.clone(),
+                bytes.clone(),
+            );
+            let stage = tokio::task::spawn_blocking(move || {
+                artifacts.stage_host_bytes(&*store, &b, json!({"kind":"ManagedTrialInput"}))
+            })
+            .await
+            .map_err(|_| StorageError::ViewUnavailable)?
+            .and_then(|x| x.map_err(|_| StorageError::ViewUnavailable));
+            match stage {
+                Ok(file) => references.push((file, reference.clone(), digest(provenance))),
+                Err(e) => {
+                    staged.push(references);
+                    for (stage, _, _) in staged.into_iter().flatten() {
+                        opened
+                            .artifacts
+                            .settle_host_bytes(&*opened.store, &stage, false);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        staged.push(references)
+    }
+    let stages = Arc::new(staged);
+    let (store_handle, ids, artifacts, records) = (
+        opened.store.clone(),
+        opened.ids.clone(),
+        opened.artifacts.clone(),
+        stages.clone(),
+    );
+    let routing = input.routing.clone();
+    let enabled = input.values[usize::from(key.arm == Arm::Candidate)];
+    let key = key.clone();
+    let source = input.assignment.clone();
+    let result=store::write(&opened.store,WriteOptions::host_state(),move |tx| {
+        if tx.configuration().current(&ConfigScope::Workspace, NS)?.is_some() {
+            return Err(StorageError::Busy);
+        }
+        ids.provision(&key.case_identity, || {
+            routing.initialize(tx, &key.parent_store, enabled, frozen_at)?;
+            let host = AgentLauncher::host_context(&*store_handle, &*ids);
+            let runs = Arc::new(ControlService::new(ids.clone()));
+            let agents = AgentService::new(ids.clone(), runs.clone());
+            let publish = |tx: &mut dyn WriteTransaction, project: &ProjectId| {
+                let mut groups = Vec::with_capacity(records.len());
+                for group in records.iter() {
+                    let mut references = Vec::with_capacity(group.len());
+                    for (stage, original, provenance) in group {
+                        let derived = json!({"kind":"ManagedTrialInput","original":original,"provenance":provenance});
+                        let v = artifacts.commit_project_attachment(tx, stage, project.clone(),
+                            "Managed trial input", &original.media_type, derived)?;
+                        references.push(version_ref(&v));
+                    }
+                    groups.push(references);
+                }
+                Ok(groups)
+            };
+            let local = start_local(tx, &host, &key.parent_store, &source, ids.clone(), runs, &agents,
+                |session, coordinator, act| AgentLauncher::turn_context(&*store_handle, &*ids, session,
+                    coordinator.assignment_id.clone(), act.id.clone(), act.owner_epoch),
+                publish,
+            )?;
+            let record=json!({"identity":identity,"local":local});
+            tx.configuration().append_revision(&ConfigScope::Workspace, NS, 1, 1, record)?;
+            Ok(local)
+        })
+    }).await;
+    if !matches!(&result, Err(StorageError::CommitUnknown)) {
+        let files = stages.clone();
+        let (store, owner, committed) = (
+            opened.store.clone(),
+            opened.artifacts.clone(),
+            result.is_ok(),
+        );
+        tokio::task::spawn_blocking(move || {
+            for (stage, _, _) in files.iter().flatten() {
+                owner.settle_host_bytes(&*store, stage, committed);
+            }
+        })
+        .await
+        .map_err(|_| StorageError::ViewUnavailable)?;
+    }
+    result
+}

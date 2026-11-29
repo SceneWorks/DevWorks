@@ -345,6 +345,49 @@ impl ArtifactService {
             scope,
             owner,
         } = publication;
+        self.publish_staged(
+            tx,
+            staged,
+            title,
+            media_type,
+            provenance,
+            scope,
+            Some(owner),
+        )
+    }
+
+    /// Publish a readable project attachment. The caller establishes its readers by creating
+    /// the project or by authenticating the project's source operation before staging.
+    pub fn commit_project_attachment(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        staged: &StagedFile,
+        project: crate::protocol::ProjectId,
+        title: &str,
+        media_type: &str,
+        provenance: Value,
+    ) -> Result<StoredVersion, StorageError> {
+        self.publish_staged(
+            tx,
+            staged,
+            title,
+            media_type,
+            provenance,
+            ArtifactScope::Project(project),
+            None,
+        )
+    }
+
+    fn publish_staged(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        staged: &StagedFile,
+        title: &str,
+        media_type: &str,
+        provenance: Value,
+        scope: ArtifactScope,
+        owner: Option<crate::protocol::ActorId>,
+    ) -> Result<StoredVersion, StorageError> {
         let generation = put_staged_blob(tx, &*self.files, staged)?;
         let host = tx.store().host_actor.clone();
         let now = tx.now_ms();
@@ -357,7 +400,7 @@ impl ArtifactService {
             title: title.chars().take(256).collect(),
             revision: 1,
             scope,
-            owner: Some(owner),
+            owner,
             retention: ArtifactRetention::Explicit,
             scope_revision: 1,
             reference_revision: 1,

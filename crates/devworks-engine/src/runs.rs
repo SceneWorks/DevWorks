@@ -406,12 +406,7 @@ impl RunSupervisor {
                 }
                 let (service, owner) = (self.service.clone(), self.owner.clone());
                 let claimed = store::write(&self.store, WriteOptions::host_state(), move |tx| {
-                    let Some(a) = service.claim_activation(tx, &owner)? else {
-                        return Ok(None);
-                    };
-                    service
-                        .start_activation(tx, &a.id, a.owner_epoch)
-                        .map(|r| r.ok())
+                    service.claim_and_start_activation(tx, &owner)
                 })
                 .await?;
                 let Some(running) = claimed else {
