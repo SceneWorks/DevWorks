@@ -259,6 +259,13 @@ trait TrialInference: Sync {
         turn: TrialTurn,
         cancel: Cancellation,
     ) -> impl Future<Output = Result<TrialResponse, &'static str>> + Send;
+    fn review_answer(
+        &self,
+        _turn: u8,
+        _worker_action: &Value,
+    ) -> Result<Option<String>, &'static str> {
+        Ok(None)
+    }
 }
 
 /// Run explicitly from the live evaluation owner. Ordinary tests supply scripted responses.
@@ -487,7 +494,12 @@ async fn execute(
                 return Err(reason);
             }
         };
-        let selected = action.clone();
+        // A bound native reviewer speaks its normal report format. The signed worker still
+        // sees and parses that exact provider reply, and the recorded action retains it.
+        let selected = match inference.review_answer(turn, &action)? {
+            Some(answer) => json!({"answer":answer}),
+            None => action.clone(),
+        };
         let protected = case.clone();
         let (next, step) = tokio::task::spawn_blocking(move || {
             let step = sandbox.step(selected, &protected.grade.private_resources);

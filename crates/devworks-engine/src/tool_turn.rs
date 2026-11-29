@@ -771,7 +771,9 @@ pub(crate) fn continuation_context(
     binding: &NativeBinding,
     previous: &devworks_core::protocol::provider::ArtifactRef,
 ) -> Result<ContinuationMaterial, StorageError> {
-    continuation_context_at_epoch(store, artifacts, ctx, source, binding, previous, false)
+    continuation_context_at_epoch(
+        store, artifacts, ctx, source, binding, previous, false, None,
+    )
 }
 
 /// A membership transfer has already incremented the session epoch; assemble the settled
@@ -784,7 +786,112 @@ pub(crate) fn handoff_continuation_context(
     binding: &NativeBinding,
     previous: &devworks_core::protocol::provider::ArtifactRef,
 ) -> Result<ContinuationMaterial, StorageError> {
-    continuation_context_at_epoch(store, artifacts, ctx, source, binding, previous, true)
+    continuation_context_at_epoch(store, artifacts, ctx, source, binding, previous, true, None)
+}
+
+struct ManagedAttempt {
+    session: Id,
+    attempt: AttemptId,
+    binding: NativeBinding,
+}
+fn verify_turn_attempt(
+    usage: &dyn UsageRead,
+    managed: Option<&ManagedAttempt>,
+    session: &Id,
+    id: &AttemptId,
+    binding: &NativeBinding,
+) -> Result<(), StorageError> {
+    let valid = if let Some(m) = managed {
+        &m.session == session && &m.attempt == id && &m.binding == binding
+    } else {
+        usage.inference_attempt(&id.0)?.is_some_and(|a| {
+            a.session_id.as_ref() == Some(session)
+                && a.connection_id == binding.connection_id
+                && a.catalog_model_id == binding.model_id
+                && a.endpoint_profile == format!("{:?}", binding.endpoint_profile)
+        })
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(StorageError::ScopeDenied)
+    }
+}
+
+/// Consume the exact settled parent result without inserting a second usage attempt in the child.
+pub(crate) async fn publish_managed_turn(
+    trials: &crate::trials::native::NativeTrials,
+    profile: std::sync::Arc<crate::trials::native::managed_assignment::ManagedProfile>,
+    reference: crate::trials::native::managed_effect::ManagedResult,
+    has_tools: bool,
+) -> Result<(), StorageError> {
+    use crate::trials::native::managed_effect::ManagedResponse;
+    let row = trials
+        .settled_managed_turn(profile.clone(), &reference)
+        .await?;
+    let t = row.transcript.ok_or(StorageError::ScopeDenied)?;
+    let binding = t.binding;
+    let session = row.session;
+    let attempt_id = AttemptId(row.attempt);
+    let (head, prior, seq) = recover_context_head(
+        profile.store().as_ref(),
+        profile.artifacts(),
+        profile.actor(),
+        &session,
+    )?
+    .ok_or(StorageError::ScopeDenied)?;
+    if prior != binding || seq < t.after_sequence {
+        return Err(StorageError::ScopeDenied);
+    }
+    if seq > t.after_sequence {
+        let matching = read_snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+            Ok(s.sessions()
+                .provider_context_head(&session)?
+                .is_some_and(|h| h.attempt_id.as_ref() == Some(&attempt_id.0)))
+        })?;
+        return if matching {
+            Ok(())
+        } else {
+            Err(StorageError::ScopeDenied)
+        };
+    }
+    if !matches!(
+        row.response,
+        ManagedResponse::Text { .. } | ManagedResponse::Turn { .. }
+    ) {
+        return Err(StorageError::ScopeDenied);
+    }
+    let verified = ManagedAttempt {
+        session: session.clone(),
+        attempt: attempt_id.clone(),
+        binding: binding.clone(),
+    };
+    let material = continuation_context_at_epoch(
+        profile.store().as_ref(),
+        profile.artifacts(),
+        profile.actor(),
+        TurnSource {
+            session_id: &session,
+            attempt_id: &attempt_id,
+            after_sequence: seq,
+            has_tools,
+        },
+        &binding,
+        &head,
+        false,
+        Some(&verified),
+    )?;
+    publish_turn(
+        profile.store().as_ref(),
+        profile.artifacts(),
+        profile.actor(),
+        &session,
+        &attempt_id,
+        &binding,
+        material,
+        Some(verified),
+    )?;
+    Ok(())
 }
 
 fn continuation_context_at_epoch(
@@ -795,6 +902,7 @@ fn continuation_context_at_epoch(
     binding: &NativeBinding,
     previous: &devworks_core::protocol::provider::ArtifactRef,
     handoff: bool,
+    managed: Option<&ManagedAttempt>,
 ) -> Result<ContinuationMaterial, StorageError> {
     let TurnSource {
         session_id,
@@ -830,17 +938,10 @@ fn continuation_context_at_epoch(
                 .sessions()
                 .session(session_id)?
                 .ok_or(StorageError::ScopeDenied)?;
-            let attempt = read
-                .usage()
-                .inference_attempt(&attempt_id.0)?
-                .ok_or(StorageError::ScopeDenied)?;
+            verify_turn_attempt(read.usage(), managed, session_id, attempt_id, binding)?;
             if session.closed()
                 || (session.context_epoch != binding.context_epoch.get()
                     && !(handoff && session.context_epoch == binding.context_epoch.get() + 1))
-                || attempt.session_id.as_ref() != Some(session_id)
-                || attempt.connection_id != binding.connection_id
-                || attempt.catalog_model_id != binding.model_id
-                || attempt.endpoint_profile != format!("{:?}", binding.endpoint_profile)
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -1074,6 +1175,21 @@ pub(crate) fn publish_continuation(
     binding: &NativeBinding,
     material: ContinuationMaterial,
 ) -> Result<devworks_core::protocol::provider::ArtifactRef, StorageError> {
+    publish_turn(
+        store, artifacts, ctx, session_id, attempt_id, binding, material, None,
+    )
+}
+
+fn publish_turn(
+    store: &dyn ApplicationStore,
+    artifacts: &Arc<ArtifactService>,
+    ctx: &InvocationContext,
+    session_id: &Id,
+    attempt_id: &AttemptId,
+    binding: &NativeBinding,
+    material: ContinuationMaterial,
+    managed: Option<ManagedAttempt>,
+) -> Result<devworks_core::protocol::provider::ArtifactRef, StorageError> {
     let ContinuationMaterial {
         context,
         observed_sequence,
@@ -1101,19 +1217,18 @@ pub(crate) fn publish_continuation(
             .sessions()
             .session(&session_id)?
             .ok_or(StorageError::ScopeDenied)?;
-        let attempt = tx
-            .usage()
-            .inference_attempt(&attempt_id.0)?
-            .ok_or(StorageError::ScopeDenied)?;
+        verify_turn_attempt(
+            tx.usage(),
+            managed.as_ref(),
+            &session_id,
+            &attempt_id,
+            &binding,
+        )?;
         if session.closed()
             || session.context_epoch != binding.context_epoch.get()
             || (session.last_durable_sequence() != observed_sequence
                 && !(ctx.workspace_reply().is_some()
                     && workspace_input_tail(tx.sessions(), &session, observed_sequence, true)?))
-            || attempt.session_id.as_ref() != Some(&session_id)
-            || attempt.connection_id != binding.connection_id
-            || attempt.catalog_model_id != binding.model_id
-            || attempt.endpoint_profile != format!("{:?}", binding.endpoint_profile)
             || ctx.session_id() != Some(&session_id)
             || tx.store().store_id != *ctx.store_id()
             || tx.store().restore_epoch != ctx.restore_epoch().get()

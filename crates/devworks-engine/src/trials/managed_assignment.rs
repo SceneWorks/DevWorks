@@ -113,7 +113,7 @@ impl ManagedAssignments {
             r.assignment.clone(),
         );
         let (assignment, agent, routing, preparation, values) =
-            store::read(&self.parent, move |s| {
+            *store::read(&self.parent, move |s| {
                 let (scope, change, base) = adoption::settings::trial_value(
                     s,
                     &person,
@@ -137,13 +137,13 @@ impl ManagedAssignments {
                     return Err(StorageError::ScopeDenied);
                 }
                 let agent = source.agent(s)?;
-                Ok((
+                Ok(Box::new((
                     source,
                     agent,
                     router.freeze_managed_routing(s)?,
                     preparation,
                     values,
-                ))
+                )))
             })
             .await?;
         // The child's scenario cannot substitute a public task unrelated to the real source.
@@ -1351,6 +1351,48 @@ async fn provision(
 }
 
 impl ManagedProfile {
+    pub(super) fn local_ids(&self) -> Arc<dyn IdSource> {
+        self.opened.ids.clone()
+    }
+    pub(super) async fn begin_execution_turn(&self) -> Result<(), StorageError> {
+        self.revalidate().await?;
+        let control = ControlService::new(self.opened.ids.clone());
+        let actor = self.actor.clone();
+        let owner = self.key.digest()?;
+        store::write(self.store(), WriteOptions::host_state(), move |tx| {
+            let session = actor.session_id().ok_or(StorageError::ScopeDenied)?;
+            let assignment = actor.assignment_id().ok_or(StorageError::ScopeDenied)?;
+            let (activation, epoch) = actor.activation().ok_or(StorageError::ScopeDenied)?;
+            let tag = format!(
+                "eval.managed.turn.{}.{}.{}",
+                owner.as_str(),
+                activation.as_str(),
+                epoch
+            );
+            let scope = ConfigScope::Workspace;
+            if let Some(prior) = tx.configuration().current(&scope, &tag)? {
+                return if tx.runs().session_turn(session)?.is_some_and(|t| {
+                    &t.assignment_id == assignment
+                        && &t.execution_id == activation
+                        && t.owner_epoch == epoch
+                        && Some(&t.boot_id) == tx.store().boot_id.as_ref()
+                        && prior.body == json!({"turn":t.turn_id})
+                }) {
+                    Ok(())
+                } else {
+                    Err(StorageError::ScopeDenied)
+                };
+            }
+            let t = control
+                .begin_turn(tx, session, assignment, activation, epoch)?
+                .map_err(|_| StorageError::ScopeDenied)?;
+            tx.configuration()
+                .append_revision(&scope, &tag, 1, 1, json!({"turn":t.turn_id}))?;
+            Ok(())
+        })
+        .await
+    }
+
     pub fn local_router(&self) -> InferenceRouter {
         self.owner
             .router

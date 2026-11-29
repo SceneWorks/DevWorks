@@ -1,3 +1,5 @@
+#[path = "managed_execution.rs"]
+mod execution;
 use super::auto_routing::{AutoWire, seed_auto, systemone_ports};
 use super::*;
 use devworks_adapters::storage::sqlite::{
@@ -166,6 +168,52 @@ impl StreamingHttp for ObservedWire {
         cancel: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let mut stream = self.inner.open(request, limits, cancel)?;
+        if matches!(
+            self.scenario,
+            Scenario::ExecuteHigh
+                | Scenario::ExecuteLow
+                | Scenario::ExecuteTyped
+                | Scenario::ExecuteTypedUnpriced
+        ) {
+            let request: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let model = request["model"].as_str().unwrap();
+            if !model.starts_with("decision-") && model != "low-a-upstream" && model != "gpt-6-luna"
+            {
+                let text = if request.to_string().contains("second public prompt") {
+                    r#"{"answer":"native answer"}"#
+                } else {
+                    r#"{"describe":"process.execute"}"#
+                };
+                let frame = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":6}});
+                stream = Box::new(AgentStream {
+                    head: ResponseHead {
+                        status: 200,
+                        headers: vec![("content-type".into(), "text/event-stream".into())],
+                    },
+                    body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
+                });
+            }
+        }
+        if self.scenario == Scenario::ExecutePlan {
+            let request: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let frame = if request.to_string().contains("captured_rebuild_contract") {
+                json!({"choices":[{"index":0,"delta":{"content":r#"{"needsSource":false,"findings":[]}"#},"finish_reason":"stop"}]})
+            } else if request["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+                let args = json!({"scope":{"kind":"Project","projectId":"project-a"},"view":{"kind":"Exact","viewIds":["review-view-1"]},"query":{"kind":"Source","selection":{"kind":"File","repositoryId":"review-repository","path":"lib.rs","startLine":"1","endLine":"1"}},"limits":{"maxResults":10,"maxVisited":10000,"deadlineMs":5000}});
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":"inspect the authorized source","tool_calls":[{"index":0,"id":"read-exact-source","type":"function","function":{"name":"code_source_query","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
+            } else {
+                json!({"choices":[{"index":0,"delta":{"content":r#"{"needsSource":true,"findings":[]}"#},"finish_reason":"stop"}]})
+            };
+            let mut frame = frame;
+            frame["usage"] = json!({"prompt_tokens":15,"completion_tokens":6});
+            stream = Box::new(AgentStream {
+                head: ResponseHead {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                },
+                body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
+            });
+        }
         if self.tool {
             let value: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
             let available = value["tools"].as_array().unwrap();
@@ -230,6 +278,11 @@ impl StreamingHttp for ObservedWire {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
+    ExecuteHigh,
+    ExecutePlan,
+    ExecuteLow,
+    ExecuteTyped,
+    ExecuteTypedUnpriced,
     Low,
     SystemOne,
     LostTypedResult,
@@ -251,10 +304,35 @@ enum Scenario {
     QueueCancel,
 }
 
+#[test]
+fn managed_execution_high_drives_the_signed_task_and_replays_the_private_transcript() {
+    exercise(Scenario::ExecuteHigh)
+}
+#[test]
+fn managed_execution_low_charges_each_real_classifier_and_keeps_the_child_pin() {
+    exercise(Scenario::ExecuteLow)
+}
+#[test]
+fn managed_execution_systemone_drives_typed_decision_and_uses_the_child_pin() {
+    exercise(Scenario::ExecuteTyped)
+}
+
+#[test]
+fn managed_execution_retains_unpriced_systemone_charge() {
+    exercise(Scenario::ExecuteTypedUnpriced)
+}
+#[test]
+fn managed_execution_plan_reviewer_consumes_real_source_and_exact_tool_reply() {
+    exercise(Scenario::ExecutePlan)
+}
 fn exercise(scenario: Scenario) {
     let typed = matches!(
         scenario,
-        Scenario::SystemOne | Scenario::LostTypedResult | Scenario::QueueCancel
+        Scenario::SystemOne
+            | Scenario::LostTypedResult
+            | Scenario::QueueCancel
+            | Scenario::ExecuteTyped
+            | Scenario::ExecuteTypedUnpriced
     );
     let _serial = native_runtime_case();
     let h = Harness::new();
@@ -271,6 +349,9 @@ fn exercise(scenario: Scenario) {
     seed_auto(&f, false);
     if typed {
         super::auto_routing::seed_systemone(&f);
+        if scenario == Scenario::ExecuteTyped {
+            super::auto_routing::price_decisions(&f)
+        }
     }
     let wire = Arc::new(AutoWire::default());
     let parent = f.store.clone();
@@ -297,7 +378,10 @@ fn exercise(scenario: Scenario) {
     };
     let mut ports = systemone_ports(&f, Arc::new(observed));
     ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
-    if matches!(scenario, Scenario::ToolReply | Scenario::PlanRestart) {
+    if matches!(
+        scenario,
+        Scenario::ToolReply | Scenario::PlanRestart | Scenario::ExecutePlan
+    ) {
         super::plan_review_tests::enable_source_index(&mut ports);
     }
     runtime().block_on(Box::pin(run_case(scenario, f, ports, wire, gate)));
@@ -312,12 +396,18 @@ async fn run_case(
 ) {
     let typed = matches!(
         scenario,
-        Scenario::SystemOne | Scenario::LostTypedResult | Scenario::QueueCancel
+        Scenario::SystemOne
+            | Scenario::LostTypedResult
+            | Scenario::QueueCancel
+            | Scenario::ExecuteTyped
+            | Scenario::ExecuteTypedUnpriced
     );
     let interrupted = scenario == Scenario::LostTypedResult;
     let baseline = matches!(
         scenario,
-        Scenario::Disabled
+        Scenario::ExecuteHigh
+            | Scenario::ExecutePlan
+            | Scenario::Disabled
             | Scenario::ToolReply
             | Scenario::PlanRestart
             | Scenario::FinalRestart
@@ -350,7 +440,10 @@ async fn run_case(
                 body:json!({"entries":[{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref(),"value":true}}]})})?;
             Ok(())
         });
-    let (plan, primary, case) = if matches!(scenario, Scenario::ToolReply | Scenario::PlanRestart) {
+    let (plan, primary, case) = if matches!(
+        scenario,
+        Scenario::ToolReply | Scenario::PlanRestart | Scenario::ExecutePlan
+    ) {
         let host = principal(&*f.store, "host", PrincipalKind::Host);
         let (actor, case, _, _) = super::managed_profiles::plan_source_case(
             &f,
@@ -386,7 +479,18 @@ async fn run_case(
             checks_pass: true,
             review_approved: false,
             grade: Grade {
-                expected_answer: "private grading answer".into(),
+                expected_answer: if matches!(
+                    scenario,
+                    Scenario::ExecuteHigh
+                        | Scenario::ExecuteLow
+                        | Scenario::ExecuteTyped
+                        | Scenario::ExecuteTypedUnpriced
+                ) {
+                    "native answer"
+                } else {
+                    "private grading answer"
+                }
+                .into(),
                 accepted_answers: vec![],
                 expected_files: Default::default(),
                 require_delivery: false,
@@ -465,6 +569,30 @@ async fn run_case(
         move |tx| devworks_core::services::router::auto_routing::current_authority(tx, &actor)
     })
     .expect("private native authority");
+    if matches!(
+        scenario,
+        Scenario::ExecuteHigh
+            | Scenario::ExecuteLow
+            | Scenario::ExecuteTyped
+            | Scenario::ExecuteTypedUnpriced
+            | Scenario::ExecutePlan
+    ) {
+        if scenario == Scenario::ExecutePlan {
+            super::managed_profiles::allow_plan_source(&f, &primary.assignment_id);
+        }
+        execution::verify(
+            scenario,
+            &f,
+            Arc::new(app),
+            owner,
+            profile,
+            &human,
+            &case,
+            &wire,
+        )
+        .await;
+        return;
+    }
     let ctrl = ControlService::new(f.h.ids.clone());
     write(profile.store().as_ref(), {
         let actor = profile.actor().clone();
@@ -1328,6 +1456,7 @@ fn pin(
 fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
     use devworks_core::services::evals::measurement;
     let case_identity = case.case_identity();
+    let scorer = case.measurement_digest(&id("check"));
     let snapshot = case.identity().to_owned();
     let fixture = case.fixture_digest();
     f.tx(move|_,tx|{
@@ -1344,7 +1473,7 @@ fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
              "measures":[{"kind":"Routing","name":"routing.managedAuto"}],"exceptions":[],
              "comparison":{"targetMetric":"check","metrics":[{"checkId":"check","direction":"higher_is_better","method":"difference_in_mean_run_pass_rates",
              "uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.05,"minimumSample":1,"minimumCoverage":1.0,"provisional":false}],
-             "caseProjects":{"cases/managed.jsonl":{"project":"project-a","caseIdentity":case_identity,"snapshot":snapshot,"fixture":fixture}}}
+             "caseProjects":{"cases/managed.jsonl":{"project":"project-a","caseIdentity":case_identity,"snapshot":snapshot,"fixture":fixture,"checkId":"check","scorerDigest":scorer}}}
             }}),resources:json!([{"path":"cases/managed.jsonl","sha256":snapshot}]),applicability:vec![],approval_id:None,
             created_at_ms:1,decided_at_ms:Some(1),confined_project:None};
         tx.instructions().insert_instruction_revision(&revision)?;

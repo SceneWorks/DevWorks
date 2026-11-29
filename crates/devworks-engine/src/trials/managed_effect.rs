@@ -206,6 +206,24 @@ impl NativeTrials {
         )
     }
 
+    pub(crate) async fn settled_managed_turn(
+        &self,
+        profile: Arc<ManagedProfile>,
+        result: &ManagedResult,
+    ) -> Result<ManagedResult, StorageError> {
+        let saved = self
+            .managed_receipt(profile.clone(), result.effect.clone())
+            .await?
+            .ok_or(StorageError::ScopeDenied)?;
+        if saved.child != profile.store().info().store_id
+            || profile.actor().session_id() != Some(&saved.session)
+            || digest(&saved) != digest(result)
+            || !matches!(saved.effect, ManagedEffectRef::Conversation { .. })
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(saved)
+    }
     async fn managed_receipt(
         &self,
         profile: Arc<ManagedProfile>,
