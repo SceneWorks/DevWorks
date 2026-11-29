@@ -100,10 +100,10 @@ fn ready_for_fallback(state: &ReviewStateRecord) -> bool {
         })
 }
 
-/// A native independently bound local/fallback review. Canonical state and exact immutable
-/// patch references stay tied to the actual session and revision of the review owner.
 type ReviewViewWitness = (Id, Option<(Id, i64, String)>);
 
+/// A native independently bound local/fallback review. Canonical state and exact immutable
+/// patch references stay tied to the actual session and revision of the review owner.
 #[derive(Clone, Serialize)]
 pub struct FrozenLocalReview {
     pub revision: i64,
