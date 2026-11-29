@@ -26,6 +26,16 @@ pub fn absent_skill_revision(
     instructions::absent_skill(item)
 }
 
+/// Identity recorded by production when this skill is disabled with no replacement in effect.
+pub fn disabled_skill_revision(
+    item: &StoredInstructionItem,
+) -> Result<SubjectRevision, StorageError> {
+    revision(
+        item.version,
+        &digest(&json!({"enabled":false,"item":item.id})),
+    )
+}
+
 pub fn revision(number: i64, content: &str) -> Result<SubjectRevision, StorageError> {
     Ok(SubjectRevision {
         revision: Revision::new(number).map_err(|e| StorageError::InvalidRecord(e.into()))?,

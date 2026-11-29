@@ -1,17 +1,18 @@
 use super::*;
 use crate::protocol::records::{ApprovalViewRecord, EvalSubjectKind};
 use crate::protocol::support::{BoundedText, DynamicJson};
-use crate::services::instructions::adoption::effective_skills_in;
+use crate::services::instructions::{adoption::effective_skills_in, skill_name_key};
 use crate::settings::{catalog::AgentRole, service::EffectiveInstructions};
 
 pub(crate) fn effective_skill(
     read: &dyn InstructionRead,
     item: &StoredInstructionItem,
 ) -> Result<Option<(Id, SubjectRevision)>, StorageError> {
+    let name = skill_name_key(&item.name);
     effective_skills_in(read, item.scope.project_id())?
         .skills
         .into_iter()
-        .find(|s| s.name.eq_ignore_ascii_case(&item.name))
+        .find(|s| skill_name_key(&s.name) == name)
         .map(|s| Ok((s.instruction_id, revision(s.revision, &s.content_digest)?)))
         .transpose()
 }
@@ -21,6 +22,7 @@ pub(crate) fn enabled(
     actor: &ActorId,
     item: &StoredInstructionItem,
     before: Option<(Id, SubjectRevision)>,
+    disabled_baseline: Option<SubjectRevision>,
 ) -> Result<(), StorageError> {
     let after = effective_skill(tx.instructions(), item)?;
     if before == after {
@@ -28,10 +30,7 @@ pub(crate) fn enabled(
     }
     let candidate = match &after {
         Some((_, revision)) => revision.clone(),
-        None => revision(
-            item.version,
-            &digest(&json!({"enabled":false,"item":item.id})),
-        )?,
+        None => disabled_skill_revision(item)?,
     };
     let change = Change {
         subject: EvalSubjectRef {
@@ -39,12 +38,16 @@ pub(crate) fn enabled(
             name: BoundedText(item.name.clone()),
         },
         source_id: item.id.clone(),
-        baseline: before.as_ref().map(|(_, r)| r.clone()),
+        baseline: before
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .or(disabled_baseline),
         candidate,
     };
     let mut evidence = evaluate(&mut Reader::Write(tx), &item.scope, &change)?;
     evidence["previousInstruction"] = json!(before.as_ref().map(|(id, _)| id));
     evidence["activeInstruction"] = json!(after.as_ref().map(|(id, _)| id));
+    evidence["latestInstructionRevision"] = json!(item.latest_revision);
     adopted(
         tx,
         actor,
@@ -67,7 +70,7 @@ pub fn absent_skill(item: &StoredInstructionItem) -> Result<SubjectRevision, Sto
             "absent-effective-skill-v1",
             item.id,
             item.scope.key(),
-            item.name.to_lowercase()
+            skill_name_key(&item.name)
         ])),
     )
 }
@@ -116,30 +119,67 @@ pub(crate) fn effective_role(
     Ok((effective, approved, identity))
 }
 
+enum BaselineSource {
+    Skill(Option<Id>),
+    Role {
+        scope: ConfigScope,
+        instruction: Option<(Id, i64)>,
+        settings_revision: Option<i64>,
+    },
+}
+
+fn change_with_source(
+    read: &mut Reader<'_>,
+    item: &StoredInstructionItem,
+    target: &StoredInstructionRevision,
+) -> Result<Option<(Change, BaselineSource)>, StorageError> {
+    let (kind, baseline, source) = match item.kind {
+        InstructionKind::Skill => {
+            let (id, identity) = match effective_skill(read.instructions(), item)? {
+                Some((id, identity)) => (Some(id), identity),
+                None => (None, absent_skill(item)?),
+            };
+            (EvalSubjectKind::Skill, identity, BaselineSource::Skill(id))
+        }
+        InstructionKind::Role => {
+            let (effective, instruction, identity) = effective_role(read, item)?;
+            let settings_revision = match item.scope {
+                ConfigScope::Workspace => Some(effective.revisions.workspace),
+                ConfigScope::Project(_) => effective.revisions.project,
+                ConfigScope::Repository { .. } => None,
+            };
+            (
+                EvalSubjectKind::Role,
+                identity,
+                BaselineSource::Role {
+                    scope: ConfigScope::from(&effective.source.source_scope),
+                    instruction: instruction.map(|row| (row.instruction_id, row.revision)),
+                    settings_revision,
+                },
+            )
+        }
+        InstructionKind::Suite => return Ok(None),
+    };
+    Ok(Some((
+        Change {
+            subject: EvalSubjectRef {
+                kind,
+                name: BoundedText(item.name.clone()),
+            },
+            source_id: item.id.clone(),
+            baseline: Some(baseline),
+            candidate: revision(target.revision, &target.content_digest)?,
+        },
+        source,
+    )))
+}
+
 pub(crate) fn change(
     read: &mut Reader<'_>,
     item: &StoredInstructionItem,
     target: &StoredInstructionRevision,
 ) -> Result<Option<Change>, StorageError> {
-    let (kind, baseline) = match item.kind {
-        InstructionKind::Skill => (
-            EvalSubjectKind::Skill,
-            effective_skill(read.instructions(), item)?
-                .map(|(_, revision)| revision)
-                .map_or_else(|| absent_skill(item), Ok)?,
-        ),
-        InstructionKind::Role => (EvalSubjectKind::Role, effective_role(read, item)?.2),
-        InstructionKind::Suite => return Ok(None),
-    };
-    Ok(Some(Change {
-        subject: EvalSubjectRef {
-            kind,
-            name: BoundedText(item.name.clone()),
-        },
-        source_id: item.id.clone(),
-        baseline: Some(baseline),
-        candidate: revision(target.revision, &target.content_digest)?,
-    }))
+    Ok(change_with_source(read, item, target)?.map(|(change, _)| change))
 }
 
 pub(crate) fn result(
@@ -194,8 +234,25 @@ pub(crate) fn observe(
     provenance: &str,
     reviewed_binding: Option<&Value>,
 ) -> Result<(), StorageError> {
-    if let Some((change, mut evidence)) = result(&mut Reader::Write(tx), &item.scope, item, target)?
-    {
+    if let Some((change, source)) = change_with_source(&mut Reader::Write(tx), item, target)? {
+        let mut evidence = evaluate(&mut Reader::Write(tx), &item.scope, &change)?;
+        evidence["latestInstructionRevision"] = json!(item.latest_revision.max(target.revision));
+        match source {
+            BaselineSource::Skill(instruction) => {
+                evidence["previousInstruction"] = json!(instruction);
+            }
+            BaselineSource::Role {
+                scope,
+                instruction,
+                settings_revision,
+            } => {
+                evidence["previousInstructionScope"] = json!(scope.key());
+                evidence["previousInstruction"] = json!(instruction.as_ref().map(|(id, _)| id));
+                evidence["previousInstructionRevision"] =
+                    json!(instruction.as_ref().map(|(_, revision)| revision));
+                evidence["previousSettingsRevision"] = json!(settings_revision);
+            }
+        }
         // An approval may be confined to a project even when the adopted item is shared.
         // Its digest identifies the exact Human decision without copying private case data.
         if let Some(binding) = reviewed_binding {

@@ -866,12 +866,92 @@ fn a_person_disables_and_re_enables_a_skill_without_losing_it() {
         assert!(!labels(&enabled).contains(&"disabled".into()), "{enabled}");
         assert_eq!(names(&app), ["alpha", "beta"]);
         assert_eq!(app.effective_skills().unwrap().digest, before);
+        let adoption = read(&*fx.store, |snapshot| {
+            snapshot.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_adoption".into(),
+                    id: alpha["id"].as_str().unwrap().into(),
+                },
+                0,
+                100,
+            )
+        });
+        let disabled = adoption
+            .events
+            .iter()
+            .find(|event| event.payload["provenance"] == "InstructionDisabled")
+            .unwrap();
+        let reenabled = adoption
+            .events
+            .iter()
+            .find(|event| event.payload["provenance"] == "InstructionEnabled")
+            .unwrap();
+        let marker = devworks_core::fingerprint::canonical_digest_or_text(
+            &json!({"enabled":false,"item":alpha["id"]}),
+        );
+        assert_eq!(disabled.payload["subject"]["candidate"]["content"], marker);
+        assert_eq!(
+            reenabled.payload["subject"]["baseline"],
+            disabled.payload["subject"]["candidate"]
+        );
+        assert_eq!(
+            reenabled.payload["evidence"]["activeInstruction"],
+            alpha["id"]
+        );
         let page = discover(&fx, &app, &agent);
         assert!(labels(find(&page, "alpha", "shared")).contains(&"effective".into()));
         // The flag survives a sync of the unchanged folders.
         toggle(&user, false, &alpha["revision"]);
         app.instructions().unwrap().sync().unwrap();
         assert_eq!(names(&app), ["beta"]);
+    });
+}
+
+#[test]
+fn a_skill_adoption_binds_the_unicode_matched_fallback() {
+    let fx = Fx::new();
+    write_skill(&fx.shared, "écho", &[("SKILL.md", "shared instructions")]);
+    runtime().block_on(async {
+        let (user, _, _) = fx.principals();
+        let app = boot(fx.composition()).await.unwrap();
+        confirm_observed(&fx, &app, &user).await;
+        let page = discover(&fx, &app, &user);
+        let shared = find(&page, "écho", "shared");
+        let harness = applied(fx.command(
+            &app,
+            &user,
+            "skills.draft",
+            json!({"scope":{"kind":"Workspace"},"name":"Écho","content":fx.upload(&user, "harness instructions")}),
+        ));
+        let before = app.effective_skills().unwrap();
+        assert_eq!(before.skills.len(), 1);
+        assert_eq!(before.skills[0].instruction_id.as_str(), harness["id"].as_str().unwrap());
+        applied(fx.command_at(
+            &app,
+            &user,
+            "skills.set_enabled",
+            8,
+            json!({"instructionId":harness["id"],"expectedRevision":harness["revision"],"enabled":false}),
+        ));
+        let page = read(&*fx.store, |snapshot| {
+            snapshot.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_adoption".into(),
+                    id: harness["id"].as_str().unwrap().into(),
+                },
+                0,
+                100,
+            )
+        });
+        let adoption = page.events.iter().find(|event| event.payload["provenance"] == "HumanSaved").unwrap();
+        assert_eq!(adoption.payload["evidence"]["previousInstruction"], shared["id"]);
+        let disable = page.events.iter().find(|event| event.payload["provenance"] == "InstructionDisabled").unwrap();
+        assert_eq!(disable.payload["evidence"]["activeInstruction"], shared["id"]);
+        assert_eq!(disable.payload["subject"]["candidate"], adoption.payload["subject"]["baseline"]);
+        let after = app.effective_skills().unwrap();
+        assert_eq!(after.skills.len(), 1);
+        assert_eq!(after.skills[0].instruction_id.as_str(), shared["id"].as_str().unwrap());
+        app.shutdown().await;
     });
 }
 
@@ -2118,10 +2198,31 @@ fn role_saves_adopt_at_once_and_agent_role_edits_need_approval() {
             refused(fx.command(&app, &user, "roles.draft", json!({"scope":{"kind":"Workspace"},"name":"nobody","content":fx.upload(&user, "x")}))),
             "NotFound"
         );
+        let prior_settings = read(&*fx.store, |snapshot| {
+            Ok(devworks_core::settings::service::role_instructions(snapshot.configuration(), AgentRole::Worker, None)
+                .unwrap()
+                .revisions.workspace)
+        });
         // A human save is effective at once, through the setting running agents adopt.
         let saved = applied(fx.command(&app, &user, "roles.draft", json!({"scope":{"kind":"Workspace"},"instructionId":"role-worker","expectedRevision":"1","name":"worker","content":fx.upload(&user, "Implement carefully.")})));
         assert_eq!(saved["revision"], "2");
         assert_eq!(setting(&*fx.store, AgentRole::Worker), "Implement carefully.");
+        let page = read(&*fx.store, |snapshot| {
+            snapshot.history().page(
+                &EventFilter::Aggregate {
+                    kind: "eval_adoption".into(),
+                    id: "role-worker".into(),
+                },
+                0,
+                100,
+            )
+        });
+        let event = page.events.iter().find(|event| event.payload["provenance"] == "HumanSaved").unwrap();
+        assert_eq!(event.payload["evidence"]["previousInstruction"], "role-worker");
+        assert_eq!(event.payload["evidence"]["previousInstructionRevision"], 1);
+        assert_eq!(event.payload["evidence"]["previousInstructionScope"], "workspace");
+        assert_eq!(event.payload["evidence"]["previousSettingsRevision"], prior_settings);
+        assert_eq!(event.payload["evidence"]["latestInstructionRevision"], 2);
         // Reset to the default restores revision 1 as a new effective setting.
         applied(fx.command(&app, &user, "roles.rollback", json!({"instructionId":"role-worker","expectedRevision":"2","targetRevision":"1"})));
         assert_eq!(setting(&*fx.store, AgentRole::Worker), default);

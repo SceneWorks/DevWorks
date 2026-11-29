@@ -72,6 +72,10 @@ pub use adoption::{
 };
 pub use sync::SyncReport;
 
+pub(crate) fn skill_name_key(name: &str) -> String {
+    name.to_lowercase()
+}
+
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::{OperationInput, roles as role_ops, skills as skill_ops};
