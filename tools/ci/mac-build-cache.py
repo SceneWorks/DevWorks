@@ -28,22 +28,25 @@ def check_target(target):
         raise CacheError(f"cache path is not a directory: {target}")
 
 
-def remove_tree(directory):
-    device = directory.parent.stat().st_dev
+def check_volume(directory, device):
     if directory.stat().st_dev != device or os.path.ismount(directory):
-        raise CacheError(f"refusing to remove a mounted directory: {directory}")
+        raise CacheError(f"cache path includes a mounted directory: {directory}")
 
-    def walk_error(error):
-        raise error
 
-    for root, dirs, _ in os.walk(directory, followlinks=False, onerror=walk_error):
-        for name in dirs:
-            child = Path(root) / name
-            if not child.is_symlink() and (
-                child.stat().st_dev != device or os.path.ismount(child)
-            ):
-                raise CacheError(f"refusing to remove a nested mount: {child}")
-    shutil.rmtree(directory)
+def has_symbolic_output(directory, device):
+    """Check the whole output tree before trusting its size or removing it."""
+    pending = [directory]
+    found_link = False
+    while pending:
+        current = pending.pop()
+        check_volume(current, device)
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    found_link = True
+                elif entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+    return found_link
 
 
 def allocated_kib(target):
@@ -63,26 +66,35 @@ def available_kib(target):
 def enforce(phase, target, limit, minimum_free):
     check_target(target)
     target.mkdir(parents=True, exist_ok=True)
+    device = target.parent.stat().st_dev
+    check_volume(target, device)
     temporary = target / "tmp"
     if temporary.is_symlink() or temporary.is_file():
         temporary.unlink()
         print(f"{phase}: removed the previous build's tmp entry")
     elif temporary.is_dir():
-        remove_tree(temporary)
+        has_symbolic_output(temporary, device)
+        shutil.rmtree(temporary)
         print(f"{phase}: removed the previous build's tmp directory")
 
+    symbolic_output = has_symbolic_output(target, device)
     size = allocated_kib(target)
     free = available_kib(target)
     print(
         f"{phase}: cache {size} KiB (cap {limit} KiB), "
         f"available on volume {free} KiB (minimum {minimum_free} KiB)"
     )
-    if size > limit or (size > 0 and free < minimum_free):
-        reason = (
-            "cache exceeds its cap" if size > limit else "volume is below its free-space minimum"
-        )
-        print(f"{phase}: clearing only this runner's cache because the {reason}")
-        remove_tree(target)
+    if size > limit:
+        reason = "the cache exceeds its cap"
+    elif symbolic_output:
+        reason = "the cache contains an unexpected symbolic link"
+    elif size > 0 and free < minimum_free:
+        reason = "the volume is below its free-space minimum"
+    else:
+        reason = None
+    if reason:
+        print(f"{phase}: clearing only this runner's cache because {reason}")
+        shutil.rmtree(target)
         target.mkdir()
         size = allocated_kib(target)
         free = available_kib(target)

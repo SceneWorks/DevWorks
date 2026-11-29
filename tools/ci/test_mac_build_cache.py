@@ -4,11 +4,13 @@
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +85,26 @@ class MacBuildCacheTests(unittest.TestCase):
                 self.assertEqual(list(self.target.iterdir()), [])
                 self.assertTrue((external / "marker").is_file())
                 self.assert_neighbor_retained()
+
+    def test_prepare_removes_linked_cargo_output_even_within_the_size_cap(self):
+        (self.target / "debug").symlink_to(self.neighbor, target_is_directory=True)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the cache contains an unexpected symbolic link", result.stdout)
+        self.assertEqual(list(self.target.iterdir()), [])
+        self.assert_neighbor_retained()
+
+    def test_prepare_rejects_a_mounted_output_before_eviction(self):
+        helper = runpy.run_path(str(SCRIPT))
+        mounted = self.target / "debug"
+        mounted.mkdir()
+        (mounted / "keep").write_text("mounted output", encoding="utf-8")
+        with mock.patch("os.path.ismount", side_effect=lambda path: path == mounted):
+            with self.assertRaisesRegex(helper["CacheError"], "includes a mounted directory"):
+                helper["enforce"]("prepare", self.target, 16, 1)
+        self.assertEqual((mounted / "keep").read_text(encoding="utf-8"), "mounted output")
+        self.assertTrue(self.artifact.is_file())
+        self.assert_neighbor_retained()
 
     def test_prepare_fails_when_free_space_remains_below_the_floor(self):
         floor = (shutil.disk_usage(self.root).total // 1024) + 1024
