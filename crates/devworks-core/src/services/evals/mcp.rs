@@ -646,6 +646,10 @@ impl EvalService {
     }
 
     /// Host-authorized regrading of one finalized external command under an exact measurement.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Regrading binds the current run, suite and exact measurement"
+    )]
     pub fn regrade_mcp_for_comparison(
         &self,
         store: &dyn ApplicationStore,

@@ -17,14 +17,13 @@ pub(super) fn authorize(
     {
         return Err(StorageError::ScopeDenied);
     }
-    if let Some(project) = ctx.project_id() {
-        if !read
+    if let Some(project) = ctx.project_id()
+        && !read
             .projects()
             .project(project)?
             .is_some_and(|project| project.lifecycle == ACTIVE)
-        {
-            return Err(StorageError::ScopeDenied);
-        }
+    {
+        return Err(StorageError::ScopeDenied);
     }
     let policy = resolve_policy(read.configuration(), ctx.project_id())?;
     if policy.profile.is_none()

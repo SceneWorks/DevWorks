@@ -109,6 +109,10 @@ pub struct ManagedResult {
 }
 
 impl Effect {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The effect binds its physical candidate and immutable input separately"
+    )]
     fn new(
         profile: Arc<ManagedProfile>,
         stage: Stage,

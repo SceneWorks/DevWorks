@@ -382,6 +382,10 @@ impl ArtifactService {
 
     /// Preserve the public identity required by an exact plan or review digest in an
     /// authenticated disposable profile. Native inserts reject a prior object at either ID.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep the reviewed resource and staged blob custody explicit"
+    )]
     pub fn commit_frozen_review_input(
         &self,
         tx: &mut dyn WriteTransaction,
@@ -411,6 +415,10 @@ impl ArtifactService {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep the blob, provenance and retained identity explicit"
+    )]
     fn publish_staged(
         &self,
         tx: &mut dyn WriteTransaction,

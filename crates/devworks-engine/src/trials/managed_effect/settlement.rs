@@ -72,6 +72,10 @@ fn native_response(
     }))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Publish the exact claimed effect and retain separate billing evidence"
+)]
 pub(super) fn publish(
     profile: &ManagedProfile,
     tx: &mut dyn WriteTransaction,
@@ -125,7 +129,7 @@ pub(super) fn publish(
         AttemptState::Dispatched
             if matches!(hint, Some(ManagedResponse::Uncertain))
                 && tx.store().boot_id.as_ref()
-                    != Some(&accounting::snapshot(&attempt)?.admitted_boot_id) =>
+                    != Some(&accounting::snapshot(attempt)?.admitted_boot_id) =>
         {
             ManagedResponse::Uncertain
         }
@@ -161,7 +165,7 @@ pub(super) fn publish(
         source: profile.source_digest().clone(),
         routing: profile.routing_digest().clone(),
         endpoint_profile: attempt.endpoint_profile.clone(),
-        upstream: accounting::snapshot(&attempt)?.quoted_provider_model_id,
+        upstream: accounting::snapshot(attempt)?.quoted_provider_model_id,
         reported_upstream: attempt.provider_model_id.clone(),
         child: profile.store().info().store_id,
         session: profile

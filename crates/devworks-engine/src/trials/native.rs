@@ -97,7 +97,7 @@ struct TierBinding {
 }
 enum OwnerInput {
     Managed(devworks_core::services::evals::managed_profile::Arm),
-    Instruction(InstructionBinding),
+    Instruction(Box<InstructionBinding>),
     Tier(TierBinding),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -614,7 +614,7 @@ impl NativeTrials {
             arm,
             case,
             repetitions,
-            Some(OwnerInput::Instruction(InstructionBinding {
+            Some(OwnerInput::Instruction(Box::new(InstructionBinding {
                 settings: None,
                 preparation,
                 item,
@@ -623,7 +623,7 @@ impl NativeTrials {
                 proposal: owner_input,
                 skill,
                 skill_controls,
-            })),
+            }))),
         )
         .await
     }
@@ -674,7 +674,7 @@ impl NativeTrials {
             arm,
             case,
             repetitions,
-            Some(OwnerInput::Instruction(InstructionBinding {
+            Some(OwnerInput::Instruction(Box::new(InstructionBinding {
                 settings: Some(settings),
                 preparation: Some(preparation),
                 item,
@@ -683,7 +683,7 @@ impl NativeTrials {
                 proposal: None,
                 skill: None,
                 skill_controls: None,
-            })),
+            }))),
         )
         .await
     }
@@ -952,7 +952,7 @@ impl NativeTrials {
         let chunks = evidence_chunks(&source);
         let (instruction, tier, managed) = match input {
             Some(OwnerInput::Managed(policy)) => (None, None, Some(policy)),
-            Some(OwnerInput::Instruction(bound)) => (Some(bound), None, None),
+            Some(OwnerInput::Instruction(bound)) => (Some(*bound), None, None),
             Some(OwnerInput::Tier(bound)) => (None, Some(bound), None),
             None => (None, None, None),
         };
@@ -966,7 +966,7 @@ impl NativeTrials {
                         project: project.clone(),
                         arm,
                         build,
-                        managed: managed.clone(),
+                        managed,
                         managed_trial,
                         instruction: instruction.clone(),
                         tier: tier.clone(),

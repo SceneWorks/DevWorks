@@ -172,6 +172,10 @@ impl EvalService {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The grading write keeps owner, suite, capture and cancellation explicit"
+    )]
     fn grade_terminal(
         &self,
         store: &dyn ApplicationStore,
@@ -278,14 +282,13 @@ fn authorize_regrade(
     {
         return Err(StorageError::ScopeDenied);
     }
-    if let Some(project) = project {
-        if !tx
+    if let Some(project) = project
+        && !tx
             .projects()
             .project(project)?
             .is_some_and(|project| project.lifecycle == crate::ports::storage::ACTIVE)
-        {
-            return Err(StorageError::ScopeDenied);
-        }
+    {
+        return Err(StorageError::ScopeDenied);
     }
     let policy = crate::authority::policy::resolve_policy(tx.configuration(), project)?;
     if policy.profile.is_none()

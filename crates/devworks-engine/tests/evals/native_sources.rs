@@ -425,13 +425,13 @@ fn judge_evidence(
                 }
                 .into(),
                 subject_digest: Some(revision.content),
-                source: Some(if session_kind.is_some() {
+                source: Some(if let Some(session_kind) = session_kind {
                     rubric::OutputSource::Session {
                         step: EvalStepSource {
                             session_id: run.clone(),
                             sequence: bounded(1),
                             entry_id: id(&format!("entry-{}", run.as_str())),
-                            kind: BoundedText(session_kind.unwrap().into()),
+                            kind: BoundedText(session_kind.into()),
                         },
                     }
                 } else {

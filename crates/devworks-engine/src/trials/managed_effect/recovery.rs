@@ -10,7 +10,7 @@ pub enum ManagedRecovery {
     },
     ReceiptOnly {
         reference: ManagedEffectRef,
-        result: ManagedResult,
+        result: Box<ManagedResult>,
     },
     Uncertain {
         reference: ManagedEffectRef,
@@ -389,7 +389,10 @@ impl ManagedProfile {
                                 request,
                                 attempt: a.attempt_id,
                             },
-                            _ => ManagedRecovery::ReceiptOnly { reference, result },
+                            _ => ManagedRecovery::ReceiptOnly {
+                                reference,
+                                result: Box::new(result),
+                            },
                         }
                     }
                     (None, None, None) => ManagedRecovery::BeforeSend { reference, request },

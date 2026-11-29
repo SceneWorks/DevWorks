@@ -389,8 +389,8 @@ fn check_managed_assignment(probe: AssignmentProbe) {
                     );
                     Ok(())
                 });
-                let resumed = Arc::try_unwrap(resumed).ok().expect("sole profile owner");
-                resumed
+
+                Arc::try_unwrap(resumed).ok().expect("sole profile owner")
             } else {
                 profile
             };
@@ -638,8 +638,8 @@ pub(super) fn plan_source_case(
         )
     });
     if approve {
-        let proposal=applied(&app.command(&person,"features.request_plan_approval",json!({"mode":"Command","protocol":PROTOCOL,"requestKey":f.key(),"body":{"kind":"features.request_plan_approval","featureId":"root-f","expectedRevision":"1","planRevision":"1","planDigest":digest}}).to_string().as_bytes()).unwrap());
-        applied(&app.record_human_decision(&person,json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),"body":{"kind":"approvals.record_human_decision","proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],"decision":"Approve","rationale":"Approve the exact retained invoice plan."}}).to_string().as_bytes()).unwrap());
+        let proposal=applied(&app.command(person,"features.request_plan_approval",json!({"mode":"Command","protocol":PROTOCOL,"requestKey":f.key(),"body":{"kind":"features.request_plan_approval","featureId":"root-f","expectedRevision":"1","planRevision":"1","planDigest":digest}}).to_string().as_bytes()).unwrap());
+        applied(&app.record_human_decision(person,json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),"body":{"kind":"approvals.record_human_decision","proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],"decision":"Approve","rationale":"Approve the exact retained invoice plan."}}).to_string().as_bytes()).unwrap());
     }
     let work = read(&*f.store, |s| s.work().work(&id("root-f"))).unwrap();
     applied(&f.start(&f.user, "root-f", work.revision, 1));

@@ -144,7 +144,7 @@ pub fn resolve(
     };
     let snapshot = EvalSuiteSnapshot {
         id: item.id.clone(),
-        revision: crate::protocol::Revision::new(revision.revision).map_err(|e| invalid(&e))?,
+        revision: crate::protocol::Revision::new(revision.revision).map_err(invalid)?,
         name: BoundedText(item.name.clone()),
         checks: BoundedList(parsed.checks),
     };
@@ -160,10 +160,7 @@ pub fn resolve(
         let hash = resource["sha256"]
             .as_str()
             .ok_or_else(|| invalid("invalid suite resource digest"))?;
-        files.insert(
-            path,
-            Digest::try_from(hash.to_owned()).map_err(|e| invalid(&e))?,
-        );
+        files.insert(path, Digest::try_from(hash.to_owned()).map_err(invalid)?);
     }
     let group = |prefix: &str| {
         files
@@ -180,8 +177,7 @@ pub fn resolve(
     let measurement = MeasurementRevision {
         suite_id: item.id.clone(),
         suite_revision: snapshot.revision.clone(),
-        suite_content: Digest::try_from(revision.content_digest.clone())
-            .map_err(|e| invalid(&e))?,
+        suite_content: Digest::try_from(revision.content_digest.clone()).map_err(invalid)?,
         cases: digest(&serde_json::json!(cases))?,
         fixtures: digest(&serde_json::json!(group("fixtures/")))?,
         grader: digest(

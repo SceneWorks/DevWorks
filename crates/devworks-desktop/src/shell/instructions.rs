@@ -803,9 +803,7 @@ impl InstructionsCtl<'_, '_> {
                 }
             }
             (InstructionsSlot::ObservedReview(token), Reply::Command(outcome)) => {
-                if self.pending_for(token).is_none() {
-                    return None;
-                }
+                self.pending_for(token)?;
                 if is_unknown(&outcome) {
                     if let Some(p) = &mut self.panel().pending {
                         p.stage = Stage::Unknown;

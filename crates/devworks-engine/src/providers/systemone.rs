@@ -111,12 +111,12 @@ impl OwnedInferenceSource for Source {
             max_header_bytes: 32 * 1024,
             max_headers: 128,
         };
-        if let Some(fence) = self.before_open.take() {
-            if let Err(e) = fence(attempt) {
-                self.failure = AttemptEnd::Failed;
-                self.set(Reply::NotSent);
-                return Err(e);
-            }
+        if let Some(fence) = self.before_open.take()
+            && let Err(e) = fence(attempt)
+        {
+            self.failure = AttemptEnd::Failed;
+            self.set(Reply::NotSent);
+            return Err(e);
         }
         match self.http.open(&request, &limits, cancellation) {
             Ok(stream) => self.stream = Some(stream),

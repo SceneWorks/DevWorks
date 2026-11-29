@@ -102,6 +102,8 @@ fn ready_for_fallback(state: &ReviewStateRecord) -> bool {
 
 /// A native independently bound local/fallback review. Canonical state and exact immutable
 /// patch references stay tied to the actual session and revision of the review owner.
+type ReviewViewWitness = (Id, Option<(Id, i64, String)>);
+
 #[derive(Clone, Serialize)]
 pub struct FrozenLocalReview {
     pub revision: i64,
@@ -117,7 +119,7 @@ pub struct FrozenLocalReview {
     pub(super) source_witnesses: Vec<super::managed_profile::ReviewArtifactWitness>,
     pub(super) repository_witnesses: Vec<(Id, i64)>,
     pub(super) git_witnesses: Vec<(Id, i64, i64)>,
-    pub(super) view_witnesses: Vec<(Id, Option<(Id, i64, String)>)>,
+    pub(super) view_witnesses: Vec<ReviewViewWitness>,
 }
 
 impl std::fmt::Debug for FrozenLocalReview {
@@ -131,6 +133,10 @@ impl std::fmt::Debug for FrozenLocalReview {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Match each component of the existing reviewer authority"
+)]
 pub(crate) fn frozen_local_review(
     git: &dyn GitRead,
     root: &RootId,

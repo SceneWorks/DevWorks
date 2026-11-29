@@ -249,6 +249,10 @@ pub(super) fn rebound_receipt(
 impl ManagedAssignments {
     // The ordinary native renderer requires an active assignment. A held assignment may
     // inspect its already sealed input receipt; only a new native launch can render or send.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Recover the exact previous private assignment and its replacement"
+    )]
     pub(super) async fn bind_interrupted(
         &self,
         request: Request,

@@ -2293,6 +2293,10 @@ pub(crate) fn dispatch_step(
 }
 
 /// Records the one response of a dispatched call (staging its result bytes as an artifact).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "A response belongs to the exact call, activation and tool owner"
+)]
 fn record_response(
     store: &dyn ApplicationStore,
     artifacts: &Arc<ArtifactService>,

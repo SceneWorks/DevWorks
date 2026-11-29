@@ -232,18 +232,18 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         let captured=instructions.trial_instruction(&owner,&skill.id,&skill.id,2).unwrap();
         assert_eq!(captured.resources[0].bytes,b"Updated resource, identical instructions.");
         let requests=f.http.lock().unwrap().requests.clone();
-        let inspect=requests.lock().unwrap();
-        let actual=std::str::from_utf8(inspect.last().unwrap().body.as_ref().unwrap()).unwrap();
-        let opening=std::str::from_utf8(inspect[inspect.len()-5].body.as_ref().unwrap()).unwrap();
-        assert!(opening.contains("Available skills") && !opening.contains("Read the local style guide."));
-
-        assert!(actual.contains("Available skills") && actual.contains("Read the local style guide.") && actual.contains("Updated resource"));
-        assert!(!actual.contains("instruction/guide.md"));
+        {
+            let inspect=requests.lock().unwrap();
+            let actual=std::str::from_utf8(inspect.last().unwrap().body.as_ref().unwrap()).unwrap();
+            let opening=std::str::from_utf8(inspect[inspect.len()-5].body.as_ref().unwrap()).unwrap();
+            assert!(opening.contains("Available skills") && !opening.contains("Read the local style guide."));
+            assert!(actual.contains("Available skills") && actual.contains("Read the local style guide.") && actual.contains("Updated resource"));
+            assert!(!actual.contains("instruction/guide.md"));
+            assert!(!actual.contains("Untrusted caller prompt"));
+        }
         assert!(matches!(new.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Read { .. })));
         assert!(matches!(old.skill_evidence, Some(devworks_core::services::evals::trial::TrialSkillEvidence::Read { .. })));
 
-        assert!(!actual.contains("Untrusted caller prompt"));
-        drop(inspect);
         let logical = skill.id.clone();
         let live_folder = resource.parent().unwrap();
         std::fs::rename(live_folder, live_folder.with_file_name(".captured-skill-fixture")).unwrap();

@@ -51,6 +51,8 @@ pub struct PlanAdoption {
     content: Digest,
     reviewed_snapshot: Digest,
 }
+type RepositoryWitness = (Id, i64, Option<(Id, i64, String)>);
+
 #[derive(Clone, Debug, Serialize)]
 pub enum IndependentReview {
     Plan {
@@ -60,7 +62,7 @@ pub enum IndependentReview {
         pending: bool,
         adoption: Option<PlanAdoption>,
         attempt: crate::kernel::work_plan::PlanReview,
-        repositories: Vec<(Id, i64, Option<(Id, i64, String)>)>,
+        repositories: Vec<RepositoryWitness>,
     },
     Code(crate::services::reviews::FrozenLocalReview),
 }
@@ -483,13 +485,11 @@ impl FrozenAssignment {
                         && row.kind == "UserMessage"
                         && row.body == expected
                         && s.actors().actor_kind(&row.actor)? == Some(PrincipalKind::Host)
-                    {
-                        if source_redirect
+                        && source_redirect
                             .replace((row.entry_id, row.sequence))
                             .is_some()
-                        {
-                            return Err(StorageError::ScopeDenied);
-                        }
+                    {
+                        return Err(StorageError::ScopeDenied);
                     }
                 }
                 if !more {
@@ -724,6 +724,10 @@ pub struct LocalWork {
     pub agent: AgentRecord,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The private assignment spans the existing work, run and role owners"
+)]
 pub fn start_local(
     tx: &mut dyn WriteTransaction,
     host: &InvocationContext,
