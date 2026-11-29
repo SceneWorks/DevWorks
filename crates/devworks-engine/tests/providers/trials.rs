@@ -95,6 +95,9 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         assert_ne!(first.id, second.id);
         assert_eq!(first.settings, second.settings);
         assert_eq!(first.snapshot.as_str(), case.identity());
+        assert_eq!(first.subject_field, SubjectField::Instructions);
+        assert_eq!(first.fixture, case.fixture_digest());
+        assert_eq!(first.measurement, case.measurement_digest(&arm.check_id));
         assert!(first.isolation_verified);
         for receipt in &result.receipts {
             let step = read(f.store.as_ref(), |s| {

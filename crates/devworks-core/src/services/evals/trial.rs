@@ -8,6 +8,15 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Which effective setting contains the single named subject under test. Other settings
+/// still participate in matching. Instructions carry the actual rendered role/skill text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrialSubjectField {
+    Instructions,
+    Model,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubjectRevision {
@@ -47,6 +56,7 @@ pub struct TrialReceipt {
     pub owner: ActorId,
     pub repetition: u16,
     pub subject: Id,
+    pub subject_field: TrialSubjectField,
     pub subject_revision: SubjectRevision,
     pub snapshot: Digest,
     pub fixture: Digest,

@@ -8,7 +8,7 @@ mod tools;
 use devworks_core::{
     fingerprint::sha256_hex,
     ports::{git_transport::GitTransportFiles, storage::Cancellation},
-    protocol::Id,
+    protocol::{Id, provider::Digest},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -124,9 +124,30 @@ impl FrozenTrial {
     pub fn identity(&self) -> &str {
         &self.identity
     }
+    /// Identity of the actual repository and external-service fixture, available before admission.
+    pub fn fixture_digest(&self) -> Digest {
+        let c = &self.case;
+        digest(&(
+            &c.files,
+            &c.new_paths,
+            c.read_only,
+            c.checks_pass,
+            c.review_approved,
+        ))
+    }
+    /// Identity of the private deterministic grader and every accepted answer for this check.
+    pub fn measurement_digest(&self, check: &Id) -> Digest {
+        digest(&("trial-grade-v1", check, &self.case.grade))
+    }
     pub fn private_snapshot(&self) -> &TrialCase {
         &self.case
     }
+}
+
+fn digest<T: Serialize>(value: &T) -> Digest {
+    sha256_hex(&serde_json::to_vec(value).expect("serializable trial metadata"))
+        .try_into()
+        .expect("SHA-256")
 }
 
 fn portable_file(path: &str) -> bool {

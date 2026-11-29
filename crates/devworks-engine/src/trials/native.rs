@@ -24,14 +24,8 @@ use devworks_core::{
     },
 };
 
-/// Which effective setting contains the single named subject under test. Other settings
-/// still participate in matching. Instructions carry the actual rendered role/skill text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SubjectField {
-    Instructions,
-    Model,
-}
+pub use devworks_core::services::evals::trial::TrialSubjectField as SubjectField;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrialArm {
@@ -64,11 +58,6 @@ pub struct NativeTrials {
 }
 fn invalid(s: &str) -> StorageError {
     StorageError::InvalidRecord(s.into())
-}
-fn digest<T: Serialize>(value: &T) -> Digest {
-    sha256_hex(&serde_json::to_vec(value).expect("serializable trial metadata"))
-        .try_into()
-        .expect("SHA-256")
 }
 fn opaque(prefix: &str, parts: &impl Serialize) -> Id {
     Id::new(format!("{prefix}-{}", digest(parts).as_str())).expect("bounded SHA-256 ID")
@@ -580,18 +569,13 @@ fn receipt(
         owner: m.owner.clone(),
         repetition: run.repetition,
         subject: arm.subject.clone(),
+        subject_field: arm.subject_field,
         subject_revision: SubjectRevision {
             revision: arm.revision.clone(),
             content: subject_content,
         },
         snapshot: m.snapshot.clone(),
-        fixture: digest(&(
-            &c.files,
-            &c.new_paths,
-            c.read_only,
-            c.checks_pass,
-            c.review_approved,
-        )),
+        fixture: case.fixture_digest(),
         settings,
         configuration: TrialConfiguration {
             requested_model: arm.model.clone(),
@@ -610,7 +594,7 @@ fn receipt(
         isolation_verified: run.git_version.is_some()
             && run.unavailable.as_deref() != Some("contaminated"),
         check_id: arm.check_id.clone(),
-        measurement: digest(&("trial-grade-v1", &arm.check_id, &c.grade)),
+        measurement: case.measurement_digest(&arm.check_id),
         score: run.score,
         passed: run.passed,
         unavailable: run.unavailable.clone(),
