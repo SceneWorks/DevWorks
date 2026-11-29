@@ -1158,7 +1158,7 @@ impl StreamingHttp for DraftWire {
             .into_iter()
             .flatten()
             .filter_map(|message| {
-                let body = message["content"].as_str()?;
+                let body = message["content"].as_str().or_else(||message["content"][0]["text"].as_str())?;
                 let decoded: Value = serde_json::from_str(body).ok()?;
                 decoded.get("reviewMaterial").cloned()
             })
@@ -1270,28 +1270,18 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 assert!(wire.materials.lock().unwrap().is_empty());
                 executor.compare_dreaming(app.clone(),&fx.user,request.clone(),Default::default()).await.unwrap();
                 executor.compare_dreaming(app.clone(),&fx.user,request.clone(),Default::default()).await.unwrap();
-                let material=wire.materials.lock().unwrap();
-                assert_eq!(material.len(),2,"{material:?}");
-                assert_eq!(material[0]["effectiveRules"][0]["value"],"Review the release notes.");
-                assert_eq!(material[1]["effectiveRules"],material[0]["effectiveRules"]);
-                assert!(material[0]["proposedChange"].is_null());
-                assert!(material[1]["proposedChange"]["draft"].as_str().unwrap().starts_with("Proposed "));
-                drop(material);
                 let inspect=json!({"mode":"Query","protocol":PROTOCOL,"queryId":"inspection-after-trial","schemaRevision":3,"body":{"kind":"approvals.inspect","proposalId":id}});
                 let DomainQueryReply::Result{result,..}=app.query(&fx.user,"approvals.inspect",inspect.to_string().as_bytes()).unwrap() else {panic!("approval inspection")};
                 let measured=serde_json::to_value(result).unwrap();
                 let measured=&measured["value"]["reviewedContent"]["evaluation"]["subjects"][0];
                 let comparison=&measured["suites"][0]["comparison"];
-                assert_eq!(comparison["label"],"inconclusive","{measured}");
-                let metric=&comparison["metrics"][0];
-                assert_eq!(metric["baselineRuns"],1,"{metric}");
-                assert_eq!(metric["candidateRuns"],1);
-                assert_eq!(metric["baselineRate"],1.0);
-                assert_eq!(metric["candidateRate"],1.0);
                 let key=format!("dreaming/comparison/{}",comparison["evidenceDigest"].as_str().unwrap());
                 let links=read(&*fx.store,|s|s.evals().eval_evidence(&request.project,id,&key)).unwrap();
                 for (field,arm) in [("baselineRun",false),("candidateRun",true)] {
                     let run_id=super::id(links[0][field].as_str().unwrap());
+                    let receipt=read(&*fx.store,|s|devworks_core::services::evals::trial::load_receipt(s.evals(),&request.project,&run_id)).unwrap();
+                    assert!(receipt.unavailable.is_none(),"native trial unavailable: {:?}, steps {:?}",receipt.unavailable, receipt.steps);
+                    assert_eq!(receipt.passed,Some(true));
                     let witness=read(&*fx.store,|s|s.evals().eval_evidence(&request.project,&run_id,"trial/dreaming-source")).unwrap();
                     assert_eq!(witness["run"],json!(candidate.run));
                     assert_eq!(witness["action"],json!(candidate.action_id));
@@ -1302,6 +1292,19 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                     assert_eq!(witness["preparation"],request.expected_preparation);
                     assert_eq!(witness["materialDigest"].as_str().unwrap().len(),64);
                 }
+                let material=wire.materials.lock().unwrap();
+                assert_eq!(material.len(),2,"{material:?}");
+                assert_eq!(material[0]["effectiveRules"][0]["value"],"Review the release notes.");
+                assert_eq!(material[1]["effectiveRules"],material[0]["effectiveRules"]);
+                assert!(material[0]["proposedChange"].is_null());
+                assert!(material[1]["proposedChange"]["draft"].as_str().unwrap().starts_with("Proposed "));
+                drop(material);
+                assert_eq!(comparison["label"],"inconclusive","{measured}");
+                let metric=&comparison["metrics"][0];
+                assert_eq!(metric["baselineRuns"],1,"{metric}");
+                assert_eq!(metric["candidateRuns"],1);
+                assert_eq!(metric["baselineRate"],1.0);
+                assert_eq!(metric["candidateRate"],1.0);
                 assert_eq!(read(&*fx.store,|s|s.decisions().approval(id)).unwrap().state,"Pending");
                 fx.tx(|_, tx| {
                     tx.configuration().append_revision(&ConfigScope::Workspace, "eval.routing.inputs", 1, 1, json!({"changed":true}))?;
