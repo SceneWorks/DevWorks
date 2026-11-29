@@ -195,6 +195,12 @@ jobs:
       - name: Run complete desktop partition
         shell: bash
         run: bash tools/ci/native-tests.sh desktop
+      - name: Qualify the headless worker and Linux confinement on a disposable native runner
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
+          python3 -I tools/ci/build-trial/qualify.py
       # Tests in skipped partitions that read a later crate's source still run.
       - name: Run cross-crate tests the test scope skipped
         if: ${{ needs.test_scope.outputs.foundation == 'false' }}

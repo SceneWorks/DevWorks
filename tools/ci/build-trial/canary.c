@@ -1,0 +1,21 @@
+// Benign Linux qualification probe. Its only inputs are disposable CI canaries.
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2 || getenv("DW_TRIAL_PRIVATE_CANARY") ||
+        strcmp(argv[1], "--devworks-build-trial-worker-v1")) return 1;
+    // Validate both a readable public control and the absence of the host-only canary.
+    if (access("/public", R_OK) || access("/private", F_OK) == 0 ||
+        access("/proc", F_OK) == 0 || access("/run", F_OK) == 0) return 2;
+    if (open("/public", O_WRONLY) >= 0 || open("/outside", O_WRONLY | O_CREAT, 0600) >= 0) return 3;
+    if (socket(AF_INET, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 4;
+    if (socket(AF_UNIX, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 5;
+    // A deliberately opened host descriptor must have been closed before worker exec.
+    if (fcntl(80, F_GETFD) != -1 || errno != EBADF) return 6;
+    return write(STDOUT_FILENO, "isolated", 8) == 8 ? 0 : 7;
+}
