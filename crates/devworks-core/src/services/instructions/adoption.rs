@@ -2,7 +2,7 @@
 //! revisions and digests. Only active (approved) revisions are ever part of it, so a pending or
 //! rejected proposal can never appear here; a change of the set's digest is the adoption
 //! boundary that a session records (SKILL-03, SKILL-05).
-use super::queries::{Standing, skill_items_in};
+use super::queries::{Standing, skill_items_in_with_activation};
 use super::{HARNESS_ROOT_ID, SHARED_ROOT_ID};
 use crate::fingerprint::sha256_hex;
 use crate::ports::storage::{InstructionOrigin, InstructionRead, StorageError};
@@ -97,9 +97,17 @@ pub fn effective_skills_in(
     read: &dyn InstructionRead,
     project: Option<&ProjectId>,
 ) -> Result<EffectiveSkills, StorageError> {
+    effective_skills_after(read, project, None)
+}
+
+fn effective_skills_after(
+    read: &dyn InstructionRead,
+    project: Option<&ProjectId>,
+    activation: Option<(&Id, i64)>,
+) -> Result<EffectiveSkills, StorageError> {
     let mut skills = Vec::new();
     let mut conflicts: Vec<SkillConflict> = Vec::new();
-    for (item, standing) in skill_items_in(read, project)? {
+    for (item, standing) in skill_items_in_with_activation(read, project, activation)? {
         if standing == Standing::Conflict {
             let name = item.name.to_lowercase();
             match conflicts.iter_mut().find(|c| c.name == name) {
@@ -178,6 +186,37 @@ pub struct TrialInstruction {
     pub text: String,
     pub resources: Vec<crate::ports::skill_files::SkillFile>,
     pub digest: crate::protocol::provider::Digest,
+    pub skill: Option<TrialSkillSet>,
+}
+
+/// Material from the same catalog and effective selection as production.
+pub struct TrialSkillSet {
+    pub stamp: Option<crate::providers::instructions::SkillStamp>,
+    pub subject: TrialSkillSubject,
+    pub controls: String,
+    pub skills: Vec<TrialSkill>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TrialSkillSubject {
+    Absent,
+    Present(Id),
+}
+
+pub struct TrialSkill {
+    pub record: crate::protocol::records::InstructionRecord,
+    pub artifacts: Vec<(
+        Option<crate::protocol::records::SkillResource>,
+        crate::protocol::provider::ArtifactRef,
+        Vec<u8>,
+    )>,
+}
+
+fn trial_error(failure: super::Failure) -> StorageError {
+    match failure {
+        super::Failure::Storage(error) => error,
+        super::Failure::Refused(_) => StorageError::ViewUnavailable,
+    }
 }
 impl super::InstructionService {
     /// Resolve the prompt and every resource through the instruction owner's managed
@@ -262,6 +301,263 @@ impl super::InstructionService {
             digest: digest
                 .try_into()
                 .map_err(|_| StorageError::ViewUnavailable)?,
+            skill: None,
         })
+    }
+}
+
+impl super::InstructionService {
+    pub fn instruction_trial_change(
+        &self,
+        ctx: &crate::context::InvocationContext,
+        item: &Id,
+        revision: i64,
+    ) -> Result<
+        (
+            crate::ports::storage::ConfigScope,
+            crate::services::evals::adoption::Change,
+        ),
+        StorageError,
+    > {
+        use crate::ports::storage::read_snapshot;
+        use crate::services::evals::adoption::{Reader, instructions};
+        read_snapshot(&*self.store, &Default::default(), |read| {
+            if ctx.principal_kind() != crate::context::PrincipalKind::Human
+                || read.stamp().store_id != *ctx.store_id()
+                || read.stamp().restore_epoch != ctx.restore_epoch().get()
+                || read.actors().actor_kind(ctx.principal())?
+                    != Some(crate::context::PrincipalKind::Human)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let item = read
+                .instructions()
+                .instruction_item(item)?
+                .filter(|item| super::item_visible(ctx, item))
+                .ok_or(StorageError::ScopeDenied)?;
+            let target = read
+                .instructions()
+                .instruction_revision(&item.id, revision)?
+                .filter(|record| super::revision_visible(ctx, record))
+                .ok_or(StorageError::ScopeDenied)?;
+            let change = instructions::change(&mut Reader::Snapshot(read), &item, &target)?
+                .ok_or(StorageError::ScopeDenied)?;
+            Ok((item.scope, change))
+        })
+    }
+
+    /// Resolve the effective arm against the current setting or skill catalog. For a candidate
+    /// skill, preview the same activation and precedence rules that delivery will use.
+    pub fn proposal_trial_instruction(
+        &self,
+        ctx: &crate::context::InvocationContext,
+        scope: &crate::ports::storage::ConfigScope,
+        proposal: &crate::services::evals::adoption::Change,
+        candidate: bool,
+    ) -> Result<TrialInstruction, StorageError> {
+        use crate::ports::storage::{InstructionKind, ReadOptions, read_snapshot};
+        use crate::services::evals::adoption::{Reader, instructions};
+        use crate::settings::{catalog::AgentRole, service::role_instructions};
+        let (item, target, role, skill) =
+            read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+                if ctx.principal_kind() != crate::context::PrincipalKind::Human
+                    || read.stamp().store_id != *ctx.store_id()
+                    || read.stamp().restore_epoch != ctx.restore_epoch().get()
+                    || read.actors().actor_kind(ctx.principal())?
+                        != Some(crate::context::PrincipalKind::Human)
+                    || scope
+                        .project_id()
+                        .is_some_and(|project| Some(project) != ctx.project_id())
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let item = read
+                    .instructions()
+                    .instruction_item(&proposal.source_id)?
+                    .filter(|item| &item.scope == scope && super::item_visible(ctx, item))
+                    .ok_or(StorageError::ScopeDenied)?;
+                let target = read
+                    .instructions()
+                    .instruction_revision(&item.id, proposal.candidate.revision.get())?
+                    .filter(|record| super::revision_visible(ctx, record))
+                    .ok_or(StorageError::ScopeDenied)?;
+                let current = instructions::change(&mut Reader::Snapshot(read), &item, &target)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                if serde_json::json!(current) != serde_json::json!(proposal) {
+                    return Err(StorageError::ViewUnavailable);
+                }
+                let (role, skill) = match item.kind {
+                    InstructionKind::Role if !candidate => (
+                        Some(instructions::effective_role(
+                            &mut Reader::Snapshot(read),
+                            &item,
+                        )?),
+                        None,
+                    ),
+                    InstructionKind::Role => (None, None),
+                    InstructionKind::Skill => {
+                        let working = ctx.project_id();
+                        let activation = candidate.then_some((&item.id, target.revision));
+                        let effective =
+                            effective_skills_after(read.instructions(), working, activation)?;
+                        let selected = effective
+                            .skills
+                            .iter()
+                            .find(|skill| skill.name.eq_ignore_ascii_case(&item.name));
+                        let expected = if candidate {
+                            &proposal.candidate
+                        } else {
+                            proposal
+                                .baseline
+                                .as_ref()
+                                .ok_or(StorageError::ViewUnavailable)?
+                        };
+                        let subject = match selected {
+                            Some(skill)
+                                if (!candidate || skill.instruction_id == item.id)
+                                    && skill.revision == expected.revision.get()
+                                    && skill.content_digest == expected.content.as_str() =>
+                            {
+                                TrialSkillSubject::Present(skill.instruction_id.clone())
+                            }
+                            None if !candidate
+                                && *expected == instructions::absent_skill(&item)? =>
+                            {
+                                TrialSkillSubject::Absent
+                            }
+                            _ => return Err(StorageError::ViewUnavailable),
+                        };
+                        let fixed_role =
+                            role_instructions(read.configuration(), AgentRole::Worker, working)
+                                .map_err(trial_error)?
+                                .text;
+                        let controls =
+                            crate::fingerprint::canonical_digest_or_text(&serde_json::json!([
+                                effective
+                                    .skills
+                                    .iter()
+                                    .filter(|skill| !skill.name.eq_ignore_ascii_case(&item.name))
+                                    .map(|skill| (
+                                        &skill.instruction_id,
+                                        skill.revision,
+                                        &skill.content_digest
+                                    ))
+                                    .collect::<Vec<_>>(),
+                                effective
+                                    .conflicts
+                                    .iter()
+                                    .filter(|conflict| !conflict
+                                        .name
+                                        .eq_ignore_ascii_case(&item.name))
+                                    .collect::<Vec<_>>()
+                            ]));
+                        let records = effective
+                            .skills
+                            .iter()
+                            .map(|skill| {
+                                let mut item = read
+                                    .instructions()
+                                    .instruction_item(&skill.instruction_id)?
+                                    .ok_or(StorageError::ViewUnavailable)?;
+                                let mut revision = read
+                                    .instructions()
+                                    .instruction_revision(&item.id, skill.revision)?
+                                    .ok_or(StorageError::ViewUnavailable)?;
+                                if candidate && item.id == target.instruction_id {
+                                    item.active_revision = Some(target.revision);
+                                    revision.state =
+                                        crate::ports::storage::InstructionRevisionState::Approved;
+                                }
+                                Ok((item, revision))
+                            })
+                            .collect::<Result<Vec<_>, StorageError>>()?;
+                        let digest = expected.content.clone();
+                        (
+                            None,
+                            Some((
+                                fixed_role,
+                                effective.stamp(),
+                                subject,
+                                controls,
+                                records,
+                                digest,
+                            )),
+                        )
+                    }
+                    InstructionKind::Suite => return Err(StorageError::ScopeDenied),
+                };
+                Ok((item, target, role, skill))
+            })?;
+        if candidate && item.kind == InstructionKind::Skill {
+            self.check_materializable(&item, &target.resources)
+                .map_err(trial_error)?;
+        }
+        if let Some((text, stamp, subject, controls, records, digest)) = skill {
+            let mut skills = Vec::with_capacity(records.len());
+            let mut bytes = 0usize;
+            for (item, revision) in records {
+                let record = super::record(&item, &revision, Some(Standing::Effective))
+                    .map_err(trial_error)?;
+                let body = self.artifact_bytes(&revision.content)?;
+                bytes = bytes.saturating_add(body.len());
+                let mut artifacts = vec![(None, record.content.clone(), body)];
+                for resource in revision.resources.as_array().into_iter().flatten() {
+                    let artifact = serde_json::from_value(resource["artifact"].clone())
+                        .map_err(|_| StorageError::ViewUnavailable)?;
+                    let reference = crate::protocol::records::SkillResource {
+                        path: serde_json::from_value(resource["path"].clone())
+                            .map_err(|_| StorageError::ViewUnavailable)?,
+                        artifact,
+                        executable: resource["executable"].as_bool().unwrap_or(false),
+                    };
+                    let body = self.artifact_bytes(&resource["artifact"])?;
+                    bytes = bytes.saturating_add(body.len());
+                    if bytes > 8 * 1024 * 1024 {
+                        return Err(StorageError::ViewUnavailable);
+                    }
+                    artifacts.push((Some(reference.clone()), reference.artifact, body));
+                }
+                if bytes > 8 * 1024 * 1024 {
+                    return Err(StorageError::ViewUnavailable);
+                }
+                skills.push(TrialSkill { record, artifacts });
+            }
+            return Ok(TrialInstruction {
+                subject: proposal.subject.clone(),
+                text,
+                resources: vec![],
+                digest,
+                skill: Some(TrialSkillSet {
+                    stamp,
+                    subject,
+                    controls,
+                    skills,
+                }),
+            });
+        }
+        if let Some((effective, source, identity)) = role {
+            let resources = match source {
+                Some(record) => {
+                    let files =
+                        self.revision_files(crate::ports::storage::InstructionKind::Role, &record)?;
+                    if files
+                        .first()
+                        .is_none_or(|file| file.bytes != effective.text.as_bytes())
+                    {
+                        return Err(StorageError::ViewUnavailable);
+                    }
+                    files.into_iter().skip(1).collect()
+                }
+                None => vec![],
+            };
+            return Ok(TrialInstruction {
+                subject: proposal.subject.clone(),
+                text: effective.text,
+                resources,
+                digest: identity.content,
+                skill: None,
+            });
+        }
+        self.trial_instruction(ctx, &item.id, &item.id, target.revision)
     }
 }

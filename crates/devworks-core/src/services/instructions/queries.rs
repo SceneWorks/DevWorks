@@ -51,6 +51,14 @@ pub(crate) fn skill_items_in(
     read: &dyn InstructionRead,
     project: Option<&ProjectId>,
 ) -> Result<Vec<(StoredInstructionItem, Standing)>, StorageError> {
+    skill_items_in_with_activation(read, project, None)
+}
+
+pub(crate) fn skill_items_in_with_activation(
+    read: &dyn InstructionRead,
+    project: Option<&ProjectId>,
+    activation: Option<(&Id, i64)>,
+) -> Result<Vec<(StoredInstructionItem, Standing)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     scopes.extend(project.map(|p| ConfigScope::Project(p.clone())));
     let mut all = Vec::new();
@@ -70,6 +78,15 @@ pub(crate) fn skill_items_in(
         all.extend(page);
         if done {
             break;
+        }
+    }
+    if let Some((id, revision)) = activation
+        && let Some(item) = all.iter_mut().find(|item| &item.id == id)
+    {
+        item.active_revision = Some(revision);
+        // Enabling an approved managed revision materializes a newly created draft.
+        if item.origin == InstructionOrigin::Harness {
+            item.present = true;
         }
     }
     let usable = |i: &StoredInstructionItem| i.present && i.enabled && i.active_revision.is_some();

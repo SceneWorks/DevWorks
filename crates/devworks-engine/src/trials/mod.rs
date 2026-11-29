@@ -36,6 +36,7 @@ pub enum Resource {
     Tool(String),
     NetworkHost(String),
     Artifact(String),
+    Skill(String),
 }
 
 /// Frozen host-owned answers and grading material. None of these fields goes to inference.
@@ -259,6 +260,7 @@ async fn run_trials(
                 repetition,
                 Workspace {
                     instruction_resources: Default::default(),
+                    skills: None,
                     git: git.clone(),
                     storage: storage.clone(),
                     processes: Arc::new(devworks_adapters::process::NativeProcessHost),
@@ -275,6 +277,7 @@ async fn run_trials(
 #[derive(Clone)]
 struct Workspace {
     instruction_resources: Arc<BTreeMap<String, Vec<u8>>>,
+    skills: Option<Arc<devworks_core::services::instructions::adoption::TrialSkillSet>>,
     git: PathBuf,
     storage: Arc<dyn GitTransportFiles>,
     processes: Arc<dyn devworks_core::ports::process::ProcessHost>,

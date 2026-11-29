@@ -25,7 +25,7 @@ fn native_receipts(
     cases: &[FrozenCase],
     binding: Digest,
 ) -> Vec<NativeTrialPair> {
-    bound_native_receipts(store, project, cases, binding, None, [false, true])
+    bound_native_receipts(store, project, cases, binding, None, [false, true], None)
 }
 
 fn bound_native_receipts(
@@ -35,6 +35,7 @@ fn bound_native_receipts(
     binding: Digest,
     prepared: Option<String>,
     passed: [bool; 2],
+    absent_baseline: Option<SubjectRevision>,
 ) -> Vec<NativeTrialPair> {
     let project = project.clone();
     let cases = cases.to_vec();
@@ -65,12 +66,23 @@ fn bound_native_receipts(
                     repetition: 1,
                     subject: subject().source_id,
                     subject_field: TrialSubjectField::Instructions,
+                    skill_evidence: absent_baseline.as_ref().map(|_| {
+                        if candidate {
+                            TrialSkillEvidence::Read {
+                                instruction_id: subject().source_id,
+                            }
+                        } else {
+                            TrialSkillEvidence::Absent
+                        }
+                    }),
                     verified_subject: prepared.as_ref().map(|_| subject().subject),
                     proposal_preparation: prepared.clone(),
                     subject_revision: if candidate {
                         subject().candidate
                     } else {
-                        subject().baseline
+                        absent_baseline
+                            .clone()
+                            .unwrap_or_else(|| subject().baseline)
                     },
                     snapshot: case.snapshot.clone(),
                     fixture: case.fixture.clone(),
@@ -768,6 +780,8 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
                         case_identity: case.case_identity.unwrap(),
                         snapshot: Some(case.snapshot.clone()),
                         fixture: Some(case.fixture),
+                        check_id: Some(id("check")),
+                        scorer_digest: case.trial_measurement,
                     },
                 );
                 resources.push(json!({"path":path,"sha256":case.snapshot}));
@@ -810,6 +824,31 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
             .unwrap()
             .unwrap()
             .measurement;
+        let skill = StoredInstructionItem {
+            id: subject().source_id,
+            kind: InstructionKind::Skill,
+            name: subject().subject.name.0,
+            scope: scope.clone(),
+            origin: InstructionOrigin::Harness,
+            root_path: Some("skills".into()),
+            source_path: Some("skills/example".into()),
+            latest_revision: 0,
+            active_revision: None,
+            enabled: true,
+            materialized_digest: None,
+            observed_digest: None,
+            present: false,
+            version: 1,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            confined_project: None,
+        };
+        let absent = adoption::absent_skill_revision(&skill).unwrap();
+        write(&*store, move |tx| {
+            tx.instructions().insert_instruction_item(&skill)
+        })
+        .unwrap();
+        definition.subject.baseline = absent.clone();
         let change: adoption::Change = serde_json::from_value(json!(definition.subject)).unwrap();
         let service = supervisor(&h, store.clone());
         let prepared = service
@@ -823,6 +862,7 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
             definition.measurement.binding().unwrap(),
             Some(prepared.clone()),
             [false, true],
+            Some(absent.clone()),
         );
         let show = || read(&*store, |s| adoption::evidence(s, &scope, &change));
         assert_eq!(show()["label"], "unvalidated");
@@ -839,12 +879,93 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
             )
             .await
             .unwrap();
+        let first = &cases[0];
+        read(&*store, |read| {
+            let binding = definition.measurement.binding()?;
+            let source = first.case_identity.as_ref().unwrap();
+            let scorer = first.trial_measurement.as_ref().unwrap();
+            adoption::authorize_trial_case(
+                read,
+                &scope,
+                &change.subject,
+                Some(&binding),
+                source,
+                &first.snapshot,
+                &first.fixture,
+                &id("check"),
+                scorer,
+            )?;
+            assert!(
+                adoption::authorize_trial_case(
+                    read,
+                    &scope,
+                    &change.subject,
+                    Some(&binding),
+                    source,
+                    &first.snapshot,
+                    &first.fixture,
+                    &id("different-check"),
+                    scorer
+                )
+                .is_err()
+            );
+            assert!(
+                adoption::authorize_trial_case(
+                    read,
+                    &scope,
+                    &change.subject,
+                    Some(&binding),
+                    source,
+                    &first.snapshot,
+                    &first.fixture,
+                    &id("check"),
+                    &digest("wrong scorer")
+                )
+                .is_err()
+            );
+            Ok(())
+        });
         let exact = show();
         assert_eq!(exact["label"], "improved", "{exact}");
         assert_eq!(
             exact["suites"][0]["comparison"]["metrics"][0]["baselineRuns"],
             16
         );
+        let mut forged_pairs = pairs.clone();
+        let original = forged_pairs[0].candidate_run.clone();
+        let forged_id = id("trial-forged-check");
+        let owner_project = project.clone();
+        let selected = forged_id.clone();
+        write(&*store, move |tx| {
+            let mut forged = load_receipt(tx.evals(), &owner_project, &original)?.unwrap();
+            forged.id = selected.clone();
+            forged.check_id = id("different-check");
+            insert(
+                tx,
+                &owner_project,
+                &selected,
+                "trial/receipt".into(),
+                forged,
+                None,
+            )
+        })
+        .unwrap();
+        forged_pairs[0].candidate_run = forged_id;
+        service
+            .record_proposal_comparison(
+                &ctx,
+                scope.clone(),
+                change.clone(),
+                prepared.clone(),
+                project.clone(),
+                definition.clone(),
+                forged_pairs,
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(show()["label"], "unvalidated");
+
         for (outcomes, label) in [([true, false], "regressed"), ([true, true], "inconclusive")] {
             let cases = bound_native_receipts(
                 &*store,
@@ -853,6 +974,7 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
                 definition.measurement.binding().unwrap(),
                 Some(prepared.clone()),
                 outcomes,
+                Some(absent.clone()),
             );
             service
                 .record_proposal_comparison(
@@ -936,6 +1058,7 @@ fn shared_paired_contrast_keeps_claims_and_step_references_in_the_originating_pr
             digest("unused-suite"),
             Some(prepared.clone()),
             [false, true],
+            None,
         );
         let pair = &pairs[0];
         let definition = PairedContrastDefinition {

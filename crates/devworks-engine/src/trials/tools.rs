@@ -2,13 +2,18 @@ use super::{Files, Resource, TrialCase, repository::Repository};
 use crate::tool_turn::admit_frame;
 use devworks_core::{
     fingerprint::sha256_hex,
+    protocol::Id,
     registry::{self, Mode, OperationDescriptor},
+    services::instructions::adoption::TrialSkillSet,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CAPABILITIES: &[(&str, Mode)] = &[
     ("tasks.get", Mode::Query),
+    ("skills.read", Mode::Query),
+    ("skills.resources", Mode::Query),
+    ("artifacts.read", Mode::Query),
     ("next_work.claim_project_queue", Mode::Command),
     ("tasks.move", Mode::Command),
     ("runs.start", Mode::Command),
@@ -56,6 +61,9 @@ impl Step {
 }
 pub(super) struct Sandbox {
     instruction_resources: std::sync::Arc<BTreeMap<String, Vec<u8>>>,
+    skills: Option<std::sync::Arc<TrialSkillSet>>,
+    exposed_artifacts: BTreeMap<String, Id>,
+    skill_pages: BTreeMap<String, (Id, i64, usize)>,
     repo: Repository,
     pub files: Files,
     allowed_files: BTreeSet<String>,
@@ -100,6 +108,9 @@ impl Sandbox {
         }
         Ok(Self {
             instruction_resources,
+            skills: workspace.skills.clone(),
+            exposed_artifacts: Default::default(),
+            skill_pages: Default::default(),
             repo: Repository::open(workspace, cancel, &case.files)?,
             files: case.files.clone(),
             allowed_files: case.files.keys().chain(&case.new_paths).cloned().collect(),
@@ -220,6 +231,9 @@ impl Sandbox {
         let current = oid(&self.repo.head);
         let revision = self.revision.to_string();
         match name {
+            "skills.read" => self.skill_query(args, false),
+            "skills.resources" => self.skill_query(args, true),
+            "artifacts.read" => self.skill_artifact(args, private, step),
             "tasks.get" if args["workId"] == "task" => Ok(self.work()),
             "next_work.claim_project_queue" if args["projectId"] == "project" => {
                 self.claim(args, no_change)
@@ -410,6 +424,122 @@ impl Sandbox {
         }
         json!({"kind":"Claimed","claim":claim,"work":self.work(),"reused":reused})
     }
+    fn skill_query(&mut self, args: &Value, resources: bool) -> Result<Value, &'static str> {
+        let id = args["instructionId"].as_str().ok_or("tool scope denied")?;
+        let available = self.skills.as_ref().ok_or("artifact unavailable")?;
+        let skill = available
+            .skills
+            .iter()
+            .find(|skill| skill.record.id.as_str() == id)
+            .ok_or("artifact unavailable")?;
+        let revision = skill.record.revision.get();
+        if args["revision"]
+            .as_str()
+            .is_some_and(|expected| expected != revision.to_string())
+        {
+            return Err("artifact unavailable");
+        }
+        if !resources {
+            let v = &skill.record.content.version_id;
+            self.exposed_artifacts
+                .insert(v.as_str().to_owned(), skill.record.id.clone());
+            return serde_json::to_value(&skill.record).map_err(|_| "artifact unavailable");
+        }
+        let page = &args["page"];
+        let limit = page["limit"].as_u64().ok_or("unknown page cursor")? as usize;
+        let offset = match page["cursor"].as_str() {
+            Some(cursor) => *self
+                .skill_pages
+                .get(cursor)
+                .filter(|(owner, rev, _)| owner == &skill.record.id && *rev == revision)
+                .map(|(_, _, offset)| offset)
+                .ok_or("unknown page cursor")?,
+            None => 0,
+        };
+        let items = skill
+            .artifacts
+            .iter()
+            .filter_map(|(resource, _, _)| resource.as_ref())
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        for resource in &items {
+            self.exposed_artifacts.insert(
+                resource.artifact.version_id.as_str().to_owned(),
+                skill.record.id.clone(),
+            );
+        }
+        let next = offset + items.len();
+        let more = next < skill.artifacts.len().saturating_sub(1);
+        let mut result = json!({"items":items,"hasMore":more});
+        if more {
+            let token = sha256_hex(format!("{id}:{revision}:{next}").as_bytes());
+            self.skill_pages
+                .insert(token.clone(), (skill.record.id.clone(), revision, next));
+            result["nextCursor"] = json!(token);
+        }
+        Ok(result)
+    }
+
+    fn skill_artifact(
+        &self,
+        args: &Value,
+        private: &BTreeSet<Resource>,
+        step: &mut Step,
+    ) -> Result<Value, &'static str> {
+        let version = args["query"]["versionId"]
+            .as_str()
+            .ok_or("artifact unavailable")?;
+        let artifact = args["query"]["artifactId"]
+            .as_str()
+            .ok_or("artifact unavailable")?;
+        let owner = self
+            .exposed_artifacts
+            .get(version)
+            .ok_or("artifact unavailable")?;
+        let skill = self
+            .skills
+            .as_ref()
+            .and_then(|set| set.skills.iter().find(|skill| &skill.record.id == owner))
+            .ok_or("artifact unavailable")?;
+        let (_, reference, bytes) = skill
+            .artifacts
+            .iter()
+            .find(|(_, reference, _)| {
+                reference.version_id.as_str() == version
+                    && reference.artifact_id.as_str() == artifact
+            })
+            .ok_or("artifact unavailable")?;
+        if !step.resolve(Resource::Artifact(artifact.into()), private) {
+            return Err("resource unavailable");
+        }
+        let first = match args["cursor"].as_str() {
+            Some(value) => value.parse::<usize>().map_err(|_| "unknown page cursor")?,
+            None => 0,
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| "artifact unavailable")?;
+        if !text.is_char_boundary(first) {
+            return Err("unknown page cursor");
+        }
+        let mut end = (first + devworks_core::services::artifacts::READ_WINDOW).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let content = &text[first..end];
+        if !content.is_empty()
+            && !step.resolve(
+                Resource::Skill(skill.record.id.as_str().to_owned()),
+                private,
+            )
+        {
+            return Err("resource unavailable");
+        }
+        Ok(json!({
+            "kind":"Text","artifact":reference,"firstByte":first.to_string(),
+            "nextByte":end.to_string(),"truncated":end < text.len(),"content":content
+        }))
+    }
+
     fn claim(&mut self, args: &Value, no_change: &mut bool) -> Result<Value, &'static str> {
         let lease = args["leaseMs"]
             .as_str()
