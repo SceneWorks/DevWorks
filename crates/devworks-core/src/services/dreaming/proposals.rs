@@ -103,10 +103,13 @@ impl DreamingService {
         let at = tx.now_ms();
         let actor = ctx.principal().clone();
         let mut changed = stored.clone();
-        let mut snapshot = stored.payload["reviewed"].clone();
-        if let Some(evaluation) = evaluation {
-            snapshot["evaluation"] = evaluation;
-        }
+        let snapshot = if let Some(evaluation) = evaluation {
+            let mut view = crate::services::approvals::generic_approval_view(&stored, true, None)?;
+            adoption::instructions::attach_view(&mut view, Some(evaluation));
+            serde_json::to_value(view).map_err(|e| StorageError::InvalidRecord(e.to_string()))?
+        } else {
+            stored.payload["reviewed"].clone()
+        };
         changed.revision += 1;
         changed.state = if approve { "Approved" } else { "Rejected" }.into();
         changed.decided_by = Some(actor.clone());

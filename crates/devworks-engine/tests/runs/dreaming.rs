@@ -1235,13 +1235,20 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
         for (n,id) in proposals.iter().enumerate() {
             let saved = read(&*fx.store, |s| s.decisions().approval(id)).unwrap();
             assert_eq!(saved.state,"Pending");
+            if n == 2 {
+                fx.tx(|_, tx| {
+                    tx.configuration().append_revision(&ConfigScope::Workspace, "eval.routing.inputs", 1, 1, json!({"changed":true}))?;
+                    Ok(())
+                });
+            }
             let inspect = json!({"mode":"Query","protocol":PROTOCOL,"queryId":"inspect-draft","schemaRevision":3,
                 "body":{"kind":"approvals.inspect","proposalId":id}});
             let reply = app.query(&fx.user,"approvals.inspect",inspect.to_string().as_bytes()).unwrap();
             let DomainQueryReply::Result {result,..}=reply else { panic!("native approval inspection: {reply:?}") };
             let view = serde_json::to_value(result).unwrap();
             let evaluation=&view["value"]["reviewedContent"]["evaluation"];
-            assert_eq!(saved.payload["evaluation"],*evaluation);
+            assert_eq!(saved.payload["evaluation"] == *evaluation, n != 2);
+            let previous = devworks_core::services::evals::adoption::decision_reason(&saved.payload["evaluation"], "Review and retain this draft", true).unwrap();
             assert_eq!(evaluation["overrideRequired"],true);
             let material=read(&*fx.store, |s| devworks_core::services::dreaming::evaluation_candidate(s,&fx.user,id));
             assert_eq!(material.change.source_id,claim);
@@ -1250,7 +1257,10 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
             assert_eq!(material.baseline_snapshot["lesson"]["ruleState"],"Effective");
             let reason=devworks_core::services::evals::adoption::decision_reason(evaluation,"Review and retain this draft",true).unwrap();
             let ingress=devworks_core::context::HostIngress::new(&*fx.store);
-            for (text,pass) in [("Plain approval",false),(reason.as_str(),true)] {
+            let mut decisions = vec![("Plain approval", false)];
+            if n == 2 { decisions.push((previous.as_str(), false)); }
+            decisions.push((reason.as_str(), true));
+            for (text,pass) in decisions {
                 let (op,ctx,body)=if n==0 {
                     let mut body=json!({"proposalId":id,"expectedRevision":"1","decision":"Approve","rationale":text});
                     let input=serde_json::from_value(body.clone()).unwrap();
