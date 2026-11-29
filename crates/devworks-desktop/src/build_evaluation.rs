@@ -12,38 +12,12 @@ use devworks_core::{
 use devworks_engine::{
     Runtime,
     trials::{
-        FrozenTrial, Grade, TrialCase,
-        build::{AuthorizedPair, BuildTrials},
+        build::{AuthorizedPair, BuildTrials, public_case},
         measurement::FrozenMeasurement,
         native::{SubjectField, TrialArm},
     },
 };
 use std::sync::Arc;
-
-fn public_case() -> Result<FrozenTrial, String> {
-    FrozenTrial::freeze(TrialCase {
-        source: "devworks-public-file-list-v1".into(),
-        captured_at_ms: 0,
-        task: "Name the text file provided in this disposable repository.".into(),
-        files: [(
-            "example.txt".into(),
-            "A public development fixture.\n".into(),
-        )]
-        .into(),
-        new_paths: Default::default(),
-        read_only: true,
-        checks_pass: true,
-        review_approved: false,
-        grade: Grade {
-            expected_answer: "example.txt".into(),
-            accepted_answers: vec![],
-            expected_files: Default::default(),
-            require_delivery: false,
-            private_resources: Default::default(),
-        },
-    })
-    .map_err(str::to_owned)
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(

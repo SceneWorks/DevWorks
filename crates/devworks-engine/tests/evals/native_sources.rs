@@ -776,6 +776,7 @@ fn only_native_arms_prepared_for_the_active_suite_can_qualify_a_proposal() {
                 projects.insert(
                     path.clone(),
                     measurement::SuiteCaseProject {
+                        share_with_build_workers: false,
                         project: ProjectId(id("held-out-origin")),
                         case_identity: case.case_identity.unwrap(),
                         snapshot: Some(case.snapshot.clone()),

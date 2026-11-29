@@ -11,6 +11,31 @@ use std::{io::Read, pin::Pin, time::Duration};
 
 pub use devworks_core::services::evals::builds::{AuthorizedPair, ReleaseImage, ReleasePair};
 
+/// The built-in diagnostic case is available without access to any real project content.
+pub fn public_case() -> Result<FrozenTrial, &'static str> {
+    FrozenTrial::freeze(TrialCase {
+        source: "devworks-public-file-list-v1".into(),
+        captured_at_ms: 0,
+        task: "Name the text file provided in this disposable repository.".into(),
+        files: [(
+            "example.txt".into(),
+            "A public development fixture.\n".into(),
+        )]
+        .into(),
+        new_paths: Default::default(),
+        read_only: true,
+        checks_pass: true,
+        review_approved: false,
+        grade: Grade {
+            expected_answer: "example.txt".into(),
+            accepted_answers: vec![],
+            expected_files: Default::default(),
+            require_delivery: false,
+            private_resources: Default::default(),
+        },
+    })
+}
+
 type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, &'static str>> + Send + 'a>>;
 /// Trusted backend interface. The channel must own its whole disposable process tree.
 /// Dropping it, including when a deadline expires, stops the tree and closes its handles.

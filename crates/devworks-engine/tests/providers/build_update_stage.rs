@@ -132,6 +132,7 @@ pub(super) fn approved_suite(
     f: &Fx,
     subject: devworks_core::protocol::records::EvalSubjectRef,
     case: &devworks_engine::trials::FrozenTrial,
+    share_with_build_workers: bool,
     publish: impl Fn(&[u8]) -> ArtifactRef,
 ) -> devworks_core::services::evals::measurement::ResolvedSuite {
     use devworks_core::protocol::support::Probability;
@@ -160,6 +161,7 @@ pub(super) fn approved_suite(
         case_projects: [(
             path.into(),
             measurement::SuiteCaseProject {
+                share_with_build_workers,
                 project: devworks_core::protocol::ProjectId(id("held-out-origin")),
                 case_identity: case.case_identity(),
                 snapshot: Some(case.identity().to_owned().try_into().unwrap()),

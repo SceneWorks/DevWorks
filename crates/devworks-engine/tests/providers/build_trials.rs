@@ -94,7 +94,12 @@ fn sum(bytes: &[u8]) -> Digest {
 
 #[test]
 fn build_pair_requires_authorized_visible_images_and_seals_parent_observations_once() {
-    runtime().block_on(exercise_pair(None));
+    runtime().block_on(exercise_pair(None, true));
+}
+
+#[test]
+fn approved_private_case_is_refused_before_build_launch() {
+    runtime().block_on(exercise_pair(None, false));
 }
 
 #[test]
@@ -132,10 +137,10 @@ fn native_build_pair_runs_through_trial_and_comparison_owners() {
     );
     devworks_engine::runtime::desktop_runtime()
         .unwrap()
-        .block_on(exercise_pair(Some(&dir)));
+        .block_on(exercise_pair(Some(&dir), true));
 }
 
-async fn exercise_pair(native: Option<&std::path::Path>) {
+async fn exercise_pair(native: Option<&std::path::Path>, release_fixture: bool) {
     let f = Fx::new("CompatibleChat", Script::sse(""), false);
     seed_root(f.store.as_ref(), "work");
     let project = ProjectId(id("project-a"));
@@ -365,7 +370,8 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         kind: EvalSubjectKind::Build,
         name: BoundedText("DevWorks".into()),
     };
-    let suite = build_update_stage::approved_suite(&f, subject.clone(), &case, artifact);
+    let suite =
+        build_update_stage::approved_suite(&f, subject.clone(), &case, release_fixture, artifact);
     let measurement = suite.measurement;
     let arm = TrialArm {
         id: id("experiment-a"),
@@ -428,6 +434,17 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
         update_authority.clone(),
         Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
     ));
+    if !release_fixture {
+        assert!(
+            trusted_owner
+                .begin_build_pair(&owner, arm.clone(), images.clone(), &case, 1)
+                .await
+                .is_err()
+        );
+        assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
+        assert!(updater.pending_approval().unwrap().is_none());
+        return;
+    }
     let mut unapproved = case.private_snapshot().clone();
     unapproved.grade.expected_answer = "changed grader".into();
     let unapproved = FrozenTrial::freeze(unapproved).unwrap();

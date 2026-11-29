@@ -679,9 +679,19 @@ impl NativeTrials {
         case: &FrozenTrial,
     ) -> Result<(), StorageError> {
         let Some((change, prepared)) = host.authority.proposal().cloned() else {
-            return host.authority.permits_public_case(&case.case_identity()).then_some(())
-                .ok_or_else(||invalid("the frozen input is not authorized for build workers"));
+            return host
+                .authority
+                .permits_public_case(&case.case_identity())
+                .then_some(())
+                .ok_or_else(|| invalid("the frozen input is not authorized for build workers"));
         };
+        if arm.measurement_binding.is_none()
+            && case.case_identity() != build::public_case().map_err(invalid)?.case_identity()
+        {
+            return Err(invalid(
+                "a suite-free build trial requires the built-in public fixture",
+            ));
+        }
         let arm = arm.clone();
         let case = case.clone();
         store::read(&self.store, move |read| {

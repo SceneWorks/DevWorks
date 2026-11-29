@@ -462,7 +462,11 @@ fn measurement_matches(
         && cases.len() == suite.case_projects.len()
         && suite.case_projects.values().all(|approved| {
             cases.iter().any(|case| {
-                case.case_identity.as_ref() == Some(&approved.case_identity)
+                (!matches!(
+                    definition.subject.subject.kind,
+                    crate::protocol::records::EvalSubjectKind::Build
+                ) || approved.share_with_build_workers)
+                    && case.case_identity.as_ref() == Some(&approved.case_identity)
                     && approved.snapshot.as_ref() == Some(&case.snapshot)
                     && approved.fixture.as_ref() == Some(&case.fixture)
                     && approved.check_id.is_some()
@@ -525,7 +529,11 @@ pub fn authorize_trial_case(
         };
         if binding == Some(&suite.measurement.binding()?)
             && suite.case_projects.values().any(|approved| {
-                &approved.case_identity == case
+                (!matches!(
+                    subject.kind,
+                    crate::protocol::records::EvalSubjectKind::Build
+                ) || approved.share_with_build_workers)
+                    && &approved.case_identity == case
                     && approved.snapshot.as_ref() == Some(snapshot)
                     && approved.fixture.as_ref() == Some(fixture)
                     && approved.permits(check, scorer)

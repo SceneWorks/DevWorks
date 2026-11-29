@@ -64,6 +64,16 @@ impl FrozenMeasurement {
         }
         let mut cases = Vec::new();
         for (path, expected) in &suite.case_projects {
+            if matches!(
+                change.subject.kind,
+                devworks_core::protocol::records::EvalSubjectKind::Build
+            ) && !expected.share_with_build_workers
+            {
+                return Err(
+                    "The approved case does not release its public fixture to build workers."
+                        .into(),
+                );
+            }
             let resource = resources
                 .iter()
                 .find(|r| r["path"] == path.as_str())
