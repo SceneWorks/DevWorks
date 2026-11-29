@@ -7,6 +7,7 @@ pub mod adoption;
 pub mod comparison;
 mod mcp;
 pub mod measurement;
+pub mod managed_profile;
 pub mod records;
 pub mod rubric;
 pub mod skill_delivery;
