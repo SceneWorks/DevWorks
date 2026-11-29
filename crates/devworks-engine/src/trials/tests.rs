@@ -316,3 +316,84 @@ async fn allocation_replay_binds_filters_and_preserves_no_eligible_results() {
     }).await;
     assert_eq!(report.every_run_passed, Some(true));
 }
+
+#[test]
+fn headless_worker_uses_only_public_scenario_and_observed_history() {
+    use worker::{HostMessage as H, WorkerMessage as W, read_frame, write_frame};
+    let case = fixture();
+    let public = worker::PublicScenario::from_case(&case);
+    let mut input = Vec::new();
+    for msg in [
+        H::Start { scenario: public },
+        H::ProviderReply {
+            text: r#"{"describe":"process.execute"}"#.to_owned(),
+        },
+        H::Observation {
+            observation: json!({"testToolResult":"admitted"}),
+        },
+        H::ProviderReply {
+            text: r#"{"answer":"finished"}"#.to_owned(),
+        },
+        H::Finish,
+    ] {
+        write_frame(&mut input, &msg).unwrap();
+    }
+    let mut output = Vec::new();
+    worker::run(input.as_slice(), &mut output).unwrap();
+    let mut reader = output.as_slice();
+    assert!(matches!(
+        read_frame(&mut reader),
+        Ok(W::Ready { protocol: 1 })
+    ));
+    let W::Generate { turn: 1, prompt } = read_frame(&mut reader).unwrap() else {
+        panic!()
+    };
+    let scenario: Value = serde_json::from_str(&prompt).unwrap();
+    assert_eq!(scenario["scenario"]["task"], case.task);
+    assert_eq!(scenario["scenario"]["files"], json!(["src/greeting.txt"]));
+    assert_eq!(scenario["transcript"], json!([]));
+    for secret in [
+        &case.source,
+        &case.grade.expected_files["src/greeting.txt"],
+        &"grader.invalid".into(),
+    ] {
+        assert!(!prompt.contains(secret));
+    }
+    assert!(
+        matches!(read_frame(&mut reader), Ok(W::Action {turn: 1, action}) if action == json!({"describe":"process.execute"}))
+    );
+    let W::Generate { turn: 2, prompt } = read_frame(&mut reader).unwrap() else {
+        panic!()
+    };
+    let resumed: Value = serde_json::from_str(&prompt).unwrap();
+    assert_eq!(
+        resumed["transcript"],
+        json!([{"action":{"describe":"process.execute"},"observation":{"testToolResult":"admitted"}}])
+    );
+    assert!(
+        matches!(read_frame(&mut reader), Ok(W::Action {turn: 2, action}) if action == json!({"answer":"finished"}))
+    );
+    assert!(reader.is_empty());
+}
+
+#[test]
+fn headless_worker_rejects_unknown_private_or_out_of_order_messages() {
+    let invalid = [
+        json!({"kind":"finish"}),
+        json!({"kind":"providerReply","text":"early"}),
+        json!({"kind":"start","scenario":{"task":"public","readOnly":true,"files":[],"newPaths":[],"expectedAnswer":"hidden"}}),
+        json!({"kind":"start","scenario":{"task":"public","readOnly":true,"files":["../secret"],"newPaths":[]}}),
+    ];
+    for value in invalid {
+        let mut bytes = vec![];
+        worker::write_frame(&mut bytes, &value).unwrap();
+        assert!(worker::run(bytes.as_slice(), Vec::new()).is_err());
+    }
+    for bytes in [
+        vec![0, 0, 0, 0],
+        u32::MAX.to_be_bytes().to_vec(),
+        vec![0, 0, 0, 1],
+    ] {
+        assert!(worker::read_frame::<worker::HostMessage>(&bytes[..]).is_err());
+    }
+}

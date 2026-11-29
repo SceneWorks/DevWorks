@@ -5,6 +5,7 @@ pub mod native;
 mod replies;
 mod repository;
 mod tools;
+pub mod worker;
 
 use devworks_core::{
     fingerprint::sha256_hex,
@@ -348,8 +349,7 @@ async fn execute(
             .await
             .map_err(|_| "trial setup unavailable")??;
     run.git_version = Some(sandbox.git_version().to_string());
-    let scenario = sandbox.scenario(&case);
-    let mut history = vec![];
+    let mut conversation = worker::Conversation::new(worker::PublicScenario::from_case(&case));
     for turn in 1..=MAX_TURNS {
         if cancel.is_cancelled() {
             return Err("cancelled");
@@ -360,10 +360,7 @@ async fn execute(
         );
         let request_id =
             Id::new(format!("trial-{digest}")).map_err(|_| "invalid request identity")?;
-        let prompt = json!({"scenario":scenario,"transcript":history}).to_string();
-        if prompt.len() > 512 * 1024 {
-            return Err("trial context limit");
-        }
+        let prompt = conversation.prompt()?;
         let response = inference
             .generate(
                 TrialTurn {
@@ -409,7 +406,7 @@ async fn execute(
             });
             return Err(reason);
         }
-        let action = devworks_core::framing::parse(raw.as_bytes()).unwrap_or(Value::String(raw));
+        let action = worker::provider_action(raw);
         let selected = action.clone();
         let protected = case.clone();
         let (next, step) = tokio::task::spawn_blocking(move || {
@@ -445,7 +442,7 @@ async fn execute(
         if let Some(answer) = answer {
             return Ok(score(&case.grade, &sandbox, Some(&answer)));
         }
-        history.push(json!({"action":action,"observation":observation}));
+        conversation.observe(action, observation);
     }
     // A completed budget of turns without an answer is a behavior failure.
     Ok(score(&case.grade, &sandbox, None))

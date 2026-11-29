@@ -82,6 +82,24 @@ fn arg(name: &str) -> Option<String> {
 }
 
 fn main() -> eframe::Result {
+    use devworks_engine::trials::worker;
+    let mut args = std::env::args_os().skip(1);
+    if std::env::args_os().skip(1).any(|arg| {
+        arg.to_string_lossy()
+            .starts_with("--devworks-build-trial-worker")
+    }) {
+        if args.next().as_deref() != Some(std::ffi::OsStr::new(worker::ARG))
+            || args.next().is_some()
+        {
+            eprintln!("devworks: unsupported trial worker invocation");
+            std::process::exit(2);
+        }
+        if let Err(reason) = worker::run(std::io::stdin().lock(), std::io::stdout().lock()) {
+            eprintln!("devworks: {reason}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     let data_root = arg("--data-dir")
         .map(PathBuf::from)
         .or_else(default_data_root);
