@@ -177,9 +177,25 @@ impl ApprovalService {
                 .current(&p.scope, "settings")?
                 .map_or(1, |c| c.revision);
             let mut view = model::settings(&p, n, full)?;
-            view.rationale = s
-                .decisions()
-                .human_decision(ApprovalSource::Settings, id)?
+            if full && matches!(p.state, ProposalState::Pending) {
+                let human =
+                    s.actors().actor_kind(&p.author)? == Some(crate::context::PrincipalKind::Human);
+                let evaluation = crate::services::evals::adoption::settings::review_for(
+                    &mut crate::services::evals::adoption::Reader::Snapshot(s),
+                    &p,
+                    human,
+                )?;
+                crate::services::evals::adoption::instructions::attach_view(&mut view, evaluation);
+            }
+            let decision = s.decisions().human_decision(ApprovalSource::Settings, id)?;
+            if full && !matches!(p.state, ProposalState::Pending) {
+                let exact = decision
+                    .as_ref()
+                    .and_then(|d| d.reviewed_snapshot.pointer("/reviewedContent/evaluation"))
+                    .cloned();
+                crate::services::evals::adoption::instructions::attach_view(&mut view, exact);
+            }
+            view.rationale = decision
                 .and_then(|a| a.rationale)
                 .map(|v| crate::services::kernel::content(&v));
             return Ok(view);
@@ -209,6 +225,13 @@ impl ApprovalService {
             .filter(|p| project_visible(ctx, p.scope.project_id()))
             .ok_or_else(|| not_found("approval", id))?;
         let mut view = model::generic(&p, full, s.decisions().approval_resume(id)?.as_ref())?;
+        if full && p.state == "Pending" {
+            use crate::services::evals::adoption::{Reader, instructions};
+            instructions::attach_view(
+                &mut view,
+                instructions::approved_review(&mut Reader::Snapshot(s), &p)?,
+            );
+        }
         if p.state == "Pending" && p.payload["content"]["kind"] == "FindingRisk" {
             let feature: Id = serde_json::from_value(p.payload["content"]["featureId"].clone())
                 .map_err(|_| invalid("finding_risk"))?;

@@ -47,6 +47,9 @@ pub(crate) fn settings(
     if full {
         v["reviewedSource"] = json!({"kind":"Settings","entries":p.body["entries"]});
         v["reviewedContent"] = binding;
+        if let Some(evaluation) = p.body.get("evaluation") {
+            v["reviewedContent"]["evaluation"] = evaluation.clone();
+        }
     }
     wire(v)
 }
@@ -125,6 +128,9 @@ pub(crate) fn generic(
         // digest validation and replay.
         v["payload"] = public(&p.payload["content"]);
         v["reviewedContent"] = public(&p.payload["reviewed"]);
+        if let Some(evaluation) = p.payload.get("evaluation") {
+            v["reviewedContent"]["evaluation"] = evaluation.clone();
+        }
         v["operationPreview"] = p
             .payload
             .get("operationPreview")

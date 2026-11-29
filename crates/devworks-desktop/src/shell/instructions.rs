@@ -87,6 +87,28 @@ impl InstructionsCtl<'_, '_> {
                 expected,
                 target,
             } => self.restore_instruction(kind, id, expected, target),
+            InstructionAction::ReviewObserved { id, target, digest } => {
+                if self.panel().pending.is_some() {
+                    return;
+                }
+                let token = self.panel().next_token();
+                if self.command(
+                    InstructionsSlot::ObservedReview(token),
+                    "Opening observed skill for review",
+                    "skills.propose",
+                    move |b| iop::command(b, iop::propose_observed(&id, target, digest)),
+                ) {
+                    self.panel().pending = Some(Pending {
+                        token,
+                        kind: Kind::Skill,
+                        draft: None,
+                        project: None,
+                        stage: Stage::Saving,
+                        toggle: None,
+                        staged: None,
+                    });
+                }
+            }
             InstructionAction::SetEnabled {
                 id,
                 expected,
@@ -778,6 +800,29 @@ impl InstructionsCtl<'_, '_> {
                         token,
                         format!("The text was not stored: {}", e.describe()),
                     ),
+                }
+            }
+            (InstructionsSlot::ObservedReview(token), Reply::Command(outcome)) => {
+                if self.pending_for(token).is_none() {
+                    return None;
+                }
+                if is_unknown(&outcome) {
+                    if let Some(p) = &mut self.panel().pending {
+                        p.stage = Stage::Unknown;
+                    }
+                    self.panel().message = Some((Tone::Attention, UNKNOWN.into()));
+                    return None;
+                }
+                self.panel().pending = None;
+                match ops::command_result(outcome) {
+                    Ok(devworks_core::protocol::results::OperationResult::SkillsPropose {
+                        ..
+                    }) => self.navigate(Route::Approvals),
+                    Ok(_) => {
+                        self.panel().message =
+                            Some((Tone::Attention, "Unexpected skill review reply".into()))
+                    }
+                    Err(e) => self.panel().message = Some((Tone::Attention, format!("{e:?}"))),
                 }
             }
             (InstructionsSlot::InstructionCommand(token), Reply::Command(outcome)) => {

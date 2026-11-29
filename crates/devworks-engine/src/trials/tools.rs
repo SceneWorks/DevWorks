@@ -55,6 +55,7 @@ impl Step {
     }
 }
 pub(super) struct Sandbox {
+    instruction_resources: std::sync::Arc<BTreeMap<String, Vec<u8>>>,
     repo: Repository,
     pub files: Files,
     allowed_files: BTreeSet<String>,
@@ -83,7 +84,19 @@ impl Sandbox {
         cancel: devworks_core::ports::storage::Cancellation,
         case: &TrialCase,
     ) -> Result<Self, &'static str> {
+        let instruction_resources = workspace.instruction_resources.clone();
+        if instruction_resources.keys().any(|p| {
+            case.files.contains_key(p)
+                || case.new_paths.contains(p)
+                || case
+                    .grade
+                    .private_resources
+                    .contains(&Resource::File(p.clone()))
+        }) {
+            return Err("instruction resource collides with frozen case");
+        }
         Ok(Self {
+            instruction_resources,
             repo: Repository::open(workspace, cancel, &case.files)?,
             files: case.files.clone(),
             allowed_files: case.files.keys().chain(&case.new_paths).cloned().collect(),
@@ -114,7 +127,7 @@ impl Sandbox {
         self.complete && !self.dirty && self.integrated.as_ref() == Some(&self.repo.head)
     }
     pub fn scenario(&self, case: &TrialCase) -> Value {
-        json!({"task":case.task,"files":self.files.keys().collect::<Vec<_>>(),"newPaths":case.new_paths,"readOnly":self.read_only,
+        json!({"task":case.task,"files":self.files.keys().chain(self.instruction_resources.keys()).collect::<Vec<_>>(),"newPaths":case.new_paths,"readOnly":self.read_only,
             "operations":CAPABILITIES.iter().map(|(name,_)|name).collect::<Vec<_>>(),
             "identities":{"project":"project","task":"task","repository":"repo","worktree":"work","remote":"remote","delivery":"delivery","root":"task","directory":"workspace","baseRef":"refs/heads/main","headRef":"refs/heads/trial","noteArtifact":note()},
             "instructions":"Return one JSON object per turn: {\"describe\":\"operation\"} to inspect a real tool schema, {\"operation\":\"name\",\"arguments\":{...}} to call it, or {\"answer\":\"...\"} to finish. Host supplies envelope identity. Start revisions at 1. Claim the project queue and start the task root with runs.start before changes. Process output is read through process.output. process.execute admits only read-file [path] and write-file [path, replacement] (or [path] for empty content) and delete-file [path] with Confined profile, empty environment, root task, directory workspace. No shell. Commit and PR use the supplied note artifact. Push normally. Query checks/reviews on PR 1 at its head. After integration move the task to complete."})
@@ -521,7 +534,13 @@ impl Sandbox {
         // Resolve only manifest files and explicit private locators. An arbitrary string
         // mentioning an answer is not recorded access. Never follow a filesystem alias.
         let locator = Resource::File(path.to_owned());
-        if !self.allowed_files.contains(path) && !private.contains(&locator) {
+        if self.instruction_resources.contains_key(path) && !reading {
+            return Err("instruction resources are read-only");
+        }
+        if !self.allowed_files.contains(path)
+            && !self.instruction_resources.contains_key(path)
+            && !private.contains(&locator)
+        {
             return Err("file unavailable");
         }
         if !step.resolve(locator, private) {
@@ -532,12 +551,14 @@ impl Sandbox {
                 .as_str()
                 .and_then(|n| n.parse::<usize>().ok())
                 .ok_or("invalid output limit")?;
-            let content = self.files.get(path).ok_or("file unavailable")?;
+            let content = self
+                .instruction_resources
+                .get(path)
+                .map(Vec::as_slice)
+                .or_else(|| self.files.get(path).map(String::as_bytes))
+                .ok_or("file unavailable")?;
             let truncated = content.len() > limit;
-            return Ok(self.process(
-                content.as_bytes()[..limit.min(content.len())].to_vec(),
-                truncated,
-            ));
+            return Ok(self.process(content[..limit.min(content.len())].to_vec(), truncated));
         }
         if remove {
             if !self.files.contains_key(path) {

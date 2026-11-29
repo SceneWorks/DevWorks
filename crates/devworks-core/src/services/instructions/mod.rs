@@ -136,7 +136,7 @@ pub const MAX_TEXT_BYTES: u64 = scan::MAX_INSTRUCTION_BYTES;
 pub(crate) const OBSERVED_ORIGIN: &str = "Observed";
 
 /// A skill folder change observed on disk that no person has confirmed yet: a human
-/// `skills.rollback` to it approves and activates it; nothing else can.
+/// reviews its proposal before the approval worker activates it.
 pub(crate) fn awaiting_confirmation(revision: &StoredInstructionRevision) -> bool {
     revision.state == InstructionRevisionState::Draft && revision.origin["kind"] == OBSERVED_ORIGIN
 }
