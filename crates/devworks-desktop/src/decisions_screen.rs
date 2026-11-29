@@ -170,11 +170,17 @@ pub(crate) fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
             }
         }
     }
-    if let Some(contrast) = result["pairedContrast"].as_object() {
+    if let Some(contrast) = result.get("pairedContrast").filter(|v| v.is_object()) {
         ui.label(format!(
             "Paired contrast · {} baseline runs · {} candidate runs",
             contrast["baselineRunCount"], contrast["candidateRunCount"]
         ));
+        if let Some(total) = contrast["totalClaims"].as_u64() {
+            ui.label(format!(
+                "{} of {total} claims have supporting steps in the originating project",
+                contrast["supportedClaims"]
+            ));
+        }
         for claim in contrast["claims"].as_array().into_iter().flatten() {
             let support = if claim["supported"] == true {
                 "linked steps"
