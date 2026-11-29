@@ -286,6 +286,10 @@ async fn exercise_pair(native: Option<&std::path::Path>) {
     if native.is_none() {
         set_file_limit(original_limit);
     }
+    if native.is_none() {
+        assert_eq!(publish(BuildArm::Baseline, &baseline).unwrap(), images[0]);
+        assert!(publish(BuildArm::Baseline, b"wrong bytes").is_err());
+    }
     assert_ne!(images[0].sha256, images[1].sha256);
 
     let launches = Arc::new(AtomicUsize::new(0));

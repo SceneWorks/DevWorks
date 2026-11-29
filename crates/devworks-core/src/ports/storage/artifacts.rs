@@ -335,6 +335,15 @@ pub trait ArtifactRead {
     ) -> Result<Vec<StoredVersion>, StorageError>;
     /// Number of retained, non-tombstoned versions of the authorized artifact.
     fn retained_version_count(&self, artifact: &Id) -> Result<i64, StorageError>;
+    /// The live project version retained for an exact signed release selection and image.
+    fn build_trial_version(
+        &self,
+        _project: &ProjectId,
+        _digest: &str,
+        _selection: &str,
+    ) -> Result<Option<StoredVersion>, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
     /// The version a staging operation published, if its metadata committed.
     fn version_by_operation(
         &self,

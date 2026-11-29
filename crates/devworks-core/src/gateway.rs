@@ -1751,6 +1751,17 @@ impl ArtifactRead for HandlerTx<'_> {
             .artifacts()
             .retained_version_count(artifact)
     }
+    fn build_trial_version(
+        &self,
+        project: &ProjectId,
+        digest: &str,
+        selection: &str,
+    ) -> Result<Option<StoredVersion>, StorageError> {
+        self.inner
+            .borrow_mut()
+            .artifacts()
+            .build_trial_version(project, digest, selection)
+    }
     fn version_by_operation(
         &self,
         operation: &OperationId,
