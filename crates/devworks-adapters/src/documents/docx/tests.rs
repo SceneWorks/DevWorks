@@ -128,6 +128,7 @@ fn extraction(
                 bytes,
             },
             &ExtractionControl {
+                clock: &devworks_core::ports::SystemMonotonicClock,
                 deadline: Instant::now() + Duration::from_secs(30),
                 cancelled,
             },

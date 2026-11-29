@@ -489,6 +489,7 @@ impl Collector {
 /// Dropping it stops delivery and collection (as [`Runtime::shutdown`] does, without waiting).
 pub struct Runtime {
     store: Arc<dyn ApplicationStore>,
+    clock: Arc<dyn Clock>,
     keep_working: Arc<crate::keep_working::KeepWorking>,
     artifacts: Arc<ArtifactService>,
     control: Arc<ControlService>,
@@ -677,11 +678,10 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     // The one process owner: every owned tree (browsers included) is launched through it. It is
     // built first so the browser service can be composed with it; its recovery still runs at
     // step 4.
-    let supervisor = Arc::new(ProcessSupervisor::new(
-        store.clone(),
-        process_host.clone(),
-        resources.clone(),
-    ));
+    let supervisor = Arc::new(
+        ProcessSupervisor::new(store.clone(), process_host.clone(), resources.clone())
+            .with_monotonic_clock(clock.clone()),
+    );
     if let (Some(service), Some(composition)) = (use_cases.mcp_service(), config.mcp.as_ref()) {
         service
             .install_remote(
@@ -1024,6 +1024,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     let document_indexer = config.documents.as_ref().map(|ports| {
         Arc::new(
             DocumentIndexer::new(store.clone(), artifacts.clone(), ports.processor.clone())
+                .with_monotonic_clock(clock.clone())
                 .with_embeddings(conventions.indexing()),
         )
     });
@@ -1114,6 +1115,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             provider.schema_validator.clone().map(|validator| {
                 Arc::new(crate::providers::systemone::SystemOne {
                     store: store.clone(),
+                    clock: clock.clone(),
                     artifacts: artifacts.clone(),
                     decisions: Arc::new(
                         devworks_core::services::router::decisions::DecisionService::new(
@@ -2600,6 +2602,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
     }
     Ok(Runtime {
         store,
+        clock,
         keep_working,
         artifacts,
         control,
@@ -3621,7 +3624,10 @@ impl Runtime {
             let stopped: std::collections::HashSet<_> =
                 stopped.stopped.iter().map(|(id, _)| id.clone()).collect();
             let budget = left();
-            let deadline = std::time::Instant::now() + budget;
+            let deadline = devworks_core::ports::MonotonicDeadline::new(
+                self.clock.as_ref(),
+                self.clock.monotonic_now() + budget,
+            );
             let pass =
                 tokio::task::spawn_blocking(move || watchers.close_at_shutdown(&stopped, deadline));
             let _ = tokio::time::timeout(budget, pass).await;

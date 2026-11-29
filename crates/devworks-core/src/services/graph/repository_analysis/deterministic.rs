@@ -15,10 +15,7 @@ use crate::protocol::{
 };
 use crate::services::{indexing::IndexEnv, kernel::Failure};
 use serde::Serialize;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 const PHASE_LIMITS: QueryLimits = QueryLimits {
     max_results: 500,
@@ -102,8 +99,8 @@ impl Deterministic<'_> {
         run: &StoredAnalysisRun,
         phase: AnalysisPhase,
     ) -> Result<ResultDocument, Failure> {
-        let started = Instant::now();
-        let mut budget = Budget::new(&PHASE_LIMITS);
+        let started = self.index.clock.monotonic_now();
+        let mut budget = Budget::with_clock(&PHASE_LIMITS, self.index.clock.clone());
         budget.start_at(started, Some(self.cancellation.clone()));
         let snapshots = ReadOptions {
             cancellation: Some(self.cancellation.clone()),
@@ -166,7 +163,8 @@ impl Deterministic<'_> {
                     })())
                 })??;
                 let stopped = || {
-                    self.cancellation.is_cancelled() || started.elapsed() >= Duration::from_secs(30)
+                    self.cancellation.is_cancelled()
+                        || self.index.clock.elapsed_since(started) >= Duration::from_secs(30)
                 };
                 let history = vitals::history_reads(
                     claim,
@@ -201,6 +199,7 @@ impl Deterministic<'_> {
                 let mut requests = RequestBudget::new(
                     self.cancellation.clone(),
                     started + Duration::from_secs(30),
+                    self.index.clock.clone(),
                 );
                 let mut allowed =
                     || {

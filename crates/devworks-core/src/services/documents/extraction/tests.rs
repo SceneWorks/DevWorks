@@ -18,6 +18,7 @@ fn version(bytes: &[u8], media: &str, id: &str) -> ArtifactRef {
 
 fn control(cancelled: &(dyn Fn() -> bool + Send + Sync)) -> ExtractionControl<'_> {
     ExtractionControl {
+        clock: &crate::ports::SystemMonotonicClock,
         deadline: Instant::now() + Duration::from_secs(30),
         cancelled,
     }
@@ -253,6 +254,7 @@ fn cancellation_and_deadline_discard_in_progress_output() {
     );
     assert_eq!(checks.load(Ordering::Relaxed), 31);
     let deadline = ExtractionControl {
+        clock: &crate::ports::SystemMonotonicClock,
         deadline: Instant::now(),
         cancelled: &|| false,
     };

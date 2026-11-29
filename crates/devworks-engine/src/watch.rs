@@ -69,7 +69,7 @@ impl WatchSupervisor {
     pub fn close_at_shutdown(
         &self,
         stopped: &std::collections::HashSet<Id>,
-        deadline: std::time::Instant,
+        deadline: devworks_core::ports::MonotonicDeadline,
     ) -> Result<usize, StorageError> {
         self.service.close_at_shutdown(stopped, deadline)
     }

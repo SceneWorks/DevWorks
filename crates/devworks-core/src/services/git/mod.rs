@@ -820,11 +820,13 @@ impl GitService {
         let Some(binding) = ctx.worktree() else {
             return Ok(None);
         };
-        let started = std::time::Instant::now();
-        let stopped = || self.is_stopped() || stop() || started.elapsed() >= self.config.deadline;
+        let started = self.clock.monotonic_now();
+        let stopped = || {
+            self.is_stopped() || stop() || self.clock.elapsed_since(started) >= self.config.deadline
+        };
         let read_error = |error| {
             read_failure(
-                if started.elapsed() >= self.config.deadline {
+                if self.clock.elapsed_since(started) >= self.config.deadline {
                     GitFault::Helper(HelperFault::TimedOut)
                 } else {
                     error

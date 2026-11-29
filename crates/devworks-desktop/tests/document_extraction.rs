@@ -48,6 +48,7 @@ fn document_index_processor_preserves_pdf_and_word_source_locators() {
         NativeDocumentProcessor::beside_desktop(&desktop, Arc::new(NativeProcessHost)).unwrap();
     let revision = processor.revision();
     let control = ExtractionControl {
+        clock: &devworks_core::ports::SystemMonotonicClock,
         deadline: Instant::now() + Duration::from_secs(10),
         cancelled: &|| false,
     };
@@ -145,6 +146,7 @@ fn without_pdf_worker_word_still_renders_supported_image_only_placements() {
         NativeDocumentProcessor::beside_desktop(&desktop, Arc::new(NativeProcessHost)).unwrap();
     let revision = processor.revision();
     let control = ExtractionControl {
+        clock: &devworks_core::ports::SystemMonotonicClock,
         deadline: Instant::now() + Duration::from_secs(10),
         cancelled: &|| false,
     };
@@ -214,6 +216,7 @@ fn a_scanned_body_under_a_text_header_is_a_vision_target_not_complete_text() {
         NativeDocumentProcessor::beside_desktop(&desktop, Arc::new(NativeProcessHost)).unwrap();
     let revision = processor.revision();
     let control = ExtractionControl {
+        clock: &devworks_core::ports::SystemMonotonicClock,
         deadline: Instant::now() + Duration::from_secs(10),
         cancelled: &|| false,
     };

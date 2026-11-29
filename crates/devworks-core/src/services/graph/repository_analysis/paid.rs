@@ -22,6 +22,7 @@ pub(super) struct Paid<'a> {
     pub phases: &'a PhaseStore,
     pub model: &'a dyn AnalysisModel,
     pub cancellation: &'a Cancellation,
+    pub clock: &'a Arc<dyn crate::ports::Clock>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -159,12 +160,15 @@ impl Paid<'_> {
         claim: &Arc<Claim>,
         run: &mut StoredAnalysisRun,
     ) -> Result<ProjectsReport, Failure> {
-        let mut budget = Budget::new(&QueryLimits {
-            max_results: 128,
-            max_visited: 100_000,
-            deadline_ms: 30_000,
-        });
-        budget.start_at(std::time::Instant::now(), Some(self.cancellation.clone()));
+        let mut budget = Budget::with_clock(
+            &QueryLimits {
+                max_results: 128,
+                max_visited: 100_000,
+                deadline_ms: 30_000,
+            },
+            self.clock.clone(),
+        );
+        budget.start_at(self.clock.monotonic_now(), Some(self.cancellation.clone()));
         let prompts = self.check(claim, |read, selected| {
             modeling::project_prompts(
                 read,

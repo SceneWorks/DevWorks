@@ -284,9 +284,9 @@ impl CoreServices {
         let history = app
             .history
             .then(|| Arc::new(HistoryService::new(ids.clone())));
-        let mcp = app
-            .mcp
-            .then(|| Arc::new(McpClientService::new(ids.clone())));
+        let mcp = app.mcp.then(|| {
+            Arc::new(McpClientService::new(ids.clone()).with_monotonic_clock(clock.clone()))
+        });
         let mut artifacts = ArtifactService::new(
             a.files.clone(),
             a.sources.clone(),
@@ -336,7 +336,9 @@ impl CoreServices {
             KnowledgeService::new(ids.clone(), clock.clone(), k.files.clone())
                 .with_summaries(store.clone(), artifacts.clone()),
         );
-        let agents = Arc::new(AgentService::new(ids.clone(), control.clone()));
+        let agents = Arc::new(
+            AgentService::new(ids.clone(), control.clone()).with_monotonic_clock(clock.clone()),
+        );
         // The shared web tools: fetched pages become artifacts and every search and fetch is
         // recorded through the one diagnostics service.
         let web_ports = web.and_then(|factory| match &connections {

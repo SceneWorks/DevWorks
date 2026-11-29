@@ -1,7 +1,8 @@
-use devworks_core::ports::{Clock, IdKind, IdSource};
+use devworks_core::ports::{Clock, IdKind, IdSource, MonotonicClock, SystemMonotonicClock};
 use devworks_core::protocol::{Counter, Id};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// The instant the tests start at (2023-11-14T22:13:20Z).
 pub const T0: i64 = 1_700_000_000_000;
@@ -26,6 +27,14 @@ impl TestClock {
         self.0.fetch_add(ms, Ordering::SeqCst);
     }
 }
+impl MonotonicClock for TestClock {
+    fn monotonic_now(&self) -> Instant {
+        SystemMonotonicClock.monotonic_now()
+    }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        SystemMonotonicClock.native_deadline(deadline)
+    }
+}
 impl Clock for TestClock {
     fn now_ms(&self) -> Counter {
         Counter::new(self.get()).expect("a positive test time")
@@ -34,6 +43,14 @@ impl Clock for TestClock {
 
 /// A clock that always reads [`T0`].
 pub struct FixedClock;
+impl MonotonicClock for FixedClock {
+    fn monotonic_now(&self) -> Instant {
+        SystemMonotonicClock.monotonic_now()
+    }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        SystemMonotonicClock.native_deadline(deadline)
+    }
+}
 impl Clock for FixedClock {
     fn now_ms(&self) -> Counter {
         Counter::new(T0).expect("a positive test time")
@@ -89,6 +106,14 @@ impl HookedClock {
     /// Reads of the clock so far.
     pub fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+}
+impl MonotonicClock for HookedClock {
+    fn monotonic_now(&self) -> Instant {
+        self.inner.monotonic_now()
+    }
+    fn native_deadline(&self, deadline: Instant) -> Instant {
+        self.inner.native_deadline(deadline)
     }
 }
 impl Clock for HookedClock {

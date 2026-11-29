@@ -421,6 +421,7 @@ const UNSIGNALLED_RECHECK: Duration = Duration::from_secs(5);
 pub struct AgentService {
     ids: Arc<dyn IdSource>,
     runs: Arc<ControlService>,
+    clock: Arc<dyn crate::ports::MonotonicClock>,
     /// Waits an `agents.receive` with `waitSeconds` took before deciding (each pause counts).
     receive_waits: std::sync::atomic::AtomicU64,
     /// Signalled after a command commits; a waiting `agents.receive` parks on it.
@@ -431,9 +432,15 @@ impl AgentService {
         Self {
             ids,
             runs,
+            clock: Arc::new(crate::ports::SystemMonotonicClock),
             receive_waits: std::sync::atomic::AtomicU64::new(0),
             delivery_wake: Wake::new(),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn crate::ports::MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The signal a command's commit raises for waiting receives. A writer outside the gateway
@@ -2318,7 +2325,8 @@ impl CommandHandler for AgentService {
         if wait == 0 {
             return Ok(None);
         }
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(wait));
+        let deadline =
+            deadline.unwrap_or_else(|| self.clock.monotonic_now() + Duration::from_secs(wait));
         // Register for cancellation first, then read the signal count, then check: a delivery or
         // a cancellation after the count is read ends the wait at once.
         if let Some(token) = env.cancellation {
@@ -2408,7 +2416,7 @@ impl CommandHandler for AgentService {
             ) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if available || Instant::now() >= deadline {
+        if available || self.clock.monotonic_now() >= deadline {
             return Ok(None);
         }
         self.receive_waits
@@ -2418,6 +2426,7 @@ impl CommandHandler for AgentService {
             generation: seen,
             deadline,
             recheck: UNSIGNALLED_RECHECK,
+            clock: self.clock.clone(),
         }))
     }
 

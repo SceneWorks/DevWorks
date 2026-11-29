@@ -980,11 +980,11 @@ impl DiagnosticService {
             (self.now(), r)
         });
         let probe = (!stopped()).then(|| {
-            let start = std::time::Instant::now();
+            let start = self.clock.monotonic_now();
             run_write(&*self.store, WriteOptions::observed(), |tx| {
                 tx.committed_sequence()
             })
-            .map(|_| start.elapsed().as_millis() as u64)
+            .map(|_| self.clock.elapsed_since(start).as_millis() as u64)
             .map_err(|e| self.error_text(&e))
         });
         let mut m = self.monitor.locked();
@@ -1267,7 +1267,7 @@ impl DiagnosticService {
             .map_err(ExportFailure::Storage)
         };
         let (mut stored, mut receipt) = claim(mine.clone())?;
-        let deadline = std::time::Instant::now() + EXPORT_CLAIM_WAIT;
+        let deadline = self.clock.monotonic_now() + EXPORT_CLAIM_WAIT;
         while stored.claim != mine.claim {
             if stored.selection_sha256 != mine.selection_sha256 || stored.project_id != project {
                 return conflict();
@@ -1293,7 +1293,7 @@ impl DiagnosticService {
                     break;
                 }
             }
-            if std::time::Instant::now() >= deadline {
+            if self.clock.monotonic_now() >= deadline {
                 return Err(ExportFailure::Pending);
             }
             std::thread::sleep(EXPORT_CLAIM_POLL);
