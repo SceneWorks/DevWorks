@@ -53,7 +53,7 @@ use devworks_core::services::router::connections::{ConnectionService, IntakeErro
 use devworks_core::services::web::{WebService, read_policy};
 use devworks_core::settings::view::Health;
 use devworks_engine::package_host::{HostConfig, IndexPorts, LaunchPorts, RuntimePorts};
-use devworks_engine::runtime::IndexPortsFactory;
+use devworks_engine::runtime::{IndexPortsFactory, desktop_runtime};
 use devworks_engine::{
     ApplicationComposition, ArtifactComposition, BootError, BootReport, Composition,
     ConnectionPorts, DiagnosticComposition, IndexComposition, IndexingConfig, KnowledgeComposition,
@@ -2095,12 +2095,6 @@ mod usage_shutdown_tests;
 #[path = "host/provider_refresh_lock_tests.rs"]
 mod provider_refresh_lock_tests;
 
-// This is the runtime used by production desktop consumers, including native metadata sockets.
-fn desktop_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-}
 #[cfg(test)]
 mod metadata_runtime_tests {
     #[test]

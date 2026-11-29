@@ -98,12 +98,41 @@ fn build_pair_requires_authorized_visible_images_and_seals_parent_observations_o
 }
 
 #[test]
+fn native_runtime_drives_qualification_process_pipes() {
+    // Only Rust's fixed test-harness listing is launched. Candidate binaries require the boundary.
+    devworks_engine::runtime::desktop_runtime()
+        .unwrap()
+        .block_on(async {
+            let name = "build_trials::native_runtime_drives_qualification_process_pipes";
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--list", "--exact", name])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == format!("{name}: test"))
+            );
+        });
+}
+
+#[test]
 #[ignore = "requires the two immutable native Ubuntu qualification artifacts"]
 fn native_build_pair_runs_through_trial_and_comparison_owners() {
     let dir = std::path::PathBuf::from(
         std::env::var_os("DEVWORKS_TRIAL_QUALIFICATION").expect("qualification artifact directory"),
     );
-    runtime().block_on(exercise_pair(Some(&dir)));
+    devworks_engine::runtime::desktop_runtime()
+        .unwrap()
+        .block_on(exercise_pair(Some(&dir)));
 }
 
 async fn exercise_pair(native: Option<&std::path::Path>) {

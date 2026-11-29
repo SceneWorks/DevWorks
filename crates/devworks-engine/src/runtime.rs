@@ -4,6 +4,14 @@
 //! resource housekeeping, run supervision and the diagnostics monitor, and only then returns the
 //! [`Runtime`] through which commands and queries are admitted. See the crate documentation ("Boot
 //! sequence") for the order and why each step sits where it does.
+/// Native desktop consumers need both the I/O reactor (process pipes and metadata
+/// sockets) and timers. Native qualification uses precisely this boot configuration.
+pub fn desktop_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 use crate::approvals::{ResumeAdmission, ResumeDispatcher};
 use crate::browser::{BrowserComposition, Supervision as BrowserSupervision};
 pub use crate::core_services::RunComposition;
