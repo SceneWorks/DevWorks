@@ -1118,9 +1118,35 @@ fn save_plan_now(
         }];
     }
     h.run_steps(3);
-    // Keep uploads in flight while activating the actual Save control, even offscreen.
-    h.get_by_role_and_label(Role::Button, "Save plan draft")
-        .click_accesskit();
+    // Keep uploads in flight while activating the actual Save control, even offscreen. A detail
+    // refresh can disable Save for a frame, and a click on a disabled button is ignored, so
+    // click again until this feature's save has started. An accepted click records the save in
+    // the frame that handles it, before any reply can end it, so it is checked right after that
+    // one frame and never clicked twice.
+    let saving = |h: &egui_kittest::Harness<'_, devworks_desktop::shell::Shell>| {
+        h.state()
+            .work
+            .plan_saving
+            .values()
+            .any(|p| p.snapshot.title.0 == title)
+    };
+    let deadline = std::time::Instant::now() + SETTLE_BOUND;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the plan save of {title} never started: {:?}",
+            h.state().work.message
+        );
+        let clicked = h
+            .query_by_role_and_label(Role::Button, "Save plan draft")
+            .filter(|node| !node.accesskit_node().is_disabled())
+            .map(|button| button.click_accesskit())
+            .is_some();
+        h.step();
+        if clicked && saving(h) {
+            break;
+        }
+    }
     h.run_steps(3);
 }
 fn pending_statement(backend: &dyn Backend, feature: &WorkRecord) -> Option<String> {
@@ -1462,19 +1488,56 @@ fn show_its_history_opens_overviews_activity_for_that_item() {
 
 #[test]
 fn a_plan_stays_savable_after_a_covering_card_leaves_its_feature() {
+    struct OpenOnDrop(Gate);
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
     let root = Root::new("plan-after-unlink");
     let engine = start(&root);
     let real = engine.backend();
     let pid = shop(&*real);
+    let save = Gate::new("features.edit_plan");
     let mut h = harness(
-        shell_with(Ok(real.clone()), &root, Script::default(), None),
+        shell_with(Ok(save.over(real.clone())), &root, Script::default(), None),
         1600.0,
         1000.0,
     );
     settle(&mut h);
     let feature = features_from_screen(&mut h, &*real, &pid, &["Checkout"]).remove(0);
+    let id = feature.id.as_str();
+    let get = || {
+        wops::work_record(real.query(
+            "features.get",
+            &wops::work_get(&*real, wops::Family::Features, id),
+        ))
+        .unwrap()
+    };
+    let _release = OpenOnDrop(save.clone());
+
+    save.close();
     save_plan_now(&mut h, "Checkout", "pay");
-    settle(&mut h);
+    step_until(&mut h, "the native plan save is held", |_| {
+        save.has_waiter()
+    });
+    assert!(
+        get().pending_plan.is_none(),
+        "a started save has not persisted the draft"
+    );
+    save.open();
+    step_until(&mut h, "the first plan save has settled", |s| {
+        !s.work.plan_saving.contains_key(id)
+    });
+    let first = get();
+    let pending = first.pending_plan.as_ref().unwrap_or_else(|| {
+        panic!(
+            "the first draft was not stored: {:?}",
+            h.state().work.message
+        )
+    });
+    assert_eq!(pending.draft.requirements.0[0].statement.0, "pay");
+
     // An agent plans a card covering E1, then the card leaves the feature.
     let status = default_status_id(
         &devworks_core::protocol::ProjectId(devworks_core::protocol::Id::new(pid.clone()).unwrap()),
@@ -1487,15 +1550,8 @@ fn a_plan_stays_savable_after_a_covering_card_leaves_its_feature() {
             "repositoryIds": [], "statusId": status.as_str(), "priority": 0,
             "parentId": feature.id.as_str()}),
     );
-    let get = |id: &str| {
-        wops::work_record(real.query(
-            "features.get",
-            &wops::work_get(&*real, wops::Family::Features, id),
-        ))
-        .unwrap()
-    };
-    let f = get(feature.id.as_str());
-    let mut draft = serde_json::to_value(f.pending_plan.clone().unwrap().draft).unwrap();
+    let f = get();
+    let mut draft = serde_json::to_value(&f.pending_plan.as_ref().unwrap().draft).unwrap();
     draft["requirements"][0]["coveredByTaskIds"] = json!([card.id.as_str()]);
     command(
         &*real,
@@ -1515,20 +1571,20 @@ fn a_plan_stays_savable_after_a_covering_card_leaves_its_feature() {
     settle(&mut h);
     // The editor opens on the record the screen shows: wait until the runtime hint of both
     // commands has refreshed it, or the save is (correctly) refused as stale.
-    let current = get(feature.id.as_str()).revision;
+    let current = get().revision;
     step_until(&mut h, "the feature's current revision is shown", |s| {
-        s.work
-            .freshest(feature.id.as_str())
-            .is_some_and(|f| f.revision == current)
+        s.work.freshest(id).is_some_and(|f| f.revision == current)
     });
     save_plan_now(&mut h, "Checkout", "pay by card");
-    settle(&mut h);
+    step_until(&mut h, "the updated plan save has settled", |s| {
+        !s.work.plan_saving.contains_key(id)
+    });
     assert!(
         h.state().work.plan.is_none(),
         "the save settled: {:?}",
         h.state().work.message
     );
-    let saved = get(feature.id.as_str()).pending_plan.unwrap().draft;
+    let saved = get().pending_plan.unwrap().draft;
     assert_eq!(saved.requirements.0[0].statement.0, "pay by card");
     assert!(saved.requirements.0[0].covered_by_task_ids.0.is_empty());
 }
