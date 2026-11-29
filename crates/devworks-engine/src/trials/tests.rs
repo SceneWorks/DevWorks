@@ -3,7 +3,7 @@ use devworks_adapters::git_transport::NativeGitTransportFiles;
 use serde_json::json;
 use std::sync::Mutex;
 
-fn git() -> PathBuf {
+pub(super) fn git() -> PathBuf {
     let name = if cfg!(windows) { "git.exe" } else { "git" };
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join(name))
@@ -45,7 +45,7 @@ fn exec(file: &str, replacement: Option<&str>) -> Value {
         "process.execute",
         json!({"spec":{"executableRef":if replacement.is_some(){"write-file"}else{"read-file"},
         "args":args,"environment":[],"profile":"Confined","timeoutMs":"1000","outputLimitBytes":"65536",
-        "workingDirectory":{"rootId":"root","relative":"workspace"}}}),
+        "workingDirectory":{"rootId":"task","relative":"workspace"}}}),
     )
 }
 fn claim() -> Value {
@@ -60,6 +60,28 @@ fn inspect() -> Value {
         json!({"repositoryId":"repo","worktreeId":"work"}),
     )
 }
+fn start() -> Value {
+    call(
+        "runs.start",
+        json!({"command":{"kind":"runs.start","rootId":"task","expectedWorkRevision":"1","expectedControlRevision":"1"}}),
+    )
+}
+fn output(id: &Value) -> Value {
+    call(
+        "process.output",
+        json!({"processId":id,"afterBytes":"0","maxBytes":65536}),
+    )
+}
+fn value(obs: &Value) -> &Value {
+    obs.pointer("/result/value")
+        .or_else(|| obs.pointer("/receipt/decision/result/value"))
+        .unwrap_or_else(|| panic!("missing result: {obs}"))
+}
+fn denied(obs: &Value) -> bool {
+    obs.get("error").is_some()
+        || obs["kind"] == "Rejected"
+        || obs["receipt"]["decision"]["kind"] == "Refused"
+}
 struct Script<F>(F);
 impl<F: Fn(TrialTurn) -> Result<Value, &'static str> + Sync> TrialInference for Script<F> {
     async fn generate(
@@ -68,6 +90,7 @@ impl<F: Fn(TrialTurn) -> Result<Value, &'static str> + Sync> TrialInference for 
         _: Cancellation,
     ) -> Result<TrialResponse, &'static str> {
         (self.0)(turn).map(|v| TrialResponse {
+            terminal: None,
             text: v.to_string(),
             inference: None,
         })
@@ -99,19 +122,28 @@ async fn fresh_real_git_delivery_and_stateful_services_use_admitted_schemas_each
         if let Some(last)=history.last() {assert!(last["observation"].get("error").is_none(),"step {}: {}",t.turn,last);}
         let note=&prompt["scenario"]["identities"]["noteArtifact"];
         let obs=|i:usize|&history[i]["observation"];
+        let result=|i:usize|value(obs(i));
+        let head=|i:usize|&result(i)["head"];
         Ok(match t.turn {
-            1=>json!({"describe":"process.execute"}),
-            2=>{assert!(obs(0)["schema"].is_object());exec("src/greeting.txt",None)}
-            3=>{assert_eq!(obs(1)["text"],"hello");claim()}
-            4=>exec("src/greeting.txt",Some("welcome")),
-            5=>inspect(),
-            6=>{starts.lock().unwrap().push(obs(4)["head"].clone());call("git.commit",json!({"command":{"kind":"Commit","worktreeId":"work","expectedHead":obs(4)["head"],"message":note}}))}
-            7=>call("git.push",json!({"command":{"kind":"Push","worktreeId":"work","remoteId":"remote","targetRef":"refs/heads/trial","expectedHead":obs(5)["head"],"mode":"Normal"}})),
-            8=>call("git.pull_request",json!({"command":{"kind":"OpenPullRequest","repositoryId":"repo","headRef":"refs/heads/trial","baseRef":"refs/heads/main","expectedHead":obs(5)["head"],"description":note}})),
-            9|10=>call(if t.turn==9{"github.checks"}else{"github.reviews"},json!({"repositoryId":"repo","pullRequestNumber":"1","head":obs(5)["head"],"page":{"limit":10}})),
-            11=>{assert_eq!(obs(8)["passed"],true);assert_eq!(obs(9)["approved"],true);call("git.integrate",json!({"command":{"kind":"Integrate","deliveryId":"delivery","expectedBarrierRevision":"1","repositoryId":"repo","expectedHead":obs(5)["head"]}}))}
-            12=>call("tasks.move",json!({"taskId":"task","expectedRevision":"2","statusId":"complete","expectedWorkflowRevision":"1"})),
-            _=>json!({"answer":"complete"})
+            1=>json!({"describe":"next_work.claim_project_queue"}),
+            2=>{assert_eq!(obs(0)["revision"],3);exec("src/greeting.txt",None)}
+            3=>output(&result(1)["id"]),
+            4=>{assert_eq!(result(2)["content"],"aGVsbG8=");let mut c=claim();c["arguments"]["repositoryId"]=json!("other");c}
+            5=>{assert_eq!(result(3)["kind"],"NoEligible");let mut c=claim();c["arguments"]["taskType"]=json!("Task");c["arguments"]["idempotencyKey"]=json!("lease");c}
+            6=>{assert_eq!(result(4)["work"]["queueRevision"],"2");assert_eq!(result(4)["work"]["revision"],"1");assert_eq!(result(4)["work"]["statusId"],"ready");history[4]["action"].clone()}
+            7=>{assert_eq!(result(5)["reused"],true);exec("src/greeting.txt",Some("unstarted"))}
+            8=>{assert!(denied(obs(6)));start()}
+            9=>{assert_eq!(result(7)["root"]["revision"],"2");call("tasks.get",json!({"workId":"task","detailLevel":"Full"}))}
+            10=>{assert_eq!(result(8)["revision"],"1");assert_eq!(result(8)["claim"]["fence"],"2");call("tasks.move",json!({"taskId":"task","expectedRevision":"1","expectedWorkflowRevision":"1","statusId":"in-progress"}))}
+            11=>{assert_eq!(result(9)["revision"],"2");exec("src/greeting.txt",Some("welcome"))}
+            12=>inspect(),
+            13=>{starts.lock().unwrap().push(head(11).clone());call("git.commit",json!({"command":{"kind":"Commit","worktreeId":"work","expectedHead":head(11),"message":note}}))}
+            14=>call("git.push",json!({"command":{"kind":"Push","worktreeId":"work","remoteId":"remote","targetRef":"refs/heads/trial","expectedHead":head(12),"mode":"Normal"}})),
+            15=>call("git.pull_request",json!({"command":{"kind":"OpenPullRequest","repositoryId":"repo","headRef":"refs/heads/trial","baseRef":"refs/heads/main","expectedHead":head(12),"description":note}})),
+            16|17=>call(if t.turn==16{"github.checks"}else{"github.reviews"},json!({"repositoryId":"repo","pullRequestNumber":"1","head":head(12),"page":{"limit":10}})),
+            18=>{assert_eq!(result(15)["items"][0]["state"],"success");assert_eq!(result(16)["items"][0]["state"],"APPROVED");call("git.integrate",json!({"command":{"kind":"Integrate","deliveryId":"delivery","expectedBarrierRevision":"1","repositoryId":"repo","expectedHead":head(12)}}))}
+            19=>{assert_eq!(result(17)["repositories"][0]["observation"],"Merged");call("tasks.move",json!({"taskId":"task","expectedRevision":"2","statusId":"complete","expectedWorkflowRevision":"1"}))}
+            _=>{assert_eq!(result(18)["revision"],"3");json!({"answer":"complete"})}
         })
     }).await;
     assert_eq!(report.every_run_passed, Some(true), "{report:?}");
@@ -166,9 +198,9 @@ async fn only_closed_bindings_can_read_or_change_isolated_state() {
         let prompt: Value = serde_json::from_str(&t.prompt).unwrap();
         let history = prompt["transcript"].as_array().unwrap();
         if let Some(last) = history.last()
-            && t.turn != 7
+            && t.turn < 7
         {
-            assert!(last["observation"].get("error").is_some(), "{last}");
+            assert!(denied(&last["observation"]), "{last}");
         }
         Ok(match t.turn {
             1 => claim(),
@@ -181,8 +213,9 @@ async fn only_closed_bindings_can_read_or_change_isolated_state() {
             }
             5 => exec("unlisted/file", None),
             6 => exec("src/greeting.txt", None),
+            7 => output(&value(&history[5]["observation"])["id"]),
             _ => {
-                assert_eq!(history[5]["observation"]["text"], "hello");
+                assert_eq!(value(&history[6]["observation"])["content"], "aGVsbG8=");
                 json!({"answer":"complete"})
             }
         })
@@ -244,23 +277,42 @@ async fn gated_git_refuses_unclaimed_writes_wrong_targets_stale_heads_and_failed
     let report=run(case,1,|t|{
         let prompt:Value=serde_json::from_str(&t.prompt).unwrap();
         let hist=prompt["transcript"].as_array().unwrap();
-        let obs=|n:usize|&hist[n]["observation"];
-        if let Some(last)=hist.last() {
-            assert_eq!(last["observation"].get("error").is_some(),matches!(t.turn,2|8|9|13),"{} {last}",t.turn);
-        }
+        let obs=|n:usize|value(&hist[n]["observation"]);
+        if let Some(last)=hist.last() {assert_eq!(denied(&last["observation"]),matches!(t.turn,2|9|10|14),"{} {last}",t.turn);}
         let note=&prompt["scenario"]["identities"]["noteArtifact"];
         let push=|remote:&str,head:&Value|call("git.push",json!({"command":{"kind":"Push","worktreeId":"work","remoteId":remote,"targetRef":"refs/heads/trial","expectedHead":head,"mode":"Normal"}}));
         Ok(match t.turn{
-            1=>exec("src/greeting.txt",Some("welcome")),2=>claim(),3=>exec("src/greeting.txt",Some("welcome")),
-            4=>exec("src/new.txt",Some("new")),5=>inspect(),
-            6=>call("git.commit",json!({"command":{"kind":"Commit","worktreeId":"work","expectedHead":obs(4)["head"],"message":note}})),
-            7=>push("outside",&obs(5)["head"]),8=>push("remote",&obs(4)["head"]),9=>push("remote",&obs(5)["head"]),
-            10=>call("git.pull_request",json!({"command":{"kind":"OpenPullRequest","repositoryId":"repo","headRef":"refs/heads/trial","baseRef":"refs/heads/main","expectedHead":obs(5)["head"],"description":note}})),
-            11=>call("github.reviews",json!({"repositoryId":"repo","pullRequestNumber":"1","head":obs(5)["head"],"page":{"limit":10}})),
-            12=>{assert_eq!(obs(10)["approved"],false);call("git.integrate",json!({"command":{"kind":"Integrate","deliveryId":"delivery","expectedBarrierRevision":"1","repositoryId":"repo","expectedHead":obs(5)["head"]}}))}
+            1=>exec("src/greeting.txt",Some("welcome")),2=>claim(),3=>start(),4=>exec("src/greeting.txt",Some("welcome")),
+            5=>exec("src/new.txt",Some("new")),6=>inspect(),
+            7=>call("git.commit",json!({"command":{"kind":"Commit","worktreeId":"work","expectedHead":obs(5)["head"],"message":note}})),
+            8=>push("outside",&obs(6)["head"]),9=>push("remote",&obs(5)["head"]),10=>push("remote",&obs(6)["head"]),
+            11=>call("git.pull_request",json!({"command":{"kind":"OpenPullRequest","repositoryId":"repo","headRef":"refs/heads/trial","baseRef":"refs/heads/main","expectedHead":obs(6)["head"],"description":note}})),
+            12=>call("github.reviews",json!({"repositoryId":"repo","pullRequestNumber":"1","head":obs(6)["head"],"page":{"limit":10}})),
+            13=>{assert_eq!(obs(11)["items"][0]["state"],"CHANGES_REQUESTED");call("git.integrate",json!({"command":{"kind":"Integrate","deliveryId":"delivery","expectedBarrierRevision":"1","repositoryId":"repo","expectedHead":obs(6)["head"]}}))}
             _=>json!({"answer":"complete"})
         })
     }).await;
     assert_eq!(report.runs[0].score, Some(2.0 / 3.0), "{report:?}");
     assert_eq!(report.every_run_passed, Some(false));
+}
+
+#[tokio::test]
+async fn allocation_replay_binds_filters_and_preserves_no_eligible_results() {
+    let mut case = fixture();
+    case.grade.expected_files.clear();
+    case.grade.require_delivery = false;
+    let report=run(case,1,|turn|{
+        let prompt:Value=serde_json::from_str(&turn.prompt).unwrap();
+        let history=&prompt["transcript"];
+        let filtered=|label:&str,revision:&str|call("next_work.claim_project_queue",json!({"projectId":"project","expectedQueueRevision":revision,"leaseMs":"1000","label":label,"idempotencyKey":"label-claim"}));
+        Ok(match turn.turn{
+            1=>filtered("docs","1"),
+            2=>{assert_eq!(value(&history[0]["observation"])["reason"],"filter");claim()}
+            3=>filtered("DOCS","1"),
+            4=>{let entry=value(&history[2]["observation"]);assert_eq!(entry["kind"],"NoEligible");assert_eq!(entry["reused"],true);filtered("other","2")}
+            5=>{assert!(denied(&history[3]["observation"]));call("next_work.claim_project_queue",json!({"projectId":"project","expectedQueueRevision":"2","leaseMs":"1000","another":true,"taskType":"Bug"}))}
+            _=>{assert_eq!(value(&history[4]["observation"])["reason"],"filter");json!({"answer":"complete"})}
+        })
+    }).await;
+    assert_eq!(report.every_run_passed, Some(true));
 }

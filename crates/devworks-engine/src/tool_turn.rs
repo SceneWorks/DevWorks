@@ -1731,6 +1731,16 @@ pub(crate) fn frame_as(
     revision: SchemaRevision,
     arguments: Value,
 ) -> Result<Vec<u8>, &'static str> {
+    admit_frame(identity, descriptor, mode, revision, arguments).map(|(frame, _)| frame)
+}
+
+pub(crate) fn admit_frame(
+    identity: String,
+    descriptor: &'static OperationDescriptor,
+    mode: Mode,
+    revision: SchemaRevision,
+    arguments: Value,
+) -> Result<(Vec<u8>, admission::DecodedRequest), &'static str> {
     if !descriptor.supports(revision) || descriptor.binding(mode).is_none() {
         return Err("unsupported selected tool binding");
     }
@@ -1767,7 +1777,7 @@ pub(crate) fn frame_as(
         }
     };
     let bytes = serde_json::to_vec(&value).map_err(|_| "invalid tool frame")?;
-    admission::decode(
+    let admitted = admission::decode(
         Selection {
             operation: descriptor.name,
             mode,
@@ -1775,7 +1785,7 @@ pub(crate) fn frame_as(
         &bytes,
     )
     .map_err(|_| "tool arguments failed selected-operation admission")?;
-    Ok(bytes)
+    Ok((bytes, admitted))
 }
 
 /// Where a dispatch stands after its synchronous part.

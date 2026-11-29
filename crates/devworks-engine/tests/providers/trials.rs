@@ -26,7 +26,7 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
             .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
             .find(|p| p.is_file())
             .unwrap();
-        let service = NativeTrials::new(
+        let executor = || NativeTrials::new(
             f.store.clone(),
             f.artifacts.clone(),
             f.driver.clone(),
@@ -35,9 +35,11 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
                 f.h.clock(),
                 f.connections.clone(),
             )),
-            git,
+            git.clone(),
             Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
+            Arc::new(devworks_adapters::process::NativeProcessHost),
         );
+        let service=executor();
         let case = FrozenTrial::freeze(TrialCase {
             task: "Reply to this public task.".into(),
             source: "frozen work record".into(),
@@ -71,14 +73,40 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
         let mut changed = arm.clone();
         changed.instructions.push('!');
         assert!(service.begin(&owner, changed, &case, 2).await.is_err());
-        let action = json!({"answer":"accepted public response"}).to_string();
-        f.http.lock().unwrap().repeat_body = Some(
-            format!(
-                "data: {}\n\ndata: [DONE]\n\n",
-                json!({"choices":[{"index":0,"delta":{"content":action},"finish_reason":"stop"}]})
-            )
-            .into_bytes(),
-        );
+        let stream=|action:serde_json::Value,stop:&str|format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"index":0,"delta":{"content":action.to_string()},"finish_reason":stop}]})).into_bytes();
+        let answer=json!({"answer":"accepted public response"});
+        let gate=Arc::new((Mutex::new(false),std::sync::Condvar::new()));
+        let closing={
+            let mut script=f.http.lock().unwrap();
+            script.repeat_body=Some(stream(json!({"operation":"git.inspect","arguments":{"repositoryId":"repo","worktreeId":"work"}}),"stop"));
+            script.close_gate=Some(gate.clone());script.closing.clone()
+        };
+        let duplicate=executor();
+        let cancel=Cancellation::new();
+        let owner_run=service.repetition(&owner,&arm.id,1,Cancellation::new());
+        let overlapping=async{
+            closing.notified().await;
+            let mut cancelled=Box::pin(duplicate.repetition(&owner,&arm.id,1,cancel.clone()));
+            let mut waiting=Box::pin(duplicate.repetition(&owner,&arm.id,1,Cancellation::new()));
+            let wait=std::time::Duration::from_millis(50);
+            tokio::select!{answer=&mut cancelled=>panic!("duplicate settled while owner in flight: {answer:?}"),answer=&mut waiting=>panic!("duplicate raced: {answer:?}"),_=tokio::time::sleep(wait)=>{}}
+            cancel.cancel();
+            assert!(matches!(cancelled.await,Err(StorageError::Cancelled)));
+            {
+                let mut script=f.http.lock().unwrap();
+                assert_eq!(script.requests.lock().unwrap().len(),1);
+                script.repeat_body=Some(stream(answer.clone(),"stop"));
+                script.close_gate=None;
+            }
+            *gate.0.lock().unwrap()=true;
+            gate.1.notify_all();
+            waiting.await.unwrap()
+        };
+        let (original,other)=tokio::join!(owner_run,overlapping);
+        let original=original.unwrap();assert_eq!(original.passed,Some(true));assert_eq!(original.steps,other.steps);assert_eq!(original.steps.len(),2);
+        let first_step=read(f.store.as_ref(),|r|load_step(r.evals(),&project,&original.id,&original.steps[0])).unwrap();
+        let git_result:devworks_core::protocol::results::DomainQueryReply=serde_json::from_value(first_step.observation).unwrap();
+        assert!(matches!(git_result,devworks_core::protocol::results::DomainQueryReply::Result{result:devworks_core::protocol::results::OperationResult::GitInspect{value},..} if value.repository_id==id("repo") && !value.dirty));
         let result = service
             .run(&owner, &arm.id, Cancellation::new())
             .await
@@ -109,7 +137,7 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
                     &first.id
                 };
                 assert!(load_step(s.evals(), &project, wrong, &receipt.steps[0])?.is_none());
-                load_step(s.evals(), &project, &receipt.id, &receipt.steps[0])
+                load_step(s.evals(), &project, &receipt.id, receipt.steps.last().unwrap())
             })
             .unwrap();
             assert_eq!(step.visible_output(), Some("accepted public response"));
@@ -130,14 +158,30 @@ fn isolated_native_trials_record_accounted_results_and_scoped_steps_and_replay_w
             .await
             .unwrap();
         assert_eq!(replay.steps, first.steps);
-        let http = f.http.lock().unwrap();
-        let requests = http.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        for request in requests.iter() {
-            let text = std::str::from_utf8(request.body.as_deref().unwrap()).unwrap();
-            assert!(text.contains("Reply to this public task."));
-            assert!(!text.contains("private expected answer"));
-            assert!(!text.contains("accepted public response"));
+        {
+            let http = f.http.lock().unwrap();
+            let requests = http.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            for request in requests.iter() {
+                let text = std::str::from_utf8(request.body.as_deref().unwrap()).unwrap();
+                assert!(text.contains("Reply to this public task."));
+                assert!(!text.contains("private expected answer"));
+                assert!(!text.contains("accepted public response"));
+            }
+            let continuation=std::str::from_utf8(requests[1].body.as_deref().unwrap()).unwrap();
+            assert!(continuation.contains("ObservedComplete"));
         }
+        let mut limited=arm;
+        limited.id=id("limited");
+        service.begin(&owner,limited.clone(),&case,1).await.unwrap();
+        f.http.lock().unwrap().repeat_body=Some(stream(answer,"length"));
+        let truncated=service.repetition(&owner,&limited.id,1,Cancellation::new()).await.unwrap();
+        assert_eq!(truncated.score,None);
+        assert!(truncated.unavailable.as_ref().unwrap().contains("output limit"));
+        let step=read(f.store.as_ref(),|s|load_step(s.evals(),&project,&truncated.id,&truncated.steps[0])).unwrap();
+        assert!(step.visible_output().is_none());
+        let binding=step.inference.unwrap();
+        assert_eq!(binding.model,limited.model);assert_eq!(binding.request,step.id);
+        assert_eq!(read(f.store.as_ref(),|s|s.usage().inference_attempt(&binding.attempt)).unwrap().request_id,step.id);
     });
 }

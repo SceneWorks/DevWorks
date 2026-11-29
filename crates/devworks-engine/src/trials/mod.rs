@@ -2,6 +2,7 @@
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
 pub mod native;
+mod replies;
 mod repository;
 mod tools;
 
@@ -213,6 +214,7 @@ struct TrialTurn {
     pub prompt: String,
 }
 struct TrialResponse {
+    terminal: Option<&'static str>,
     pub text: String,
     pub inference: Option<devworks_core::services::evals::trial::TrialInferenceEvidence>,
 }
@@ -247,8 +249,11 @@ async fn run_trials(
                 campaign,
                 snapshot,
                 repetition,
-                git.clone(),
-                storage.clone(),
+                Workspace {
+                    git: git.clone(),
+                    storage: storage.clone(),
+                    processes: Arc::new(devworks_adapters::process::NativeProcessHost),
+                },
                 inference,
                 &cancel,
             )
@@ -258,12 +263,17 @@ async fn run_trials(
     Ok(summarize(snapshot, runs))
 }
 
+#[derive(Clone)]
+struct Workspace {
+    git: PathBuf,
+    storage: Arc<dyn GitTransportFiles>,
+    processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
+}
 async fn run_one(
     campaign: &Id,
     snapshot: &FrozenTrial,
     repetition: u16,
-    git: PathBuf,
-    storage: Arc<dyn GitTransportFiles>,
+    workspace: Workspace,
     inference: &impl TrialInference,
     cancel: &Cancellation,
 ) -> TrialRun {
@@ -278,16 +288,7 @@ async fn run_one(
     let result = if cancel.is_cancelled() {
         Err("cancelled")
     } else {
-        execute(
-            campaign,
-            snapshot,
-            git.clone(),
-            storage.clone(),
-            inference,
-            cancel,
-            &mut run,
-        )
-        .await
+        execute(campaign, snapshot, workspace, inference, cancel, &mut run).await
     };
     match result {
         Ok((passed, total)) => {
@@ -329,16 +330,16 @@ fn summarize(snapshot: &FrozenTrial, runs: Vec<TrialRun>) -> TrialReport {
 async fn execute(
     campaign: &Id,
     snapshot: &FrozenTrial,
-    git: PathBuf,
-    storage: Arc<dyn GitTransportFiles>,
+    workspace: Workspace,
     inference: &impl TrialInference,
     cancel: &Cancellation,
     run: &mut TrialRun,
 ) -> Result<(usize, usize), &'static str> {
     let case = snapshot.case.clone();
     let opening = case.clone();
+    let stopping = cancel.clone();
     let mut sandbox =
-        tokio::task::spawn_blocking(move || Sandbox::open(&git, storage.as_ref(), &opening))
+        tokio::task::spawn_blocking(move || Sandbox::open(workspace, stopping, &opening))
             .await
             .map_err(|_| "trial setup unavailable")??;
     run.git_version = Some(sandbox.git_version().to_string());
@@ -384,15 +385,24 @@ async fn execute(
                 return Err(reason);
             }
         };
-        if cancel.is_cancelled() {
-            return Err("cancelled");
-        }
         let TrialResponse {
             text: raw,
             inference: binding,
+            terminal,
         } = raw;
-        if raw.len() > 65536 {
-            return Err("trial response exceeds bound");
+        let terminal = terminal
+            .or_else(|| cancel.is_cancelled().then_some("cancelled"))
+            .or_else(|| (raw.len() > 65536).then_some("trial response exceeds bound"));
+        if let Some(reason) = terminal {
+            run.steps.push(TrialStep {
+                turn,
+                request_id,
+                action: Value::Null,
+                observation: json!({"unavailable":reason}),
+                resolved: vec![],
+                inference: binding,
+            });
+            return Err(reason);
         }
         let action = devworks_core::framing::parse(raw.as_bytes()).unwrap_or(Value::String(raw));
         let selected = action.clone();

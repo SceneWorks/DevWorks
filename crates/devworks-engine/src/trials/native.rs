@@ -48,13 +48,36 @@ struct Manifest {
     repetitions: u16,
     chunks: usize,
 }
+/// A store has one writable boot. All executor handles for it share this process-local
+/// ownership until the writer commits its receipt. On restart the provider journal
+/// identifies attempts already settled or still awaiting recovery.
+#[derive(Default)]
+struct Repetitions(std::sync::Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>);
+impl Repetitions {
+    fn slot(
+        &self,
+        store: &devworks_core::protocol::StoreId,
+        id: &Id,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        use devworks_core::locks::LockExt;
+        let mut slots = self.0.locked();
+        let key = format!("{}/{}", store.0.as_str(), id.as_str());
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        if let Some(slot) = slots.get(&key).and_then(std::sync::Weak::upgrade) {
+            return slot;
+        }
+        let slot = Arc::new(tokio::sync::Mutex::new(()));
+        slots.insert(key, Arc::downgrade(&slot));
+        slot
+    }
+}
+
 pub struct NativeTrials {
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     providers: Arc<NativeProviders>,
     router: Arc<InferenceRouter>,
-    git: PathBuf,
-    storage: Arc<dyn GitTransportFiles>,
+    workspace: Workspace,
 }
 fn invalid(s: &str) -> StorageError {
     StorageError::InvalidRecord(s.into())
@@ -130,14 +153,18 @@ impl NativeTrials {
         router: Arc<InferenceRouter>,
         git: PathBuf,
         storage: Arc<dyn GitTransportFiles>,
+        processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
     ) -> Self {
         Self {
             store,
             artifacts,
             providers,
             router,
-            git,
-            storage,
+            workspace: Workspace {
+                git,
+                storage,
+                processes,
+            },
         }
     }
     /// Commit the exact case, subject, model settings, and configured repetition count before spending.
@@ -280,6 +307,20 @@ impl NativeTrials {
         }
         let campaign = campaign(ctx, &m.arm.id);
         let id = opaque("trial-run", &(&campaign, repetition));
+        static OWNERS: std::sync::OnceLock<Repetitions> = std::sync::OnceLock::new();
+        let slot = OWNERS
+            .get_or_init(Repetitions::default)
+            .slot(ctx.store_id(), &id);
+        let wake = devworks_core::ports::storage::Wake::new();
+        let generation = wake.generation();
+        cancel.wake_on_cancel(&wake);
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        let _owner = tokio::select! {biased;
+            _=wake.changed_after(generation)=>return Err(StorageError::Cancelled),
+            guard=slot.lock()=>guard,
+        };
         let (project, run_id) = (m.project.clone(), id.clone());
         if let Some(old) = store::read(&self.store, move |read| {
             load_receipt(read.evals(), &project, &run_id)
@@ -308,8 +349,7 @@ impl NativeTrials {
             &campaign,
             case,
             repetition,
-            self.git.clone(),
-            self.storage.clone(),
+            self.workspace.clone(),
             &agent,
             &cancel,
         )
@@ -321,6 +361,45 @@ impl NativeTrials {
             authorize(tx, &ctx, &project)?;
             if let Some(old) = load_receipt(tx.evals(), &project, &receipt.id)? {
                 return Ok(old);
+            }
+            // An interrupted caller may have left the owned provider worker settling its
+            // recorded attempt. The next owner must observe that completion on retry.
+            for step in run
+                .steps
+                .iter()
+                .filter(|s| s.inference.is_none() && s.action.is_null())
+            {
+                if let Some(route) = tx.router().route_request(&step.request_id)?
+                    && let Some(op) = tx.operations().operation(&route.operation_id)?
+                {
+                    for reference in op.attempts {
+                        if let Some(attempt) = tx.usage().inference_attempt(&reference.id.0)? {
+                            use devworks_core::ports::storage::{AttemptState, EventFilter};
+                            let unfinished = matches!(
+                                attempt.state,
+                                AttemptState::Admitted | AttemptState::Dispatched
+                            );
+                            let result = tx.history().page(
+                                &EventFilter::Aggregate {
+                                    kind: "provider_result".into(),
+                                    id: reference.id.0.as_str().into(),
+                                },
+                                0,
+                                1,
+                            )?;
+                            if unfinished
+                                || result.events.first().is_some_and(|e| {
+                                    matches!(
+                                        e.payload["outcome"].as_str(),
+                                        Some("Completed" | "Incomplete")
+                                    )
+                                })
+                            {
+                                return Err(StorageError::Busy);
+                            }
+                        }
+                    }
+                }
             }
             for step in run.steps {
                 let entry = TrialStepEvidence {
@@ -436,20 +515,46 @@ impl TrialInference for Agent<'_> {
             temperature: self.arm.temperature,
             stop_sequences: vec![],
         };
-        let (out, attempt, binding) = sampler
+        let sampled = sampler
             .sample_with_attempt(&self.grant, &call, Some(cancel.clone()))
-            .await
-            .map_err(|e| {
-                if cancel.is_cancelled() {
+            .await;
+        let (text, terminal, attempt, binding) = match sampled {
+            Ok((out, attempt, binding)) => (
+                out.text,
+                out.truncated
+                    .then_some("trial response reached the output limit"),
+                attempt,
+                binding,
+            ),
+            Err(failure) => {
+                let reason = match failure {
+                    SamplingRefusal::Unauthorized(reason)
+                    | SamplingRefusal::Failed(reason)
+                    | SamplingRefusal::InvalidRequest(reason) => reason,
+                };
+                // A terminal provider result may have been journalled before its stream was
+                // cancelled or its text artifact exceeded the sampler's own read bound.
+                let record = a
+                    .providers
+                    .recorded_result(&turn.request_id, &turn.request_id)
+                    .map_err(|_| reason)?;
+                let Some(binding) = record.binding else {
+                    return Err(reason);
+                };
+                if record.outcome.is_none()
+                    || binding.model_id != self.arm.model
+                    || reason == "a different sampling request was already recorded"
+                {
+                    return Err(reason);
+                }
+                let reason = if cancel.is_cancelled() {
                     "cancelled"
                 } else {
-                    match e {
-                        SamplingRefusal::Unauthorized(reason)
-                        | SamplingRefusal::Failed(reason)
-                        | SamplingRefusal::InvalidRequest(reason) => reason,
-                    }
-                }
-            })?;
+                    reason
+                };
+                (String::new(), Some(reason), record.attempt_id, binding)
+            }
+        };
         let attempt = attempt.ok_or("missing trial inference attempt")?.0;
         let (project, actor) = (
             self.grant.context.project_id().cloned(),
@@ -490,11 +595,10 @@ impl TrialInference for Agent<'_> {
         })
         .await
         .map_err(|_| "trial inference accounting unavailable")?;
-        if out.truncated {
-            return Err("trial response reached the output limit");
-        }
+
         Ok(TrialResponse {
-            text: out.text,
+            terminal,
+            text,
             inference: Some(info),
         })
     }
@@ -616,6 +720,7 @@ impl crate::Runtime {
             self.turn_engine().inference_router.clone()?,
             git,
             storage,
+            self.accounting().process_host()?,
         ))
     }
 }
