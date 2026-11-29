@@ -1329,9 +1329,6 @@ impl OwnedInferenceSource for LazySource {
         };
         if let Some(codec) = &codec {
             prepared.body = codec.encode(&prepared, cancellation)?;
-            // An extension codec can replace the encoded body. Its output is opaque to the
-            // native provider projection and cannot attest which context actually reached it.
-            prepared.recorded_context = None;
         }
         let mut source = NativeProviderSource::new(
             prepared.clone(),
