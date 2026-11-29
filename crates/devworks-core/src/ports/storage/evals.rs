@@ -79,6 +79,8 @@ pub trait EvalRead {
         from: i64,
         until: i64,
         binding: &str,
+        after: Option<&Id>,
+        limit: u16,
     ) -> Result<Vec<EvalMonitorSession>, StorageError>;
 
     fn eval_evidence(

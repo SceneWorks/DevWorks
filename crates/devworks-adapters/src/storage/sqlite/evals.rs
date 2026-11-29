@@ -188,9 +188,8 @@ macro_rules! eval_reads {
                 db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(event_of).collect()
             }
 
-            fn eval_monitor_sessions(&self, project: Option<&ProjectId>, from: i64, until: i64, binding: &str) -> Result<Vec<EvalMonitorSession>, StorageError> {
-                // One extra witness makes a population over the comparison bound explicit.
-                // Never silently trim it and report a biased result.
+            fn eval_monitor_sessions(&self, project: Option<&ProjectId>, from: i64, until: i64, binding: &str, after: Option<&Id>, limit: u16) -> Result<Vec<EvalMonitorSession>, StorageError> {
+                page_limit(limit)?;
                 let scope = if project.is_some() {"AND s.project_id=?4"} else {"AND ?4 IS NULL"};
                 let mut stmt = db(self.conn.prepare_cached(&format!(
                     "SELECT s.id, COALESCE(w.kind,'conversation'), s.next_seq-1,
@@ -200,9 +199,9 @@ macro_rules! eval_reads {
                          AND r.session_sequence=s.next_seq-1 AND json_extract(r.report_json,'$.nativeGradingReceipt')=?3 ORDER BY r.id LIMIT 1)
                      FROM sessions s LEFT JOIN work_items w ON w.id=s.root_id
                      LEFT JOIN projects p ON p.id=s.project_id WHERE s.created_at>=?1 AND s.created_at<?2
-                     AND (s.project_id IS NULL OR p.lifecycle='Active') {scope} ORDER BY s.created_at,s.id LIMIT 1001"
+                     AND (s.project_id IS NULL OR p.lifecycle='Active') {scope} AND (?5 IS NULL OR s.id>?5) ORDER BY s.id LIMIT ?6"
                 )))?;
-                let rows = db(stmt.query_map(params![from,until,binding,project.map(|p| p.0.as_str())], |r| {
+                let rows = db(stmt.query_map(params![from,until,binding,project.map(|p| p.0.as_str()),after.map(Id::as_str),limit], |r| {
                     Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get::<_,Option<String>>(5)?))
                 }))?;
                 db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(|(session,task_kind,steps,model,routing,report)| Ok(EvalMonitorSession{

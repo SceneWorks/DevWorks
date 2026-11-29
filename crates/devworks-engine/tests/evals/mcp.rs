@@ -811,11 +811,11 @@ fn automatic_mcp_grades_join_the_approved_failure_review_without_an_adoption() {
         seed(&*store);
         let suite = exact();
         let selected = suite.clone();
-        let binding = write(&*store, move |tx| {
+        write(&*store, |tx| {
             for name in ["declined-a", "declined-b"] {
                 Command::new(name, "Refused").append(tx)?;
             }
-            super::comparison::monitor::activate_automatic_suite(tx, &selected)
+            Ok(())
         })
         .unwrap();
         let evals = EvalSupervisor::new(
@@ -824,9 +824,21 @@ fn automatic_mcp_grades_join_the_approved_failure_review_without_an_adoption() {
             vec![suite],
         );
         assert_eq!(evals.tick().await.unwrap(), 2);
+        let first = stored(&*store, "declined-a");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].report["nativeGradingReceipt"].is_null());
+        let binding = write(&*store, move |tx| {
+            super::comparison::monitor::activate_automatic_suite(tx, &selected)
+        })
+        .unwrap();
+        assert_eq!(evals.tick().await.unwrap(), 2);
         let project = ProjectId(id(PROJECT));
         let rows = stored(&*store, "declined-a");
-        assert_eq!(rows[0].report["nativeGradingReceipt"], json!(binding));
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r.report["nativeGradingReceipt"] == json!(binding))
+        );
         let group = devworks_core::fingerprint::canonical_digest(&json!([
             "recurring-eval-failure",
             project,

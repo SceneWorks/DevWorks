@@ -312,6 +312,11 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         let args=json!({"reviews":reviews[..2],"general":{"kind":"Skill","name":"Example skill","edit":"Verify the greeting agreement before accepting it.","rationale":"The same evidence supports a cross-project instruction."},"local":{"kind":"Convention","name":"greeting","edit":"This project accepts hello.","rationale":"This wording belongs to the reviewed project."}});
         let outputs=schemas.dispatch_native_alias(app.turn_engine(),&agent,&alias.capability_id,&alias.input_schema,&Default::default(),&args).unwrap();
         for key in ["general","local"] {assert_eq!(outputs[key]["receipt"]["decision"]["kind"],"Applied","{outputs}");}
+        let mut group_args=args.clone();
+        group_args.as_object_mut().unwrap().remove("reviews");
+        group_args["failureGroup"]=json!(group);
+        let grouped=schemas.dispatch_native_alias(app.turn_engine(),&agent,&alias.capability_id,&alias.input_schema,&Default::default(),&group_args).unwrap();
+        for key in ["general","local"] {assert_eq!(grouped[key]["receipt"]["decision"]["kind"],"Applied","{grouped}");}
         let denied=bind(vec!["knowledge".into()],Some(read(&*store,|s|Ok(s.authority().principal(agent.principal())?.unwrap().revision))));
         assert!(schemas.selected_builtins(&agent).unwrap().iter().all(|t|t.wire_name!="draft_eval_improvements"));
         assert!(schemas.dispatch_native_alias(app.turn_engine(),&agent,&alias.capability_id,&alias.input_schema,&Default::default(),&args).is_err());
@@ -634,12 +639,14 @@ fn unrelated_complete_work_is_excluded_but_missing_eligible_evidence_stays_visib
         runtime().block_on(async {
             let store = h.open();
             setup(&h, &*store, false);
-            for n in [1, 2] {
+            // Unrelated work spans multiple SQLite pages before either eligible population.
+            for n in 0..if missing { 2 } else { 130 } {
+                let arm = 1 + n % 2;
                 recorded_session_with_skill(
                     &*store,
-                    &format!("unrelated-{n}"),
-                    n == 1,
-                    n,
+                    &format!("000-unrelated-{n}"),
+                    arm == 1,
+                    arm,
                     1,
                     true,
                     "another-skill",

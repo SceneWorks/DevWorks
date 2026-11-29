@@ -931,6 +931,7 @@ fn could_exercise(
     session: &StoredSession,
     report_id: Option<&Id>,
     prior: bool,
+    suite: &ResolvedSuite,
 ) -> Result<bool, StorageError> {
     use crate::protocol::records::EvalRevisionContext;
     let role = matches!(a.subject.subject.kind, EvalSubjectKind::Role);
@@ -960,25 +961,10 @@ fn could_exercise(
             return Ok(false);
         }
     }
-    let Some(report_id) = report_id else {
-        return Ok(true);
-    };
-    let Some(row) = read.evals().eval_run(report_id)? else {
-        return Ok(true);
-    };
-    if row.session_id != session.id {
-        return Err(invalid("cohort report session mismatch"));
-    }
-    let report = super::stored_report(row.report)?;
-    let mut any = false;
-    for instance in report.runs.0.iter().flat_map(|r| &r.instances.0) {
-        let EvalRevisionContext::Exact { sources, .. } = &instance.revision else {
+    let relevant = |context: &EvalRevisionContext| -> Result<bool, StorageError> {
+        let EvalRevisionContext::Exact { sources, .. } = context else {
             return Ok(true);
         };
-        if instance.source.is_none() {
-            return Ok(true);
-        }
-        any = true;
         if sources.0.iter().any(|s| {
             a.subject.is_recorded_kind(&s.kind.0)
                 && (s.source_id == a.subject.source_id
@@ -998,8 +984,115 @@ fn could_exercise(
         {
             return Ok(true);
         }
+        Ok(false)
+    };
+    if let Some(report_id) = report_id
+        && let Some(row) = read.evals().eval_run(report_id)?
+    {
+        if row.session_id != session.id {
+            return Err(invalid("cohort report session mismatch"));
+        }
+        let report = super::stored_report(row.report)?;
+        let mut any = false;
+        for instance in report.runs.0.iter().flat_map(|r| &r.instances.0) {
+            if instance.source.is_none() || relevant(&instance.revision)? {
+                return Ok(true);
+            }
+            any = true;
+        }
+        return Ok(!any);
     }
-    Ok(!any)
+    // Before a report exists, use the same recorded steps and manifest as its grader.
+    // Missing steps and record-based predicates still need grading to determine exposure.
+    if suite.snapshot.checks.0.iter().any(|check| {
+        matches!(
+            check.predicate,
+            crate::protocol::records::EvalPredicate::RecordFieldEquals { .. }
+        )
+    }) {
+        return Ok(true);
+    }
+    let mut seen = vec![false; suite.snapshot.checks.0.len()];
+    let mut sequence = 0;
+    loop {
+        let entries = read.sessions().entries(&session.id, sequence, MAX_PAGE)?;
+        for entry in &entries {
+            sequence = entry.sequence;
+            let mut matched = false;
+            for (index, check) in suite.snapshot.checks.0.iter().enumerate() {
+                if super::matched(check, entry) {
+                    seen[index] = true;
+                    matched = true;
+                }
+            }
+            if matched
+                && relevant(&super::attribution::revision_context(
+                    read.sessions(),
+                    session,
+                    entry,
+                )?)?
+            {
+                return Ok(true);
+            }
+        }
+        if entries.len() < MAX_PAGE as usize {
+            break;
+        }
+    }
+    Ok(seen.contains(&false))
+}
+
+fn eligible_sessions(
+    snapshot: &dyn ReadSnapshot,
+    a: &Adoption,
+    suite: &ResolvedSuite,
+    binding: &str,
+    from: i64,
+    until: i64,
+    prior: bool,
+) -> Result<Vec<EvalMonitorSession>, StorageError> {
+    let mut result = Vec::new();
+    let mut after = None;
+    loop {
+        let page = snapshot.evals().eval_monitor_sessions(
+            a.scope.project_id(),
+            from,
+            until,
+            binding,
+            after.as_ref(),
+            64,
+        )?;
+        let more = page.len() == 64;
+        after = page.last().map(|r| r.session.clone());
+        for row in page {
+            let session = snapshot
+                .sessions()
+                .session(&row.session)?
+                .ok_or_else(|| invalid("unknown production session"))?;
+            if !super::automatic::automatically_eligible(snapshot.runs(), &session)? {
+                continue;
+            }
+            if let Some(repo) = a.scope.repository_id()
+                && !snapshot
+                    .sessions()
+                    .session_repository_scope(&row.session)?
+                    .contains(repo)
+            {
+                continue;
+            }
+            if could_exercise(snapshot, a, &session, row.report.as_ref(), prior, suite)? {
+                result.push(row);
+                // Only a complete, applicable population can enter the comparison.
+                if result.len() > 1000 {
+                    return Ok(result);
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    Ok(result)
 }
 
 /// Equal before/after windows use actual session start times. DW-75 further checks the
@@ -1026,17 +1119,23 @@ pub fn cohorts(
         return Ok(None);
     }
     let (before, after) = loop {
-        let before = snapshot.evals().eval_monitor_sessions(
-            a.scope.project_id(),
+        let before = eligible_sessions(
+            snapshot,
+            a,
+            suite,
+            binding.as_str(),
             adopted - duration,
             adopted,
-            binding.as_str(),
+            true,
         )?;
-        let after = snapshot.evals().eval_monitor_sessions(
-            a.scope.project_id(),
+        let after = eligible_sessions(
+            snapshot,
+            a,
+            suite,
+            binding.as_str(),
             end - duration,
             end,
-            binding.as_str(),
+            false,
         )?;
         if before.len() <= 1000 && after.len() <= 1000 {
             break (before, after);
@@ -1051,24 +1150,6 @@ pub fn cohorts(
         |from, until, rows: Vec<EvalMonitorSession>| -> Result<ProductionCohort, StorageError> {
             let mut runs = Vec::new();
             for row in rows {
-                let Some(session) = snapshot.sessions().session(&row.session)? else {
-                    return Err(invalid("unknown production session"));
-                };
-                if !super::automatic::automatically_eligible(snapshot.runs(), &session)? {
-                    continue;
-                }
-                if let Some(repo) = a.scope.repository_id() {
-                    if !snapshot
-                        .sessions()
-                        .session_repository_scope(&row.session)?
-                        .contains(repo)
-                    {
-                        continue;
-                    }
-                }
-                if !could_exercise(snapshot, a, &session, row.report.as_ref(), until == adopted)? {
-                    continue;
-                }
                 if row.report.is_none() {
                     ungraded.push(row.session.clone())
                 }
