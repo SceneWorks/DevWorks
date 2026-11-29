@@ -90,7 +90,8 @@ pub fn prepared_sources(
     // A disabled item may expose a lower-precedence definition of the same name. Record
     // what the native selection actually delivered for this logical source.
     use crate::services::instructions::{Standing, skill_items_considering};
-    let catalog = skill_items_considering(read.instructions(), attempt.project_id.as_ref(), None)?;
+    let catalog =
+        skill_items_considering(read.instructions(), attempt.project_id.as_ref(), None, None)?;
     let mut effective = std::collections::BTreeMap::new();
     let mut conflicts = std::collections::BTreeSet::new();
     for (item, standing) in &catalog {

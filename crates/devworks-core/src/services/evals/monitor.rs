@@ -389,6 +389,7 @@ fn skill_enablement(
             tx.instructions(),
             item.scope.project_id(),
             Some((&item.id, enabled)),
+            None,
         )?;
         let named = rows
             .iter()

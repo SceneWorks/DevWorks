@@ -390,6 +390,8 @@ pub fn case_validation(
             .is_none_or(|s| json!(s) != json!(draft.subject))
             || Some(&receipt.subject) != draft.source_id.as_ref()
             || Some(&receipt.subject_revision) != draft.candidate.as_ref()
+            || (matches!(draft.subject.kind, EvalSubjectKind::Skill)
+                && !matches!(&receipt.skill_evidence, Some(super::trial::TrialSkillEvidence::Read { instruction_id }) if instruction_id == &receipt.subject))
             || !receipt.isolation_verified
             || receipt.unavailable.is_some()
             || receipt.score.is_none()
@@ -412,6 +414,7 @@ pub fn case_validation(
                         &c.case_identity == case
                             && c.snapshot.as_ref() == Some(&receipt.snapshot)
                             && c.fixture.as_ref() == Some(&receipt.fixture)
+                            && c.permits(&receipt.check_id, &receipt.measurement)
                     })
                     .map(|c| c.project.clone())
             })

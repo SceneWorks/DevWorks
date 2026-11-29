@@ -292,7 +292,7 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         write(&*store,move |tx|{
             let check=suite();
             let metrics=definition(&check,ComparisonDesign::Production).metrics;
-            let declared=json!({"suite":{"comparison":{"metrics":metrics,"targetMetric":"check","caseProjects":{"cases/held-out.json":{"project":"held-out-origin","caseIdentity":case.case_identity,"snapshot":case.snapshot,"fixture":case.fixture}}},"measures":[subject().subject],"checks":check.checks,"exceptions":[]}});
+            let declared=json!({"suite":{"comparison":{"metrics":metrics,"targetMetric":"check","caseProjects":{"cases/held-out.json":{"project":"held-out-origin","caseIdentity":case.case_identity,"snapshot":case.snapshot,"fixture":case.fixture,"checkId":"check","scorerDigest":case.trial_measurement}}},"measures":[subject().subject],"checks":check.checks,"exceptions":[]}});
             seed_revisions(tx,InstructionKind::Suite,"validation","Held-out validation",ConfigScope::Workspace,vec![(digest("initial suite"),declared.clone())])?;
             let mut item=tx.instructions().instruction_item(&id("validation"))?.unwrap();
             let mut latest=tx.instructions().instruction_revision(&item.id,1)?.unwrap();
@@ -314,7 +314,7 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
             let owned=devworks_core::services::evals::monitor::applicable_suites(read,&ConfigScope::Project(project.clone()),&subject().subject)?;
             owned.into_iter().find(|suite|suite.snapshot.id==id("validation")).unwrap().measurement.binding()
         });
-        let pairs=super::native_sources::bound_native_receipts(&*store,&project,&cases,binding,Some("native preparation".into()),[false,true]);
+        let pairs=super::native_sources::bound_native_receipts(&*store,&project,&cases,binding,Some("native preparation".into()),[false,true],Some(subject().baseline));
         let mut validated=make_validated();
         validated.general_validation.push((project.clone(),pairs[0].candidate_run.clone()));
         let result=app.draft_eval_improvements(&ctx,validated).unwrap();
@@ -340,7 +340,7 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         stale_validation.general_validation.push((project.clone(),pairs[0].candidate_run.clone()));
         assert!(app.draft_eval_improvements(&ctx,stale_validation).is_err());
         assert!(app.draft_eval_improvements(&ctx,make_validated()).is_err());
-        let fresh=super::native_sources::bound_native_receipts(&*store,&project,&cases,binding,Some("new native preparation".into()),[true,true]);
+        let fresh=super::native_sources::bound_native_receipts(&*store,&project,&cases,binding,Some("new native preparation".into()),[true,true],Some(subject().baseline));
         let mut local_only=make_validated();
         local_only.general_validation.push((project.clone(),fresh[0].candidate_run.clone()));
         let local_result=app.draft_eval_improvements(&ctx,local_only).unwrap();
