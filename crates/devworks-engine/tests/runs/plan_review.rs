@@ -12,7 +12,7 @@ const PLAN: &str = "Acceptance: retain all committed changes if the index is reb
 const SOURCE: &str = "fn captured_rebuild_contract() {}";
 const REDIRECT: &str = "Private conversation about the old design.";
 
-struct FixtureEntropy;
+pub(super) struct FixtureEntropy;
 impl devworks_core::ports::http::Entropy for FixtureEntropy {
     fn fill(&self, bytes: &mut [u8]) {
         bytes.fill(7);

@@ -61,6 +61,7 @@ fn profile_fixture() -> (
             Ok(())
         }
     });
+    seed_local_route(&f);
     (f, files, host, person)
 }
 
@@ -71,7 +72,16 @@ fn profile_owner(f: &Fx, files: &Arc<ArtifactService>) -> ManagedAssignments {
         Arc::new(InferenceRouter::new(
             f.h.ids.clone(),
             f.h.clock(),
-            Arc::new(devworks_core::ports::router::NoConnections),
+            Arc::new(
+                devworks_core::services::router::connections::ConnectionService::new(
+                    f.h.ids.clone(),
+                    f.h.clock(),
+                    f.store.clone(),
+                    Arc::new(devworks_core::ports::http::NoNetwork),
+                    Arc::new(devworks_core::ports::secrets::SessionSecrets::new()),
+                    Arc::new(super::plan_review_tests::FixtureEntropy),
+                ),
+            ),
         )),
         Arc::new(SqliteManagedProfiles::new(
             f.h.root.clone(),
@@ -397,6 +407,7 @@ fn managed_profile_uses_actual_specialized_plan_review_and_rejects_supersession(
         PlanChange::RevokedView,
         PlanChange::RevokedArtifact,
         PlanChange::ParentComplete,
+        PlanChange::AccountDrift,
     ] {
         check_plan_profile(change);
     }
@@ -407,6 +418,7 @@ enum PlanChange {
     RevokedView,
     RevokedArtifact,
     ParentComplete,
+    AccountDrift,
 }
 fn check_plan_profile(change: PlanChange) {
     use devworks_core::services::work::{
@@ -539,6 +551,29 @@ fn check_plan_profile(change: PlanChange) {
                 1,
             ))
             .unwrap();
+        if matches!(change, PlanChange::AccountDrift) {
+            let generation = p
+                .selection()
+                .connection_generation(&id("watch-connection"))
+                .unwrap();
+            assert_eq!(generation.account, 1);
+            assert_eq!(p.selection().model_revision(&id("watch-model")), Some(1));
+            let router = InferenceRouter::new(
+                f.h.ids.clone(),
+                f.h.clock(),
+                Arc::new(p.selection().clone()),
+            );
+            let route = read(&**p.store(), |s| {
+                router.trial_tier_route(s, "routing.tierHigh.members", vec![id("watch-model")], 0)
+            });
+            assert_eq!(route.model_id, id("watch-model"));
+            assert_eq!(route.connection_id, id("watch-connection"));
+            let row = read(&**p.store(), |s| {
+                s.router().connection(&route.connection_id)
+            })
+            .unwrap();
+            assert!(row.credential_ref.is_none() && row.account_digest.is_none() && !row.enabled);
+        }
         let context = serde_json::to_string(&run.block_on(p.agent_context()).unwrap()).unwrap();
         assert!(
             context.contains(&digest)
@@ -721,6 +756,20 @@ fn check_plan_profile(change: PlanChange) {
             row.scope_revision += 1;
             row.revision += 1;
             tx.artifacts().update_artifact(&row)
+        }
+        PlanChange::AccountDrift => {
+            assert_eq!(
+                tx.router()
+                    .route_model(&id("watch-model"))?
+                    .unwrap()
+                    .revision,
+                1
+            );
+            let mut current = tx.router().connection(&id("watch-connection"))?.unwrap();
+            let prior = current.revision;
+            current.account_revision += 1;
+            current.revision += 1;
+            tx.router().put_connection(&current, Some(prior))
         }
         PlanChange::ParentComplete => {
             let assignment = source_reviewer.assignment_id().unwrap().clone();
