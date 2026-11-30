@@ -92,6 +92,8 @@ pub(super) fn query(
             input.project_id.as_ref().map_or("", |p| p.0.as_str()),
             input.suite_id.as_str(),
             input.suite_revision.as_ref().map_or("", Revision::as_str),
+            ctx.root_id().map_or("", |root| root.0.as_str()),
+            ctx.session_id().map_or("", Id::as_str),
         ],
         scope,
     );

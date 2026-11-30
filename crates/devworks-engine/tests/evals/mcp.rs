@@ -907,6 +907,15 @@ fn suite_results_merge_recorded_sources_and_bind_page_to_the_exact_visible_scope
         let from_agent = list(&project_agent, Some(PROJECT), None, None).unwrap();
         assert_eq!(from_agent["items"], first["items"]);
         assert_eq!(list(&project_agent, Some(PROJECT), None, Some(cursor)), Err(DomainErrorCode::CursorExpired));
+        let scoped_person = person.clone().with_lineage(Some(ProjectId(id(PROJECT))), None, None);
+        let before = list(&scoped_person, Some(PROJECT), None, None).unwrap();
+        let scoped_cursor = &before["nextCursor"];
+        let rooted = scoped_person.clone().with_lineage(
+            Some(ProjectId(id(PROJECT))), Some(RootId(id("root"))), None
+        );
+        assert_eq!(list(&rooted, Some(PROJECT), None, Some(scoped_cursor)), Err(DomainErrorCode::CursorExpired));
+        assert_eq!(list(&rooted, Some(PROJECT), None, None).unwrap()["items"][0]["report"]["sessionId"], "project-recorded");
+
         app.shutdown().await;
     });
 }
