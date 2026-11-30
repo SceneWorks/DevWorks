@@ -19,6 +19,12 @@ MCP = ('mcp.servers', 'mcp.configure', 'mcp.connect', 'mcp.disable', 'mcp.remove
        'mcp.discover', 'mcp.select_tools', 'mcp.classify_tool',
        'mcp.resources', 'mcp.prompts', 'mcp.capabilities')
 
+EVALS_41 = {
+    'evals.configure_suite_runs', 'evals.schedule_suite_run', 'evals.start_suite_run',
+    'evals.suite_results', 'evals.suite_run', 'evals.suite_run_estimate',
+    'evals.suite_run_evidence',
+}
+
 class SchemaRevisionRules(unittest.TestCase):
     def setUp(self):
         self.types = copy.deepcopy(generate.TYPES)
@@ -130,7 +136,9 @@ class SchemaRevisionRules(unittest.TestCase):
             'evals.suites', 'evals.suite', 'evals.suite_history', 'evals.draft_suite',
             'evals.propose_suite', 'evals.activate_suite', 'evals.accept_exception',
             'evals.grade_mcp_command', 'evals.mcp_results','evals.skill_delivery_report',
-            'workspace.approve_install', 'repository_docs.generate'})
+            'workspace.approve_install', 'repository_docs.generate'} | EVALS_41)
+        self.assertEqual({name for name, revisions in carried.items() if revisions == {41}},
+                         EVALS_41)
         self.assertEqual(carried['repository_docs.generate'], {35})
 
         for name in MCP:
