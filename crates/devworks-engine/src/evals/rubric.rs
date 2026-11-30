@@ -201,9 +201,9 @@ impl RubricJudges {
                 person_grant(store.as_ref(), &owner, &op)
             }
         })
-            .await
-            .map_err(|_| invalid("rubric session unavailable"))?
-            .map_err(|_| StorageError::ScopeDenied)?;
+        .await
+        .map_err(|_| invalid("rubric session unavailable"))?
+        .map_err(|_| StorageError::ScopeDenied)?;
         let p = m.presentation(index)?;
         let judge = &m.run.rubric.judge;
         let call = SamplingCall {
@@ -224,7 +224,8 @@ impl RubricJudges {
             self.router.clone(),
             request.clone(),
             judge.model.clone(),
-        ).with_evaluation_custody(self.suite_custody.clone());
+        )
+        .with_evaluation_custody(self.suite_custody.clone());
         let sampled = sampling
             .sample_with_attempt(&grant, &call, Some(cancel.clone()))
             .await;

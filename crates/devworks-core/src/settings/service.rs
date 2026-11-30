@@ -734,9 +734,14 @@ fn stage(
         }),
     )?;
     crate::services::evals::runs::queue_proposal(
-        tx, crate::services::evals::runs::ProposalSourceKind::Settings,
-        &record.id, record.revision, record.body["contentDigest"].as_str().unwrap_or_default(),
-        ctx.project_id(), &record.body["evaluation"],
+        tx,
+        crate::services::evals::runs::ProposalSourceKind::Settings,
+        &record.id,
+        record.revision,
+        record.body["contentDigest"].as_str().unwrap_or_default(),
+        ctx.project_id(),
+        ctx.assignment_id(),
+        &record.body["evaluation"],
     )?;
     crate::kernel::notice::notify_approval(
         tx,

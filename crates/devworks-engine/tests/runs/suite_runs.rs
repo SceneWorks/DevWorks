@@ -38,12 +38,14 @@ fn seed_suite(f: &Fx) {
                 "checkId":"finish","scorerDigest":frozen.measurement_digest(&id("finish"))}}
         }
     });
+    let root = f.h.root.to_string_lossy().into_owned();
+    let source_path = f.h.root.join("paid-suite").to_string_lossy().into_owned();
     f.tx(move |_, tx| {
         let suite = id("paid-suite");
         let mut item = StoredInstructionItem {
             id: suite.clone(), kind: InstructionKind::Suite, name: "Paid fixture".into(),
             scope: ConfigScope::Workspace, origin: InstructionOrigin::Harness,
-            root_path: None, source_path: None, latest_revision: 0, active_revision: None,
+            root_path: Some(root), source_path: Some(source_path), latest_revision: 0, active_revision: None,
             enabled: true, materialized_digest: None, observed_digest: None,
             present: true, version: 1, created_at_ms: T0, updated_at_ms: T0, confined_project: None,
         };
@@ -104,8 +106,11 @@ fn seed_paid_model(f: &Fx) {
 fn query(f: &Fx, app: &devworks_engine::Runtime, operation: &str, mut body: Value) -> Value {
     body["kind"] = json!(operation);
     let frame = json!({"protocol":PROTOCOL,"mode":"Query","queryId":"eval-query","schemaRevision":REVISION,"body":body});
-    let reply =
-        serde_json::to_value(app.query(&f.user, operation, frame.to_string().as_bytes())).unwrap();
+    let reply = serde_json::to_value(
+        app.query(&f.user, operation, frame.to_string().as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
     assert!(reply["result"]["value"].is_object(), "{reply}");
     reply["result"]["value"].clone()
 }
@@ -135,6 +140,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
     seed_paid_model(&f);
     seed_suite(&f);
     let wire = JobWire::new(vec![
+        Answer::Paid(FINISH),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
@@ -237,6 +243,43 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         });
         assert_eq!(attempts.len(), 2);
         assert_eq!(wire.requests().len(), 3);
-        app.shutdown().await.unwrap();
+        let policy = job_command(&f, &app, runs::CONFIGURE, "proposal-suite-policy", REVISION, json!({
+            "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"1","enabled":true,
+            "autoRunProposals":true,"modelId":"watch-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"128"
+        }));
+        assert_eq!(policy["revision"], "2");
+        let role = AgentRole::Worker;
+        let key = role.instructions_key();
+        let entries = json!([{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key)
+            .unwrap().schema_ref(),"value":"Review the approved case fixture and then report the answer."}}]);
+        let content = devworks_core::fingerprint::canonical_digest(&entries).unwrap();
+        let layer = read(&*f.store, |r| devworks_core::settings::model::current_layer(r.configuration(), &ConfigScope::Workspace));
+        let proposal = job_command(&f, &app, "approvals.propose", "suite-settings-proposal", 3, json!({
+            "scope":{"kind":"Workspace"},"operationKind":"settings.configure",
+            "target":{"id":"workspace","revision":layer.revision.to_string()},"contentDigest":content,
+            "summary":"Review worker instructions","payload":{"kind":"Settings","entries":entries}
+        }));
+        let proposal_id = proposal["id"].clone();
+        let linked_run = within("proposal run estimate persisted", async {
+            loop {
+                let expected = proposal_id.clone();
+                let event = read(&*f.store, |r| {
+                    Ok(r.history().page(&EventFilter::All, 0, 500)?.events.into_iter().find(|event| {
+                        event.kind == "EvalSuiteRunEstimated" && event.payload["trigger"]["proposalId"] == expected
+                    }))
+                });
+                if let Some(event) = event {
+                    assert_eq!(event.payload["estimate"]["expectedTrials"], "2");
+                    break id(event.payload["runId"].as_str().unwrap());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await;
+        let proposed = wait_eval(&f, &app, &linked_run).await;
+        assert_eq!(proposed["state"], "Paused", "{proposed}");
+        assert_eq!(proposed["trigger"]["proposalId"], proposal_id);
+        assert_eq!(proposed["usage"]["estimatedMicroUsd"], "128", "{proposed}");
+        assert_eq!(wire.requests().len(), 4);
+        app.shutdown().await;
     });
 }

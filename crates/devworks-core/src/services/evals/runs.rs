@@ -143,6 +143,7 @@ pub struct Selection {
     pub suite: Option<super::measurement::ResolvedSuite>,
     pub revision: StoredInstructionRevision,
     pub package: Option<EvalSuitePackage>,
+    pub measured_package_contributions: Vec<String>,
 }
 
 pub fn selection(
@@ -212,17 +213,28 @@ fn selection_in(
         None
     };
     let selected = super::measurement::resolve(&item, &revision)?;
+    let parsed = suite::parsed_of(&revision)?;
+    let measured_package_contributions = if package.is_some() {
+        parsed
+            .measures
+            .into_iter()
+            .map(|subject| subject.name.0)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let snapshot = EvalSuiteSnapshot {
         id: item.id,
         revision: request.suite_revision.clone(),
         name: crate::services::kernel::label(&item.name, "Evaluation suite"),
-        checks: BoundedList(suite::parsed_of(&revision)?.checks),
+        checks: BoundedList(parsed.checks),
     };
     Ok(Selection {
         snapshot,
         suite: selected,
         revision,
         package,
+        measured_package_contributions,
     })
 }
 
@@ -326,6 +338,7 @@ pub struct Plan {
     pub estimate: EvalSuiteRunEstimate,
     pub content: Digest,
     pub sessions: Vec<Id>,
+    pub measured_package_contributions: Vec<String>,
     quotes: Vec<Quote>,
 }
 impl Plan {
@@ -338,6 +351,7 @@ impl Plan {
         let current = selection_in(tx.packages(), &self.request, item, revision)?;
         if current.revision.content_digest != self.content.as_str()
             || json!(current.package) != json!(self.estimate.package)
+            || current.measured_package_contributions != self.measured_package_contributions
         {
             return Err(StorageError::ScopeDenied);
         }
@@ -493,6 +507,7 @@ impl Service {
             },
             content: Digest::try_from(selected.revision.content_digest).map_err(super::invalid)?,
             sessions,
+            measured_package_contributions: selected.measured_package_contributions,
             quotes,
         })
     }
@@ -836,6 +851,22 @@ fn put(
     })
 }
 
+pub(crate) fn read_visible_run(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+    id: &Id,
+) -> Result<Run, Failure> {
+    visible(ctx, project, read.projects())?;
+    read_run(read.evals(), project, id)?
+        .filter(|run| {
+            ctx.root_id()
+                .is_none_or(|root| run.root.as_ref() == Some(root))
+                && (ctx.principal() == &run.caller || ctx.principal_kind() == PrincipalKind::Human)
+        })
+        .ok_or_else(|| not_found("eval_suite_run", id).into())
+}
+
 pub fn read_run(
     read: &dyn EvalRead,
     project: &ProjectId,
@@ -1026,6 +1057,7 @@ fn enqueue(
         json!(run),
     )?;
     put(tx, &project, &run.id, HEADER, json!(run))?;
+    append_estimate(tx, &run)?;
     Ok(DomainDecision::Accepted {
         operation_id: OperationId(run.id),
     })
@@ -1081,6 +1113,19 @@ fn publish_intent(
         priority: 0,
         ready_at_ms: now,
         payload: json!({}),
+    })?;
+    Ok(())
+}
+
+fn append_estimate(tx: &mut dyn WriteTransaction, run: &Run) -> Result<(), StorageError> {
+    let project = run.plan.request.project_id.clone();
+    let event = EventId(tx.new_id(IdKind::Event));
+    tx.history().append(NewEvent {
+        id: event, actor: run.caller.clone(), project_id: Some(project), root_id: run.root.clone(),
+        operation_id: Some(OperationId(run.id.clone())), aggregate_kind: CONSUMER.into(),
+        aggregate_id: run.id.as_str().into(), aggregate_revision: 2, kind: "EvalSuiteRunEstimated".into(),
+        payload: json!({"suiteId":run.plan.request.suite_id, "suiteRevision":run.plan.request.suite_revision,
+            "runId":run.id,"trigger":run.trigger,"estimate":run.plan.estimate,"measuredPackageContributions":run.plan.measured_package_contributions,"limitMicroUsd":run.plan.request.limit_micro_usd.map(counter)}),
     })?;
     Ok(())
 }
@@ -1326,13 +1371,7 @@ impl QueryHandler for Service {
                     )
                 }
                 OperationInput::Evals(ops::Input::SuiteRun(i)) => {
-                    visible(ctx, &i.project_id, read.projects())?;
-                    let run = read_run(read.evals(), &i.project_id, &i.run_id)?
-                        .filter(|run| {
-                            ctx.principal() == &run.caller
-                                || ctx.principal_kind() == PrincipalKind::Human
-                        })
-                        .ok_or_else(|| not_found("eval_suite_run", &i.run_id))?;
+                    let run = read_visible_run(read, ctx, &i.project_id, &i.run_id)?;
                     let state = read
                         .operations()
                         .operation(&OperationId(run.id.clone()))?

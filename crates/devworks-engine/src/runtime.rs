@@ -1034,22 +1034,32 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     let eval_service = Arc::new(
         EvalService::new(ids.clone(), clock.clone()).with_recorded_artifacts(artifacts.clone()),
     );
-    let suite_worker = crate::evals::runs::Worker::new(store.clone(), artifacts.clone(), eval_service.clone());
+    let suite_worker =
+        crate::evals::runs::Worker::new(store.clone(), artifacts.clone(), eval_service.clone());
     consumers.push(suite_worker.consumer());
     let suite_git = suite_git_transport.and_then(|files| {
-        let git = devworks_core::services::process::executables::PathExecutables::from_settings(store.clone())
-            .lookup("git")?;
+        let git = devworks_core::services::process::executables::PathExecutables::from_settings(
+            store.clone(),
+        )
+        .lookup("git")?;
         Some((git.canonical, files))
     });
     let mut use_cases = use_cases;
     if let Some(router) = use_cases.inference_router() {
         let suite_service = Arc::new(devworks_core::services::evals::runs::Service::new(
-            ids.clone(), router, suite_git.is_some() && config.providers.is_some(),
-            store.clone(), artifacts.clone(),
+            ids.clone(),
+            router,
+            suite_git.is_some() && config.providers.is_some(),
+            store.clone(),
+            artifacts.clone(),
         ));
         suite_worker.install_service(suite_service.clone());
         for operation in devworks_core::services::evals::runs::OPERATIONS {
-            use_cases.register(operation, Some(suite_service.clone()), Some(suite_service.clone()));
+            use_cases.register(
+                operation,
+                Some(suite_service.clone()),
+                Some(suite_service.clone()),
+            );
         }
     }
     let use_cases = use_cases
@@ -1579,8 +1589,13 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         (suite_git, &providers, use_cases.inference_router())
     {
         let mut trials = crate::trials::native::NativeTrials::new(
-            store.clone(), artifacts.clone(), provider.clone(), router.clone(), git,
-            files, process_host.clone(),
+            store.clone(),
+            artifacts.clone(),
+            provider.clone(),
+            router.clone(),
+            git,
+            files,
+            process_host.clone(),
         );
         if let Some(instructions) = &instructions {
             trials = trials.with_instructions(instructions.clone());
@@ -3113,7 +3128,10 @@ impl Runtime {
     }
     /// Scoped human calibration and results remain available with providers offline.
     /// Install the native host's verified application build trial owner.
-    pub fn install_suite_builds(&self, source: Arc<dyn crate::evals::runs::SuiteBuildSource>) -> bool {
+    pub fn install_suite_builds(
+        &self,
+        source: Arc<dyn crate::evals::runs::SuiteBuildSource>,
+    ) -> bool {
         self.suite_worker.install_builds(source)
     }
 

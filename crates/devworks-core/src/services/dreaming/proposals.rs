@@ -317,8 +317,13 @@ fn stage(
     }
     tx.decisions().put_approval(&stored, None)?;
     crate::services::evals::runs::queue_proposal(
-        tx, crate::services::evals::runs::ProposalSourceKind::Dreaming,
-        &stored.id, stored.revision, &stored.content_digest, stored.scope.project_id(),
+        tx,
+        crate::services::evals::runs::ProposalSourceKind::Dreaming,
+        &stored.id,
+        stored.revision,
+        &stored.content_digest,
+        stored.scope.project_id(),
+        None,
         &stored.payload["evaluation"],
     )?;
     super::super::notifications::notify_approval(

@@ -609,12 +609,19 @@ impl UpdateService {
             {
                 let change = build_change(old, &update.stage)?;
                 let evaluation = adoption::evaluate(
-                    &mut Reader::Write(tx), &crate::ports::storage::ConfigScope::Workspace, &change,
+                    &mut Reader::Write(tx),
+                    &crate::ports::storage::ConfigScope::Workspace,
+                    &change,
                 )?;
                 crate::services::evals::runs::queue_proposal(
-                    tx, crate::services::evals::runs::ProposalSourceKind::ApplicationUpdate,
-                    &update.proposal_id, update.record.revision.get(), &update.stage.manifest_digest,
-                    None, &json!({"subjects":[evaluation]}),
+                    tx,
+                    crate::services::evals::runs::ProposalSourceKind::ApplicationUpdate,
+                    &update.proposal_id,
+                    update.record.revision.get(),
+                    &update.stage.manifest_digest,
+                    None,
+                    None,
+                    &json!({"subjects":[evaluation]}),
                 )?;
             }
             Ok(())

@@ -1136,7 +1136,8 @@ impl NativeTrials {
         cancel: Cancellation,
     ) -> Result<TrialReceipt, StorageError> {
         let (manifest, case) = self.inputs(ctx, arm).await?;
-        self.execute_repetition(ctx, source_ctx, &manifest, &case, repetition, cancel).await
+        self.execute_repetition(ctx, source_ctx, &manifest, &case, repetition, cancel)
+            .await
     }
 
     async fn execute_repetition(
@@ -1338,17 +1339,20 @@ impl NativeTrials {
                     OperationId(ctx.invocation_id().clone()),
                 );
                 let managed_suite = self.suite_custody.is_some();
-                let grant =
-                    tokio::task::spawn_blocking(move || {
-                        if managed_suite {
-                            crate::package_host::inference::evaluation_grant(store.as_ref(), &owner, &op)
-                        } else {
-                            person_grant(store.as_ref(), &owner, &op)
-                        }
-                    })
-                        .await
-                        .map_err(|_| invalid("trial inference session unavailable"))?
-                        .map_err(|_| StorageError::ScopeDenied)?;
+                let grant = tokio::task::spawn_blocking(move || {
+                    if managed_suite {
+                        crate::package_host::inference::evaluation_grant(
+                            store.as_ref(),
+                            &owner,
+                            &op,
+                        )
+                    } else {
+                        person_grant(store.as_ref(), &owner, &op)
+                    }
+                })
+                .await
+                .map_err(|_| invalid("trial inference session unavailable"))?
+                .map_err(|_| StorageError::ScopeDenied)?;
                 let agent = Agent {
                     owner: self,
                     grant,

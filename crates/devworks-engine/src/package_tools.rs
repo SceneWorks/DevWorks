@@ -155,17 +155,7 @@ pub(crate) fn queue_bound(
         return Err(StorageError::ScopeDenied);
     }
     let key = &call.call;
-    let identity = sha256_hex(
-        format!(
-            "{}\0{}\0{}\0{}",
-            session_id.as_str(),
-            key.attempt_id.0.as_str(),
-            key.native_call_id,
-            key.ordinal.as_str()
-        )
-        .as_bytes(),
-    );
-    let operation = OperationId(Id::new(format!("pkginv-{identity}")).expect("bounded id"));
+    let operation = devworks_core::services::packages::invoke::tool_operation_id(session_id, key);
     let capability = call.capability_id.as_str().to_owned();
     let digest = sha256_hex(
         format!(

@@ -161,6 +161,7 @@ impl Worker {
             run: run.clone(),
             operation: operation.clone(),
             paused: AtomicBool::new(false),
+            uncovered: AtomicBool::new(false),
         });
         let result = self.measure(&run, &ctx, &custody, cancel, &mut end).await;
         let captured = run.clone();
@@ -175,7 +176,12 @@ impl Worker {
             return Err(StorageError::Cancelled);
         } else if custody.paused.load(Ordering::SeqCst) {
             end.state = EvalSuiteRunState::Paused;
-            end.detail = Some("The spending limit cannot cover further tracked usage.".into());
+            let reason = if custody.uncovered.load(Ordering::SeqCst) {
+                "The run paused because the spending limit cannot cover a route or prior usage without a complete price."
+            } else {
+                "The spending limit cannot cover further tracked usage."
+            };
+            end.detail = Some(reason.into());
         } else if let Err(error) = result {
             if matches!(error, StorageError::Busy | StorageError::LeaseLost { .. }) {
                 return Err(error);
@@ -290,6 +296,23 @@ impl Worker {
         end: &mut Terminal,
     ) -> Result<(), StorageError> {
         let binding = run.proposal.as_ref().ok_or(StorageError::ScopeDenied)?;
+        if matches!(binding.kind, runs::ProposalSourceKind::Settings)
+            && matches!(binding.change.subject.kind, EvalSubjectKind::Routing)
+            && binding.change.subject.name.0 == devworks_core::settings::catalog::MANAGED_AUTO_KEY
+        {
+            let assignment = binding.assignment.clone().ok_or_else(|| unavailable(
+                "Managed Auto evaluation needs a live source assignment. The proposal has no bound assignment.",
+            ))?;
+            let owner = ctx.clone();
+            store::read(&self.store, move |read| {
+                devworks_core::services::evals::managed_profile::assignment::FrozenAssignment::capture(
+                    read, &owner, &assignment,
+                ).map(|_| ()).map_err(|_| unavailable("Managed Auto evaluation's bound assignment is no longer eligible."))
+            }).await?;
+            return Err(unavailable(
+                "Managed Auto evaluation needs a qualified signed worker grant for the suite's exact public cases.",
+            ));
+        }
         let scope = binding.policy_scope()?;
         let owner = ctx
             .clone()
@@ -876,6 +899,7 @@ struct Custody {
     run: Run,
     operation: OperationRecord,
     paused: AtomicBool,
+    uncovered: AtomicBool,
 }
 impl Custody {
     fn qualify(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
@@ -899,13 +923,32 @@ impl Custody {
             return Ok(());
         };
         let usage = runs::usage_summary(tx.usage(), &self.run.usage_session())?;
+        let balance = tx
+            .usage()
+            .attempt_balance(&attempt.attempt_id)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let reservation =
+            devworks_core::services::usage::accounting::snapshot(attempt)?.reservation_micro_usd;
+        let missing_current =
+            devworks_core::services::usage::accounting::summary(&balance)?.unknown_components;
+        let prior_incomplete =
+            usage.monetary_incomplete_attempts.get() > i64::from(!balance.monetary_complete);
+        if reservation.is_none()
+            || !missing_current.is_empty()
+            || prior_incomplete
+            || usage.unknown_tail_attempts.get() > 0
+        {
+            self.uncovered.store(true, Ordering::SeqCst);
+            self.paused.store(true, Ordering::SeqCst);
+            return Err(StorageError::ScopeDenied);
+        }
         if exceeds_limit(
             usage.spent_micro_usd.get(),
             usage.reserved_micro_usd.get(),
             limit,
         ) {
             self.paused.store(true, Ordering::SeqCst);
-            return Err(StorageError::Cancelled);
+            return Err(StorageError::ScopeDenied);
         }
         Ok(())
     }

@@ -305,7 +305,11 @@ pub(crate) fn evaluation_grant(
     open_grant(store, context, invocation, None, true)
 }
 
-pub(crate) fn is_evaluation_session(session: &StoredSession, ctx: &InvocationContext, operation: &OperationId) -> bool {
+pub(crate) fn is_evaluation_session(
+    session: &StoredSession,
+    ctx: &InvocationContext,
+    operation: &OperationId,
+) -> bool {
     !session.closed()
         && session.agent_id == *ctx.principal()
         && session.created_by == *ctx.principal()
@@ -370,13 +374,19 @@ fn open_grant(
             return Err(StorageError::ScopeDenied);
         }
         match tx.sessions().session(&opened)? {
-            Some(existing) if if evaluation {
-                !existing.closed() && existing.agent_id == opened_for
-                    && existing.created_by == opened_for && existing.project_id == opened_project
-                    && existing.root_id == opened_root
-            } else {
-                is_person_session(&existing, &opened_for)
-            } => Ok(()),
+            Some(existing)
+                if if evaluation {
+                    !existing.closed()
+                        && existing.agent_id == opened_for
+                        && existing.created_by == opened_for
+                        && existing.project_id == opened_project
+                        && existing.root_id == opened_root
+                } else {
+                    is_person_session(&existing, &opened_for)
+                } =>
+            {
+                Ok(())
+            }
             Some(_) => Err(StorageError::ScopeDenied),
             None => {
                 let now = tx.now_ms();
@@ -387,7 +397,12 @@ fn open_grant(
                     agent_id: opened_for.clone(),
                     project_id: opened_project,
                     root_id: opened_root,
-                    title: if evaluation { "Suite evaluation" } else { "Package inference" }.into(),
+                    title: if evaluation {
+                        "Suite evaluation"
+                    } else {
+                        "Package inference"
+                    }
+                    .into(),
                     context_epoch: 0,
                     revision: 1,
                     created_by: opened_for,

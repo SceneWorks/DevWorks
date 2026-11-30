@@ -702,6 +702,7 @@ fn canonical_totals(
     c: &Connection,
     id: &Id,
     owner_column: &str,
+    exclude_unsent_from_coverage: bool,
 ) -> Result<StoredFeatureUsageTotals, StorageError> {
     exact_aggregate(c.query_row(
         &format!(
@@ -717,7 +718,7 @@ fn canonical_totals(
             coalesce(sum(b.classification='LocalFree'),0),\
             coalesce(sum(b.classification='Untracked'),0),
          \
-            coalesce(sum(coalesce(b.monetary_complete,0)=0),0),\
+            coalesce(sum((?2=0 OR a.state<>'CancelledBeforeDispatch') AND coalesce(b.monetary_complete,0)=0),0),\
             coalesce(sum(b.unknown_tail=1),0),
          coalesce(sum(b.incomplete=1 \
             OR b.unknown_tail=1),0)
@@ -725,7 +726,7 @@ fn canonical_totals(
             usage_attempt_balances b ON b.attempt_id=a.attempt_id WHERE \
             a.{owner_column}=?1"
         ),
-        [id.as_str()],
+        params![id.as_str(), exclude_unsent_from_coverage],
         |r| {
             Ok(StoredFeatureUsageTotals {
                 attempts: r.get(0)?,
@@ -744,7 +745,7 @@ fn canonical_totals(
     ))
 }
 fn feature_totals(c: &Connection, id: &Id) -> Result<StoredFeatureUsageTotals, StorageError> {
-    let mut out = canonical_totals(c, id, "feature_id")?;
+    let mut out = canonical_totals(c, id, "feature_id", false)?;
     let (legacy, untracked, subtotal) = exact_aggregate(c.query_row(
         "SELECT count(*),coalesce(sum(classification='Untracked'),0),\
             coalesce(sum(priced_micro_usd),0)
@@ -1024,7 +1025,7 @@ macro_rules! usage_reads {
                 &self,
                 session: &Id,
             ) -> Result<StoredFeatureUsageTotals, StorageError> {
-                canonical_totals(self.conn, session, "session_id")
+                canonical_totals(self.conn, session, "session_id", true)
             }
             fn usage_origins(
                 &self,

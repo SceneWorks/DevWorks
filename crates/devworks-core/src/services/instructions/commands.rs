@@ -951,12 +951,20 @@ impl InstructionService {
         )?;
         if matches!(kind, InstructionKind::Skill | InstructionKind::Role)
             && let Some((_, review)) = crate::services::evals::adoption::instructions::result(
-                &mut crate::services::evals::adoption::Reader::Write(tx), &item.scope, &item, &revision,
+                &mut crate::services::evals::adoption::Reader::Write(tx),
+                &item.scope,
+                &item,
+                &revision,
             )?
         {
             crate::services::evals::runs::queue_proposal(
-                tx, crate::services::evals::runs::ProposalSourceKind::Instruction,
-                &approval.id, approval.revision, &approval.content_digest, ctx.project_id(),
+                tx,
+                crate::services::evals::runs::ProposalSourceKind::Instruction,
+                &approval.id,
+                approval.revision,
+                &approval.content_digest,
+                ctx.project_id(),
+                None,
                 &json!({"subjects":[review]}),
             )?;
         }

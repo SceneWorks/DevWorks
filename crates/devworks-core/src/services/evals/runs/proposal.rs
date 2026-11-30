@@ -19,6 +19,7 @@ pub struct Binding {
     pub scope: String,
     pub change: Change,
     pub preparation: String,
+    pub assignment: Option<crate::protocol::AssignmentId>,
     source_content: String,
 }
 
@@ -44,6 +45,8 @@ impl Binding {
                     p.state == ProposalState::Pending
                         && p.revision == self.revision.get()
                         && p.body["contentDigest"].as_str() == Some(self.source_content.as_str())
+                        && p.body["provenance"]["assignmentId"].as_str()
+                            == self.assignment.as_ref().map(|id| id.0.as_str())
                 }),
             ProposalSourceKind::ApplicationUpdate => {
                 tx.updates()?.update_state()?.update.is_some_and(|update| {
@@ -164,6 +167,7 @@ pub fn queue_proposal(
     revision: i64,
     source_content: &str,
     project_hint: Option<&ProjectId>,
+    assignment: Option<&crate::protocol::AssignmentId>,
     review: &Value,
 ) -> Result<(), StorageError> {
     let Some(subjects) = review["subjects"].as_array() else {
@@ -192,6 +196,7 @@ pub fn queue_proposal(
                 .ok_or(StorageError::ScopeDenied)?
                 .into(),
             source_content: source_content.to_owned(),
+            assignment: assignment.cloned(),
         };
         for entry in entries {
             let suite_id: Id = decode(entry["id"].clone())?;
@@ -336,6 +341,7 @@ pub fn materialize_proposal(
         run.validate(tx)?;
         run.plan.recheck(tx, true)?;
         put(tx, &project, &run.id, HEADER, json!(run))?;
+        append_estimate(tx, &run)?;
         Ok(Some(run))
     })
 }

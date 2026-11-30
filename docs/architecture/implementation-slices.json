@@ -1518,7 +1518,13 @@
       "id": "DW-077",
       "type": "Feature",
       "title": "Run suites on demand, on proposal and on schedule within budget",
-      "operations": [],
+      "operations": [
+        "evals.suite_run_estimate",
+        "evals.start_suite_run",
+        "evals.suite_run",
+        "evals.schedule_suite_run",
+        "evals.configure_suite_runs"
+      ],
       "dependsOnKeys": [
         "usage",
         "jobs",
@@ -1532,7 +1538,7 @@
       "codegraphItem": "DW-77",
       "codegraphFeature": "DW-F13",
       "codegraphStateAtSync": "backlog",
-      "operationContractOwner": "DW-71 owns evals.grade/results; additional operation contracts are introduced with their owning implementation items"
+      "operationContractOwner": "DW-77 owns the suite run estimate, admission, status, native schedule and proposal policy contracts"
     },
     {
       "key": "eval_adoption",
