@@ -282,7 +282,7 @@ fn quote(
         .connection(&route.connection_id)?
         .ok_or(StorageError::ScopeDenied)?;
     let context_tokens = record.context_tokens.unwrap_or(16_384);
-    if i64::from(max_tokens) > (context_tokens / 4).max(1).min(4096)
+    if i64::from(max_tokens) > (context_tokens / 4).clamp(1, 4096)
         || route.endpoint_profile == "CodexSubscriptionResponses"
     {
         return Err(super::invalid(
@@ -690,9 +690,16 @@ impl Run {
             }
         }
         if let EvalSuiteRunTrigger::Scheduled { job_run_id } = &self.trigger {
-            let (owner, _) = schedule_owner(tx, job_run_id, request)?;
+            let (owner, occurrence) = schedule_owner(tx, job_run_id, request)?;
             if owner != self.runner {
                 return Err(StorageError::ScopeDenied);
+            }
+            // The native scheduler attaches the Accepted child after gateway admission.
+            // Do not reserve against a run revision the handoff is about to replace.
+            match occurrence.inner_operation_id {
+                Some(inner) if inner == op => {}
+                None => return Err(StorageError::Busy),
+                Some(_) => return Err(StorageError::ScopeDenied),
             }
         }
         if let Some(binding) = &self.proposal {

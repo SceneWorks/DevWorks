@@ -39,6 +39,7 @@ impl devworks_core::ports::AuthorityPort for JobAuthority {
 enum Answer {
     Text(&'static str),
     Paid(&'static str),
+    PaidAfter(&'static str, Arc<std::sync::atomic::AtomicBool>),
     Tool {
         name: &'static str,
         arguments: &'static str,
@@ -119,6 +120,18 @@ impl StreamingHttp for JobWire {
         };
         let (delta, finish) = match self.script.get(index).unwrap_or(&Answer::Text("extra")) {
             Answer::Text(text) | Answer::Paid(text) => (json!({"content": text}), "stop"),
+            Answer::PaidAfter(text, ready) => {
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while !ready.load(Ordering::SeqCst) {
+                    if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+                        return Err(cancelled(
+                            devworks_core::ports::provider_http::SendPhase::AfterSend,
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (json!({"content": text}), "stop")
+            }
             Answer::Tool { name, arguments } => (
                 json!({"tool_calls":[{"index":0,"id":"job-call-1","type":"function",
                     "function":{"name":name,"arguments":arguments}}]}),
@@ -133,7 +146,10 @@ impl StreamingHttp for JobWire {
             }
         };
         let mut frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-        if matches!(self.script.get(index), Some(Answer::Paid(_))) {
+        if matches!(
+            self.script.get(index),
+            Some(Answer::Paid(_) | Answer::PaidAfter(..))
+        ) {
             frame["usage"] =
                 json!({"prompt_tokens":100,"completion_tokens":128,"total_tokens":228});
         }
@@ -194,7 +210,7 @@ fn seed_job_prompt(f: &Fx) -> Value {
 /// Saves `PROMPT` as the user's live artifact `artifact` in `project` (`None`: the workspace),
 /// its blob written where the artifact store keeps it, and returns its reference.
 fn seed_prompt_in(f: &Fx, artifact: &'static str, project: Option<&'static str>) -> Value {
-    seed_text_in(f, artifact, project, PROMPT)
+    seed_text_in(f, artifact, project, PROMPT, false)
 }
 
 fn seed_text_in(
@@ -202,6 +218,7 @@ fn seed_text_in(
     artifact: &'static str,
     project: Option<&'static str>,
     text: &str,
+    instruction: bool,
 ) -> Value {
     let digest = devworks_core::fingerprint::sha256_hex(text.as_bytes());
     let size = text.len();
@@ -225,14 +242,18 @@ fn seed_text_in(
             title: "Job prompt".into(),
             revision: 1,
             scope,
-            owner: Some(ActorId(id("user-a"))),
+            owner: Some(ActorId(id(if instruction { "host" } else { "user-a" }))),
             retention: ArtifactRetention::Explicit,
             scope_revision: 1,
             reference_revision: 1,
             current_version_id: None,
             state: ArtifactState::Live,
             created_at_ms: T0,
-            provenance: json!({}),
+            provenance: if instruction {
+                json!({"derived":{"kind":"Instruction"},"principalKind":"Host","producedBy":"host"})
+            } else {
+                json!({})
+            },
         })?;
         tx.artifacts().insert_version(&StoredVersion {
             id: id(&version_id),

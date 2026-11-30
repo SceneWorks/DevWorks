@@ -21,8 +21,8 @@ fn seed_suite(f: &Fx) {
     });
     let case: TrialCase = serde_json::from_value(source.clone()).unwrap();
     let frozen = FrozenTrial::freeze(case).unwrap();
-    let resource = seed_text_in(f, "suite-case-artifact", None, &source.to_string());
-    let doc = seed_text_in(f, "suite-doc-artifact", None, "# Suite");
+    let resource = seed_text_in(f, "suite-case-artifact", None, &source.to_string(), true);
+    let doc = seed_text_in(f, "suite-doc-artifact", None, "# Suite", true);
     let suite_source = json!({
         "checks":[{"id":"finish","ruleRef":"EVAL-10","measurement":"Proxy",
             "predicate":{"kind":"ToolSucceeded","operation":"skills.read"}}],
@@ -82,7 +82,7 @@ fn seed_paid_model(f: &Fx) {
                     .into_iter()
                     .map(|charge| PublishedTariff {
                         upstream_model_id: "fixture-model".into(),
-                        service_tier: "Default".into(),
+                        service_tier: "Standard".into(),
                         context_lower_exclusive: None,
                         context_upper_inclusive: None,
                         modality: "Text".into(),
@@ -133,17 +133,72 @@ async fn wait_eval(f: &Fx, app: &devworks_engine::Runtime, run: &Id) -> Value {
     .await
 }
 
+fn stage_role_proposal(
+    f: &Fx,
+    app: &devworks_engine::Runtime,
+    request_key: &str,
+    new_text: &str,
+) -> Value {
+    let role = AgentRole::Worker;
+    let key = role.instructions_key();
+    let entries = json!([{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key)
+            .unwrap().schema_ref(),"value":new_text}}]);
+    let content = devworks_core::fingerprint::canonical_digest(&entries).unwrap();
+    let layer = read(&*f.store, |r| {
+        devworks_core::settings::model::current_layer(r.configuration(), &ConfigScope::Workspace)
+    });
+    let proposal = job_command(
+        f,
+        app,
+        "approvals.propose",
+        request_key,
+        3,
+        json!({
+            "scope":{"kind":"Workspace"},"operationKind":"settings.configure",
+            "target":{"id":"workspace","revision":layer.revision.to_string()},"contentDigest":content,
+            "summary":"Review worker instructions","payload":{"kind":"Settings","entries":entries}
+        }),
+    );
+    proposal["id"].clone()
+}
+
+async fn wait_proposal_run(f: &Fx, proposal_id: &Value) -> Id {
+    within("proposal run estimate persisted", async {
+        loop {
+            let expected = proposal_id.clone();
+            let event = read(&*f.store, |r| {
+                Ok(r.history()
+                    .page(&EventFilter::All, 0, 500)?
+                    .events
+                    .into_iter()
+                    .find(|event| {
+                        event.kind == "EvalSuiteRunEstimated"
+                            && event.payload["trigger"]["proposalId"] == expected
+                    }))
+            });
+            if let Some(event) = event {
+                assert_eq!(event.payload["estimate"]["expectedTrials"], "2");
+                break id(event.payload["runId"].as_str().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+}
+
 #[test]
 fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap() {
     let _native_case = native_runtime_case();
     let f = Fx::new();
     seed_paid_model(&f);
     seed_suite(&f);
+    let release_paid = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wire = JobWire::new(vec![
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
+        Answer::PaidAfter(FINISH, release_paid.clone()),
     ]);
     runtime().block_on(async {
         let mut ports = job_ports(&f, wire.clone());
@@ -248,38 +303,41 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
             "autoRunProposals":true,"modelId":"watch-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"128"
         }));
         assert_eq!(policy["revision"], "2");
-        let role = AgentRole::Worker;
-        let key = role.instructions_key();
-        let entries = json!([{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key)
-            .unwrap().schema_ref(),"value":"Review the approved case fixture and then report the answer."}}]);
-        let content = devworks_core::fingerprint::canonical_digest(&entries).unwrap();
-        let layer = read(&*f.store, |r| devworks_core::settings::model::current_layer(r.configuration(), &ConfigScope::Workspace));
-        let proposal = job_command(&f, &app, "approvals.propose", "suite-settings-proposal", 3, json!({
-            "scope":{"kind":"Workspace"},"operationKind":"settings.configure",
-            "target":{"id":"workspace","revision":layer.revision.to_string()},"contentDigest":content,
-            "summary":"Review worker instructions","payload":{"kind":"Settings","entries":entries}
-        }));
-        let proposal_id = proposal["id"].clone();
-        let linked_run = within("proposal run estimate persisted", async {
-            loop {
-                let expected = proposal_id.clone();
-                let event = read(&*f.store, |r| {
-                    Ok(r.history().page(&EventFilter::All, 0, 500)?.events.into_iter().find(|event| {
-                        event.kind == "EvalSuiteRunEstimated" && event.payload["trigger"]["proposalId"] == expected
-                    }))
-                });
-                if let Some(event) = event {
-                    assert_eq!(event.payload["estimate"]["expectedTrials"], "2");
-                    break id(event.payload["runId"].as_str().unwrap());
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        }).await;
+        let proposal_id = stage_role_proposal(&f, &app, "suite-settings-proposal",
+            "Review the approved case fixture and then report the answer.");
+        let linked_run = wait_proposal_run(&f, &proposal_id).await;
         let proposed = wait_eval(&f, &app, &linked_run).await;
         assert_eq!(proposed["state"], "Paused", "{proposed}");
         assert_eq!(proposed["trigger"]["proposalId"], proposal_id);
         assert_eq!(proposed["usage"]["estimatedMicroUsd"], "128", "{proposed}");
         assert_eq!(wire.requests().len(), 4);
+
+        job_command(&f, &app, runs::CONFIGURE, "proposal-untracked-policy", REVISION, json!({
+            "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"2","enabled":true,
+            "autoRunProposals":true,"modelId":"watch-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"256"
+        }));
+        let proposal_id = stage_role_proposal(&f, &app, "suite-settings-untracked",
+            "Use the approved fixture, review its content, and report the answer.");
+        let run = wait_proposal_run(&f, &proposal_id).await;
+        within("priced proposal baseline sent", async {
+            while wire.requests().len() < 5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        let started = query(&f, &app, runs::READ, json!({"projectId":"project-a","runId":run}));
+        assert_eq!(started["estimate"]["monetaryComplete"], true);
+        f.tx(|_, tx| tx.usage().put_price_override(&StoredPriceOverride {
+            model_id: id("watch-model"), revision: 3, mode: "Clear".into(), tariffs: Vec::new(),
+            updated_by: ActorId(id("user-a")), updated_at_ms: T0,
+        }, 2));
+        release_paid.store(true, Ordering::SeqCst);
+        let paused = wait_eval(&f, &app, &run).await;
+        assert_eq!(paused["state"], "Paused", "{paused}");
+        assert!(paused["detail"].as_str().unwrap().contains("complete price"), "{paused}");
+        assert_eq!(paused["usage"]["attempts"], "1", "{paused}");
+        assert_eq!(paused["usage"]["estimatedMicroUsd"], "128", "{paused}");
+        assert_eq!(paused["usage"]["reservedMicroUsd"], "0", "{paused}");
+        assert_eq!(wire.requests().len(), 5);
         app.shutdown().await;
     });
 }

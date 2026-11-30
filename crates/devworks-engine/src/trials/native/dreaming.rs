@@ -100,6 +100,10 @@ impl NativeTrials {
     }
 
     /// Seal the exact proposal owner material for one arm of a managed suite run.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The trial and proposal source have independently scoped authority"
+    )]
     pub(crate) async fn begin_dreaming_suite(
         &self,
         ctx: &InvocationContext,

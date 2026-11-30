@@ -828,7 +828,21 @@ fn resource_bytes(
     artifacts
         .read_exact(store, ctx, &reference, 4 * 1024 * 1024)
         .map(|(bytes, _)| bytes)
-        .map_err(|_| unavailable("The approved suite resource is unavailable."))
+        .map_err(|error| {
+            use devworks_core::services::artifacts::lifecycle::ExactReadRefusal;
+            match error {
+                ExactReadRefusal::NotFound => {
+                    unavailable("The exact approved suite resource is unavailable in this scope.")
+                }
+                ExactReadRefusal::Unreadable => {
+                    unavailable("The approved suite resource bytes could not be verified.")
+                }
+                ExactReadRefusal::TooLarge { .. } => {
+                    unavailable("The approved suite resource exceeds its byte bound.")
+                }
+                ExactReadRefusal::Storage(error) => error,
+            }
+        })
 }
 
 fn identity(prefix: &str, payload: &serde_json::Value) -> Result<Id, StorageError> {
@@ -878,6 +892,9 @@ impl JournaledEffect for Worker {
             Ok(result) => completed(operation, result),
             Err(StorageError::Cancelled) => {
                 EffectOutcome::Unknown("Suite execution was interrupted.".into())
+            }
+            Err(StorageError::Busy) => {
+                EffectOutcome::NotApplied("Suite execution is waiting for its owner.".into())
             }
             Err(StorageError::ScopeDenied) => {
                 EffectOutcome::Failed("The suite no longer has execution authority.".into())
