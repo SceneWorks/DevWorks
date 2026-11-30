@@ -20,7 +20,7 @@ struct State {
     asset_visible: bool,
     deployment: Option<Value>,
     deployed: bool,
-    untrusted_status: bool,
+    wrong_status_target: bool,
 }
 struct Wire {
     sha: String,
@@ -90,16 +90,7 @@ impl HttpTransport for Wire {
                 "id":456,"repository":{"id":11},"head_repository":{"id":11},"head_sha":self.sha,
                 "status":"completed","conclusion":"success"
             }),
-            (Method::Get, "/environments/staging/variables/DEVWORKS_DEPLOYMENT_EXECUTOR") => {
-                json!({"name":"DEVWORKS_DEPLOYMENT_EXECUTOR","value":"72"})
-            }
-            (Method::Get, "/environments/windows-signing") => {
-                json!({"id":63,"name":"windows-signing"})
-            }
-            (
-                Method::Get,
-                "/environments/windows-signing/variables/DEVWORKS_DEPLOYMENT_EXECUTOR",
-            ) => {
+            (Method::Get, "/environments/missing") => {
                 status = 404;
                 json!({})
             }
@@ -185,10 +176,9 @@ impl HttpTransport for Wire {
                 row
             }
             (Method::Get, "/deployments/94/statuses") => {
-                json!([{"deployment_url":"https://api.github.com/repos/o/second/deployments/94","environment":"staging",
-                    "state":if state.deployed {"success"} else {"in_progress"},
-                    "creator":{"id":if state.untrusted_status {73} else {72}},
-                    "description":format!("DevWorks artifact sha256 {}", devworks_core::fingerprint::sha256_hex(BYTES))}])
+                json!([{"deployment_url":if state.wrong_status_target {"https://api.github.com/repos/o/second/deployments/93"} else {"https://api.github.com/repos/o/second/deployments/94"},
+                    "environment":"staging", "state":if state.deployed {"success"} else {"in_progress"},
+                    "description":"Deployment finished"}])
             }
             _ => panic!("unexpected publication request: {path}"),
         };
@@ -391,8 +381,8 @@ pub(super) fn exercise(
         issue(
             "releases.prepare",
             "Prepare",
-            "no-windows-signing-deployment",
-            "windows-signing",
+            "unknown-deployment-environment",
+            "missing",
             revision,
             "1"
         ),
@@ -428,13 +418,13 @@ pub(super) fn exercise(
     {
         let mut state = wire.state.lock().unwrap();
         state.deployed = true;
-        state.untrusted_status = true;
+        state.wrong_status_target = true;
     }
     assert!(matches!(
         make_service().observe(&operation),
         EffectOutcome::Unknown(_)
     ));
-    wire.state.lock().unwrap().untrusted_status = false;
+    wire.state.lock().unwrap().wrong_status_target = false;
     let observed = make_service().observe(&operation);
     assert!(
         matches!(&observed,EffectOutcome::Completed(value)

@@ -9,7 +9,6 @@ use crate::protocol::provider::ArtifactRef;
 pub(crate) struct Environment {
     pub id: u64,
     pub name: String,
-    pub executor: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -205,30 +204,9 @@ impl GitHubClient {
         if value["name"] != name {
             return Err(Fault::InvalidResponse);
         }
-        // A GitHub environment alone is not an executor. Administrators opt a consuming
-        // deployment integration in by naming the identity that can attest to the installed bytes.
-        let configured = self.request(
-            store,
-            Method::Get,
-            format!(
-                "{}/environments/{}/variables/DEVWORKS_DEPLOYMENT_EXECUTOR",
-                prefix(repo),
-                segment(name)
-            ),
-            None,
-        )?;
-        let executor = configured["value"]
-            .as_str()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|id| *id > 0)
-            .ok_or(Fault::InvalidResponse)?;
-        if configured["name"] != "DEVWORKS_DEPLOYMENT_EXECUTOR" {
-            return Err(Fault::InvalidResponse);
-        }
         Ok(Environment {
             id,
             name: name.into(),
-            executor,
         })
     }
 
@@ -548,7 +526,6 @@ impl GitHubClient {
         repo: &Repository,
         deployment: u64,
         environment: &Environment,
-        artifact_digest: &str,
     ) -> Result<DeploymentStatus, Fault> {
         let value = self.request(
             store,
@@ -568,17 +545,11 @@ impl GitHubClient {
             return Err(Fault::Ambiguous);
         }
         match row["state"].as_str() {
-            Some("success" | "failure" | "error") => {
-                let expected = format!("DevWorks artifact sha256 {artifact_digest}");
-                if row["creator"]["id"] != environment.executor || row["description"] != expected {
-                    return Err(Fault::Ambiguous);
-                }
-                Ok(if row["state"] == "success" {
-                    DeploymentStatus::Succeeded
-                } else {
-                    DeploymentStatus::Failed
-                })
-            }
+            Some("success" | "failure" | "error") => Ok(if row["state"] == "success" {
+                DeploymentStatus::Succeeded
+            } else {
+                DeploymentStatus::Failed
+            }),
             Some("queued" | "pending" | "in_progress" | "inactive") => {
                 Ok(DeploymentStatus::Pending)
             }

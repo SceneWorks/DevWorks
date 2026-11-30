@@ -312,13 +312,10 @@ impl DeliveryService {
                 {
                     return Err(Fault::Ambiguous);
                 }
-                match self.github.publication_status(
-                    store,
-                    repo,
-                    deployment,
-                    env,
-                    candidate.artifact_digest,
-                )? {
+                match self
+                    .github
+                    .publication_status(store, repo, deployment, env)?
+                {
                     DeploymentStatus::Pending => None,
                     status => Some(Evidence::DeploymentFinished(status)),
                 }
