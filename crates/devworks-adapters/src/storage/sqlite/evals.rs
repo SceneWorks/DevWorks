@@ -439,6 +439,33 @@ macro_rules! eval_reads {
                     .collect()
             }
 
+            fn eval_suite_run_keys(
+                &self,
+                project: &ProjectId,
+                suite: &Id,
+                suite_revision: Option<i64>,
+                before: Option<(i64, &Id)>,
+                limit: u16,
+            ) -> Result<Vec<EvalSuiteRunKey>, StorageError> {
+                page_limit(limit)?;
+                let (time, id) = before.map_or((i64::MAX, None), |(time, id)| (time, Some(id.as_str())));
+                let mut query = db(self.conn.prepare_cached(
+                    "SELECT id, created_at FROM operations
+                     WHERE capability IN ('evals.start_suite_run', 'evals.schedule_suite_run')
+                       AND json_extract(payload_json, '$.plan.request.projectId') = ?1
+                       AND json_extract(payload_json, '$.plan.request.suiteId') = ?2
+                       AND (?3 IS NULL OR CAST(json_extract(payload_json, '$.plan.request.suiteRevision') AS INTEGER) = ?3)
+                       AND created_at <= ?4
+                       AND (created_at < ?4 OR ?5 IS NULL OR id < ?5)
+                     ORDER BY created_at DESC, id DESC LIMIT ?6",
+                ))?;
+                let rows = db(query.query_map(params![project.0.as_str(), suite.as_str(), suite_revision, time, id, limit],
+                    |row| Ok((row.get(0)?, row.get(1)?))))?;
+                db(rows.collect::<rusqlite::Result<Vec<(String, i64)>>>())?
+                    .into_iter().map(|(id, created_at_ms)| Ok(EvalSuiteRunKey { id: id_of(id)?, created_at_ms }))
+                    .collect()
+            }
+
             fn eval_run(&self, id: &Id) -> Result<Option<StoredEvalRun>, StorageError> {
                 Ok(runs(self.conn, "id=?1", [id.as_str()])?.into_iter().next())
             }

@@ -137,7 +137,7 @@ pub(super) fn query(
     ))
 }
 
-fn trial_outcome(receipt: &trial::TrialReceipt) -> (Option<Probability>, EvalOutcome) {
+pub(super) fn trial_outcome(receipt: &trial::TrialReceipt) -> (Option<Probability>, EvalOutcome) {
     let score = receipt.score.and_then(Probability::new);
     match (
         receipt.isolation_verified,

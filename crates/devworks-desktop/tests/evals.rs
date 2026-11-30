@@ -94,9 +94,10 @@ fn native_eval_uses_exact_suite_help_and_links_failing_evidence() {
     assert!(has_text(&h, "The closed session is the case."));
     click(&mut h, Role::DisclosureTriangle, "Graders");
     assert!(has_text(&h, "text-check · Expected message"));
-    click(&mut h, Role::Button, "Edit suite");
-    click(&mut h, Role::Button, "Save suite revision");
-    assert!(has_text(&h, "recorded-text · Harness · revision 1"));
+    if has_text(&h, "Activate this revision") {
+        click(&mut h, Role::Button, "Activate this revision");
+    }
+    assert!(has_text(&h, "active revision 1"));
     click(&mut h, Role::DisclosureTriangle, "Grade recorded work");
     h.get_by_role_and_label(Role::TextInput, "Recorded session ID")
         .focus();
@@ -130,8 +131,9 @@ fn native_eval_uses_exact_suite_help_and_links_failing_evidence() {
         .type_text("Expected variation in this exact case.");
     settle(&mut h);
     click(&mut h, Role::Button, "Accept this exception");
-    assert!(has_text(&h, "Saved suite revision"));
-    assert!(has_text(&h, "active revision 2"));
+    assert!(has_text(&h, "Accepted exception in suite revision 1"));
+    assert!(has_text(&h, "active revision 1"));
+    assert!(has_text(&h, "recorded-text · Harness · revision 1"));
     let row = h
         .query_all_by_role(Role::DisclosureTriangle)
         .filter_map(|node| node.accesskit_node().label())
@@ -143,6 +145,46 @@ fn native_eval_uses_exact_suite_help_and_links_failing_evidence() {
     if !has_text(&h, "Accepted exception · revision") {
         click(&mut h, Role::DisclosureTriangle, "text-check · Failed");
     }
+    assert!(has_text(&h, "Expected variation in this exact case."));
+
+    let b = engine.backend();
+    let stored = b.query(
+        "evals.suites",
+        &devworks_desktop::frame::build(
+            &*b,
+            devworks_desktop::frame::Negotiate::Latest,
+            Some(devworks_core::operations::OperationInput::Evals(
+                devworks_core::operations::evals::Input::Suites(
+                    devworks_core::operations::evals::SuitesInput {
+                        page: devworks_desktop::frame::page(10, None).unwrap(),
+                    },
+                ),
+            )),
+        ),
+    );
+    let (result, _) = devworks_desktop::ops::query_result(stored).unwrap();
+    let devworks_core::protocol::results::OperationResult::EvalsSuites { value } = result else {
+        panic!("suite list");
+    };
+    let shared = value
+        .items
+        .0
+        .iter()
+        .find(|suite| {
+            matches!(
+                suite.origin,
+                devworks_core::protocol::records::EvalSuiteOrigin::Shared
+            )
+        })
+        .unwrap();
+    click(&mut h, Role::Button, "recorded-text · Harness · revision 1");
+    h.get_by_role_and_label(Role::TextInput, "Suite ID").focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, "Suite ID")
+        .type_text(shared.id.as_str());
+    settle(&mut h);
+    click(&mut h, Role::Button, "Open suite history");
+    assert!(has_text(&h, "Latest results by revision"));
     assert!(has_text(&h, "Expected variation in this exact case."));
 }
 
@@ -210,6 +252,8 @@ fn assert_agent_eval_tools(engine: &Engine) {
         "evals_suite_query",
         "evals_suite_history_query",
         "evals_suite_results_query",
+        "evals_suite_run_history_query",
+        "evals_suite_run_evidence_query",
         "evals_grade_command",
         "evals_draft_suite_command",
     ] {

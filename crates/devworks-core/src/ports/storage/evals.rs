@@ -47,6 +47,12 @@ pub struct EvalSuiteReportKey {
     pub source_id: Id,
 }
 
+/// The newest-first durable key of a suite run intent.
+pub struct EvalSuiteRunKey {
+    pub id: Id,
+    pub created_at_ms: i64,
+}
+
 /// One immutable part of an evaluation run. Each owner assigns keys to its manifest, source and results.
 #[derive(Clone, Debug)]
 pub struct EvalEvidence {
@@ -174,6 +180,14 @@ pub trait EvalRead {
         before: Option<(i64, bool, &Id)>,
         limit: u16,
     ) -> Result<Vec<EvalSuiteReportKey>, StorageError>;
+    fn eval_suite_run_keys(
+        &self,
+        project: &ProjectId,
+        suite: &Id,
+        suite_revision: Option<i64>,
+        before: Option<(i64, &Id)>,
+        limit: u16,
+    ) -> Result<Vec<EvalSuiteRunKey>, StorageError>;
     fn eval_run(&self, id: &Id) -> Result<Option<StoredEvalRun>, StorageError>;
     /// Ascending opaque ID order, exclusive cursor; limit is `1..=MAX_PAGE`.
     fn eval_runs(

@@ -19,6 +19,7 @@ pub mod rubric;
 pub mod skill_delivery;
 mod suite_results;
 mod suite_run_evidence;
+mod suite_run_history;
 pub(crate) mod treatment;
 pub mod trial;
 
@@ -47,11 +48,12 @@ use crate::services::kernel::{
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
-pub const OPERATIONS: [&str; 7] = [
+pub const OPERATIONS: [&str; 8] = [
     "evals.grade",
     "evals.results",
     "evals.suite_results",
     "evals.suite_run_evidence",
+    "evals.suite_run_history",
     "evals.grade_mcp_command",
     "evals.mcp_results",
     "evals.skill_delivery_report",
@@ -1127,6 +1129,9 @@ impl QueryHandler for EvalService {
         snapshot: &dyn ReadSnapshot,
     ) -> Result<QueryAnswer, DomainFault> {
         let result = (|| -> Result<_, Failure> {
+            if let OperationInput::Evals(ops::Input::SuiteRunHistory(input)) = query.input() {
+                return suite_run_history::query(snapshot, ctx, input);
+            }
             if let OperationInput::Evals(ops::Input::SuiteRunEvidence(input)) = query.input() {
                 return suite_run_evidence::query(snapshot, ctx, input);
             }
