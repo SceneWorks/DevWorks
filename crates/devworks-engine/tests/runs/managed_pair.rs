@@ -119,7 +119,7 @@ async fn automatic_suite(
             &json!({
                 "id":"assignment-fence","revision":"1","rule_reference":"Check the result",
                 "measurement":"Proxy","instructions":"Accept a completed answer.",
-                "judge":{"model":"watch-model","max_tokens":128,"temperature":0.0,"votes":3}
+                    "judge":{"model":"watch-model","max_tokens":128,"temperature":null,"votes":3}
             })
             .to_string(),
             true,
@@ -172,7 +172,11 @@ async fn automatic_suite(
                 );
             }
             AutomaticCase::AssignmentWithdrawnWhileJudging => {
-                assert_eq!(requests.iter().filter(|r| is_rubric_request(r)).count(), 1);
+                assert_eq!(
+                    requests.iter().filter(|r| is_rubric_request(r)).count(),
+                    1,
+                    "Expected the first vote and a refusal of the next one. Run: {output}"
+                );
                 assert!(is_rubric_request(requests.last().unwrap()));
             }
             AutomaticCase::Approved => unreachable!(),
