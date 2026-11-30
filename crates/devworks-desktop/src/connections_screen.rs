@@ -574,10 +574,12 @@ impl ConnectionsPanel {
             );
         }
         let mut scroll_actions = Vec::new();
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("connections-scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                // Keep the page's usual wrapping width while allowing the table to overflow.
+                ui.set_max_width(viewport.width());
                 if !self.connections.loaded {
                     widgets::caption(ui, "Loading provider connections…");
                 } else if self.connections.items.is_empty() {
@@ -1409,6 +1411,7 @@ impl ConnectionsPanel {
             })
             .collect();
         let catalog = self.catalog.items.clone();
+        let model_width = (ui.clip_rect().width() * 0.35).clamp(260.0, 400.0);
         egui::Grid::new("catalog-grid")
             .striped(true)
             .show(ui, |ui| {
@@ -1424,6 +1427,7 @@ impl ConnectionsPanel {
                     let e = self.models.entry(key.clone()).or_default();
                     let name = m.display_name.0.clone();
                     ui.vertical(|ui| {
+                        ui.set_width(model_width);
                         ui.label(&name);
                         let state = match m.available {
                             Some(true) => "In provider inventory",

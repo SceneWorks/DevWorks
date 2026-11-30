@@ -646,7 +646,7 @@ fn settings_keeps_unavailable_versions_inspectable_and_aliases_read_only() {
          "available":false, "availabilityReason":"NotDiscovered", "contextTokens":"8192"},
         {"id":"astra-latest", "displayName":"Astra Latest", "endpointProfile":"CodexSubscriptionResponses", "upstreamModelId":"astra-latest",
          "enabled":false, "tierMemberships":[], "efforts":[], "imageInput":false, "tools":false, "revision":"1",
-         "latestFamily":"astra", "resolvesToModelIds":[], "available":false, "availabilityReason":"NoInventory"}
+         "latestFamily":"astra", "resolvesToModelIds":[], "availabilityReason":"NoInventory"}
     ])).unwrap();
     h.state_mut().panel.catalog_loaded(rows);
     h.run();
@@ -662,6 +662,30 @@ fn settings_keeps_unavailable_versions_inspectable_and_aliases_read_only() {
             .is_none()
     );
     assert!(h.query_by_label("No current version").is_some());
+
+    let status_height = |h: &egui_kittest::Harness<'_, Panel>| {
+        h.get_by_label("waiting for complete provider inventory")
+            .rect()
+            .height()
+    };
+    let caption_height = h.get_by_label("No current version").rect().height();
+    assert!(
+        status_height(&h) <= caption_height,
+        "status fits on one line"
+    );
+
+    // The settings pane can be this narrow after navigation and text scaling.
+    let size = eframe::egui::vec2(540.0, 380.0);
+    h.set_size(size).run();
+    assert!(status_height(&h) <= 2.0 * caption_height);
+    let save = h.get_by_role_and_label(Role::Button, "Save");
+    assert!(save.rect().right() > size.x);
+    assert!(save.rect().bottom() > size.y);
+    save.scroll_to_me();
+    h.run();
+    let screen = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
+    assert!(screen.contains_rect(h.get_by_role_and_label(Role::Button, "Save").rect()));
+    assert_eq!(press(&mut h, "Save")["model"]["id"], "retired-version");
 }
 
 /// Holds a background inventory response so the UI can inspect the last completed snapshot.

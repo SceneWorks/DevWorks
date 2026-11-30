@@ -1,5 +1,7 @@
 //! Native, read-only Help workspace. All content, versions and permission facts are supplied
 //! by HelpService; search and passage navigation never access the network or infer authority.
+mod markdown;
+
 use crate::{
     paged::Paged,
     route::Route,
@@ -32,6 +34,7 @@ pub struct HelpScreen {
     pub snapshot: Option<HelpSnapshot>,
     pub selected: Option<(String, String)>,
     pub read: Option<HelpReadView>,
+    pub(crate) markdown: markdown::HelpMarkdown,
     pub reading: bool,
     pub read_error: Option<String>,
     pub read_cursors: Vec<Option<String>>,
@@ -304,7 +307,7 @@ impl HelpScreen {
             actions.push(HelpAction::MoreTopics);
         }
     }
-    fn reader(&self, ui: &mut Ui, online: bool, actions: &mut Vec<HelpAction>) {
+    fn reader(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<HelpAction>) {
         if let Some(error) = &self.read_error {
             ui.colored_label(theme::RED, error);
             if ui
@@ -356,7 +359,11 @@ impl HelpScreen {
                     ));
                 }
             }
-            Some(HelpReadView::Available { topic, passage, .. }) => {
+            Some(HelpReadView::Available {
+                topic,
+                passage,
+                snapshot,
+            }) => {
                 ui.heading(&topic.title.0);
                 widgets::caption(
                     ui,
@@ -416,8 +423,12 @@ impl HelpScreen {
                     ))
                     .max_height(ui.available_height().max(80.0))
                     .show(ui, |ui| {
-                        // Immutable text can be selected/copied; no local edit becomes documentation.
-                        ui.add(egui::Label::new(&passage.text.0).selectable(true).wrap());
+                        if let Some(target) = self.markdown.show(ui, passage)
+                            && online
+                            && !self.reading
+                        {
+                            actions.push(HelpAction::Select(target, snapshot.app_version.0.clone()));
+                        }
                         if !topic.related_capabilities.0.is_empty() {
                             ui.add_space(12.0);
                             widgets::caption(
