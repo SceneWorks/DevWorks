@@ -12,6 +12,7 @@ use devworks_desktop::conventions_ops::ConventionsSlot;
 use devworks_desktop::databases_ops::DatabasesSlot;
 use devworks_desktop::decision_ops::DecisionsSlot;
 use devworks_desktop::dreaming_screen::DreamingSlot;
+use devworks_desktop::evals_screen::EvalsSlot;
 use devworks_desktop::graph_ops::GraphSlot;
 use devworks_desktop::help_ops::HelpSlot;
 use devworks_desktop::indexing_ops::IndexingSlot;
@@ -32,7 +33,7 @@ const SLOTS: &str = include_str!("fixtures/slots-main.jsonl");
 const SLOTS_DEBUG: &str = include_str!("fixtures/slots-main-debug.txt");
 const UI_STATE: &str = include_str!("fixtures/ui-state-main.json");
 
-/// One value of every variant, in the order of the fixtures.
+/// One value for each legacy fixture line, in fixture order.
 fn samples() -> Vec<Slot> {
     vec![
         Slot::Purge(PurgeSlot::PurgePrepare),
@@ -270,6 +271,7 @@ fn screen_variants() -> Vec<(ScreenId, Vec<String>)> {
         (ScreenId::Knowledge, variant_names::<KnowledgeSlot>()),
         (ScreenId::Purge, variant_names::<PurgeSlot>()),
         (ScreenId::Dreaming, variant_names::<DreamingSlot>()),
+        (ScreenId::Evals, variant_names::<EvalsSlot>()),
     ]
 }
 
@@ -313,6 +315,7 @@ fn reported(slot: &Slot) -> String {
         ScreenId::Knowledge => format!("{:?}", KnowledgeSlot::try_from(slot.clone()).unwrap()),
         ScreenId::Purge => format!("{:?}", PurgeSlot::try_from(slot.clone()).unwrap()),
         ScreenId::Dreaming => format!("{:?}", DreamingSlot::try_from(slot.clone()).unwrap()),
+        ScreenId::Evals => format!("{:?}", EvalsSlot::try_from(slot.clone()).unwrap()),
         ScreenId::Imports | ScreenId::Placeholder => {
             unreachable!("no slot belongs to the placeholder screens")
         }
