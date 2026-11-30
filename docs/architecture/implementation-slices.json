@@ -1564,7 +1564,10 @@
       "id": "DW-079",
       "type": "Feature",
       "title": "Show evals in the app and to agents",
-      "operations": [],
+      "operations": [
+        "evals.suite_results",
+        "evals.suite_run_evidence"
+      ],
       "dependsOnKeys": [
         "approvals",
         "tool_turn",
@@ -1580,7 +1583,7 @@
       "codegraphItem": "DW-79",
       "codegraphFeature": "DW-F13",
       "codegraphStateAtSync": "backlog",
-      "operationContractOwner": "DW-71 owns evals.grade/results; additional operation contracts are introduced with their owning implementation items"
+      "operationContractOwner": "DW-79 owns scoped suite report paging and contextual read-only suite run evidence. DW-71 owns recorded grading and results, DW-72 owns suite management and DW-77 owns suite-run execution and status."
     },
     {
       "key": "eval_package_suites",
