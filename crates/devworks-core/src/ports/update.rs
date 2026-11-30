@@ -360,10 +360,10 @@ pub struct InstallApproval {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateState {
-    /// The two most recent consecutively observed installed signed stages in this profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The repository stores retained stages separately from the legacy updater record.
+    #[serde(default, skip_serializing)]
     pub installed_stage: Option<StagedRelease>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub previous_stage: Option<StagedRelease>,
     pub generation: i64,
     pub profile: Option<(StoreId, i64)>,

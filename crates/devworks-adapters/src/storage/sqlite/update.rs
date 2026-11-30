@@ -1,16 +1,25 @@
 //! Store-owned update records and a read-only check of the stopped profile.
 use super::{DATABASE_FILE, LOCK_FILE, MIGRATIONS, Migration, conn::db, migrations, repos};
-use devworks_core::ports::storage::{AccessMode, MigrationWitness, StorageError, Unavailable};
-use devworks_core::ports::update::{
-    InstallApproval, UpdateProfile, UpdateRead, UpdateRepository, UpdateState,
+use devworks_core::ports::storage::{
+    AccessMode, ConfigScope, ConfigurationRepository, MigrationWitness, StorageError, Unavailable,
+    WriteTransaction,
 };
-use rusqlite::{Connection, OptionalExtension};
+use devworks_core::ports::update::{
+    InstallApproval, StagedRelease, UpdateProfile, UpdateRead, UpdateRepository, UpdateState,
+};
+use devworks_core::protocol::{OperationState, StoreId};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
 const MAX_RECORD: usize = 12 * 1024 * 1024;
+const RETAINED_STAGES: &str = "updates.retained-stages";
 
 fn read(conn: &Connection) -> Result<UpdateState, StorageError> {
+    read_legacy(conn).map(|(state, _)| state)
+}
+
+fn read_legacy(conn: &Connection) -> Result<(UpdateState, usize), StorageError> {
     let raw: Option<String> = db(conn
         .query_row(
             "SELECT record_json FROM app_update_state WHERE singleton=1",
@@ -19,14 +28,87 @@ fn read(conn: &Connection) -> Result<UpdateState, StorageError> {
         )
         .optional())?;
     let Some(raw) = raw else {
-        return Ok(UpdateState::default());
+        return Ok((UpdateState::default(), 0));
     };
     if raw.len() > MAX_RECORD {
         return Err(invalid(
             "The application update record exceeds its storage bound.",
         ));
     }
-    serde_json::from_str(&raw).map_err(|_| invalid("The application update record is unreadable."))
+    let state = serde_json::from_str(&raw)
+        .map_err(|_| invalid("The application update record is unreadable."))?;
+    Ok((state, raw.len()))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedStages {
+    profile: Option<(StoreId, i64)>,
+    installed: Option<StagedRelease>,
+    previous: Option<StagedRelease>,
+}
+
+struct RetainedRecord {
+    revision: i64,
+    body: Option<String>,
+}
+
+fn retained_record(
+    conn: &Connection,
+    bound: usize,
+) -> Result<Option<RetainedRecord>, StorageError> {
+    db(conn
+        .prepare_cached(
+            "SELECT r.revision, CASE WHEN r.schema_version=1
+              AND length(CAST(r.body_json AS BLOB))<=?3 THEN r.body_json END
+             FROM effective_configuration e JOIN configuration_revisions r
+             USING(scope_key,namespace,revision) WHERE e.scope_key=?1 AND e.namespace=?2",
+        )
+        .and_then(|mut query| {
+            query
+                .query_row(
+                    params![ConfigScope::Workspace.key(), RETAINED_STAGES, bound as i64],
+                    |row| {
+                        Ok(RetainedRecord {
+                            revision: row.get(0)?,
+                            body: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()
+        }))
+}
+
+fn read_with_retained(conn: &Connection) -> Result<UpdateState, StorageError> {
+    let (mut state, bytes) = read_legacy(conn)?;
+    if let Some(record) = retained_record(conn, MAX_RECORD - bytes)? {
+        let pair = record
+            .body
+            .and_then(|raw| serde_json::from_str::<RetainedStages>(&raw).ok())
+            .filter(|pair| pair.profile.is_some() && pair.profile == state.profile);
+        let (installed, previous) = pair.map_or((None, None), |p| (p.installed, p.previous));
+        state.installed_stage = installed;
+        state.previous_stage = previous;
+    }
+    let entrypoint_valid = |stage: &StagedRelease| {
+        devworks_core::fingerprint::is_sha256_hex(&stage.manifest_digest)
+            && stage
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.executable && file.path == stage.manifest.owner.entrypoint())
+    };
+    state.installed_stage = state.installed_stage.filter(|stage| {
+        entrypoint_valid(stage)
+            && state.last.as_ref().is_none_or(|last| {
+                last.state != OperationState::ObservedComplete
+                    || last.digest.as_str() == stage.manifest.entrypoint().content.sha256
+            })
+    });
+    state.previous_stage = state
+        .previous_stage
+        .filter(|stage| state.installed_stage.is_some() && entrypoint_valid(stage));
+    Ok(state)
 }
 
 fn profile(conn: &Connection) -> Result<UpdateProfile, StorageError> {
@@ -48,7 +130,7 @@ impl UpdateRead for repos::Snapshot<'_> {
         profile(self.conn)
     }
     fn update_state(&self) -> Result<UpdateState, StorageError> {
-        read(self.conn)
+        read_with_retained(self.conn)
     }
 }
 
@@ -57,7 +139,7 @@ impl UpdateRead for repos::Unit<'_> {
         profile(self.conn)
     }
     fn update_state(&self) -> Result<UpdateState, StorageError> {
-        read(self.conn)
+        read_with_retained(self.conn)
     }
 }
 
@@ -70,12 +152,50 @@ impl UpdateRepository for repos::Unit<'_> {
                 "The application update record exceeds its storage bound.",
             ));
         }
-        db(self.conn.execute(
-            "INSERT INTO app_update_state(singleton,record_json) VALUES (1,?1)
-             ON CONFLICT(singleton) DO UPDATE SET record_json=excluded.record_json",
-            [&raw],
-        ))?;
-        Ok(())
+        let prior = retained_record(self.conn, MAX_RECORD - raw.len())?;
+        let custody =
+            if state.installed_stage.is_some() || state.previous_stage.is_some() || prior.is_some()
+            {
+                let body = serde_json::json!({
+                    "profile": state.profile,
+                    "installed": state.installed_stage,
+                    "previous": state.previous_stage,
+                });
+                let serialized = body.to_string();
+                if serialized.len() > MAX_RECORD - raw.len() {
+                    return Err(invalid(
+                        "The application update record exceeds its storage bound.",
+                    ));
+                }
+                let unchanged =
+                    prior.as_ref().and_then(|r| r.body.as_deref()) == Some(serialized.as_str());
+                (!unchanged).then(|| (prior.map_or(1, |r| r.revision), body))
+            } else {
+                None
+            };
+        let save_legacy = |conn: &Connection| {
+            db(conn.execute(
+                "INSERT INTO app_update_state(singleton,record_json) VALUES (1,?1)
+                 ON CONFLICT(singleton) DO UPDATE SET record_json=excluded.record_json",
+                [&raw],
+            ))?;
+            Ok(())
+        };
+        let Some((revision, body)) = custody else {
+            return save_legacy(self.conn);
+        };
+        let point = self.savepoint()?;
+        let result = save_legacy(self.conn).and_then(|()| {
+            self.append_revision(&ConfigScope::Workspace, RETAINED_STAGES, revision, 1, body)
+                .map(|_| ())
+        });
+        match result {
+            Ok(()) => self.release(point),
+            Err(error) => {
+                self.rollback_to(point)?;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -281,7 +401,8 @@ pub fn compatible_predecessor(
 mod tests {
     use super::*;
     use devworks_core::ports::storage::{
-        ApplicationStore, AttemptBinding, NewOperation, WriteOptions, run_write,
+        ApplicationStore, AttemptBinding, NewOperation, ReadOptions, WriteOptions, read_snapshot,
+        run_write,
     };
     use devworks_core::ports::update::{
         DownloadedUpdate, InstallOwner, ReleaseFile, ReleaseManifest, StagedRelease,
@@ -418,6 +539,81 @@ mod tests {
         .unwrap();
         drop(store);
         (root, config, approval)
+    }
+
+    #[test]
+    fn retained_stages_preserve_the_legacy_record_and_settle_atomically() {
+        let (root, config, approval) = approved_profile("update-legacy-record");
+        let path = root.join(DATABASE_FILE);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_retained_stage_publication
+             BEFORE UPDATE OF revision ON effective_configuration
+             WHEN NEW.namespace='updates.retained-stages' AND NEW.revision=3
+             BEGIN SELECT RAISE(ABORT,'fixture interrupted the companion publication'); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = super::super::SqliteStore::open(config.clone()).unwrap();
+        let installed = approval.stage.clone();
+        let mut previous = installed.clone();
+        previous.manifest_digest = "b".repeat(64);
+        let expected = (installed.clone(), previous.clone());
+        run_write(&store, WriteOptions::host_state(), move |tx| {
+            let repo = tx.updates()?;
+            let mut state = repo.update_state()?;
+            state.installed_stage = Some(installed);
+            state.previous_stage = Some(previous);
+            repo.save_update_state(&state)?;
+            // Replaying a write whose acknowledgment was lost keeps the same custody revision.
+            repo.save_update_state(&state)?;
+            let mut interrupted = state.clone();
+            interrupted.generation += 1;
+            interrupted.previous_stage = None;
+            assert!(repo.save_update_state(&interrupted).is_err());
+            // The caller can record a failure and commit without leaving either state half new.
+            let after = repo.update_state()?;
+            assert_eq!(after.generation, state.generation);
+            assert_eq!(after.previous_stage, state.previous_stage);
+            Ok(())
+        })
+        .unwrap();
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let legacy = read(&conn).unwrap();
+        assert_eq!(legacy.approval.as_ref(), Some(&approval));
+        assert_eq!(
+            (legacy.installed_stage, legacy.previous_stage),
+            (None, None)
+        );
+        let keys: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM json_each((SELECT record_json FROM app_update_state))
+             WHERE key IN('installed_stage','previous_stage')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(keys, 0, "older binaries deny unknown updater fields");
+        let revisions: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM configuration_revisions WHERE namespace=?1",
+                [RETAINED_STAGES],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revisions, 1);
+        drop(conn);
+
+        let store = super::super::SqliteStore::open(config).unwrap();
+        let state = read_snapshot(&store, &ReadOptions::default(), |s| {
+            s.updates()?.update_state()
+        })
+        .unwrap();
+        assert_eq!(state.installed_stage.as_ref(), Some(&expected.0));
+        assert_eq!(state.previous_stage.as_ref(), Some(&expected.1));
     }
 
     #[test]

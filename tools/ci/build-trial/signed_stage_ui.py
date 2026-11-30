@@ -93,6 +93,11 @@ def main():
 
     try:
         if mode == "rollback":
+            rollback_id = (root / "rollback-update-id").read_text()
+            expected_digest = next(
+                file["content"]["sha256"] for file in fixture["manifest"]["files"]
+                if file["path"] == "devworks-desktop" and file["executable"]
+            )
             activate(name("Notifications"))
             activate(name("Read Evaluation regression in DevWorks"))
             activate(name("Open HistoryEvent"))
@@ -127,7 +132,9 @@ def main():
                 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                     row = db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()
                 record = json.loads(row[0]).get("last") if row else None
-                return successor if record and record["state"] == "ObservedComplete" else None
+                return successor if record and (
+                    record["id"], record["digest"], record["state"]
+                ) == (rollback_id, expected_digest, "ObservedComplete") else None
 
             successor = wait_for(None, settled, "the signed predecessor's restarted desktop and receipt", 65).get_process_id()
             subprocess.run(["xdotool", "key", "alt+F4"], check=True)

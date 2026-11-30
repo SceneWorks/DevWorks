@@ -125,12 +125,14 @@ impl UpdateService {
     pub fn bind_profile(&self) -> Result<(), StorageError> {
         let info = self.store.info();
         let profile = (info.store_id, info.restore_epoch);
-        if self.state()?.profile.as_ref() == Some(&profile) {
+        let state = self.state()?;
+        if state.profile.as_ref() == Some(&profile) && !stale_retention(&self.running, &state) {
             return Ok(());
         }
+        let running = self.running.clone();
         run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             let repo = tx.updates()?;
-            let previous = repo.update_state()?;
+            let mut previous = repo.update_state()?;
             if previous.profile.as_ref() != Some(&profile) {
                 repo.save_update_state(&UpdateState {
                     generation: previous.generation.saturating_add(1),
@@ -138,6 +140,10 @@ impl UpdateService {
                     channel: previous.channel,
                     ..UpdateState::default()
                 })?;
+            } else if stale_retention(&running, &previous) {
+                previous.installed_stage = None;
+                previous.previous_stage = None;
+                repo.save_update_state(&previous)?;
             }
             Ok(())
         })
@@ -363,11 +369,7 @@ impl UpdateService {
             return false;
         };
         state.previous_stage.as_ref() == Some(stage)
-            && installed.manifest.build == self.running.build
-            && installed.manifest.target == self.running.target
-            && self.running.installed_binary_digest.as_deref()
-                == Some(&installed.manifest.entrypoint().content.sha256)
-            && installed.manifest.tag.trim_start_matches('v') == self.running.version.to_string()
+            && installed_stage_matches(&self.running, installed)
             && stage.manifest.target == self.running.target
             && stage.manifest.owner == installed.manifest.owner
             && !stage.manifest.destructive_migration
@@ -1081,11 +1083,31 @@ fn rollback_review(offer: &DownloadedUpdate) -> RollbackProposal {
     }
 }
 
+fn installed_stage_matches(running: &RunningApplication, stage: &StagedRelease) -> bool {
+    stage.manifest.build == running.build
+        && stage.manifest.target == running.target
+        && running.installed_binary_digest.as_deref()
+            == Some(&stage.manifest.entrypoint().content.sha256)
+        && stage.manifest.tag.trim_start_matches('v') == running.version.to_string()
+}
+
+fn stale_retention(running: &RunningApplication, state: &UpdateState) -> bool {
+    state.approval.is_none()
+        && running.installed_binary_digest.is_some()
+        && state
+            .installed_stage
+            .as_ref()
+            .is_some_and(|stage| !installed_stage_matches(running, stage))
+}
+
 fn retained_rollback(
     state: &UpdateState,
     profile: &UpdateProfile,
     adoption: &Adoption,
 ) -> Result<DownloadedUpdate, RollbackProposal> {
+    if state.approval.is_some() {
+        return Err(rollback_unavailable("An approved app update is pending"));
+    }
     let subject = &adoption.subject;
     if adoption.scope != crate::ports::storage::ConfigScope::Workspace
         || !matches!(subject.subject.kind, EvalSubjectKind::Build)

@@ -205,7 +205,7 @@ fn seed_signed_rollback() {
     let prior = verified_stage(&root, "selection.json");
     let engine = Engine::start(config(&root.join("profile"))).unwrap();
     let store = engine.host().runtime().store().as_ref();
-    run_write(store, WriteOptions::fixture(), move |tx| {
+    let rollback_id = run_write(store, WriteOptions::fixture(), move |tx| {
         let now = tx.now_ms();
         let owner = tx.store().host_actor.clone();
         let adoption_id = EventId(Id::new("disposable-build-adoption").unwrap());
@@ -242,10 +242,15 @@ fn seed_signed_rollback() {
         })?;
         let adoption = Adoption::from_event(tx.history().event(&adoption_id)?.unwrap())?.unwrap();
         let rollback = rollback_proposal(tx, &adoption)?;
-        assert!(
-            matches!(&rollback, RollbackProposal::Review { operation, .. } if operation == "workspace.approve_install"),
-            "{rollback:?}"
-        );
+        let RollbackProposal::Review {
+            operation,
+            arguments,
+        } = &rollback
+        else {
+            panic!("Expected a signed rollback review: {rollback:?}");
+        };
+        assert_eq!(operation, "workspace.approve_install");
+        let rollback_id = arguments["updateId"].as_str().unwrap().to_owned();
         tx.history().append(NewEvent {
             id: regression_id.clone(),
             actor: owner,
@@ -262,26 +267,31 @@ fn seed_signed_rollback() {
                 "rollback": rollback,
             }),
         })?;
-        notifications::publish(tx, &NotificationDraft {
-            source: format!("eval-regression-{}", regression_id.0.as_str()),
-            category: notifications::FAILURE.into(),
-            decision_id: None,
-            project_id: None,
-            root_id: None,
-            title: "Evaluation regression in DevWorks".into(),
-            body: "Review the signed predecessor in this disposable profile.".into(),
-            links: vec![NotificationLink {
-                kind: BoundedText("HistoryEvent".into()),
-                target_id: Some(regression_id.0),
-                artifact: None,
-                url: None,
+        notifications::publish(
+            tx,
+            &NotificationDraft {
+                source: format!("eval-regression-{}", regression_id.0.as_str()),
+                category: notifications::FAILURE.into(),
+                decision_id: None,
                 project_id: None,
-            }],
-            requires_input: true,
-            priority: 1,
-        })
+                root_id: None,
+                title: "Evaluation regression in DevWorks".into(),
+                body: "Review the signed predecessor in this disposable profile.".into(),
+                links: vec![NotificationLink {
+                    kind: BoundedText("HistoryEvent".into()),
+                    target_id: Some(regression_id.0),
+                    artifact: None,
+                    url: None,
+                    project_id: None,
+                }],
+                requires_input: true,
+                priority: 1,
+            },
+        )?;
+        Ok(rollback_id)
     })
     .unwrap();
+    fs::write(root.join("rollback-update-id"), rollback_id).unwrap();
     let backend = engine.backend();
     let project = ops::project_changed(backend.command(
         "projects.create",

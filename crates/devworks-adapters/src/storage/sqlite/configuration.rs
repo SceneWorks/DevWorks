@@ -462,7 +462,15 @@ impl ConfigurationRepository for Unit<'_> {
             return Err(invalid("configuration schema version must be positive"));
         }
         require_scope(self.conn, scope)?;
-        let now = current(self.conn, scope, ns)?.map_or(1, |r| r.revision);
+        let now = db(self
+            .conn
+            .query_row(
+                "SELECT revision FROM effective_configuration WHERE scope_key=?1 AND namespace=?2",
+                params![scope.key(), ns],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional())?
+        .unwrap_or(1);
         if now != expected {
             return Err(conflict(
                 RevisionDimension::Configuration,
