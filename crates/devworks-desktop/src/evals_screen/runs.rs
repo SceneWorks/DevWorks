@@ -46,6 +46,7 @@ pub(super) struct Runs {
     history: Paged<EvalSuiteRunHistoryItem>,
     history_key: Option<(ProjectId, Id, Option<Revision>)>,
     run_id: String,
+    open_inspect: bool,
     run: Option<EvalSuiteRun>,
     evidence: Option<Evidence>,
     notice: Option<Result<String, String>>,
@@ -64,6 +65,7 @@ impl Default for Runs {
             history: Paged::default(),
             history_key: None,
             run_id: String::new(),
+            open_inspect: false,
             run: None,
             evidence: None,
             notice: None,
@@ -107,6 +109,7 @@ impl Runs {
         self.history.reset();
         self.history_key = None;
         self.run_id.clear();
+        self.open_inspect = false;
         self.run = None;
         self.evidence = None;
         self.notice = None;
@@ -197,6 +200,7 @@ impl Runs {
             }
             if let Some(id) = selected {
                 self.run_id = id.as_str().to_owned();
+                self.open_inspect = true;
                 self.read(cx, project);
             }
             if self.history.more() && ui.button("Older suite runs").clicked() {
@@ -319,8 +323,10 @@ impl Runs {
     }
 
     fn inspect_ui(&mut self, cx: &mut Cx, ui: &mut Ui, project: &ProjectId) {
+        let open = self.open_inspect.then_some(true);
+        self.open_inspect = false;
         egui::CollapsingHeader::new("Inspect suite run")
-            .default_open(self.run.is_some())
+            .open(open)
             .show(ui, |ui| {
                 field(ui, &mut self.run_id, "Suite run ID");
                 if ui
@@ -495,6 +501,7 @@ impl Runs {
                     && let DomainDecision::Accepted { operation_id } = &receipt.decision
                 {
                     self.run_id = operation_id.0.as_str().to_owned();
+                    self.open_inspect = true;
                     self.notice = Some(Ok(format!("Suite run queued · {}", self.run_id)));
                     self.read(cx, &scope);
                     self.load_history(cx, false);
