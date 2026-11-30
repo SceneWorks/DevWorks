@@ -635,13 +635,13 @@ fn eval_regression_stages_only_compatible_retained_signed_predecessor_for_human_
         .unwrap();
     let approval = engine.host().updates().pending_approval().unwrap().unwrap();
     assert_eq!(approval.stage, previous);
-    engine
-        .host()
-        .updates()
+    let owner = engine.host().updates();
+    owner.begin_install(&approval).unwrap();
+    owner
         .finish(
             &approval,
-            devworks_core::services::update::InstallOutcome::Cancelled,
-            "scripted cancellation",
+            devworks_core::services::update::InstallOutcome::NotStarted,
+            "Fixture stopped before replacing the application.",
         )
         .unwrap();
     drop(backend);

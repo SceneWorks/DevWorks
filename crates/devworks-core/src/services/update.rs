@@ -925,7 +925,8 @@ fn build_review(
     stage: &StagedRelease,
 ) -> Result<serde_json::Value, StorageError> {
     let scope = crate::ports::storage::ConfigScope::Workspace;
-    let mut evidence = adoption::evaluate(read, &scope, &build_change(old_binary, stage)?)?;
+    let mut evidence =
+        adoption::evaluate_staged_build(read, &scope, &build_change(old_binary, stage)?, stage)?;
     let own = stage
         .manifest
         .human_author

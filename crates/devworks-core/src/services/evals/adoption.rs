@@ -315,7 +315,7 @@ pub(crate) fn preparation_in(
     change: &Change,
 ) -> Result<String, StorageError> {
     let suites = applicable(read, scope, &change.subject)?;
-    fingerprint(read, scope, change, &suites)
+    fingerprint(read, scope, change, &suites, None)
 }
 
 fn application(change: &Change) -> bool {
@@ -348,6 +348,7 @@ fn fingerprint(
     scope: &ConfigScope,
     change: &Change,
     suites: &[(StoredInstructionItem, StoredInstructionRevision)],
+    selected_stage: Option<&super::trial::StagedBuild>,
 ) -> Result<String, StorageError> {
     let skill_state = if matches!(
         change.subject.kind,
@@ -385,10 +386,14 @@ fn fingerprint(
         ])));
     }
     if application(change) {
+        let staged = match selected_stage {
+            Some(stage) => Some(stage.clone()),
+            None => staged_build(read, change)?,
+        };
         return Ok(digest(&json!([
             "staged-build-preparation-v1",
             preparation,
-            staged_build(read, change)?
+            staged
         ])));
     }
     Ok(preparation)
@@ -734,14 +739,37 @@ pub(crate) fn evaluate(
     evaluate_for(read, scope, change, None)
 }
 
+/// Bind an update owner's review to its chosen package even before its offer is persisted.
+pub(crate) fn evaluate_staged_build(
+    read: &mut Reader<'_>,
+    scope: &ConfigScope,
+    change: &Change,
+    stage: &crate::ports::update::StagedRelease,
+) -> Result<Value, StorageError> {
+    let selected = super::trial::StagedBuild::from_stage(stage)
+        .filter(|s| s.executable == change.candidate.content)
+        .ok_or(StorageError::ViewUnavailable)?;
+    evaluate_selected(read, scope, change, None, Some(&selected))
+}
+
 pub(crate) fn evaluate_for(
     read: &mut Reader<'_>,
     scope: &ConfigScope,
     change: &Change,
     reviewed: Option<ManagedReview<'_>>,
 ) -> Result<Value, StorageError> {
+    evaluate_selected(read, scope, change, reviewed, None)
+}
+
+fn evaluate_selected(
+    read: &mut Reader<'_>,
+    scope: &ConfigScope,
+    change: &Change,
+    reviewed: Option<ManagedReview<'_>>,
+    selected_stage: Option<&super::trial::StagedBuild>,
+) -> Result<Value, StorageError> {
     let suites = applicable(read, scope, &change.subject)?;
-    let prepared = fingerprint(read, scope, change, &suites)?;
+    let prepared = fingerprint(read, scope, change, &suites, selected_stage)?;
     let managed_subject = super::managed_profile::measures_managed_auto(&change.subject);
     let managed_review = match reviewed {
         Some(review) if managed_subject => {
