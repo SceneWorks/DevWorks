@@ -60,6 +60,24 @@ def activate(node):
         raise AssertionError(f"Could not activate {node.get_name()} through the desktop accessibility interface")
 
 
+def rollback_diagnostics(image, db):
+    state = db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()
+    record = json.loads(state[0]) if state else {}
+    print("Native rollback state", json.dumps({
+        "approval": bool(record.get("approval")),
+        "last": (record.get("last") or {}).get("state"),
+        "lastDetail": record.get("lastDetail"),
+        "active": ((record.get("update") or {}).get("record") or {}).get("state"),
+        "shutdowns": db.execute(
+            "SELECT shutdown_state FROM app_boots ORDER BY started_at DESC,rowid DESC LIMIT 3"
+        ).fetchall(),
+    }), flush=True)
+    control = image.parent.with_name(f".{image.parent.name}-updates")
+    for path in sorted(control.glob("update-*.json")):
+        journal = json.loads(path.read_text())
+        print("Native rollback journal", journal["stage"], journal["detail"], flush=True)
+
+
 def main():
     image, root, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
     fixture = json.loads((root / "selection.json").read_text())
@@ -174,7 +192,9 @@ def main():
     except (AssertionError, RuntimeError, subprocess.TimeoutExpired):
         database = root / "profile/workspace.sqlite"
         if database.is_file():
-            with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                if mode == "rollback":
+                    rollback_diagnostics(image, db)
                 for kind, count in db.execute("SELECT evidence_key, COUNT(*) FROM eval_evidence WHERE evidence_key='trial/receipt' GROUP BY evidence_key"):
                     print(f"Native evaluation rows {kind}: {count}", flush=True)
         raise
