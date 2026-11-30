@@ -85,17 +85,25 @@ fn statuses(read: &dyn WorkRead, project: &ProjectId) -> Result<Vec<StoredStatus
         })
         .collect())
 }
-fn record(read: &dyn WorkRead, status: &StoredStatus) -> Result<StatusRecord, StorageError> {
-    let (digest, count) = affected_work_digest(read, &status.project_id, &status.id)?;
-    Ok(StatusRecord {
+fn summary(status: &StoredStatus) -> StatusRecord {
+    StatusRecord {
         id: status.id.clone(),
         revision: rev(status.revision),
         label: BoundedText(status.name.clone()),
         category: BoundedText(status.semantic.clone()),
         rank: Counter::new(status.sort_order).expect("status rank"),
+        workflow_revision: None,
+        affected_work_digest: None,
+        affected_work_count: None,
+    }
+}
+fn record(read: &dyn WorkRead, status: &StoredStatus) -> Result<StatusRecord, StorageError> {
+    let (digest, count) = affected_work_digest(read, &status.project_id, &status.id)?;
+    Ok(StatusRecord {
         workflow_revision: Some(rev(read.queue_revision(&status.project_id, WORKFLOW_QUEUE)?)),
         affected_work_digest: Some(digest),
         affected_work_count: Some(Counter::new(count as i64).expect("affected count")),
+        ..summary(status)
     })
 }
 fn current_status(rows: &[StoredStatus], id: &Id) -> R<StoredStatus> {
@@ -178,13 +186,19 @@ impl WorkService {
         snapshot: &dyn ReadSnapshot,
         ctx: &InvocationContext,
         i: &ops::ListInput,
+        revision: u32,
     ) -> R<(Page<StatusRecord>, i64)> {
         let project = visible_project(snapshot.projects(), ctx, &i.project_id)?;
         let rows = statuses(snapshot.work(), &project.id)?;
-        let records = rows
-            .iter()
-            .map(|s| record(snapshot.work(), s))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Only revision 3 exposes the evidence for reassign-and-remove. Readers that
+        // need status identities and categories do not read or hash affected work.
+        let records = if revision >= 3 {
+            rows.iter()
+                .map(|s| record(snapshot.work(), s))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            rows.iter().map(summary).collect()
+        };
         let basis = sha256_hex(&serde_json::to_vec(&records).expect("status records serialize"));
         let binding = CursorBinding::new(
             ctx,

@@ -91,6 +91,11 @@ pub enum Effect {
     Navigate(Route),
     /// Opens a work item (its ID).
     OpenWork(String),
+    /// Opens the Agents screen on a specific assignment in its project.
+    OpenAgent {
+        project: String,
+        assignment: String,
+    },
     /// Shows a conversation (its session ID) on Home.
     OpenSession(String),
     LoadProjects,

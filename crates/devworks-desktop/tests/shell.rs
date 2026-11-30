@@ -308,6 +308,41 @@ fn every_route_has_its_integrated_header_subviews_inner_sidebar_and_honest_state
 // UI-01..05: the Home chat layout, tabs, New Chat, the composer, honest coordinator state
 
 #[test]
+fn chat_current_distinguishes_loading_and_failed_reads_from_empty_results() {
+    let root = Root::new("current-read-states");
+    let engine = start(&root);
+    let gate = Gate::new("approvals.list").missing_hints();
+    gate.close();
+    let mut h = harness(
+        shell_with(
+            Ok(gate.over(engine.backend())),
+            &root,
+            Script::default(),
+            None,
+        ),
+        1440.0,
+        900.0,
+    );
+    step_until(&mut h, "waiting on the Current approvals read", |_| {
+        gate.has_waiter()
+    });
+    let loading = has_text(&h, "Loading current work…");
+    gate.open();
+    assert!(loading);
+    settle(&mut h);
+    assert!(has_text(&h, "No decisions or approvals are waiting."));
+
+    gate.fail_next_query();
+    h.state_mut().refresh_visible();
+    settle(&mut h);
+    assert!(has_text(&h, "Could not load approvals"));
+    assert!(!has_text(&h, "No decisions or approvals are waiting."));
+    assert!(has_text(&h, "No work is in progress."));
+    click(&mut h, Role::Button, "Retry");
+    assert!(has_text(&h, "No decisions or approvals are waiting."));
+}
+
+#[test]
 fn home_chat_has_current_first_history_second_and_new_chat_in_the_header() {
     let root = Root::new("home");
     let engine = start(&root);
@@ -327,6 +362,10 @@ fn home_chat_has_current_first_history_second_and_new_chat_in_the_header() {
     );
     assert!(has_text(&h, "What would you like to work on?"));
     assert!(has_text(&h, "Needs you") && has_text(&h, "Recently completed"));
+    assert!(has_text(&h, "No decisions or approvals are waiting."));
+    assert!(has_text(&h, "No work is in progress."));
+    assert!(has_text(&h, "No verified completions yet."));
+    assert!(!has_text(&h, "Not available in this build"));
 
     // A draft survives tab switches; New Chat works with either tab selected.
     type_into(&mut h, COMPOSER_LABEL, "first draft");

@@ -17,7 +17,7 @@ use devworks_core::protocol::results::OperationResult;
 use devworks_core::protocol::support::BoundedList;
 use devworks_core::protocol::{Cause, Event};
 use devworks_core::protocol::{
-    CommandRequest, HoldRef, ProjectId, Query, QueryRequest, RootCommand, RootId,
+    CommandRequest, HoldRef, Id, ProjectId, Query, QueryRequest, RootCommand, RootId,
 };
 
 /// The work family a list or get request reads.
@@ -206,10 +206,21 @@ pub fn work_list(
     project: &str,
     cursor: Option<&str>,
 ) -> Vec<u8> {
+    work_list_by_status(backend, family, project, &[], cursor)
+}
+
+pub(crate) fn work_list_by_status(
+    backend: &dyn Backend,
+    family: Family,
+    project: &str,
+    status_ids: &[Id],
+    cursor: Option<&str>,
+) -> Vec<u8> {
     frame::with(backend, Negotiate::Latest, || {
         let project_id = ProjectId(frame::id(project)?);
         let page = frame::page(PAGE_LIMIT.into(), cursor)?;
-        let (status_ids, repository_ids) = (BoundedList(Vec::new()), BoundedList(Vec::new()));
+        let (status_ids, repository_ids) =
+            (BoundedList(status_ids.to_vec()), BoundedList(Vec::new()));
         let detail_level = DetailLevel::Summary;
         Some(match family {
             Family::Features => In::Features(features::Input::List(features::ListInput {
@@ -685,7 +696,24 @@ pub fn usage_rows(
 
 /// Project workflow columns, including the backend's edit/removal fences.
 pub fn workflow_list(backend: &dyn Backend, project: &str, cursor: Option<&str>) -> Vec<u8> {
-    frame::with(backend, Negotiate::Latest, || {
+    workflow_list_frame(backend, project, cursor, Negotiate::Latest)
+}
+
+pub(crate) fn workflow_summary(
+    backend: &dyn Backend,
+    project: &str,
+    cursor: Option<&str>,
+) -> Vec<u8> {
+    workflow_list_frame(backend, project, cursor, Negotiate::Initial)
+}
+
+fn workflow_list_frame(
+    backend: &dyn Backend,
+    project: &str,
+    cursor: Option<&str>,
+    revision: Negotiate,
+) -> Vec<u8> {
+    frame::with(backend, revision, || {
         Some(In::Workflows(workflows::Input::List(
             workflows::ListInput {
                 project_id: ProjectId(frame::id(project)?),

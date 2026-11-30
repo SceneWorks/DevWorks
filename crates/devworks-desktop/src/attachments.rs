@@ -421,6 +421,7 @@ mod tests {
             | TaskOutput::DocumentAccess(_)
             | TaskOutput::DreamingReport(_)
             | TaskOutput::WorkspaceReplyStatus(_)
+            | TaskOutput::CurrentSummary(_)
             | TaskOutput::Convention(_)
             | TaskOutput::Instruction(_)
             | TaskOutput::McpContent(_)
