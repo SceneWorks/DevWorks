@@ -35,6 +35,7 @@ pub enum EvalsSlot {
     Estimate(u64),
     StartRun(ProjectId),
     ReadRun(u64, Id),
+    RunHistory(u64),
     ReadRunEvidence(u64, Id, Id),
     Write(Option<ProjectId>),
     PrepareDocument,
@@ -49,6 +50,7 @@ struct Draft {
 }
 
 struct Exception {
+    suite: Id,
     check: Id,
     matched: EvalStepSource,
     expected: Revision,
@@ -61,7 +63,10 @@ pub struct EvalsScreen {
     suites: Paged<EvalSuiteRecord>,
     history: Paged<EvalSuiteRecord>,
     results: Paged<EvalSuiteResult>,
+    related_exceptions: Option<EvalSuiteExceptionOverlay>,
     selected: Option<Id>,
+    retained_id: String,
+    retained_lookup: bool,
     revision: Option<Revision>,
     record: Option<EvalSuiteRecord>,
     suite_loading: bool,
@@ -148,6 +153,7 @@ impl Screen for EvalsScreen {
                 slot @ (EvalsSlot::Estimate(_)
                 | EvalsSlot::StartRun(_)
                 | EvalsSlot::ReadRun(..)
+                | EvalsSlot::RunHistory(_)
                 | EvalsSlot::ReadRunEvidence(..)),
                 reply,
             ) => {
@@ -166,8 +172,21 @@ impl Screen for EvalsScreen {
                     OperationResult::EvalsSuiteHistory { value } => Ok(suite_page(value)),
                     other => Err(common::unexpected("evals.suite_history", &other)),
                 });
-                self.history
+                let applied = self
+                    .history
                     .apply(generation, page.map_err(|e| e.describe()));
+                if self.retained_lookup
+                    && self.record.is_none()
+                    && matches!(applied, crate::paged::Applied::Replaced)
+                {
+                    if let Some(row) = self.history.items.first() {
+                        self.select(cx, row.id.clone(), Some(row.revision.clone()));
+                    } else {
+                        self.notice = Some(Err("No visible revisions for that suite ID.".into()));
+                    }
+                } else if self.retained_lookup && matches!(applied, crate::paged::Applied::Failed) {
+                    self.notice = self.history.error.clone().map(Err);
+                }
             }
             (EvalsSlot::Suite(generation), Reply::Query(q)) if self.generation == generation => {
                 self.suite_loading = false;
@@ -185,14 +204,23 @@ impl Screen for EvalsScreen {
                 }
             }
             (EvalsSlot::Results(generation), Reply::Query(q)) => {
+                let mut related = None;
                 let page = common::query_result(q).and_then(|(result, _)| match result {
                     OperationResult::EvalsSuiteResults { value } => {
+                        related = value.related_exceptions;
                         Ok(Page::new(value.items.0, value.next_cursor.map(|c| c.0)))
                     }
                     other => Err(common::unexpected("evals.suite_results", &other)),
                 });
-                self.results
+                let applied = self
+                    .results
                     .apply(generation, page.map_err(|e| e.describe()));
+                if matches!(
+                    applied,
+                    crate::paged::Applied::Replaced | crate::paged::Applied::Appended
+                ) {
+                    self.related_exceptions = related;
+                }
             }
             (EvalsSlot::Asset(generation), Reply::Task(result)) => {
                 if generation == self.evidence_generation
@@ -225,7 +253,6 @@ impl Screen for EvalsScreen {
                     }
                     Ok(
                         OperationResult::EvalsDraftSuite { value }
-                        | OperationResult::EvalsAcceptException { value }
                         | OperationResult::EvalsActivateSuite { value },
                     ) => {
                         self.notice = Some(Ok(format!(
@@ -236,6 +263,19 @@ impl Screen for EvalsScreen {
                         self.exception = None;
                         self.load_suites(cx, false);
                         self.select(cx, value.id, None);
+                    }
+                    Ok(OperationResult::EvalsAcceptException { value }) => {
+                        self.notice = Some(Ok(format!(
+                            "Accepted exception in suite revision {}.",
+                            value.revision.as_str()
+                        )));
+                        self.exception = None;
+                        self.load_suites(cx, false);
+                        if self.selected.as_ref() == Some(&value.id) {
+                            self.select(cx, value.id, None);
+                        } else {
+                            self.load_results(cx, false);
+                        }
                     }
                     Ok(OperationResult::EvalsProposeSuite { value }) => {
                         cx.navigate(Route::Approvals);
@@ -374,6 +414,8 @@ impl EvalsScreen {
         self.history.reset();
         self.results.reset();
         self.selected = None;
+        self.related_exceptions = None;
+        self.retained_lookup = false;
         self.revision = None;
         self.record = None;
         self.suite_loading = false;
@@ -453,6 +495,7 @@ impl EvalsScreen {
             self.selected = Some(id.clone());
             self.history.reset();
             self.results.reset();
+            self.related_exceptions = None;
             self.evidence_source.clear();
             self.load_history(cx, false);
         }
@@ -499,19 +542,43 @@ impl EvalsScreen {
 
     fn suites_ui(&mut self, cx: &mut Cx, ui: &mut Ui) {
         ui.heading("Suites");
-        let project = self.project.as_ref().and_then(|id| {
-            cx.projects
+        if let Some(id) = &self.project {
+            let name = cx
+                .projects
                 .list
                 .items
                 .iter()
                 .find(|p| p.id == *id)
-                .map(|p| p.name.0.as_str())
-        });
-        if let Some(project) = project {
-            ui.label(format!("Results in {project}"));
+                .map_or(id.0.as_str(), |p| p.name.0.as_str());
+            ui.label(format!("Results in {name}"));
         } else {
             ui.label("Workspace results");
         }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.retained_id)
+                    .hint_text("Suite ID")
+                    .desired_width(250.0),
+            )
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Suite ID"));
+            let id = frame::id(self.retained_id.trim());
+            if ui
+                .add_enabled(id.is_some(), egui::Button::new("Open suite history"))
+                .clicked()
+                && let Some(id) = id
+            {
+                self.retained_lookup = true;
+                self.selected = Some(id);
+                self.record = None;
+                self.notice = None;
+                self.suite_loading = false;
+                self.generation = self.generation.wrapping_add(1);
+                self.history.reset();
+                self.results.reset();
+                self.related_exceptions = None;
+                self.load_history(cx, false);
+            }
+        });
         state(ui, &self.suites, "No eval suites in this scope.");
         let mut pick = None;
         for suite in &self.suites.items {
@@ -533,6 +600,7 @@ impl EvalsScreen {
             });
         }
         if let Some(id) = pick {
+            self.retained_lookup = false;
             self.select(cx, id, None);
         }
         if self.suites.more() && ui.button("More suites").clicked() {
@@ -586,6 +654,7 @@ impl EvalsScreen {
             self.edit(Some(suite.clone()));
         }
         if matches!(suite.origin, EvalSuiteOrigin::Package)
+            && !self.retained_lookup
             && matches!(suite.state, InstructionState::Draft)
             && ui
                 .add_enabled(
@@ -604,11 +673,12 @@ impl EvalsScreen {
                 }),
             );
         }
-        if (suite.approved
-            || matches!(
-                suite.origin,
-                EvalSuiteOrigin::Harness | EvalSuiteOrigin::Shared
-            ) && matches!(suite.state, InstructionState::Draft))
+        if !self.retained_lookup
+            && (suite.approved
+                || matches!(
+                    suite.origin,
+                    EvalSuiteOrigin::Harness | EvalSuiteOrigin::Shared
+                ) && matches!(suite.state, InstructionState::Draft))
             && suite.active_revision.as_ref() != Some(&suite.revision)
             && ui
                 .add_enabled(!wait, egui::Button::new("Activate this revision"))
@@ -635,8 +705,19 @@ impl EvalsScreen {
                 message(ui, asset);
             });
         }
-        self.recorded_run_ui(cx, ui, suite, wait);
-        self.runs.ui(cx, ui, self.project.as_ref(), suite);
+        let can_run = !matches!(suite.origin, EvalSuiteOrigin::Package)
+            || suite.active_revision.as_ref() == Some(&suite.revision);
+        if can_run {
+            self.recorded_run_ui(cx, ui, suite, wait);
+        }
+        self.runs.ui(
+            cx,
+            ui,
+            self.project.as_ref(),
+            suite,
+            can_run,
+            self.revision_only,
+        );
         ui.separator();
         ui.heading("Results by revision");
         if ui
@@ -654,14 +735,16 @@ impl EvalsScreen {
             .iter()
             .find(|current| current.id == suite.id)
             .unwrap_or(suite);
-        let action = self
-            .results
-            .items
-            .iter()
-            .filter_map(|r| results::report(ui, r, suite, current))
-            .last();
+        let mut action = None;
+        for row in &self.results.items {
+            if let Some(selected) =
+                results::report(ui, row, suite, current, self.related_exceptions.as_ref())
+            {
+                action = Some(selected);
+            }
+        }
         if let Some(action) = action {
-            self.evidence_action(cx, current.latest_revision.clone(), action);
+            self.evidence_action(cx, action);
         }
         if self.results.more() && ui.button("Older results").clicked() {
             self.load_results(cx, true);
@@ -689,7 +772,7 @@ impl EvalsScreen {
                 .clicked()
             {
                 let input = evals::AcceptExceptionInput {
-                    suite_id: suite.id.clone(),
+                    suite_id: exception.suite.clone(),
                     expected_revision: exception.expected.clone(),
                     check_id: exception.check.clone(),
                     matched_instance: exception.matched.clone(),
@@ -939,16 +1022,22 @@ impl EvalsScreen {
         }
     }
 
-    fn evidence_action(&mut self, cx: &mut Cx, current: Revision, action: results::EvidenceAction) {
+    fn evidence_action(&mut self, cx: &mut Cx, action: results::EvidenceAction) {
         match action {
             results::EvidenceAction::OpenSession(session) => {
                 cx.open_session(session.as_str().to_owned())
             }
-            results::EvidenceAction::AcceptException { check, matched } => {
+            results::EvidenceAction::AcceptException {
+                suite,
+                expected,
+                check,
+                matched,
+            } => {
                 self.exception = Some(Exception {
+                    suite,
                     check,
                     matched,
-                    expected: current,
+                    expected,
                     reason: String::new(),
                 });
             }

@@ -1,7 +1,8 @@
-use super::{EvalsSlot, message, ops, results};
+use super::{EvalsSlot, message, ops, refresh_page, results, state};
 use crate::{
     backend::{Reply, is_unknown},
     frame, ops as common,
+    paged::{Page, Paged},
     route::Route,
     screen::{Cx, Effect},
 };
@@ -11,7 +12,7 @@ use devworks_core::{
         CommandReply, Counter, Id, ProjectId, Revision,
         records::{
             EvalSuiteEvidenceKind, EvalSuiteRecord, EvalSuiteRun, EvalSuiteRunEstimate,
-            EvalSuiteRunEvidence, EvalSuiteRunState, EvalSuiteRunTrigger,
+            EvalSuiteRunEvidence, EvalSuiteRunHistoryItem, EvalSuiteRunState, EvalSuiteRunTrigger,
         },
         results::{DomainDecision, OperationResult},
     },
@@ -43,7 +44,10 @@ pub(super) struct Runs {
     generation: u64,
     estimate: Option<(RunRequest, EvalSuiteRunEstimate)>,
     pending_estimate: Option<RunRequest>,
+    history: Paged<EvalSuiteRunHistoryItem>,
+    history_key: Option<(ProjectId, Id, Option<Revision>)>,
     run_id: String,
+    open_inspect: bool,
     run: Option<EvalSuiteRun>,
     evidence: Option<Evidence>,
     notice: Option<Result<String, String>>,
@@ -59,7 +63,10 @@ impl Default for Runs {
             generation: 0,
             estimate: None,
             pending_estimate: None,
+            history: Paged::default(),
+            history_key: None,
             run_id: String::new(),
+            open_inspect: false,
             run: None,
             evidence: None,
             notice: None,
@@ -100,7 +107,10 @@ impl Runs {
         self.generation = self.generation.wrapping_add(1);
         self.estimate = None;
         self.pending_estimate = None;
+        self.history.reset();
+        self.history_key = None;
         self.run_id.clear();
+        self.open_inspect = false;
         self.run = None;
         self.evidence = None;
         self.notice = None;
@@ -129,10 +139,89 @@ impl Runs {
         ui: &mut Ui,
         project: Option<&ProjectId>,
         suite: &EvalSuiteRecord,
+        can_run: bool,
+        revision_only: bool,
     ) {
         let Some(project) = project else {
             return;
         };
+        let revision = revision_only.then(|| suite.revision.clone());
+        let key = (project.clone(), suite.id.clone(), revision);
+        if self.history_key.as_ref() != Some(&key) {
+            self.history.reset();
+            self.history_key = Some(key);
+            self.load_history(cx, false);
+        }
+        if can_run {
+            self.launch_ui(cx, ui, project, suite);
+        }
+        ui.collapsing("Suite run history", |ui| {
+            state(ui, &self.history, "No paid suite runs in this scope.");
+            let mut selected = None;
+            for run in &self.history.items {
+                ui.push_id(run.id.as_str(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .link(format!(
+                                "{} · revision {} · {:?}",
+                                crate::widgets::local_time(run.created_at_ms.get()),
+                                run.suite_revision.as_str(),
+                                run.state
+                            ))
+                            .clicked()
+                        {
+                            selected = Some(run.id.clone());
+                        }
+                        ui.label(format!(
+                            "{} passed · {} failed · {} unavailable · {} expected trials",
+                            run.trial_passed.get(),
+                            run.trial_failed.get(),
+                            run.trial_unavailable.get(),
+                            run.expected_trials.get()
+                        ));
+                        let graded = run
+                            .trial_passed
+                            .get()
+                            .saturating_add(run.trial_failed.get());
+                        if graded > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(
+                                    run.trial_passed.get() as f32 / graded as f32,
+                                )
+                                .desired_width(110.0),
+                            );
+                        }
+                    });
+                    ui.label(format!(
+                        "{} rubric runs · {} recorded reports",
+                        run.rubric_runs.get(),
+                        run.recorded_reports.get()
+                    ));
+                });
+            }
+            if let Some(id) = selected {
+                self.run_id = id.as_str().to_owned();
+                self.open_inspect = true;
+                self.read(cx, project);
+            }
+            if self.history.more() && ui.button("Older suite runs").clicked() {
+                self.load_history(cx, true);
+            }
+            if !self.history.loading() && ui.button("Refresh suite run history").clicked() {
+                self.load_history(cx, false);
+            }
+        });
+        self.inspect_ui(cx, ui, project);
+        message(ui, &self.notice);
+    }
+
+    fn launch_ui(
+        &mut self,
+        cx: &mut Cx,
+        ui: &mut Ui,
+        project: &ProjectId,
+        suite: &EvalSuiteRecord,
+    ) {
         ui.collapsing("Run suite on demand", |ui| {
             if cx.catalog.is_empty() {
                 cx.load_router_catalog();
@@ -232,43 +321,75 @@ impl Runs {
                 }
             }
         });
-        ui.collapsing("Inspect suite run", |ui| {
-            field(ui, &mut self.run_id, "Suite run ID");
-            if ui
-                .add_enabled(
-                    frame::id(self.run_id.trim()).is_some(),
-                    egui::Button::new("Read run status"),
-                )
-                .clicked()
-            {
-                self.read(cx, project);
-            }
-            if let Some(run) = self
-                .run
-                .as_ref()
-                .filter(|run| run.id.as_str() == self.run_id.trim())
-            {
-                let run_id = run.id.clone();
-                if let Some((kind, evidence_id)) = draw_run(ui, cx, run) {
-                    self.read_evidence(cx, project, run_id.clone(), kind, evidence_id);
+    }
+
+    fn inspect_ui(&mut self, cx: &mut Cx, ui: &mut Ui, project: &ProjectId) {
+        let open = self.open_inspect.then_some(true);
+        self.open_inspect = false;
+        egui::CollapsingHeader::new("Inspect suite run")
+            .open(open)
+            .show(ui, |ui| {
+                field(ui, &mut self.run_id, "Suite run ID");
+                if ui
+                    .add_enabled(
+                        frame::id(self.run_id.trim()).is_some(),
+                        egui::Button::new("Read run status"),
+                    )
+                    .clicked()
+                {
+                    self.read(cx, project);
                 }
-                if let Some(evidence) = self.evidence.as_ref().filter(|e| e.run == run_id) {
-                    ui.group(|ui| {
-                        ui.heading("Run evidence");
-                        match &evidence.result {
-                            None => {
-                                ui.spinner();
+                if let Some(run) = self
+                    .run
+                    .as_ref()
+                    .filter(|run| run.id.as_str() == self.run_id.trim())
+                {
+                    let run_id = run.id.clone();
+                    if let Some((kind, evidence_id)) = draw_run(ui, cx, run) {
+                        self.read_evidence(cx, project, run_id.clone(), kind, evidence_id);
+                    }
+                    if let Some(evidence) = self.evidence.as_ref().filter(|e| e.run == run_id) {
+                        ui.group(|ui| {
+                            ui.heading("Run evidence");
+                            match &evidence.result {
+                                None => {
+                                    ui.spinner();
+                                }
+                                Some(Err(error)) => {
+                                    ui.colored_label(crate::theme::RED, error);
+                                }
+                                Some(Ok(result)) => draw_evidence(ui, cx, result),
                             }
-                            Some(Err(error)) => {
-                                ui.colored_label(crate::theme::RED, error);
-                            }
-                            Some(Ok(result)) => draw_evidence(ui, cx, result),
-                        }
-                    });
+                        });
+                    }
                 }
-            }
+            });
+    }
+
+    fn load_history(&mut self, cx: &mut Cx, more: bool) {
+        let Some((project, suite, revision)) = self.history_key.clone() else {
+            return;
+        };
+        let Some(fetch) = refresh_page(&mut self.history, more) else {
+            return;
+        };
+        let slot = EvalsSlot::RunHistory(fetch.generation);
+        let page = frame::page(4, fetch.cursor.as_deref()).expect("bounded paid history page");
+        let input = evals::Input::SuiteRunHistory(evals::SuiteRunHistoryInput {
+            project_id: project.clone(),
+            suite_id: suite,
+            suite_revision: revision,
+            page,
         });
-        message(ui, &self.notice);
+        if !cx.query_in(
+            Some(project),
+            slot,
+            "Reading paid suite run history",
+            input.operation(),
+            |b| ops::request(b, input),
+        ) {
+            self.history.abandon(fetch.generation);
+        }
     }
 
     pub(super) fn refresh(&mut self, cx: &mut Cx, project: Option<&ProjectId>) {
@@ -350,6 +471,16 @@ impl Runs {
         reply: Reply,
     ) {
         match (slot, reply) {
+            (EvalsSlot::RunHistory(generation), Reply::Query(reply)) => {
+                let page = common::query_result(reply).and_then(|(result, _)| match result {
+                    OperationResult::EvalsSuiteRunHistory { value } => {
+                        Ok(Page::new(value.items.0, value.next_cursor.map(|c| c.0)))
+                    }
+                    other => Err(common::unexpected("evals.suite_run_history", &other)),
+                });
+                self.history
+                    .apply(generation, page.map_err(|error| error.describe()));
+            }
             (EvalsSlot::Estimate(generation), Reply::Query(reply))
                 if generation == self.generation =>
             {
@@ -371,8 +502,10 @@ impl Runs {
                     && let DomainDecision::Accepted { operation_id } = &receipt.decision
                 {
                     self.run_id = operation_id.0.as_str().to_owned();
+                    self.open_inspect = true;
                     self.notice = Some(Ok(format!("Suite run queued · {}", self.run_id)));
                     self.read(cx, &scope);
+                    self.load_history(cx, false);
                 } else if let Err(error) = common::command_result(reply) {
                     self.notice = Some(Err(error.describe()));
                 }

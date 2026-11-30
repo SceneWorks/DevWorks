@@ -5429,6 +5429,41 @@
       "fields": {
         "items": "Rows<EvalSuiteResult>",
         "next_cursor": "?Cursor",
+        "has_more": "bool",
+        "related_exceptions": "?EvalSuiteExceptionOverlay"
+      }
+    },
+    "EvalSuiteExceptionOverlay": {
+      "kind": "record",
+      "fields": {
+        "suite_id": "Id",
+        "source_revision": "Revision",
+        "suite_revision": "Revision",
+        "latest_revision": "Revision",
+        "checks": "Items<EvalDeterministicCheck>",
+        "exceptions": "Items<EvalAcceptedException>"
+      }
+    },
+    "EvalSuiteRunHistoryItem": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "created_at_ms": "Counter",
+        "suite_revision": "Revision",
+        "state": "EvalSuiteRunState",
+        "trial_passed": "Counter",
+        "trial_failed": "Counter",
+        "trial_unavailable": "Counter",
+        "expected_trials": "Counter",
+        "rubric_runs": "Counter",
+        "recorded_reports": "Counter"
+      }
+    },
+    "EvalSuiteRunHistoryPage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<EvalSuiteRunHistoryItem>",
+        "next_cursor": "?Cursor",
         "has_more": "bool"
       }
     },
@@ -13362,6 +13397,21 @@
       "introducedRevision": 41,
       "rules": "Read one exact evidence member of a visible completed, paused or unavailable suite run. The same project, work scope and caller or human reach as the parent run applies before receipt lookup. Trial and rubric projections keep their verdicts, coverage and durable source identities. Private trial actions, observations and judge text stay with the evidence owner."
     },
+    "evals.suite_run_history": {
+      "operation": "evals.suite_run_history",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "?Revision",
+        "page": "PageRequest"
+      },
+      "result": "EvalSuiteRunHistoryPage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "introducedRevision": 41,
+      "rules": "Page retained paid suite run intents in one visible project and optional exact suite revision, newest first. Respect the same caller and work scope as evals.suite_run. Summarize terminal trial outcomes and evidence counts without exposing private worker material or mixing them with recorded check coverage."
+    },
     "evals.suites": {
       "operation": "evals.suites",
       "mode": "Query",
@@ -13793,6 +13843,7 @@
     "evals.mcp_results": [39],
     "evals.suite_results": [41],
     "evals.suite_run_evidence": [41],
+    "evals.suite_run_history": [41],
     "evals.suites": [37, 38],
     "evals.suite": [37, 38],
     "evals.suite_history": [37, 38],
@@ -15344,6 +15395,7 @@
     "evals.mcp_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite_run_evidence": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_run_history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suites": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite_history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

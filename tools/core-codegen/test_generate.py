@@ -22,7 +22,7 @@ MCP = ('mcp.servers', 'mcp.configure', 'mcp.connect', 'mcp.disable', 'mcp.remove
 EVALS_41 = {
     'evals.configure_suite_runs', 'evals.schedule_suite_run', 'evals.start_suite_run',
     'evals.suite_results', 'evals.suite_run', 'evals.suite_run_estimate',
-    'evals.suite_run_evidence',
+    'evals.suite_run_evidence', 'evals.suite_run_history', 'evals.suite_run_policy',
 }
 
 class SchemaRevisionRules(unittest.TestCase):

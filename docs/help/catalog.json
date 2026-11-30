@@ -822,6 +822,7 @@
       "evals.start_suite_run",
       "evals.suite_run",
       "evals.suite_run_evidence",
+      "evals.suite_run_history",
       "evals.grade_mcp_command",
       "evals.mcp_results",
       "evals.suites",

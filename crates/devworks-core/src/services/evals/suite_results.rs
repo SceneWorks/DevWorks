@@ -1,13 +1,17 @@
 use super::{REPORT_PAGE, invalid, mcp, stored_report};
 use crate::context::InvocationContext;
 use crate::operations::evals::SuiteResultsInput;
-use crate::ports::storage::{EvalSuiteReportKey, ReadSnapshot, StorageError};
-use crate::protocol::records::{EvalSuiteResult, EvalSuiteResultsPage};
+use crate::ports::storage::{
+    ConfigScope, EvalSuiteReportKey, InstructionFilter, InstructionKind, InstructionOrigin,
+    InstructionRevisionState, ReadSnapshot, StorageError,
+};
+use crate::protocol::records::{EvalSuiteExceptionOverlay, EvalSuiteResult, EvalSuiteResultsPage};
 use crate::protocol::results::OperationResult;
-use crate::protocol::support::Limit;
+use crate::protocol::support::{BoundedList, Limit};
 use crate::protocol::{DomainErrorCode, Id, Revision};
 use crate::services::cursor::{self, CursorBinding};
-use crate::services::kernel::{Failure, Refusal, not_found, project_visible, visible_session};
+use crate::services::instructions;
+use crate::services::kernel::{Failure, Refusal, not_found, project_visible, rev, visible_session};
 
 fn position(row: &EvalSuiteReportKey) -> (i64, bool, Id) {
     (row.created_at_ms, row.is_mcp, row.id.clone())
@@ -92,6 +96,8 @@ pub(super) fn query(
             input.project_id.as_ref().map_or("", |p| p.0.as_str()),
             input.suite_id.as_str(),
             input.suite_revision.as_ref().map_or("", Revision::as_str),
+            ctx.root_id().map_or("", |root| root.0.as_str()),
+            ctx.session_id().map_or("", Id::as_str),
         ],
         scope,
     );
@@ -149,8 +155,98 @@ pub(super) fn query(
                 items: page.items,
                 next_cursor: page.next_cursor,
                 has_more: page.has_more,
+                related_exceptions: shared_override(snapshot, ctx, input)?,
             },
         },
         scope,
     ))
+}
+
+/// A named Harness item is related only if its first recorded revision names this exact Shared
+/// source. Scope the accepted instances again before returning their reasons.
+fn shared_override(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    input: &SuiteResultsInput,
+) -> Result<Option<EvalSuiteExceptionOverlay>, Failure> {
+    let read = snapshot.instructions();
+    let Some(shared) = read.instruction_item(&input.suite_id)?.filter(|item| {
+        item.kind == InstructionKind::Suite
+            && item.origin == InstructionOrigin::Shared
+            && instructions::item_visible(ctx, item)
+    }) else {
+        return Ok(None);
+    };
+    let filter = InstructionFilter {
+        kind: Some(InstructionKind::Suite),
+        scopes: vec![ConfigScope::Workspace],
+        name: Some(shared.name),
+    };
+    let Some(harness) = read
+        .instruction_items(&filter, None, crate::ports::storage::MAX_PAGE)?
+        .into_iter()
+        .find(|item| {
+            item.origin == InstructionOrigin::Harness && instructions::item_visible(ctx, item)
+        })
+    else {
+        return Ok(None);
+    };
+    let Some(first) = read.instruction_revision(&harness.id, 1)? else {
+        return Ok(None);
+    };
+    let source = &first.origin["overrides"];
+    let Some(source_revision) = source["revision"]
+        .as_i64()
+        .filter(|n| *n > 0 && source["instructionId"].as_str() == Some(input.suite_id.as_str()))
+    else {
+        return Ok(None);
+    };
+    if input
+        .suite_revision
+        .as_ref()
+        .is_some_and(|wanted| wanted.get() != source_revision)
+    {
+        return Ok(None);
+    }
+    let Some(active) = harness.active_revision else {
+        return Ok(None);
+    };
+    let Some(revision) = read
+        .instruction_revision(&harness.id, active)?
+        .filter(|row| {
+            row.state == InstructionRevisionState::Approved
+                && instructions::revision_visible(ctx, row)
+        })
+    else {
+        return Ok(None);
+    };
+    let parsed = instructions::suite::parsed_of(&revision)?;
+    let mut exceptions = Vec::new();
+    for exception in parsed.exceptions {
+        match visible_session(
+            snapshot.sessions(),
+            ctx,
+            &exception.matched_instance.session_id,
+        ) {
+            Ok(session)
+                if session.project_id == input.project_id
+                    && ctx
+                        .root_id()
+                        .is_none_or(|root| session.root_id.as_ref() == Some(root)) =>
+            {
+                exceptions.push(exception);
+            }
+            Ok(_) => (),
+            Err(Failure::Refused(r)) if r.code == DomainErrorCode::NotFound => (),
+            Err(failure) => return Err(failure),
+        }
+    }
+    Ok(Some(EvalSuiteExceptionOverlay {
+        suite_id: harness.id.clone(),
+        source_revision: rev(source_revision),
+        suite_revision: rev(active),
+        latest_revision: rev(instructions::visible_latest(read, ctx, &harness)?),
+        checks: BoundedList(parsed.checks),
+        exceptions: BoundedList(exceptions),
+    }))
 }

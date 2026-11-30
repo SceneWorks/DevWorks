@@ -1,5 +1,5 @@
 use crate::{decisions_screen::json_view, widgets};
-use devworks_core::protocol::{Id, provider::Digest, records::*};
+use devworks_core::protocol::{Id, Revision, provider::Digest, records::*};
 use eframe::egui;
 use std::collections::BTreeSet;
 
@@ -106,7 +106,12 @@ pub(super) fn trend(ui: &mut egui::Ui, results: &[EvalSuiteResult]) {
 
 pub(super) enum EvidenceAction {
     OpenSession(Id),
-    AcceptException { check: Id, matched: EvalStepSource },
+    AcceptException {
+        suite: Id,
+        expected: Revision,
+        check: Id,
+        matched: EvalStepSource,
+    },
 }
 
 pub(super) fn report(
@@ -114,6 +119,7 @@ pub(super) fn report(
     result: &EvalSuiteResult,
     suite: &EvalSuiteRecord,
     current: &EvalSuiteRecord,
+    related: Option<&EvalSuiteExceptionOverlay>,
 ) -> Option<EvidenceAction> {
     let summary = Summary::from(result);
     let mut action = None;
@@ -151,7 +157,15 @@ pub(super) fn report(
                         for run in &report.runs.0 {
                             for (i, row) in run.instances.0.iter().enumerate() {
                                 ui.push_id(i, |ui| {
-                                    instance(ui, row, &report.suite, suite, current, &mut action);
+                                    instance(
+                                        ui,
+                                        row,
+                                        &report.suite,
+                                        suite,
+                                        current,
+                                        related,
+                                        &mut action,
+                                    );
                                 });
                             }
                         }
@@ -165,7 +179,15 @@ pub(super) fn report(
                         json_view(ui, "Recorded command identity", &report.source);
                         for (i, row) in report.run.instances.0.iter().enumerate() {
                             ui.push_id(i, |ui| {
-                                instance(ui, row, &report.suite, suite, current, &mut action);
+                                instance(
+                                    ui,
+                                    row,
+                                    &report.suite,
+                                    suite,
+                                    current,
+                                    related,
+                                    &mut action,
+                                );
                             });
                         }
                     }
@@ -176,14 +198,14 @@ pub(super) fn report(
     action
 }
 
-fn same_check(record: &EvalSuiteRecord, measured: &EvalSuiteSnapshot, id: &Id) -> bool {
+fn same_check(checks: &[EvalDeterministicCheck], measured: &EvalSuiteSnapshot, id: &Id) -> bool {
     let find = |checks: &[EvalDeterministicCheck]| {
         checks
             .iter()
             .find(|check| check.id == *id)
             .and_then(|check| serde_json::to_value(check).ok())
     };
-    find(&measured.checks.0).is_some_and(|check| find(&record.checks.0).as_ref() == Some(&check))
+    find(&measured.checks.0).is_some_and(|check| find(checks).as_ref() == Some(&check))
 }
 
 fn matches_source(a: &EvalStepSource, b: &EvalStepSource) -> bool {
@@ -193,12 +215,17 @@ fn matches_source(a: &EvalStepSource, b: &EvalStepSource) -> bool {
         && a.kind.0 == b.kind.0
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "An exact instance links measured and current suite revisions"
+)]
 fn instance(
     ui: &mut egui::Ui,
     row: &EvalInstanceResult,
     measured: &EvalSuiteSnapshot,
     suite: &EvalSuiteRecord,
     current: &EvalSuiteRecord,
+    related: Option<&EvalSuiteExceptionOverlay>,
     action: &mut Option<EvidenceAction>,
 ) {
     ui.collapsing(
@@ -228,35 +255,64 @@ fn instance(
             {
                 *action = Some(EvidenceAction::OpenSession(source.session_id.clone()));
             }
-            let matching = |record: &EvalSuiteRecord| {
-                if !same_check(record, measured, &row.check_id) {
-                    return None;
-                }
-                record.exceptions.0.iter().position(|exception| {
-                    exception.check_id == row.check_id
-                        && matches_source(&exception.matched_instance, source)
-                })
+            let compatible_overlay = related.filter(|overlay| {
+                overlay.source_revision == measured.revision
+                    && same_check(&overlay.checks.0, measured, &row.check_id)
+            });
+            let matches = |exception: &&EvalAcceptedException| {
+                exception.check_id == row.check_id
+                    && matches_source(&exception.matched_instance, source)
             };
-            let reviewed = matching(current)
-                .map(|i| (current, i))
-                .or_else(|| matching(suite).map(|i| (suite, i)));
-            if let Some((record, index)) = reviewed {
-                let exception = &record.exceptions.0[index];
+            let from_overlay = compatible_overlay.and_then(|overlay| {
+                overlay
+                    .exceptions
+                    .0
+                    .iter()
+                    .find(matches)
+                    .map(|exception| (&overlay.suite_revision, exception))
+            });
+            let reviewed = from_overlay.or_else(|| {
+                [current, suite].into_iter().find_map(|record| {
+                    same_check(&record.checks.0, measured, &row.check_id)
+                        .then(|| {
+                            record
+                                .exceptions
+                                .0
+                                .iter()
+                                .find(matches)
+                                .map(|exception| (&record.revision, exception))
+                        })
+                        .flatten()
+                })
+            });
+            if let Some((revision, exception)) = reviewed {
                 ui.label(format!(
                     "Accepted exception · revision {} · {}",
-                    record.revision.as_str(),
+                    revision.as_str(),
                     exception.approver.0.as_str()
                 ));
                 ui.label(&exception.reason.0);
-            } else if matches!(row.outcome, EvalOutcome::Failed)
-                && current.active_revision.as_ref() == Some(&current.revision)
-                && same_check(current, measured, &row.check_id)
-                && ui.button("Review exception").clicked()
-            {
-                *action = Some(EvidenceAction::AcceptException {
-                    check: row.check_id.clone(),
-                    matched: source.clone(),
-                });
+            } else if matches!(row.outcome, EvalOutcome::Failed) {
+                let target = match compatible_overlay {
+                    Some(overlay) => Some((&overlay.suite_id, &overlay.latest_revision)),
+                    None if related.is_none()
+                        && current.active_revision.as_ref() == Some(&current.revision)
+                        && same_check(&current.checks.0, measured, &row.check_id) =>
+                    {
+                        Some((&current.id, &current.latest_revision))
+                    }
+                    None => None,
+                };
+                if let Some((suite, expected)) = target
+                    && ui.button("Review exception").clicked()
+                {
+                    *action = Some(EvidenceAction::AcceptException {
+                        suite: suite.clone(),
+                        expected: expected.clone(),
+                        check: row.check_id.clone(),
+                        matched: source.clone(),
+                    });
+                }
             }
         },
     );
