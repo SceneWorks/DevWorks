@@ -63,9 +63,9 @@ impl PolicyPanel {
         self.enabled = value.enabled;
         self.auto_run_proposals = value.auto_run_proposals;
         self.model = value.model_id.as_str().to_owned();
-        self.repetitions = value.repetitions.0;
-        self.max_tokens = value.max_tokens.0;
-        self.limit = value.limit_micro_usd.0;
+        self.repetitions = value.repetitions.get().to_string();
+        self.max_tokens = value.max_tokens.get().to_string();
+        self.limit = value.limit_micro_usd.get().to_string();
         self.managed_assignment = value
             .managed_assignment_id
             .map_or_else(String::new, |id| id.0.as_str().to_owned());
