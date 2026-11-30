@@ -12,6 +12,9 @@ import sys
 
 
 BASELINE = "4db3c6af50a6c6fa6a4f0d48ea07218f6db366c0"
+# The original worker baseline assigned eval migrations before the F12 catalogue.
+# Session restart requires the reviewed baseline whose on-disk catalogue can migrate.
+SESSION_BASELINE = "968a81a5d83804c6270093272b3914c6cc3c7f46"
 
 
 def exercise_session(source, target, session_root, common_test):
@@ -117,7 +120,8 @@ def main():
         raise RuntimeError("qualification requires unprivileged native Ubuntu x86-64")
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], check=True)
-    subprocess.run(["git", "merge-base", "--is-ancestor", BASELINE, current], check=True)
+    for baseline in (BASELINE, SESSION_BASELINE):
+        subprocess.run(["git", "merge-base", "--is-ancestor", baseline, current], check=True)
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--locked",
                                                   "--format-version", "1"]))
     target = Path(metadata["target_directory"])
@@ -150,7 +154,8 @@ def main():
             managed.check_returncode()
             if "native managed primary and delegated pairs reached settings approval" not in managed.stdout:
                 raise RuntimeError("native managed policy test did not execute")
-        for source in sources:
+        session_baseline = checkout(root, "session-baseline", SESSION_BASELINE, cleanup)
+        for source in (session_baseline, sources[1]):
             exercise_session(source, target, session, common_test)
 
 

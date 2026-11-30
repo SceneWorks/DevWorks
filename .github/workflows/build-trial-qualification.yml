@@ -62,7 +62,8 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends \
             at-spi2-core dbus-daemon dconf-gsettings-backend dconf-service gir1.2-atspi-2.0 \
-            gsettings-desktop-schemas libglib2.0-bin mesa-vulkan-drivers openbox openssl python3-gi xauth xdotool xvfb
+            gsettings-desktop-schemas libglib2.0-bin libxkbcommon-x11-0 mesa-vulkan-drivers \
+            openbox openssl python3-gi xauth xdotool xvfb
       - name: Verify the signed update through the installed desktop review
         if: ${{ !cancelled() && steps.signed_dependencies.outcome == 'success' }}
         run: python3 -I tools/ci/build-trial/signed_stage.py
