@@ -163,6 +163,9 @@ impl AttemptCustody for Effect {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.authorize(tx)?;
+        if let Some(suite) = &self.suite_custody {
+            suite.before_send(tx, attempt)?;
+        }
         if self.row(tx.evals(), "dispatch")? != Some(json!(attempt.attempt_id)) {
             return Err(StorageError::ScopeDenied);
         }
@@ -175,6 +178,9 @@ impl AttemptCustody for Effect {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.authorize(tx)?;
+        if let Some(suite) = &self.suite_custody {
+            suite.claim(tx, attempt)?;
+        }
         if recovery::current_reservation(self, tx, true)? != self.reservation {
             return Err(StorageError::ScopeDenied);
         }
@@ -213,6 +219,9 @@ impl AttemptCustody for Effect {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.authorize(tx)?;
+        if let Some(suite) = &self.suite_custody {
+            suite.dispatch(tx, attempt)?;
+        }
         if self.row(tx.evals(), &recovery::claim_part(self.reservation))?
             != Some(self.claim_body(attempt)?)
             || self.row(tx.evals(), "dispatch")?.is_some()

@@ -358,6 +358,12 @@ impl NativeTrials {
         self
     }
 
+    pub(crate) fn with_managed_runtime(mut self, runtime: &Arc<crate::Runtime>) -> Option<Self> {
+        self.managed_assignments = Some(runtime.managed_assignments()?.clone());
+        self.parent_runtime = Some(Arc::downgrade(runtime));
+        Some(self)
+    }
+
     pub fn with_instructions(
         mut self,
         instructions: Arc<devworks_core::services::instructions::InstructionService>,

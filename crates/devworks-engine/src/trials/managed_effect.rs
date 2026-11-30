@@ -37,6 +37,7 @@ enum Stage {
 
 /// Only the native owner creates these from the child's stored candidate ordering or pin.
 pub(super) struct Effect {
+    suite_custody: Option<Arc<dyn AttemptCustody>>,
     profile: Arc<ManagedProfile>,
     stage: Stage,
     effect: ManagedEffectRef,
@@ -125,6 +126,7 @@ impl Effect {
     ) -> Self {
         let request = Self::request(&profile, &stage);
         Self {
+            suite_custody: None,
             profile,
             stage,
             effect,
@@ -323,12 +325,15 @@ impl NativeTrials {
         .await?;
         let unique = Arc::get_mut(&mut effect).ok_or(StorageError::Busy)?;
         unique.reservation = number;
+        unique.suite_custody = self.suite_custody.clone();
         unique.native_request = recovery::physical(&unique.request, number);
-        let grant = person_grant(
-            self.store.as_ref(),
-            profile.parent_person(),
-            &OperationId(profile.parent_person().invocation_id().clone()),
-        )
+        let person = profile.parent_person();
+        let op = OperationId(person.invocation_id().clone());
+        let grant = if self.suite_custody.is_some() {
+            crate::package_host::inference::evaluation_grant(self.store.as_ref(), person, &op)
+        } else {
+            person_grant(self.store.as_ref(), person, &op)
+        }
         .map_err(|_| StorageError::ScopeDenied)?;
         // A definitive native generation may have survived a crash before receipt publication.
         let dispatched = snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {

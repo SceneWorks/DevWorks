@@ -273,6 +273,14 @@ fn quote(
             },
         )?
         .map_err(|_| super::invalid("suite model is unavailable through the router"))?;
+    quote_route(read, route, max_tokens)
+}
+
+fn quote_route(
+    read: &dyn ReadSnapshot,
+    route: crate::services::router::AuxiliaryRoute,
+    max_tokens: u32,
+) -> Result<Quote, StorageError> {
     let record = read
         .router()
         .route_model(&route.model_id)?
@@ -316,6 +324,7 @@ fn quote(
         &[],
     )
     .map_err(|_| super::invalid("suite model price overflow"))?;
+    let query_model = route.model_id.clone();
     Ok(Quote {
         model: route.model_id,
         connection: route.connection_id,
@@ -325,7 +334,7 @@ fn quote(
         connection_revision: connection.revision,
         model_revision: record.revision,
         price_generation: read.usage().price_revision()?,
-        price_override_revision: read.usage().price_override_revision(model)?,
+        price_override_revision: read.usage().price_override_revision(&query_model)?,
         cost: estimate.tracked_micro_usd,
         complete: estimate.monetary_complete,
     })
@@ -395,7 +404,7 @@ fn add_cost(total: &mut Option<i64>, quote: &Quote, count: i64) -> Result<(), St
 
 pub struct Service {
     ids: Arc<dyn IdSource>,
-    router: Arc<InferenceRouter>,
+    router: Option<Arc<InferenceRouter>>,
     trial_available: bool,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<crate::services::artifacts::ArtifactService>,
@@ -403,7 +412,7 @@ pub struct Service {
 impl Service {
     pub fn new(
         ids: Arc<dyn IdSource>,
-        router: Arc<InferenceRouter>,
+        router: Option<Arc<InferenceRouter>>,
         trial_available: bool,
         store: Arc<dyn ApplicationStore>,
         artifacts: Arc<crate::services::artifacts::ArtifactService>,
@@ -422,21 +431,17 @@ impl Service {
         read: &dyn ReadSnapshot,
         request: &Request,
         ctx: &InvocationContext,
-        is_pair: bool,
+        proposal: Option<&ProposalBinding>,
     ) -> Result<Plan, StorageError> {
         let selected = selection(read.instructions(), read.packages(), request)?;
-        let cases = selected
+        let is_pair = proposal.is_some();
+        let native = selected
             .suite
             .as_ref()
-            .filter(|_| selected.package.is_none())
-            .map_or(0, |s| s.case_projects.len());
+            .filter(|_| selected.package.is_none());
+        let cases = native.map_or(0, |suite| suite.case_projects.len());
         let trials = cases * usize::from(request.repetitions) * if is_pair { 2 } else { 1 };
-        if trials > MAX_TRIALS
-            || selected
-                .suite
-                .as_ref()
-                .is_some_and(|s| s.unknown_case_projects != 0)
-        {
+        if trials > MAX_TRIALS || native.is_some_and(|suite| suite.unknown_case_projects != 0) {
             return Err(super::invalid(
                 "the suite must define exact frozen trial cases within the run bound",
             ));
@@ -444,15 +449,57 @@ impl Service {
         let mut quotes = Vec::new();
         let mut estimated = None;
         let mut expected_votes = 0;
+        let mut route_complete = true;
         if trials > 0 {
+            let router = self
+                .router
+                .as_deref()
+                .ok_or(StorageError::ViewUnavailable)?;
             if !self.trial_available {
                 return Err(super::invalid(
                     "live trial execution is unavailable for this suite",
                 ));
             }
-            let route = quote(read, &self.router, &request.model_id, request.max_tokens)?;
-            add_cost(&mut estimated, &route, trials as i64 * MAX_TURNS)?;
-            quotes.push(route);
+            if let Some(binding) = proposal.filter(|p| {
+                matches!(p.kind, ProposalSourceKind::Settings)
+                    && matches!(p.change.subject.kind, EvalSubjectKind::Routing)
+            }) {
+                let key = binding.change.subject.name.0.as_str();
+                if crate::services::router::TIERS
+                    .iter()
+                    .any(|(_, name)| *name == key)
+                {
+                    for candidate in [false, true] {
+                        let (_, _, members) = super::adoption::settings::trial_value(
+                            read,
+                            ctx,
+                            &binding.proposal,
+                            key,
+                            candidate,
+                        )?;
+                        let members: Vec<Id> = decode(members)?;
+                        for turn in 0..request.repetitions {
+                            match router.trial_tier_route(read, key, members.clone(), turn) {
+                                Ok(route) => {
+                                    let route = quote_route(read, route, request.max_tokens)?;
+                                    add_cost(&mut estimated, &route, (cases as i64) * MAX_TURNS)?;
+                                    quotes.push(route);
+                                }
+                                Err(StorageError::ViewUnavailable) => route_complete = false,
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                } else {
+                    // In Managed Auto the classifier output determines the conversation lane.
+                    // An estimate for the form's model would hide unresolved actual routing.
+                    route_complete = false;
+                }
+            } else {
+                let route = quote(read, router, &request.model_id, request.max_tokens)?;
+                add_cost(&mut estimated, &route, trials as i64 * MAX_TURNS)?;
+                quotes.push(route);
+            }
             let rubrics = load_rubrics(
                 self.store.as_ref(),
                 &self.artifacts,
@@ -465,7 +512,7 @@ impl Service {
             }
             for rubric in rubrics {
                 let judge = rubric.judge;
-                let route = quote(read, &self.router, &judge.model, judge.max_tokens)?;
+                let route = quote(read, router, &judge.model, judge.max_tokens)?;
                 let votes = instances * usize::from(judge.votes);
                 add_cost(&mut estimated, &route, votes as i64)?;
                 expected_votes += votes;
@@ -477,7 +524,7 @@ impl Service {
         } else {
             Vec::new()
         };
-        let complete = quotes.iter().all(|q| q.complete);
+        let complete = route_complete && quotes.iter().all(|q| q.complete);
         if trials == 0 {
             estimated = Some(0);
         }
@@ -865,13 +912,16 @@ pub(crate) fn read_visible_run(
     id: &Id,
 ) -> Result<Run, Failure> {
     visible(ctx, project, read.projects())?;
-    read_run(read.evals(), project, id)?
-        .filter(|run| {
-            ctx.root_id()
-                .is_none_or(|root| run.root.as_ref() == Some(root))
-                && (ctx.principal() == &run.caller || ctx.principal_kind() == PrincipalKind::Human)
-        })
-        .ok_or_else(|| not_found("eval_suite_run", id).into())
+    let run = match read_run(read.evals(), project, id)? {
+        Some(run) => Some(run),
+        None => proposal::seed_projection(read, project, id)?,
+    };
+    run.filter(|run| {
+        ctx.root_id()
+            .is_none_or(|root| run.root.as_ref() == Some(root))
+            && (ctx.principal() == &run.caller || ctx.principal_kind() == PrincipalKind::Human)
+    })
+    .ok_or_else(|| not_found("eval_suite_run", id).into())
 }
 
 pub fn read_run(
@@ -1306,7 +1356,7 @@ impl CommandHandler for Service {
         };
         let plan = env.read(|read| {
             visible(ctx, &request.project_id, read.projects())?;
-            self.plan(read, &request, ctx, false)
+            self.plan(read, &request, ctx, None)
         })?;
         Ok(Some(Prepared::new(plan)))
     }
@@ -1369,7 +1419,7 @@ impl QueryHandler for Service {
                         &i.max_tokens,
                         i.limit_micro_usd.as_ref(),
                     )?;
-                    let plan = self.plan(read, &request, ctx, false)?;
+                    let plan = self.plan(read, &request, ctx, None)?;
                     (
                         &i.project_id,
                         OperationResult::EvalsSuiteRunEstimate {

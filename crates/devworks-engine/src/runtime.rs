@@ -1045,22 +1045,20 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         Some((git.canonical, files))
     });
     let mut use_cases = use_cases;
-    if let Some(router) = use_cases.inference_router() {
-        let suite_service = Arc::new(devworks_core::services::evals::runs::Service::new(
-            ids.clone(),
-            router,
-            suite_git.is_some() && config.providers.is_some(),
-            store.clone(),
-            artifacts.clone(),
-        ));
-        suite_worker.install_service(suite_service.clone());
-        for operation in devworks_core::services::evals::runs::OPERATIONS {
-            use_cases.register(
-                operation,
-                Some(suite_service.clone()),
-                Some(suite_service.clone()),
-            );
-        }
+    let suite_service = Arc::new(devworks_core::services::evals::runs::Service::new(
+        ids.clone(),
+        use_cases.inference_router(),
+        suite_git.is_some() && config.providers.is_some(),
+        store.clone(),
+        artifacts.clone(),
+    ));
+    suite_worker.install_service(suite_service.clone());
+    for operation in devworks_core::services::evals::runs::OPERATIONS {
+        use_cases.register(
+            operation,
+            Some(suite_service.clone()),
+            Some(suite_service.clone()),
+        );
     }
     let use_cases = use_cases
         .with_evals(eval_service.clone())
@@ -3133,6 +3131,14 @@ impl Runtime {
         source: Arc<dyn crate::evals::runs::SuiteBuildSource>,
     ) -> bool {
         self.suite_worker.install_builds(source)
+    }
+
+    /// Install the trusted host's verified managed worker source.
+    pub fn install_suite_managed_source(
+        self: &Arc<Self>,
+        source: Arc<dyn crate::evals::runs::SuiteManagedSource>,
+    ) -> bool {
+        self.suite_worker.install_managed(self, source)
     }
 
     pub fn rubric_reviews(&self) -> crate::evals::rubric::RubricReviews {

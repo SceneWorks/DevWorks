@@ -39,6 +39,7 @@ impl devworks_core::ports::AuthorityPort for JobAuthority {
 enum Answer {
     Text(&'static str),
     Paid(&'static str),
+    Refuse,
     PaidAfter(&'static str, Arc<std::sync::atomic::AtomicBool>),
     Tool {
         name: &'static str,
@@ -137,6 +138,15 @@ impl StreamingHttp for JobWire {
                     "function":{"name":name,"arguments":arguments}}]}),
                 "tool_calls",
             ),
+            Answer::Refuse => {
+                return Ok(Box::new(AgentStream {
+                    head: ResponseHead {
+                        status: 400,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                    },
+                    body: Some(br#"{"error":{"message":"fixture refused the request"}}"#.to_vec()),
+                }));
+            }
             Answer::Block => return Ok(Box::new(BlockedStream { head })),
             Answer::BlockUnsent => {
                 wait_cancelled(cancel);
