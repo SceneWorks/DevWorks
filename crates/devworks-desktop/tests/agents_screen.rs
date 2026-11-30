@@ -148,9 +148,13 @@ fn the_agents_screen_lists_a_coordinator_and_workers_and_opens_their_transcripts
 
     let mut h = harness(shell(&engine, &root, Script::default()), 1500.0, 1000.0);
     settle(&mut h);
-    h.state_mut().select_project(Some(pid.clone()));
-    h.state_mut().navigate(Route::Agents);
-    settle(&mut h);
+    click(&mut h, Role::Link, "Worker reviewer · ready");
+    assert_eq!(h.state().route(), Route::Agents);
+    assert_eq!(h.state().selected_project(), Some(pid.as_str()));
+    assert_eq!(
+        h.state().route_memory(Route::Agents).selection.as_deref(),
+        Some(agents[2].id.0.as_str())
+    );
     assert!(
         !has_text(&h, "Not available in this build"),
         "the placeholder is gone"

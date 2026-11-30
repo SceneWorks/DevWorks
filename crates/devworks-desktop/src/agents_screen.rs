@@ -423,7 +423,7 @@ impl AgentsScreen {
 }
 
 /// Coordinator (no parent) or worker.
-fn kind(a: &AgentSummary) -> &'static str {
+pub(crate) fn kind(a: &AgentSummary) -> &'static str {
     if a.parent_id.is_none() {
         "Coordinator"
     } else {
@@ -443,7 +443,7 @@ fn step_label(s: &RootSnapshot) -> &'static str {
     }
 }
 
-fn state_label(s: &OperationState) -> &'static str {
+pub(crate) fn state_label(s: &OperationState) -> &'static str {
     match s {
         OperationState::IntentRecorded => "ready",
         OperationState::Dispatching => "working",

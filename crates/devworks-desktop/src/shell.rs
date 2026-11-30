@@ -586,6 +586,17 @@ impl Shell {
             match effect {
                 Effect::Navigate(route) => self.navigate(route),
                 Effect::OpenWork(id) => self.open_work(&id),
+                Effect::OpenAgent {
+                    project,
+                    assignment,
+                } => {
+                    self.select_project(Some(project));
+                    let view = self.routes.entry(Route::Agents).or_default();
+                    view.tab = 0;
+                    view.filter.clear();
+                    view.selection = Some(assignment);
+                    self.navigate(Route::Agents);
+                }
                 Effect::OpenSession(id) => self.open_session(id),
                 Effect::LoadProjects => self.load_projects(),
                 Effect::LoadRepositories => self.load_repositories(),

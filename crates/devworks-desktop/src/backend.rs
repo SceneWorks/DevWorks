@@ -502,6 +502,7 @@ pub enum TaskOutput {
     },
     /// The saved status of a workspace reply.
     WorkspaceReplyStatus(Option<devworks_engine::WorkspaceReplyStatus>),
+    CurrentSummary(Box<crate::chat::current::Summary>),
     /// An authorized, volatile provider response snapshot.
     TextPreview(Option<devworks_engine::providers::live::LiveTurn>),
     /// Exact original document text or a completed local export.
