@@ -1,5 +1,6 @@
 """Use native input on the Updates panel of the disposable Linux desktop."""
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +22,7 @@ def walk(node):
 def wait_for(app, condition, message, timeout=45):
     deadline = time.monotonic() + timeout
     names = []
+    seen = set()
     while time.monotonic() < deadline:
         if app.poll() is not None:
             raise RuntimeError(f"desktop exited early: {app.returncode}")
@@ -30,10 +32,11 @@ def wait_for(app, condition, message, timeout=45):
             if found:
                 return found
             names = [node.get_name() for node in nodes if node.get_name()]
+            seen.update(names)
         except GLib.Error:
             pass  # accessibility nodes can disappear while the application repaints
         time.sleep(0.25)
-    raise AssertionError(f"{message}; visible names: {names[-80:]}")
+    raise AssertionError(f"{message}; earlier names: {sorted(seen - set(names))[-30:]}; visible names: {names[-80:]}")
 
 
 def click(node):
@@ -41,7 +44,19 @@ def click(node):
     if box.width < 1 or box.height < 1:
         raise AssertionError(f"control outside viewport: {node.get_name()}")
     subprocess.run(["xdotool", "mousemove", str(box.x + box.width // 2),
-                    str(box.y + box.height // 2), "click", "1"], check=True)
+                    str(box.y + box.height // 2), "sleep", "0.08", "mousedown", "1",
+                    "sleep", "0.08", "mouseup", "1"], check=True)
+
+
+def entry_value(node):
+    entry = node.get_text_iface()
+    return Atspi.Text.get_text(entry, 0, Atspi.Text.get_character_count(entry)) if entry else None
+
+
+def activate(node):
+    action = node.get_action_iface()
+    if action is None or not action.do_action(0):
+        raise AssertionError(f"Could not activate {node.get_name()} through the desktop accessibility interface")
 
 
 def main():
@@ -83,12 +98,19 @@ def main():
                     ordered.append(min(nearby, key=lambda item: item[0])[1])
                 return ordered
 
-            edits = wait_for(app, fields, "evaluation form fields")
-            for node, value in zip(edits, [(root / "project-id").read_text(),
-                                           "build-qualification-model", "development-suite"], strict=True):
+            expected = [(root / "project-id").read_text(), "build-qualification-model", "development-suite"]
+            for index, value in enumerate(expected):
+                node = wait_for(app, fields, "evaluation form fields")[index]
                 click(node)
+                subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], check=True)
                 subprocess.run(["xdotool", "type", "--clearmodifiers", value], check=True)
-            click(name("Run paired evaluation"))
+
+                def entered(nodes):
+                    entries = fields(nodes)
+                    return entries is not None and entry_value(entries[index]) == value
+
+                wait_for(app, entered, f"evaluation field {index + 1} received its exact value", 10)
+            activate(name("Run paired evaluation"))
             name("completion (target) · inconclusive", 160)
             for arm in ["Baseline", "Candidate"]:
                 wait_for(app, lambda nodes: any(n.get_name() == arm + " · 2 runs · 2 of 2 eligible observations graded"
@@ -106,6 +128,13 @@ def main():
         app.wait(timeout=20)
         if app.returncode:
             raise RuntimeError(f"desktop exited with {app.returncode}")
+    except (AssertionError, RuntimeError):
+        database = root / "profile/workspace.sqlite"
+        if database.is_file():
+            with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+                for kind, count in db.execute("SELECT evidence_key, COUNT(*) FROM eval_evidence WHERE evidence_key='trial/receipt' GROUP BY evidence_key"):
+                    print(f"Native evaluation rows {kind}: {count}", flush=True)
+        raise
     finally:
         if app.poll() is None:
             app.terminate()

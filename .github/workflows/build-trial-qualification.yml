@@ -29,6 +29,10 @@ jobs:
     # This image ships AppArmor’s Bubblewrap profile and supports disabled nested namespaces.
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.signed_stage && '["signed-stage"]' || '["managed", "signed-stage"]') }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -44,26 +48,26 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
       - name: Qualify the native namespace, descriptor, network, and cancellation controls
-        if: ${{ !inputs.signed_stage }}
+        if: ${{ matrix.lane == 'managed' }}
         run: python3 -I tools/ci/build-trial/qualify.py --host-preflight
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
         with:
           shared-key: test-desktop
           save-if: 'false'
       - name: Verify the desktop runtime drives native process pipes
-        if: ${{ !inputs.signed_stage }}
+        if: ${{ matrix.lane == 'managed' }}
         run: cargo test --locked -p devworks-engine --test providers build_trials::native_runtime_drives_qualification_process_pipes -- --exact
       - name: Run the two managed binaries through native trials and paired comparison
-        if: ${{ !inputs.signed_stage }}
+        if: ${{ matrix.lane == 'managed' }}
         run: python3 -I tools/ci/build-trial/qualify.py
       - name: Install the signed update desktop test dependencies
         id: signed_dependencies
-        if: ${{ !cancelled() && hashFiles('tools/ci/build-trial/signed_stage.py') != '' && (github.event_name == 'push' || inputs.signed_stage) }}
+        if: ${{ matrix.lane == 'signed-stage' && hashFiles('tools/ci/build-trial/signed_stage.py') != '' }}
         run: |
           sudo apt-get install -y --no-install-recommends \
             at-spi2-core dbus-daemon dconf-gsettings-backend dconf-service gir1.2-atspi-2.0 \
             gsettings-desktop-schemas libglib2.0-bin libxkbcommon-x11-0 mesa-vulkan-drivers \
             openbox openssl python3-gi xauth xdotool xvfb
       - name: Verify the signed update through the installed desktop review
-        if: ${{ !cancelled() && steps.signed_dependencies.outcome == 'success' }}
+        if: ${{ matrix.lane == 'signed-stage' && steps.signed_dependencies.outcome == 'success' }}
         run: python3 -I tools/ci/build-trial/signed_stage.py
