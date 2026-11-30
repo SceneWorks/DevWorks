@@ -150,12 +150,23 @@ fn assert_agent_eval_tools(engine: &Engine) {
     use devworks_core::{
         context::{HostIngress, PrincipalKind},
         ports::storage::{NewPrincipalBinding, StorageError},
-        protocol::{ActorId, Counter, Revision},
+        protocol::{
+            ActorId, Counter, DomainErrorCode, ProjectId, Revision,
+            results::{DomainQueryReply, OperationResult},
+        },
         settings::catalog::AgentRole,
     };
     let runtime = engine.host().runtime();
     let store = runtime.store();
     let user = engine.host().user().clone();
+    let project = ProjectId(Id::new("eval-project").unwrap());
+    devworks_test_support::seed::rows(
+        &**store,
+        &[devworks_test_support::seed::ProjectSeed::new(project.0.as_str()).name("Eval project")],
+        &[],
+    )
+    .unwrap();
+    let bound_project = project.clone();
     let agent = ActorId(Id::new("eval-native-agent").unwrap());
     let actor = agent.clone();
     run_write(&**store, WriteOptions::fixture(), move |tx| {
@@ -168,7 +179,7 @@ fn assert_agent_eval_tools(engine: &Engine) {
                 actor,
                 kind: PrincipalKind::Agent,
                 role: Some(AgentRole::WorkspaceCoordinator),
-                project_id: None,
+                project_id: Some(bound_project),
                 tool_families: Some(vec!["evals".into(), "approvals".into()]),
                 bound_by: user.principal().clone(),
             },
@@ -178,14 +189,16 @@ fn assert_agent_eval_tools(engine: &Engine) {
         .map_err(|error| StorageError::InvalidRecord(format!("{error:?}")))
     })
     .unwrap();
-    let ctx = HostIngress::new(&**store).context(
-        agent,
-        PrincipalKind::Agent,
-        Id::new("eval-agent-invocation").unwrap(),
-        Id::new("eval-agent-ingress").unwrap(),
-        Counter::new(store.info().restore_epoch).unwrap(),
-        Revision::new(1).unwrap(),
-    );
+    let ctx = HostIngress::new(&**store)
+        .context(
+            agent,
+            PrincipalKind::Agent,
+            Id::new("eval-agent-invocation").unwrap(),
+            Id::new("eval-agent-ingress").unwrap(),
+            Counter::new(store.info().restore_epoch).unwrap(),
+            Revision::new(1).unwrap(),
+        )
+        .with_lineage(Some(project.clone()), None, None);
     let tools = runtime
         .providers()
         .unwrap()
@@ -208,4 +221,29 @@ fn assert_agent_eval_tools(engine: &Engine) {
     ] {
         assert!(!tools.iter().any(|tool| tool.wire_name == name), "{name}");
     }
+    let request = |project: Option<&ProjectId>| {
+        let mut body =
+            json!({"kind":"evals.suite_results","suiteId":"recorded-text","page":{"limit":1}});
+        if let Some(project) = project {
+            body["projectId"] = json!(project);
+        }
+        json!({"mode":"Query","protocol":"1.0-draft.1","schemaRevision":41,"queryId":"native-agent-eval-results","body":body}).to_string()
+    };
+    assert!(matches!(
+        runtime
+            .query(
+                &ctx,
+                "evals.suite_results",
+                request(Some(&project)).as_bytes()
+            )
+            .unwrap(),
+        DomainQueryReply::Result {
+            result: OperationResult::EvalsSuiteResults { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        runtime.query(&ctx, "evals.suite_results", request(None).as_bytes()).unwrap(),
+        DomainQueryReply::Rejected { fault, .. } if fault.code == DomainErrorCode::PermissionDenied
+    ));
 }
