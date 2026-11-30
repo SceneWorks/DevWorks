@@ -1724,11 +1724,7 @@ fn receipt(
         );
     }
     let field_model = arm.subject_field == SubjectField::Model;
-    let subject_content = if let Some(bound) = &m.tier {
-        bound.content.clone()
-    } else if let Some(bound) = &m.instruction {
-        bound.content.clone()
-    } else if let Some(build) = &m.build {
+    let subject_content = if let Some(build) = &m.build {
         build.artifact.sha256.clone()
     } else if let Some(bound) = &m.tier {
         bound.content.clone()
