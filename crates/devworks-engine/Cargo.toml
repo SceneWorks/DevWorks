@@ -35,7 +35,7 @@ scip = "=0.10.0"
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "=1.54.1", default-features = false, features = ["sync", "time", "rt", "macros", "process", "net", "io-util"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
 
 # Integration tests compose the real SQLite adapter (STORE-11).
 [dev-dependencies]

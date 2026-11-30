@@ -16,6 +16,7 @@ on:
       - crates/devworks-desktop/src/host.rs
       - crates/devworks-desktop/src/main.rs
       - crates/devworks-desktop/tests/production_build_identity.rs
+      - crates/devworks-engine/Cargo.toml
       - crates/devworks-engine/src/trials/**
       - crates/devworks-engine/src/bin/devworks-trial-worker.rs
       - crates/devworks-engine/src/evals/runs.rs
