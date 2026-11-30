@@ -12,7 +12,10 @@ use devworks_core::{
         trial::{BuildArm, SubjectRevision, TrialReceipt, load_receipt},
     },
 };
-use devworks_engine::trials::{FrozenTrial, build::BuildTrials};
+use devworks_engine::{
+    evals::runs::SuiteManagedSource,
+    trials::{FrozenTrial, build::BuildTrials},
+};
 use std::path::Path;
 
 fn sha256(bytes: &[u8]) -> Digest {
@@ -74,6 +77,93 @@ fn native_task(
         Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
     );
     (builds, task)
+}
+
+struct QualifiedSuiteWorker {
+    project: ProjectId,
+    source: AssignmentId,
+    cases: Vec<Digest>,
+    builds: BuildTrials,
+    task: ArtifactRef,
+}
+
+impl SuiteManagedSource for QualifiedSuiteWorker {
+    fn prepare(
+        &self,
+        trial: &InvocationContext,
+        _proposal: &Id,
+        assignment: &AssignmentId,
+        case: &Digest,
+    ) -> Result<(BuildTrials, (BuildArm, ArtifactRef)), StorageError> {
+        if trial.project_id() != Some(&self.project)
+            || assignment != &self.source
+            || !self.cases.contains(case)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok((
+            self.builds.clone(),
+            (BuildArm::Candidate, self.task.clone()),
+        ))
+    }
+}
+
+async fn automatic_suite(
+    f: &Fx,
+    app: &Arc<devworks_engine::Runtime>,
+    worker: QualifiedSuiteWorker,
+    cases: &[FrozenTrial],
+) {
+    use super::super::scheduled_inference::{job_command, seed_text_in};
+    use devworks_core::services::evals::runs;
+    let artifacts: Vec<_> = cases
+        .iter()
+        .zip(["managed-case-a", "managed-case-b"])
+        .map(|(case, id)| {
+            seed_text_in(
+                f,
+                id,
+                None,
+                &serde_json::to_string(case.private_snapshot()).unwrap(),
+                true,
+            )
+        })
+        .collect();
+    approved_suite_cases_with_artifacts(f, cases, "held-out-origin", artifacts);
+    job_command(
+        f,
+        app,
+        runs::CONFIGURE,
+        "enable-auto-managed-suite",
+        41,
+        json!({
+            "projectId":worker.project,"suiteId":"managed-suite","expectedRevision":"1",
+            "enabled":true,"autoRunProposals":true,"modelId":"watch-model","repetitions":"1",
+            "maxTokens":"4096","limitMicroUsd":"10000000","managedAssignmentId":worker.source
+        }),
+    );
+    assert!(app.install_suite_managed_source(Arc::new(worker)));
+    let proposal = stage(f, app, &f.agent);
+    use super::super::scheduled_inference::suite_runs::{wait_eval, wait_proposal_run};
+    let run = wait_proposal_run(f, &json!(proposal), "4").await;
+    let output = wait_eval(f, app, &run).await;
+    assert_eq!(output["state"], "Complete", "{output}");
+    assert_eq!(output["estimate"]["monetaryComplete"], false, "{output}");
+    assert_eq!(output["trialIds"].as_array().unwrap().len(), 4, "{output}");
+    assert!(
+        output["usage"]["estimatedMicroUsd"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0,
+        "{output}"
+    );
+    let review = preview(f, app, &f.user, &proposal);
+    assert_eq!(
+        review["reviewedContent"]["evaluation"]["overrideRequired"], false,
+        "{review}"
+    );
 }
 
 fn preview(
@@ -252,13 +342,14 @@ fn native_managed_policy_pair_reaches_the_current_settings_approval() {
         .unwrap();
     runtime.block_on(Box::pin(async {
         for worker in [false, true] {
-            qualify(Path::new(&path), worker).await;
+            qualify(Path::new(&path), worker, false).await;
         }
+        qualify(Path::new(&path), false, true).await;
     }));
     println!("native managed primary and delegated pairs reached settings approval");
 }
 
-async fn qualify(directory: &Path, worker: bool) {
+async fn qualify(directory: &Path, worker: bool, automatic: bool) {
     use devworks_engine::trials::native::{SubjectField, TrialArm};
     let h = Harness::new();
     let evaluator = sha256(&std::fs::read("/proc/self/exe").unwrap()); // dev-host: allow-path kernel identity of the running test executable
@@ -286,6 +377,18 @@ async fn qualify(directory: &Path, worker: bool) {
         f.h.clock(),
         f.h.ids.clone(),
     )));
+    if automatic {
+        ports.git = Some(devworks_engine::git::GitComposition {
+            config: devworks_core::services::git::GitConfig {
+                filesystem: Some(Arc::new(devworks_adapters::fs::NativeFilesystem::new())),
+                transport: Some(Arc::new(
+                    devworks_adapters::git_transport::NativeGitTransportFiles,
+                )),
+                ..Default::default()
+            },
+            github_http: None,
+        });
+    }
     let app = Arc::new(boot(ports).await.unwrap());
     let project = ProjectId(id("project-a"));
     let owner = f
@@ -387,6 +490,24 @@ async fn qualify(directory: &Path, worker: bool) {
         })
         .unwrap()
     });
+    let (builds, task) = native_task(&app, &owner, &project, directory, &cases);
+    if automatic {
+        automatic_suite(
+            &f,
+            &app,
+            QualifiedSuiteWorker {
+                project,
+                source: assignment,
+                cases: cases.iter().map(FrozenTrial::case_identity).collect(),
+                builds,
+                task,
+            },
+            &cases,
+        )
+        .await;
+        app.shutdown().await;
+        return;
+    }
     let measurement = approved_suite_cases(&f, &cases, "held-out-origin");
     let proposal = stage(&f, &app, &f.agent);
     let untested = preview(&f, &app, &f.user, &proposal);
@@ -394,7 +515,6 @@ async fn qualify(directory: &Path, worker: bool) {
         untested["reviewedContent"]["evaluation"]["overrideRequired"],
         true
     );
-    let (builds, task) = native_task(&app, &owner, &project, directory, &cases);
     let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join("git"))
         .find(|p| p.is_file())
