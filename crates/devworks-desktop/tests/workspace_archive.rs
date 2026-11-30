@@ -72,7 +72,34 @@ fn archive_command(
     b.workspace_archive_command(operation, input, b.control_epoch())
 }
 
+fn wait_for_backup_reply(root: &Root, b: &dyn Backend, frame: &[u8]) {
+    let command: serde_json::Value = serde_json::from_slice(frame).unwrap();
+    let query = json!({
+        "protocol": ops::PROTOCOL,
+        "queryId": b.token("workspace-backup-reply"),
+        "query": {"kind": "history.command_receipt", "requestKey": command["requestKey"]},
+    })
+    .to_string();
+    wait_progressing(
+        root,
+        "publishing the backup command reply",
+        || match ops::query_result(b.query("history.command_receipt", query.as_bytes())) {
+            Ok(_) => Ok(()),
+            Err(ops::Failure::Refused(fault))
+                if fault
+                    .target_kind
+                    .as_ref()
+                    .is_some_and(|kind| kind.0 == "receipt_reply_artifact") =>
+            {
+                Err("backup command reply is still queued".to_owned())
+            }
+            other => panic!("could not read the backup command reply: {other:?}"),
+        },
+    );
+}
+
 fn accepted_backup(
+    root: &Root,
     b: &dyn Backend,
     destination: &Path,
 ) -> (devworks_core::protocol::OperationId, Vec<u8>) {
@@ -87,6 +114,9 @@ fn accepted_backup(
                 if remaining > 0
                     && fault.code == devworks_core::protocol::DomainErrorCode::SourceChanged =>
             {
+                // Receipt publication can advance the workspace sequence after this refusal.
+                // Let that write settle before selecting the next exact checkpoint.
+                wait_for_backup_reply(root, b, &frame);
                 remaining -= 1;
             }
             Err(error) => panic!("{error:?}: {observed}"),
@@ -165,13 +195,28 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     wait_for_screen_help(&app, &root, "code-exploration", "code-exploration");
     let destination = root.dir("export");
 
+    let stale = make_backup(b, &destination);
     let unconfirmed = make_backup(b, &destination);
     assert!(matches!(
         b.command("workspace.backup", &unconfirmed),
         Ok(CommandReply::Recorded { receipt, .. }) if matches!(receipt.decision, DomainDecision::Refused{..})
     ));
+    wait_for_backup_reply(&root, b, &unconfirmed);
 
-    let (op, backup) = accepted_backup(b, &destination);
+    // The refusal and its durable reply advanced the sequence after the first folder selection.
+    let stale_outcome = archive_command(b, "workspace.backup", &stale);
+    assert!(matches!(
+        stale_outcome,
+        Ok(CommandReply::Recorded { receipt, .. }) if matches!(
+            &receipt.decision,
+            DomainDecision::Refused { fault }
+                if fault.code == devworks_core::protocol::DomainErrorCode::SourceChanged
+                    && fault.target_kind.as_ref().is_some_and(|kind| kind.0 == "workspace-checkpoint")
+        )
+    ));
+    wait_for_backup_reply(&root, b, &stale);
+
+    let (op, backup) = accepted_backup(&root, b, &destination);
     let record = published_backup(b, &root);
     assert!(record.manifest.is_some());
     assert!(matches!(
@@ -528,7 +573,7 @@ fn cross_profile_restore_installs_graph_capture_without_an_artifact_version() {
     wait_for_screen_help(&app, &source, "code-exploration", "code-exploration");
     let export = source.dir("export");
     let backend = app.backend();
-    let (op, _) = accepted_backup(backend.as_ref(), &export);
+    let (op, _) = accepted_backup(&source, backend.as_ref(), &export);
     let bundle = export.join(format!("devworks-backup-{}", op.0.as_str()));
     published_backup(backend.as_ref(), &source);
     assert!(
