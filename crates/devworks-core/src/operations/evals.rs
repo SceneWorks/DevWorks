@@ -303,6 +303,47 @@ impl Revisioned for SuiteRunEvidenceInput {
     fn retain_revision(&mut self, _: u32) {}
 }
 
+/// `evals.suite_run_history` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunHistoryInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_revision: Option<Revision>,
+    pub page: PageRequest,
+}
+impl Check for SuiteRunHistoryInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunHistoryInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_run_policy` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunPolicyInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+}
+impl Check for SuiteRunPolicyInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunPolicyInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
 /// `evals.suite_run_estimate` Query input.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -329,24 +370,6 @@ impl Check for SuiteRunEstimateInput {
     }
 }
 impl Revisioned for SuiteRunEstimateInput {
-    fn retain_revision(&mut self, _: u32) {}
-}
-
-/// `evals.suite_run_policy` Query input.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SuiteRunPolicyInput {
-    pub project_id: ProjectId,
-    pub suite_id: Id,
-}
-impl Check for SuiteRunPolicyInput {
-    fn check(&self) -> Result<(), String> {
-        self.project_id.check()?;
-        self.suite_id.check()?;
-        Ok(())
-    }
-}
-impl Revisioned for SuiteRunPolicyInput {
     fn retain_revision(&mut self, _: u32) {}
 }
 
@@ -511,10 +534,12 @@ pub enum Input {
     SuiteResults(SuiteResultsInput),
     /// `evals.suite_run_evidence` (Query).
     SuiteRunEvidence(SuiteRunEvidenceInput),
-    /// `evals.suite_run_estimate` (Query).
-    SuiteRunEstimate(SuiteRunEstimateInput),
+    /// `evals.suite_run_history` (Query).
+    SuiteRunHistory(SuiteRunHistoryInput),
     /// `evals.suite_run_policy` (Query).
     SuiteRunPolicy(SuiteRunPolicyInput),
+    /// `evals.suite_run_estimate` (Query).
+    SuiteRunEstimate(SuiteRunEstimateInput),
     /// `evals.start_suite_run` (Command).
     StartSuiteRun(StartSuiteRunInput),
     /// `evals.suite_run` (Query).
@@ -542,8 +567,9 @@ impl Input {
             Self::McpResults(_) => "evals.mcp_results",
             Self::SuiteResults(_) => "evals.suite_results",
             Self::SuiteRunEvidence(_) => "evals.suite_run_evidence",
-            Self::SuiteRunEstimate(_) => "evals.suite_run_estimate",
+            Self::SuiteRunHistory(_) => "evals.suite_run_history",
             Self::SuiteRunPolicy(_) => "evals.suite_run_policy",
+            Self::SuiteRunEstimate(_) => "evals.suite_run_estimate",
             Self::StartSuiteRun(_) => "evals.start_suite_run",
             Self::SuiteRun(_) => "evals.suite_run",
             Self::ScheduleSuiteRun(_) => "evals.schedule_suite_run",
@@ -566,8 +592,9 @@ impl Input {
             Self::McpResults(_) => Mode::Query,
             Self::SuiteResults(_) => Mode::Query,
             Self::SuiteRunEvidence(_) => Mode::Query,
-            Self::SuiteRunEstimate(_) => Mode::Query,
+            Self::SuiteRunHistory(_) => Mode::Query,
             Self::SuiteRunPolicy(_) => Mode::Query,
+            Self::SuiteRunEstimate(_) => Mode::Query,
             Self::StartSuiteRun(_) => Mode::Command,
             Self::SuiteRun(_) => Mode::Query,
             Self::ScheduleSuiteRun(_) => Mode::Command,
@@ -591,8 +618,9 @@ impl Input {
             Self::McpResults(i) => serde_json::to_value(i),
             Self::SuiteResults(i) => serde_json::to_value(i),
             Self::SuiteRunEvidence(i) => serde_json::to_value(i),
-            Self::SuiteRunEstimate(i) => serde_json::to_value(i),
+            Self::SuiteRunHistory(i) => serde_json::to_value(i),
             Self::SuiteRunPolicy(i) => serde_json::to_value(i),
+            Self::SuiteRunEstimate(i) => serde_json::to_value(i),
             Self::StartSuiteRun(i) => serde_json::to_value(i),
             Self::SuiteRun(i) => serde_json::to_value(i),
             Self::ScheduleSuiteRun(i) => serde_json::to_value(i),

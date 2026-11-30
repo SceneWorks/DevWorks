@@ -15,7 +15,7 @@ import threading
 import tomllib
 
 # A reviewed predecessor must have the same ordered migration ledger for rollback.
-BASE = "fbf3d976345b56a5970d4d01e90be4541ac8a700"
+BASE = "d5956757d2d9b5a6b19a7d7fa30d7eaa49123a26"
 HERE = Path(__file__).resolve().parent
 qualify = runpy.run_path(str(HERE / "qualify.py"))
 

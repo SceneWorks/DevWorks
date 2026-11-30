@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 415] = [
+pub(super) static CATALOG: [OperationDescriptor; 417] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -11366,6 +11366,60 @@ pub(super) static CATALOG: [OperationDescriptor; 415] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "evals.suite_run_history",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_run_history",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_run_history",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteRunHistoryInput",
+            decode: decode_evals_suite_run_history_query,
+            input_schema: schema_of::<ops::evals::SuiteRunHistoryInput>,
+        }],
+        result_type: "EvalSuiteRunHistoryPage",
+        result_schema: schema_of::<EvalSuiteRunHistoryPage>,
+        completion: false,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.suite_run_policy",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_run_policy",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_run_policy",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteRunPolicyInput",
+            decode: decode_evals_suite_run_policy_query,
+            input_schema: schema_of::<ops::evals::SuiteRunPolicyInput>,
+        }],
+        result_type: "EvalSuiteRunPolicyStatus",
+        result_schema: schema_of::<EvalSuiteRunPolicyStatus>,
+        completion: false,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
         name: "evals.suite_run_estimate",
         family: "evals",
         owner: "EvaluationService",
@@ -12092,16 +12146,18 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "evals.mcp_results" => Some(402),
         "evals.suite_results" => Some(403),
         "evals.suite_run_evidence" => Some(404),
-        "evals.suite_run_estimate" => Some(405),
-        "evals.start_suite_run" => Some(406),
-        "evals.suite_run" => Some(407),
-        "evals.schedule_suite_run" => Some(408),
-        "evals.configure_suite_runs" => Some(409),
-        "evals.skill_delivery_report" => Some(410),
-        "watch.create" => Some(411),
-        "watch.list" => Some(412),
-        "watch.inspect" => Some(413),
-        "watch.cancel" => Some(414),
+        "evals.suite_run_history" => Some(405),
+        "evals.suite_run_policy" => Some(406),
+        "evals.suite_run_estimate" => Some(407),
+        "evals.start_suite_run" => Some(408),
+        "evals.suite_run" => Some(409),
+        "evals.schedule_suite_run" => Some(410),
+        "evals.configure_suite_runs" => Some(411),
+        "evals.skill_delivery_report" => Some(412),
+        "watch.create" => Some(413),
+        "watch.list" => Some(414),
+        "watch.inspect" => Some(415),
+        "watch.cancel" => Some(416),
         _ => None,
     }
 }
@@ -16444,6 +16500,30 @@ fn decode_evals_suite_run_evidence_query(
         revision,
         v,
         |i| OperationInput::Evals(ops::evals::Input::SuiteRunEvidence(i)),
+    )
+}
+fn decode_evals_suite_run_history_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteRunHistoryInput>(
+        "evals.suite_run_history",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteRunHistory(i)),
+    )
+}
+fn decode_evals_suite_run_policy_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteRunPolicyInput>(
+        "evals.suite_run_policy",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteRunPolicy(i)),
     )
 }
 fn decode_evals_suite_run_estimate_query(

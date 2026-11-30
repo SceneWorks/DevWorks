@@ -8883,6 +8883,38 @@
       ],
       "type": "object"
     },
+    "EvalSuiteExceptionOverlay": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "$ref": "#/$defs/List_EvalDeterministicCheck_0_128"
+        },
+        "exceptions": {
+          "$ref": "#/$defs/List_EvalAcceptedException_0_128"
+        },
+        "latestRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "sourceRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "suiteId": {
+          "$ref": "#/$defs/Id"
+        },
+        "suiteRevision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "suiteId",
+        "sourceRevision",
+        "suiteRevision",
+        "latestRevision",
+        "checks",
+        "exceptions"
+      ],
+      "type": "object"
+    },
     "EvalSuiteOrigin": {
       "oneOf": [
         {
@@ -9159,6 +9191,16 @@
               "type": "null"
             }
           ]
+        },
+        "relatedExceptions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvalSuiteExceptionOverlay"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -9425,6 +9467,80 @@
           "type": "object"
         }
       ]
+    },
+    "EvalSuiteRunHistoryItem": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "expectedTrials": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "recordedReports": {
+          "$ref": "#/$defs/Counter"
+        },
+        "rubricRuns": {
+          "$ref": "#/$defs/Counter"
+        },
+        "state": {
+          "$ref": "#/$defs/EvalSuiteRunState"
+        },
+        "suiteRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "trialFailed": {
+          "$ref": "#/$defs/Counter"
+        },
+        "trialPassed": {
+          "$ref": "#/$defs/Counter"
+        },
+        "trialUnavailable": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "id",
+        "createdAtMs",
+        "suiteRevision",
+        "state",
+        "trialPassed",
+        "trialFailed",
+        "trialUnavailable",
+        "expectedTrials",
+        "rubricRuns",
+        "recordedReports"
+      ],
+      "type": "object"
+    },
+    "EvalSuiteRunHistoryPage": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_EvalSuiteRunHistoryItem_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "hasMore"
+      ],
+      "type": "object"
     },
     "EvalSuiteRunPolicy": {
       "additionalProperties": false,
@@ -14204,6 +14320,14 @@
     "List_EvalSuiteResult_0_500": {
       "items": {
         "$ref": "#/$defs/EvalSuiteResult"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_EvalSuiteRunHistoryItem_0_500": {
+      "items": {
+        "$ref": "#/$defs/EvalSuiteRunHistoryItem"
       },
       "maxItems": 500,
       "minItems": 0,
@@ -31691,6 +31815,24 @@
         },
         "value": {
           "$ref": "#/$defs/EvalSuiteRunEvidence"
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ],
+      "type": "object",
+      "x-since": 41
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "evals.suite_run_history",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/EvalSuiteRunHistoryPage"
         }
       },
       "required": [

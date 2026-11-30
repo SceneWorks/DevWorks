@@ -14862,14 +14862,98 @@ pub struct EvalSuiteResultsPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<Cursor>,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_exceptions: Option<EvalSuiteExceptionOverlay>,
 }
 impl Check for EvalSuiteResultsPage {
     fn check(&self) -> Result<(), String> {
         self.items.check()?;
         self.next_cursor.check()?;
         self.has_more.check()?;
+        self.related_exceptions.check()?;
         crate::protocol::rules::record(
             "EvalSuiteResultsPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteExceptionOverlay {
+    pub suite_id: Id,
+    pub source_revision: Revision,
+    pub suite_revision: Revision,
+    pub latest_revision: Revision,
+    pub checks: Items<EvalDeterministicCheck>,
+    pub exceptions: Items<EvalAcceptedException>,
+}
+impl Check for EvalSuiteExceptionOverlay {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.source_revision.check()?;
+        self.suite_revision.check()?;
+        self.latest_revision.check()?;
+        self.checks.check()?;
+        self.exceptions.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteExceptionOverlay",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunHistoryItem {
+    pub id: Id,
+    pub created_at_ms: Counter,
+    pub suite_revision: Revision,
+    pub state: EvalSuiteRunState,
+    pub trial_passed: Counter,
+    pub trial_failed: Counter,
+    pub trial_unavailable: Counter,
+    pub expected_trials: Counter,
+    pub rubric_runs: Counter,
+    pub recorded_reports: Counter,
+}
+impl Check for EvalSuiteRunHistoryItem {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.created_at_ms.check()?;
+        self.suite_revision.check()?;
+        self.state.check()?;
+        self.trial_passed.check()?;
+        self.trial_failed.check()?;
+        self.trial_unavailable.check()?;
+        self.expected_trials.check()?;
+        self.rubric_runs.check()?;
+        self.recorded_reports.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunHistoryItem",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunHistoryPage {
+    pub items: Rows<EvalSuiteRunHistoryItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalSuiteRunHistoryPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunHistoryPage",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())

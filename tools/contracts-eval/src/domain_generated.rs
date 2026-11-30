@@ -14953,14 +14953,98 @@ pub struct EvalSuiteResultsPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<Cursor>,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_exceptions: Option<EvalSuiteExceptionOverlay>,
 }
 impl Check for EvalSuiteResultsPage {
     fn check(&self) -> Result<(), String> {
         self.items.check()?;
         self.next_cursor.check()?;
         self.has_more.check()?;
+        self.related_exceptions.check()?;
         super::domain_rules::record(
             "EvalSuiteResultsPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteExceptionOverlay {
+    pub suite_id: Id,
+    pub source_revision: Revision,
+    pub suite_revision: Revision,
+    pub latest_revision: Revision,
+    pub checks: Items<EvalDeterministicCheck>,
+    pub exceptions: Items<EvalAcceptedException>,
+}
+impl Check for EvalSuiteExceptionOverlay {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.source_revision.check()?;
+        self.suite_revision.check()?;
+        self.latest_revision.check()?;
+        self.checks.check()?;
+        self.exceptions.check()?;
+        super::domain_rules::record(
+            "EvalSuiteExceptionOverlay",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunHistoryItem {
+    pub id: Id,
+    pub created_at_ms: Counter,
+    pub suite_revision: Revision,
+    pub state: EvalSuiteRunState,
+    pub trial_passed: Counter,
+    pub trial_failed: Counter,
+    pub trial_unavailable: Counter,
+    pub expected_trials: Counter,
+    pub rubric_runs: Counter,
+    pub recorded_reports: Counter,
+}
+impl Check for EvalSuiteRunHistoryItem {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.created_at_ms.check()?;
+        self.suite_revision.check()?;
+        self.state.check()?;
+        self.trial_passed.check()?;
+        self.trial_failed.check()?;
+        self.trial_unavailable.check()?;
+        self.expected_trials.check()?;
+        self.rubric_runs.check()?;
+        self.recorded_reports.check()?;
+        super::domain_rules::record(
+            "EvalSuiteRunHistoryItem",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunHistoryPage {
+    pub items: Rows<EvalSuiteRunHistoryItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalSuiteRunHistoryPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        super::domain_rules::record(
+            "EvalSuiteRunHistoryPage",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -24552,6 +24636,15 @@ pub enum DomainQuery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instance_index: Option<Counter>,
     },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_history")]
+    EvalsSuiteRunHistory {
+        project_id: ProjectId,
+        suite_id: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suite_revision: Option<Revision>,
+        page: PageRequest,
+    },
     #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suites")]
     EvalsSuites { page: PageRequest },
@@ -24780,6 +24873,7 @@ impl DomainQuery {
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuiteResults { .. } => "evals.suite_results",
             Self::EvalsSuiteRunEvidence { .. } => "evals.suite_run_evidence",
+            Self::EvalsSuiteRunHistory { .. } => "evals.suite_run_history",
             Self::EvalsSuites { .. } => "evals.suites",
             Self::EvalsSuite { .. } => "evals.suite",
             Self::EvalsSuiteHistory { .. } => "evals.suite_history",
@@ -26144,6 +26238,17 @@ impl Check for DomainQuery {
                 evidence_id.check()?;
                 instance_index.check()?;
             }
+            Self::EvalsSuiteRunHistory {
+                project_id,
+                suite_id,
+                suite_revision,
+                page,
+            } => {
+                project_id.check()?;
+                suite_id.check()?;
+                suite_revision.check()?;
+                page.check()?;
+            }
             Self::EvalsSuites { page } => {
                 page.check()?;
             }
@@ -26794,6 +26899,9 @@ impl Revisioned for DomainQuery {
                 Err("operation predates its introduction".into())
             }
             Self::EvalsSuiteRunEvidence { .. } if revision < 41 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsSuiteRunHistory { .. } if revision < 41 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
             Self::EvalsSuites { .. } if revision < 37 && alias.is_none() => {
@@ -33099,6 +33207,9 @@ pub enum OperationResult {
     #[schemars(extend("x-since" = 41))]
     #[serde(rename = "evals.suite_run_evidence")]
     EvalsSuiteRunEvidence { value: EvalSuiteRunEvidence },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_history")]
+    EvalsSuiteRunHistory { value: EvalSuiteRunHistoryPage },
     #[schemars(extend("x-since" = 37))]
     #[serde(rename = "evals.suites")]
     EvalsSuites { value: EvalSuitePage },
@@ -33621,6 +33732,7 @@ impl OperationResult {
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuiteResults { .. } => "evals.suite_results",
             Self::EvalsSuiteRunEvidence { .. } => "evals.suite_run_evidence",
+            Self::EvalsSuiteRunHistory { .. } => "evals.suite_run_history",
             Self::EvalsSuites { .. } => "evals.suites",
             Self::EvalsSuite { .. } => "evals.suite",
             Self::EvalsSuiteHistory { .. } => "evals.suite_history",
@@ -34043,6 +34155,7 @@ impl Check for OperationResult {
             Self::EvalsMcpResults { value } => value.check()?,
             Self::EvalsSuiteResults { value } => value.check()?,
             Self::EvalsSuiteRunEvidence { value } => value.check()?,
+            Self::EvalsSuiteRunHistory { value } => value.check()?,
             Self::EvalsSuites { value } => value.check()?,
             Self::EvalsSuite { value } => value.check()?,
             Self::EvalsSuiteHistory { value } => value.check()?,
@@ -34506,6 +34619,9 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSuiteRunEvidence { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunHistory { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSuites { .. } if revision < 37 && alias.is_none() => {

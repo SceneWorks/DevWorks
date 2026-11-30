@@ -881,11 +881,14 @@ pub enum OperationResult {
     #[serde(rename = "evals.suite_run_evidence")]
     EvalsSuiteRunEvidence { value: EvalSuiteRunEvidence },
     #[schemars(extend("x-since" = 41))]
-    #[serde(rename = "evals.suite_run_estimate")]
-    EvalsSuiteRunEstimate { value: EvalSuiteRunEstimate },
+    #[serde(rename = "evals.suite_run_history")]
+    EvalsSuiteRunHistory { value: EvalSuiteRunHistoryPage },
     #[schemars(extend("x-since" = 41))]
     #[serde(rename = "evals.suite_run_policy")]
     EvalsSuiteRunPolicy { value: EvalSuiteRunPolicyStatus },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_estimate")]
+    EvalsSuiteRunEstimate { value: EvalSuiteRunEstimate },
     #[schemars(extend("x-since" = 41))]
     #[serde(rename = "evals.start_suite_run")]
     EvalsStartSuiteRun { value: EvalSuiteRun },
@@ -1326,8 +1329,9 @@ impl OperationResult {
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuiteResults { .. } => "evals.suite_results",
             Self::EvalsSuiteRunEvidence { .. } => "evals.suite_run_evidence",
-            Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
+            Self::EvalsSuiteRunHistory { .. } => "evals.suite_run_history",
             Self::EvalsSuiteRunPolicy { .. } => "evals.suite_run_policy",
+            Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
             Self::EvalsStartSuiteRun { .. } => "evals.start_suite_run",
             Self::EvalsSuiteRun { .. } => "evals.suite_run",
             Self::EvalsScheduleSuiteRun { .. } => "evals.schedule_suite_run",
@@ -1748,8 +1752,9 @@ impl Check for OperationResult {
             Self::EvalsMcpResults { value } => value.check()?,
             Self::EvalsSuiteResults { value } => value.check()?,
             Self::EvalsSuiteRunEvidence { value } => value.check()?,
-            Self::EvalsSuiteRunEstimate { value } => value.check()?,
+            Self::EvalsSuiteRunHistory { value } => value.check()?,
             Self::EvalsSuiteRunPolicy { value } => value.check()?,
+            Self::EvalsSuiteRunEstimate { value } => value.check()?,
             Self::EvalsStartSuiteRun { value } => value.check()?,
             Self::EvalsSuiteRun { value } => value.check()?,
             Self::EvalsScheduleSuiteRun { value } => value.check()?,
@@ -2174,10 +2179,13 @@ impl Revisioned for OperationResult {
             Self::EvalsSuiteRunEvidence { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
-            Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {
+            Self::EvalsSuiteRunHistory { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSuiteRunPolicy { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsStartSuiteRun { .. } if revision < 41 && alias.is_none() => {

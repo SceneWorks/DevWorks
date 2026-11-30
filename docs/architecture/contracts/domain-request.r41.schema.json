@@ -13509,6 +13509,42 @@
           "additionalProperties": false,
           "properties": {
             "kind": {
+              "const": "evals.suite_run_history",
+              "type": "string"
+            },
+            "page": {
+              "$ref": "#/$defs/PageRequest"
+            },
+            "projectId": {
+              "$ref": "#/$defs/Id"
+            },
+            "suiteId": {
+              "$ref": "#/$defs/Id"
+            },
+            "suiteRevision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Revision"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "projectId",
+            "suiteId",
+            "page"
+          ],
+          "type": "object",
+          "x-since": 41
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
               "const": "evals.suites",
               "type": "string"
             },

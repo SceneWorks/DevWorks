@@ -1,10 +1,10 @@
 {
   "status": "All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage",
   "date": "2026-11-24",
-  "catalogSha256": "54d23d2682dcab7c5d904cca258bfd2f9e4c695727c8d79c996c68380cad4b5c",
+  "catalogSha256": "74cc6c94556bd4039ef9cebbbcbaeca9137b60c6a597886c84d019eac96e78bd",
   "familyCount": 50,
-  "operationCount": 415,
-  "concreteInputCandidates": 415,
+  "operationCount": 417,
+  "concreteInputCandidates": 417,
   "domainInputsPending": 0,
   "families": [
     {
@@ -22669,6 +22669,100 @@
           "authority": "Scoped",
           "effect": "Local",
           "semanticRules": "Read one exact evidence member of a visible completed, paused or unavailable suite run. The same project, work scope and caller or human reach as the parent run applies before receipt lookup. Trial and rubric projections keep their verdicts, coverage and durable source identities. Private trial actions, observations and judge text stay with the evidence owner.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_run_history",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_run_history",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_run_history"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_run_history"
+          },
+          "resultValueType": "EvalSuiteRunHistoryPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Page retained paid suite run intents in one visible project and optional exact suite revision, newest first. Respect the same caller and work scope as evals.suite_run. Summarize terminal trial outcomes and evidence counts without exposing private worker material or mixing them with recorded check coverage.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_run_policy",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_run_policy",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_run_policy"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_run_policy"
+          },
+          "resultValueType": "EvalSuiteRunPolicyStatus",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Read the exact proposal-run policy revision in one visible project as a person. Revision 1 with no policy is the initial state. Reading never authorizes or starts a run.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
