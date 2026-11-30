@@ -713,7 +713,7 @@ def case_sources(case):
         "W06": [f"{ENGINE_TESTS}/indexing/graph_impact.rs", "docs/architecture/validation/git-fixture-isolation.md"],
         "W07": [*DOCUMENTS.values(), NATIVE_SEED, NATIVE_RETRIEVAL,
                 "crates/devworks-core/src/services/knowledge/model.rs", f"{NATIVE_STORAGE}/documents.rs",
-                f"{NATIVE_STORAGE}/migrations/0074_document_lexical.sql"],
+                f"{NATIVE_STORAGE}/migrations/0072_document_lexical.sql"],
         "W08": native,
         "W09": [f"{ENGINE_TESTS}/indexing.rs", f"{ENGINE_TESTS}/runs.rs", f"{ENGINE_TESTS}/jobs.rs"],
         "W10": ["crates/devworks-core/src/ports/storage/contract.rs", f"{ENGINE_TESTS}/indexing/graph_impact.rs",
