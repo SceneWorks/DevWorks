@@ -138,10 +138,10 @@ fn choose_policy(
     loop {
         let page = tx.projects().projects(&filter, after.as_ref(), MAX_PAGE)?;
         for project in &page {
-            if let Some(policy) = policy_candidate(tx, project, template)? {
-                if chosen.replace(policy).is_some() {
-                    return Ok(None);
-                }
+            if let Some(policy) = policy_candidate(tx, project, template)?
+                && chosen.replace(policy).is_some()
+            {
+                return Ok(None);
             }
         }
         if page.len() < usize::from(MAX_PAGE) {
