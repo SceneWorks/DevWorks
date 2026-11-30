@@ -112,10 +112,10 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// uses the same reviewed project-purge permit as native session reports.
 /// Migration 86 stores rubric manifests, votes and human calibration labels, all owned by the
 /// recorded project. The calibration index adds no ownership edge.
-/// Migration 87 indexes both recorded report tables by existing project, suite and time.
-/// Both report types retain their existing row ownership and purge policy.
+/// Migration 87 indexes recorded reports and suite execution intents by project, suite and time.
+/// Both report tables and the operation journal retain their existing row ownership and purge policy.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "26c6877852df4e014246a83214fc7f44163a4868fdfd43ec28d89e176e481e6d";
+    "01b017b0694ae0d905addd4f05ffe7ceb686d85eb19829aed9e88908eee707f0";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

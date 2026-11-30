@@ -930,7 +930,7 @@ pub const MIGRATIONS: &[Migration] = &[
         minimum_reader: 84,
         minimum_writer: 87,
         sql: include_str!("migrations/0087_eval_suite_report_indexes.sql"),
-        expected_sha256: "b248ec2e912bfa75403e13d88d83ef8e7e2c53eba34ef370d21333a3ee6474af",
+        expected_sha256: "7a3e6d0d1d0a58ee69635582ac0978140e02b377adeaf52bc5fda802dfa77a3d",
         rebuilds_tables: false,
     },
 ];
