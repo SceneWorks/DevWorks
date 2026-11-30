@@ -794,6 +794,7 @@
         "grade_mcp_command",
         "mcp_results",
         "suite_results",
+        "suite_run_evidence",
         "suite_run_estimate",
         "start_suite_run",
         "suite_run",

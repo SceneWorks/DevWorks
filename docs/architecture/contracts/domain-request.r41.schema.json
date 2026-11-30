@@ -13436,6 +13436,46 @@
         {
           "additionalProperties": false,
           "properties": {
+            "evidenceId": {
+              "$ref": "#/$defs/Id"
+            },
+            "evidenceKind": {
+              "$ref": "#/$defs/EvalSuiteEvidenceKind"
+            },
+            "instanceIndex": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Counter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "evals.suite_run_evidence",
+              "type": "string"
+            },
+            "projectId": {
+              "$ref": "#/$defs/Id"
+            },
+            "runId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId",
+            "runId",
+            "evidenceKind",
+            "evidenceId"
+          ],
+          "type": "object",
+          "x-since": 41
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "kind": {
               "const": "evals.suites",
               "type": "string"
@@ -14152,6 +14192,14 @@
         "name"
       ],
       "type": "object"
+    },
+    "EvalSuiteEvidenceKind": {
+      "enum": [
+        "Trial",
+        "Rubric",
+        "RecordedSession"
+      ],
+      "type": "string"
     },
     "EvalSuiteResourceInput": {
       "additionalProperties": false,

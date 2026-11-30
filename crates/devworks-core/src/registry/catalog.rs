@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 414] = [
+pub(super) static CATALOG: [OperationDescriptor; 415] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -11339,6 +11339,33 @@ pub(super) static CATALOG: [OperationDescriptor; 414] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "evals.suite_run_evidence",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_run_evidence",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_run_evidence",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteRunEvidenceInput",
+            decode: decode_evals_suite_run_evidence_query,
+            input_schema: schema_of::<ops::evals::SuiteRunEvidenceInput>,
+        }],
+        result_type: "EvalSuiteRunEvidence",
+        result_schema: schema_of::<EvalSuiteRunEvidence>,
+        completion: false,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
         name: "evals.suite_run_estimate",
         family: "evals",
         owner: "EvaluationService",
@@ -12064,16 +12091,17 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "evals.grade_mcp_command" => Some(401),
         "evals.mcp_results" => Some(402),
         "evals.suite_results" => Some(403),
-        "evals.suite_run_estimate" => Some(404),
-        "evals.start_suite_run" => Some(405),
-        "evals.suite_run" => Some(406),
-        "evals.schedule_suite_run" => Some(407),
-        "evals.configure_suite_runs" => Some(408),
-        "evals.skill_delivery_report" => Some(409),
-        "watch.create" => Some(410),
-        "watch.list" => Some(411),
-        "watch.inspect" => Some(412),
-        "watch.cancel" => Some(413),
+        "evals.suite_run_evidence" => Some(404),
+        "evals.suite_run_estimate" => Some(405),
+        "evals.start_suite_run" => Some(406),
+        "evals.suite_run" => Some(407),
+        "evals.schedule_suite_run" => Some(408),
+        "evals.configure_suite_runs" => Some(409),
+        "evals.skill_delivery_report" => Some(410),
+        "watch.create" => Some(411),
+        "watch.list" => Some(412),
+        "watch.inspect" => Some(413),
+        "watch.cancel" => Some(414),
         _ => None,
     }
 }
@@ -16404,6 +16432,18 @@ fn decode_evals_suite_results_query(
         revision,
         v,
         |i| OperationInput::Evals(ops::evals::Input::SuiteResults(i)),
+    )
+}
+fn decode_evals_suite_run_evidence_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteRunEvidenceInput>(
+        "evals.suite_run_evidence",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteRunEvidence(i)),
     )
 }
 fn decode_evals_suite_run_estimate_query(

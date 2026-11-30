@@ -878,6 +878,9 @@ pub enum OperationResult {
     #[serde(rename = "evals.suite_results")]
     EvalsSuiteResults { value: EvalSuiteResultsPage },
     #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_evidence")]
+    EvalsSuiteRunEvidence { value: EvalSuiteRunEvidence },
+    #[schemars(extend("x-since" = 41))]
     #[serde(rename = "evals.suite_run_estimate")]
     EvalsSuiteRunEstimate { value: EvalSuiteRunEstimate },
     #[schemars(extend("x-since" = 41))]
@@ -1319,6 +1322,7 @@ impl OperationResult {
             Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSuiteResults { .. } => "evals.suite_results",
+            Self::EvalsSuiteRunEvidence { .. } => "evals.suite_run_evidence",
             Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
             Self::EvalsStartSuiteRun { .. } => "evals.start_suite_run",
             Self::EvalsSuiteRun { .. } => "evals.suite_run",
@@ -1739,6 +1743,7 @@ impl Check for OperationResult {
             Self::EvalsGradeMcpCommand { value } => value.check()?,
             Self::EvalsMcpResults { value } => value.check()?,
             Self::EvalsSuiteResults { value } => value.check()?,
+            Self::EvalsSuiteRunEvidence { value } => value.check()?,
             Self::EvalsSuiteRunEstimate { value } => value.check()?,
             Self::EvalsStartSuiteRun { value } => value.check()?,
             Self::EvalsSuiteRun { value } => value.check()?,
@@ -2159,6 +2164,9 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSuiteResults { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunEvidence { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {

@@ -14855,6 +14855,132 @@ impl Check for EvalSuiteResultsPage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSuiteEvidenceKind {
+    Trial,
+    Rubric,
+    RecordedSession,
+}
+impl Check for EvalSuiteEvidenceKind {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalRubricOutputCoverage {
+    pub output_id: Id,
+    pub outcome: EvalOutcome,
+    pub passed: Counter,
+    pub failed: Counter,
+    pub unclear: Counter,
+}
+impl Check for EvalRubricOutputCoverage {
+    fn check(&self) -> Result<(), String> {
+        self.output_id.check()?;
+        self.outcome.check()?;
+        self.passed.check()?;
+        self.failed.check()?;
+        self.unclear.check()?;
+        crate::protocol::rules::record(
+            "EvalRubricOutputCoverage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSuiteRunEvidence {
+    Trial {
+        id: Id,
+        check_id: Id,
+        repetition: Counter,
+        outcome: EvalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        score: Option<Probability>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case_digest: Option<Digest>,
+        measurement_digest: Digest,
+        isolation_verified: bool,
+        step_ids: Items<Id>,
+        detection_limit: Content,
+    },
+    Rubric {
+        id: Id,
+        instance_id: Id,
+        rubric_id: Id,
+        rubric_revision: Revision,
+        expected_votes: Counter,
+        received_votes: Counter,
+        grader_errors: Counter,
+        blind: bool,
+        gate_eligible: bool,
+        outputs: Items<EvalRubricOutputCoverage>,
+    },
+    RecordedSession {
+        report: EvalReport,
+    },
+}
+impl Check for EvalSuiteRunEvidence {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Trial {
+                id,
+                check_id,
+                repetition,
+                outcome,
+                score,
+                case_digest,
+                measurement_digest,
+                isolation_verified,
+                step_ids,
+                detection_limit,
+            } => {
+                id.check()?;
+                check_id.check()?;
+                repetition.check()?;
+                outcome.check()?;
+                score.check()?;
+                case_digest.check()?;
+                measurement_digest.check()?;
+                isolation_verified.check()?;
+                step_ids.check()?;
+                detection_limit.check()?;
+            }
+            Self::Rubric {
+                id,
+                instance_id,
+                rubric_id,
+                rubric_revision,
+                expected_votes,
+                received_votes,
+                grader_errors,
+                blind,
+                gate_eligible,
+                outputs,
+            } => {
+                id.check()?;
+                instance_id.check()?;
+                rubric_id.check()?;
+                rubric_revision.check()?;
+                expected_votes.check()?;
+                received_votes.check()?;
+                grader_errors.check()?;
+                blind.check()?;
+                gate_eligible.check()?;
+                outputs.check()?;
+            }
+            Self::RecordedSession { report } => {
+                report.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub enum EvalSuiteOrigin {
     Shared,
     Harness,

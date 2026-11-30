@@ -323,7 +323,7 @@ pub fn report(
 ) -> Result<InstanceReport, StorageError> {
     report_for(read, &manifest(read, project, run)?, index)
 }
-fn report_for(
+pub(super) fn report_for(
     read: &dyn EvalRead,
     m: &Manifest,
     index: usize,

@@ -3,7 +3,7 @@ use devworks_core::protocol::{Id, provider::Digest, records::*};
 use eframe::egui;
 use std::collections::BTreeSet;
 
-fn outcome_label(outcome: &EvalOutcome) -> &'static str {
+pub(super) fn outcome_label(outcome: &EvalOutcome) -> &'static str {
     match outcome {
         EvalOutcome::Passed => "Passed",
         EvalOutcome::Failed => "Failed",
@@ -16,7 +16,7 @@ fn outcome_label(outcome: &EvalOutcome) -> &'static str {
     }
 }
 
-fn coverage_label(coverage: &EvalCoverage) -> String {
+pub(super) fn coverage_label(coverage: &EvalCoverage) -> String {
     let rate = coverage
         .pass_rate
         .as_ref()
