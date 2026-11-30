@@ -963,6 +963,62 @@ fn current_registered_tool_metadata_is_required_and_descriptions_reach_each_prof
     ));
 }
 #[test]
+fn messages_tool_schema_exposes_variant_fields_without_changing_the_registered_schema() {
+    for keyword in ["oneOf", "allOf", "anyOf"] {
+        let mut material = Material::new();
+        let mut schema = json!({
+            "$defs": {"Lookup": {"type": "object", "properties": {"id": {"type": "string"}}}}
+        });
+        schema[keyword] = json!([
+            {"$ref": "#/$defs/Lookup"},
+            {"type": "object", "properties": {"query": {"type": "string"}}}
+        ]);
+        material.schema = schema.clone();
+        let mut request = request(&mut material, &context());
+        let schema_ref = material.schema_ref();
+        let InferenceInput::Generation { tools, .. } = &mut request.input else {
+            unreachable!()
+        };
+        tools.push(ToolSchema {
+            capability_id: "test/lookup".to_owned().try_into().unwrap(),
+            wire_name: "lookup".into(),
+            input_schema: schema_ref.clone(),
+        });
+        for profile in [
+            EndpointProfile::AnthropicMessages,
+            EndpointProfile::ClaudeSubscriptionMessages,
+            EndpointProfile::OpenAiResponses,
+        ] {
+            let binding = binding(profile.clone());
+            let prepared = prepare(
+                identity(binding.clone()),
+                &request,
+                &caps(binding),
+                &material,
+                None,
+                &limits(),
+            )
+            .unwrap();
+            let body = body(&prepared);
+            let wire = &body["tools"][0];
+            assert_eq!(wire["name"], "lookup");
+            assert_eq!(prepared.tools[0].schema, schema);
+            assert_eq!(prepared.tools[0].input_schema.sha256, schema_ref.sha256);
+            if profile == EndpointProfile::OpenAiResponses {
+                assert_eq!(wire["parameters"], schema);
+                continue;
+            }
+            let input = &wire["input_schema"];
+            assert_eq!(input["type"], "object");
+            assert_eq!(input["properties"]["id"]["type"], "string");
+            assert_eq!(input["properties"]["query"]["type"], "string");
+            assert!(input.get(keyword).is_none());
+            assert!(input["description"].as_str().unwrap().contains(keyword));
+        }
+    }
+}
+
+#[test]
 fn tool_definition_order_is_stable_across_discovery_orders() {
     let mut materials = Material::new();
     let base = request(&mut materials, &context());

@@ -72,6 +72,7 @@ pub enum DecodeErrorKind {
     Permission,
     ModelUnavailable,
     ContextLimit,
+    Billing,
     Cooldown,
     Overloaded,
     Refusal,
@@ -658,6 +659,11 @@ impl Decoder {
             .or_else(|| error.get("code").map(Value::to_string));
         let message = string(error, "message").unwrap_or_else(|| "provider error".into());
         let facts = format!("{} {}", code.as_deref().unwrap_or(""), message).to_ascii_lowercase();
+        let anthropic = matches!(
+            self.profile,
+            EndpointProfile::AnthropicMessages | EndpointProfile::ClaudeSubscriptionMessages
+        );
+        let message_lower = message.to_ascii_lowercase();
         let kind = if facts.contains("authentication")
             || facts.contains("invalid_api_key")
             || facts.contains("invalid_access_token")
@@ -682,6 +688,16 @@ impl Decoder {
             || facts.contains("too many tokens")
         {
             DecodeErrorKind::ContextLimit
+        } else if code.as_deref() == Some("billing_error")
+            || anthropic
+                && (error["details"]["error_code"].as_str() == Some("enforced_spend_limit_reached")
+                    || message_lower.starts_with("your credit balance is too low")
+                    || message_lower
+                        .starts_with("you have reached your specified api usage limits")
+                    || message_lower
+                        .starts_with("you have reached your specified workspace api usage limits"))
+        {
+            DecodeErrorKind::Billing
         } else if facts.contains("rate_limit")
             || facts.contains("rate limit")
             || ["usage_limit_reached", "insufficient_quota"]

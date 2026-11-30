@@ -503,6 +503,7 @@ impl OwnedInferenceSource for NativeProviderSource {
                             401 | 403 => {
                                 devworks_core::providers::decode::DecodeErrorKind::Authentication
                             }
+                            402 => devworks_core::providers::decode::DecodeErrorKind::Billing,
                             404 => {
                                 devworks_core::providers::decode::DecodeErrorKind::ModelUnavailable
                             }
