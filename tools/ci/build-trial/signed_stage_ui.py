@@ -1,4 +1,5 @@
 """Use native input on the Updates panel of the disposable Linux desktop."""
+from contextlib import closing
 import json
 import sqlite3
 from pathlib import Path
@@ -24,7 +25,7 @@ def wait_for(app, condition, message, timeout=45):
     names = []
     seen = set()
     while time.monotonic() < deadline:
-        if app.poll() is not None:
+        if app is not None and app.poll() is not None:
             raise RuntimeError(f"desktop exited early: {app.returncode}")
         try:
             nodes = list(walk(Atspi.get_desktop(0)))
@@ -73,6 +74,48 @@ def main():
                         label, timeout)
 
     try:
+        if mode == "rollback":
+            activate(name("Notifications"))
+            activate(name("Read Evaluation regression in DevWorks"))
+            activate(name("Open HistoryEvent"))
+            activate(name("Review signed rollback"))
+            name(f"Install DevWorks {version} and restart?")
+            name("Manifest " + fixture["manifest_digest"])
+
+            def reason_field(nodes):
+                return next((node for node in nodes if node.get_name() == "Override reason"
+                             and node.get_state_set().contains(Atspi.StateType.EDITABLE)), None)
+
+            reason = "Qualified the exact prior signed build against this stored profile."
+            click(wait_for(app, reason_field, "editable override reason"))
+            subprocess.run(["xdotool", "type", "--clearmodifiers", reason], check=True)
+            def reason_entered(nodes):
+                field = reason_field(nodes)
+                return field is not None and entry_value(field) == reason
+            wait_for(app, reason_entered, "exact rollback override reason", 10)
+            activate(name("Override evaluation and restart"))
+            if app.wait(timeout=65):
+                raise RuntimeError(f"the initial desktop exited with {app.returncode}")
+
+            def restarted(nodes):
+                return next((node for node in nodes if node.get_name() == f"DevWorks {version}"
+                             and node.get_process_id() != app.pid), None)
+
+            def settled(nodes):
+                successor = restarted(nodes)
+                if successor is None:
+                    return None
+                database = root / "profile/workspace.sqlite"
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                    row = db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()
+                record = json.loads(row[0]).get("last") if row else None
+                return successor if record and record["state"] == "ObservedComplete" else None
+
+            successor = wait_for(None, settled, "the signed predecessor's restarted desktop and receipt", 65).get_process_id()
+            subprocess.run(["xdotool", "key", "alt+F4"], check=True)
+            wait_for(None, lambda nodes: all(node.get_process_id() != successor for node in nodes),
+                     "the restarted desktop closed cleanly", 20)
+            return
         click(name(f"DevWorks {version} available"))
         if mode == "evaluate":
             click(name("Evaluate the staged build"))
@@ -128,7 +171,7 @@ def main():
         app.wait(timeout=20)
         if app.returncode:
             raise RuntimeError(f"desktop exited with {app.returncode}")
-    except (AssertionError, RuntimeError):
+    except (AssertionError, RuntimeError, subprocess.TimeoutExpired):
         database = root / "profile/workspace.sqlite"
         if database.is_file():
             with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:

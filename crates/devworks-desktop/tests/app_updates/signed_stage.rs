@@ -100,19 +100,7 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
 fn seed_signed_desktop_stage() {
     let root = std::path::PathBuf::from(std::env::var_os("DEVWORKS_STAGE_SETUP").unwrap());
     let profile = root.join("profile");
-    assert!(root.join("fixture-public.key").is_file());
-    let stage: StagedRelease =
-        serde_json::from_slice(&fs::read(root.join("selection.json")).unwrap()).unwrap();
-    let key = ed25519_dalek::VerifyingKey::from_bytes(
-        &fs::read(root.join("fixture-public.key"))
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    )
-    .unwrap();
-    devworks_adapters::app_updates::NativeReleaseSource::new(profile.clone(), vec![key])
-        .verify(&stage, &Default::default())
-        .unwrap();
+    let stage = verified_stage(&root, "selection.json");
     let engine = Engine::start(config(&profile)).unwrap();
     let project_file = root.join("project-id");
     if !project_file.exists() {
@@ -125,6 +113,23 @@ fn seed_signed_desktop_stage() {
     }
     select(&engine, stage);
     assert!(engine.shutdown().is_some());
+}
+
+fn verified_stage(root: &std::path::Path, selection: &str) -> StagedRelease {
+    assert!(root.join("fixture-public.key").is_file());
+    let stage: StagedRelease =
+        serde_json::from_slice(&fs::read(root.join(selection)).unwrap()).unwrap();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(
+        &fs::read(root.join("fixture-public.key"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
+    devworks_adapters::app_updates::NativeReleaseSource::new(root.join("profile"), vec![key])
+        .verify(&stage, &Default::default())
+        .unwrap();
+    stage
 }
 
 fn select(engine: &Engine, stage: StagedRelease) {
@@ -181,4 +186,109 @@ fn export_signed_build_release_metadata() {
         serde_json::to_vec(&devworks_desktop::app_updates::release_evidence()).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+#[ignore = "seeds a disposable profile for the signed native rollback"]
+fn seed_signed_rollback() {
+    use devworks_core::{
+        ports::storage::{ConfigScope, NewEvent},
+        protocol::{EventId, records::NotificationLink},
+        services::{
+            evals::monitor::{Adoption, RollbackProposal, rollback_proposal},
+            notifications::{self, NotificationDraft},
+        },
+    };
+
+    let root = std::path::PathBuf::from(std::env::var_os("DEVWORKS_STAGE_SETUP").unwrap());
+    let current = verified_stage(&root, "installed.json");
+    let prior = verified_stage(&root, "selection.json");
+    let engine = Engine::start(config(&root.join("profile"))).unwrap();
+    let store = engine.host().runtime().store().as_ref();
+    run_write(store, WriteOptions::fixture(), move |tx| {
+        let now = tx.now_ms();
+        let owner = tx.store().host_actor.clone();
+        let adoption_id = EventId(Id::new("disposable-build-adoption").unwrap());
+        let regression_id = EventId(Id::new("disposable-build-regression").unwrap());
+
+        // The two releases are signed and verified above. Start with the same retained custody an
+        // earlier install writes, then exercise the ordinary notification and installer endpoints.
+        let repo = tx.updates()?;
+        let mut state = repo.update_state()?;
+        assert!(state.approval.is_none());
+        state.checked_at_ms = Some(now);
+        state.update = None;
+        state.installed_stage = Some(current.clone());
+        state.previous_stage = Some(prior.clone());
+        repo.save_update_state(&state)?;
+
+        let subject = json!({
+            "subject": {"kind": "Build", "name": "DevWorks"},
+            "sourceId": "devworks-app",
+            "baseline": {"revision": "1", "content": prior.manifest.entrypoint().content.sha256},
+            "candidate": {"revision": "1", "content": current.manifest.entrypoint().content.sha256},
+        });
+        tx.history().append(NewEvent {
+            id: adoption_id.clone(),
+            actor: owner.clone(),
+            project_id: None,
+            root_id: None,
+            operation_id: None,
+            aggregate_kind: "eval_adoption".into(),
+            aggregate_id: "devworks-app".into(),
+            aggregate_revision: 1,
+            kind: "EvalSubjectAdopted".into(),
+            payload: json!({"scope": ConfigScope::Workspace.key(), "subject": subject}),
+        })?;
+        let adoption = Adoption::from_event(tx.history().event(&adoption_id)?.unwrap())?.unwrap();
+        let rollback = rollback_proposal(tx, &adoption)?;
+        assert!(
+            matches!(&rollback, RollbackProposal::Review { operation, .. } if operation == "workspace.approve_install"),
+            "{rollback:?}"
+        );
+        tx.history().append(NewEvent {
+            id: regression_id.clone(),
+            actor: owner,
+            project_id: None,
+            root_id: None,
+            operation_id: None,
+            aggregate_kind: "eval_regression".into(),
+            aggregate_id: "devworks-app".into(),
+            aggregate_revision: 1,
+            kind: "EvalRegressionObserved".into(),
+            payload: json!({
+                "adoption": adoption_id,
+                "comparison": {"definition": {"subject": subject}},
+                "rollback": rollback,
+            }),
+        })?;
+        notifications::publish(tx, &NotificationDraft {
+            source: format!("eval-regression-{}", regression_id.0.as_str()),
+            category: notifications::FAILURE.into(),
+            decision_id: None,
+            project_id: None,
+            root_id: None,
+            title: "Evaluation regression in DevWorks".into(),
+            body: "Review the signed predecessor in this disposable profile.".into(),
+            links: vec![NotificationLink {
+                kind: BoundedText("HistoryEvent".into()),
+                target_id: Some(regression_id.0),
+                artifact: None,
+                url: None,
+                project_id: None,
+            }],
+            requires_input: true,
+            priority: 1,
+        })
+    })
+    .unwrap();
+    let backend = engine.backend();
+    let project = ops::project_changed(backend.command(
+        "projects.create",
+        &ops::project_create(&*backend, "Project created after adoption", "", &[]),
+    ))
+    .unwrap();
+    fs::write(root.join("preserved-project-id"), project.id.0.as_str()).unwrap();
+    drop(backend);
+    assert!(engine.shutdown().is_some());
 }

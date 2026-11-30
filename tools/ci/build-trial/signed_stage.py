@@ -167,6 +167,12 @@ def check_receipts(root, images, commits, selection):
         print("DW-75 report used by the signed-stage approval", json.dumps(report), flush=True)
 
 
+def run_desktop(image, root, mode, environment):
+    run("dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 1600x1200x24", "sh", "-c",
+        'openbox >/dev/null 2>&1 & exec /usr/bin/python3 -I "$@"', "qualification-ui",  # dev-host: allow-path distro Python and X session output
+        HERE / "signed_stage_ui.py", image, root, mode, env=environment, timeout=300)
+
+
 def main():
     qualify["host_preflight"]()
     missing = [name for name in ["dbus-run-session", "xvfb-run", "xauth", "openbox", "xdotool",
@@ -198,16 +204,29 @@ def main():
         assert images["baseline"] != images["candidate"]
         artifact_env = {**env, "DEVWORKS_RELEASE_BUILD": marked, "DEVWORKS_STAGE_SETUP": str(root),
                         "DEVWORKS_STAGE_METADATA": str(root / "release.json")}
-        def fixture(name):
+        def fixture(name, setup=root):
             run("cargo", "test", "--locked", "--target-dir", target, "-p", "devworks-desktop", "--test", "app_updates",
-                "signed_stage::" + name, "--", "--exact", "--ignored", "--nocapture", env=artifact_env, cwd=sources["candidate"])
+                "signed_stage::" + name, "--", "--exact", "--ignored", "--nocapture",
+                env={**artifact_env, "DEVWORKS_STAGE_SETUP": str(setup)}, cwd=sources["candidate"])
         fixture("export_signed_build_release_metadata")
         release = json.loads((root / "release.json").read_text())
         assert release["build"] == marked and release["version"] == version and release["target"] == "x86_64-unknown-linux-gnu"
         (root / "profile/app-update-stages").mkdir(parents=True)
         selections = {mode: stage(root / "signed", root / "candidate", release, secret, mode == "replacement")
                       for mode in ["evaluate", "replacement"]}
-        secret.unlink()  # both packages are sealed before launching the desktop or any worker
+        rollback = root / "rollback"
+        stages = rollback / "profile/app-update-stages"
+        stages.mkdir(parents=True)
+        shutil.copy2(public_key, rollback / "fixture-public.key")
+        prior_release = json.loads(subprocess.check_output([root / "baseline", "--release-evidence"]))
+        assert prior_release["build"] == BASE and prior_release["version"] == baseline_version
+        assert prior_release["target"] == release["target"] and prior_release["migrations"] == release["migrations"]
+        predecessor = stage(stages, root / "baseline", prior_release, secret, False)
+        current = selections["evaluate"]
+        shutil.copytree(root / "signed" / current["manifest_digest"], stages / current["manifest_digest"])
+        (rollback / "installed.json").write_text(json.dumps(current))
+        (rollback / "selection.json").write_text(json.dumps(predecessor))
+        secret.unlink()  # Seal every package before launching the desktop or any worker.
         temp = root / "desktop-tmp"
         temp.mkdir(mode=0o700)
         home = root / "home"
@@ -234,9 +253,7 @@ def main():
             (root / "signed" / commitment).rename(root / "profile/app-update-stages" / commitment)
             (root / "selection.json").write_text(json.dumps(selection))
             fixture("seed_signed_desktop_stage")
-            run("dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 1600x1200x24", "sh", "-c",
-                'openbox >/dev/null 2>&1 & exec /usr/bin/python3 -I "$@"', "qualification-ui",  # dev-host: allow-path distro Python and X session output
-                HERE / "signed_stage_ui.py", installed, root, mode, env=desktop_env, timeout=300)
+            run_desktop(installed, root, mode, desktop_env)
             assert digest(installed) == images["baseline"] and len(server.requests) == 8
             if mode == "evaluate":
                 check_receipts(root, images, commits, selection)
@@ -245,6 +262,24 @@ def main():
                 assert initial["manifest"]["files"][-1] == selection["manifest"]["files"][-1]
                 with closing(sqlite3.connect((root / "profile/workspace.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
                     assert json.loads(db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()[0])["approval"] is None
+
+        rollback_home = rollback / "home"
+        rollback_image = rollback_home / ".local/opt/devworks/devworks-desktop"
+        rollback_image.parent.mkdir(parents=True)
+        shutil.copy2(root / "candidate", rollback_image)
+        assert digest(rollback_image) == images["candidate"]
+        fixture("seed_signed_rollback", rollback)
+        run_desktop(rollback_image, rollback, "rollback", {**desktop_env, "HOME": str(rollback_home)})
+        assert digest(rollback_image) == images["baseline"] and len(server.requests) == 8
+        with closing(sqlite3.connect((rollback / "profile/workspace.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            preserved = (rollback / "preserved-project-id").read_text()
+            assert db.execute("SELECT title FROM projects WHERE id=?", (preserved,)).fetchone() == (
+                "Project created after adoption",
+            )
+            state = json.loads(db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()[0])
+            assert state["approval"] is None and state["last"]["state"] == "ObservedComplete", state
+            assert state["last"]["digest"] == images["baseline"], state
+        print("The normal signed rollback restarted the exact predecessor and retained the later project.", flush=True)
 
 
 if __name__ == "__main__":
