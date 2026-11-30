@@ -576,6 +576,9 @@ pub(crate) async fn drive(
         // released before each request; the owner reports a release only when it holds.
         if let Some(holds) = holds {
             holds.resumed().await;
+            if stopping.is_cancelled() {
+                return TurnEnd::Stopped;
+            }
         }
         sent = true;
         let progress = match engine

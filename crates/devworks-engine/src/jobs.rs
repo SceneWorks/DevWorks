@@ -27,7 +27,7 @@ use devworks_core::ports::storage::{ApplicationStore, StorageError, StoredJobRun
 use devworks_core::protocol::Id;
 use devworks_core::services::jobs::JobService;
 use devworks_core::services::jobs::runner::{
-    Begun, InferenceJobs, NativeJobDispatch, Step, StopVerdict,
+    Begun, InferenceJobs, MAX_CONCURRENT_RUNS, NativeJobDispatch, Step, StopVerdict,
 };
 use devworks_core::services::process::{ProcessSupervisor, StopOutcome, StopScope};
 use std::collections::{HashMap, HashSet};
@@ -209,12 +209,14 @@ impl Scheduler {
             svc.runnable(tx)
         })
         .await?;
-        for run in runnable {
+        let available = usize::from(MAX_CONCURRENT_RUNS).saturating_sub(self.live.locked().len());
+        for run in runnable
+            .into_iter()
+            .filter(|run| !self.executing(&run.id))
+            .take(available)
+        {
             if self.ticker.is_stopped() {
                 break;
-            }
-            if self.executing(&run.id) {
-                continue;
             }
             report.started.push(run.id.clone());
             self.spawn(run.id);
