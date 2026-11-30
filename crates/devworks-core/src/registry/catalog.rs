@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 408] = [
+pub(super) static CATALOG: [OperationDescriptor; 413] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -11339,6 +11339,141 @@ pub(super) static CATALOG: [OperationDescriptor; 408] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "evals.suite_run_estimate",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_run_estimate",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_run_estimate",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteRunEstimateInput",
+            decode: decode_evals_suite_run_estimate_query,
+            input_schema: schema_of::<ops::evals::SuiteRunEstimateInput>,
+        }],
+        result_type: "EvalSuiteRunEstimate",
+        result_schema: schema_of::<EvalSuiteRunEstimate>,
+        completion: false,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.start_suite_run",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.start_suite_run",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.start_suite_run",
+            mode: Mode::Command,
+            authority: AuthorityClass::Scoped,
+            effect: EffectClass::Journaled,
+            input_type: "evals::StartSuiteRunInput",
+            decode: decode_evals_start_suite_run_command,
+            input_schema: schema_of::<ops::evals::StartSuiteRunInput>,
+        }],
+        result_type: "EvalSuiteRun",
+        result_schema: schema_of::<EvalSuiteRun>,
+        completion: true,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.suite_run",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_run",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_run",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteRunInput",
+            decode: decode_evals_suite_run_query,
+            input_schema: schema_of::<ops::evals::SuiteRunInput>,
+        }],
+        result_type: "EvalSuiteRun",
+        result_schema: schema_of::<EvalSuiteRun>,
+        completion: false,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
+        name: "evals.schedule_suite_run",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.schedule_suite_run",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.schedule_suite_run",
+            mode: Mode::Command,
+            authority: AuthorityClass::HostMaintenance,
+            effect: EffectClass::Journaled,
+            input_type: "evals::ScheduleSuiteRunInput",
+            decode: decode_evals_schedule_suite_run_command,
+            input_schema: schema_of::<ops::evals::ScheduleSuiteRunInput>,
+        }],
+        result_type: "EvalSuiteRun",
+        result_schema: schema_of::<EvalSuiteRun>,
+        completion: true,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
+        name: "evals.configure_suite_runs",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.configure_suite_runs",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.configure_suite_runs",
+            mode: Mode::Command,
+            authority: AuthorityClass::HumanConfiguration,
+            effect: EffectClass::Local,
+            input_type: "evals::ConfigureSuiteRunsInput",
+            decode: decode_evals_configure_suite_runs_command,
+            input_schema: schema_of::<ops::evals::ConfigureSuiteRunsInput>,
+        }],
+        result_type: "EvalSuiteRunPolicy",
+        result_schema: schema_of::<EvalSuiteRunPolicy>,
+        completion: true,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
         name: "watch.create",
         family: "watch",
         owner: "WatchService",
@@ -11902,10 +12037,15 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "evals.grade_mcp_command" => Some(401),
         "evals.mcp_results" => Some(402),
         "evals.skill_delivery_report" => Some(403),
-        "watch.create" => Some(404),
-        "watch.list" => Some(405),
-        "watch.inspect" => Some(406),
-        "watch.cancel" => Some(407),
+        "evals.suite_run_estimate" => Some(404),
+        "evals.start_suite_run" => Some(405),
+        "evals.suite_run" => Some(406),
+        "evals.schedule_suite_run" => Some(407),
+        "evals.configure_suite_runs" => Some(408),
+        "watch.create" => Some(409),
+        "watch.list" => Some(410),
+        "watch.inspect" => Some(411),
+        "watch.cancel" => Some(412),
         _ => None,
     }
 }
@@ -16236,6 +16376,66 @@ fn decode_evals_skill_delivery_report_query(
         revision,
         v,
         |i| OperationInput::Evals(ops::evals::Input::SkillDeliveryReport(i)),
+    )
+}
+fn decode_evals_suite_run_estimate_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteRunEstimateInput>(
+        "evals.suite_run_estimate",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteRunEstimate(i)),
+    )
+}
+fn decode_evals_start_suite_run_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::StartSuiteRunInput>(
+        "evals.start_suite_run",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::StartSuiteRun(i)),
+    )
+}
+fn decode_evals_suite_run_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteRunInput>(
+        "evals.suite_run",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteRun(i)),
+    )
+}
+fn decode_evals_schedule_suite_run_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::ScheduleSuiteRunInput>(
+        "evals.schedule_suite_run",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::ScheduleSuiteRun(i)),
+    )
+}
+fn decode_evals_configure_suite_runs_command(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::ConfigureSuiteRunsInput>(
+        "evals.configure_suite_runs",
+        Mode::Command,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::ConfigureSuiteRuns(i)),
     )
 }
 fn decode_watch_create_command(

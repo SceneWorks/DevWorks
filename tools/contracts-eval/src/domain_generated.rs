@@ -14474,6 +14474,188 @@ impl Check for EvalRevisionSource {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSuiteRunTrigger {
+    OnDemand {},
+    Proposal {
+        proposal_id: Id,
+        proposal_revision: Revision,
+    },
+    Scheduled {
+        job_run_id: Id,
+    },
+}
+impl Check for EvalSuiteRunTrigger {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::OnDemand {} => {}
+            Self::Proposal {
+                proposal_id,
+                proposal_revision,
+            } => {
+                proposal_id.check()?;
+                proposal_revision.check()?;
+            }
+            Self::Scheduled { job_run_id } => {
+                job_run_id.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSuiteRunState {
+    Queued,
+    Running,
+    Complete,
+    Paused,
+    Cancelled,
+    Unavailable,
+}
+impl Check for EvalSuiteRunState {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunEstimate {
+    pub fingerprint: Digest,
+    pub expected_trials: Counter,
+    pub expected_votes: Counter,
+    pub expected_recorded_runs: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_micro_usd: Option<Counter>,
+    pub monetary_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<EvalSuitePackage>,
+}
+impl Check for EvalSuiteRunEstimate {
+    fn check(&self) -> Result<(), String> {
+        self.fingerprint.check()?;
+        self.expected_trials.check()?;
+        self.expected_votes.check()?;
+        self.expected_recorded_runs.check()?;
+        self.estimated_micro_usd.check()?;
+        self.monetary_complete.check()?;
+        self.package.check()?;
+        super::domain_rules::record(
+            "EvalSuiteRunEstimate",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunUsage {
+    pub attempts: Counter,
+    pub reported_micro_usd: Counter,
+    pub estimated_micro_usd: Counter,
+    pub spent_micro_usd: Counter,
+    pub reserved_micro_usd: Counter,
+    pub free_attempts: Counter,
+    pub untracked_attempts: Counter,
+    pub monetary_incomplete_attempts: Counter,
+    pub unknown_tail_attempts: Counter,
+}
+impl Check for EvalSuiteRunUsage {
+    fn check(&self) -> Result<(), String> {
+        self.attempts.check()?;
+        self.reported_micro_usd.check()?;
+        self.estimated_micro_usd.check()?;
+        self.spent_micro_usd.check()?;
+        self.reserved_micro_usd.check()?;
+        self.free_attempts.check()?;
+        self.untracked_attempts.check()?;
+        self.monetary_incomplete_attempts.check()?;
+        self.unknown_tail_attempts.check()?;
+        super::domain_rules::record(
+            "EvalSuiteRunUsage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRun {
+    pub id: Id,
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub suite_revision: Revision,
+    pub trigger: EvalSuiteRunTrigger,
+    pub state: EvalSuiteRunState,
+    pub estimate: EvalSuiteRunEstimate,
+    pub usage: EvalSuiteRunUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_micro_usd: Option<Counter>,
+    pub trial_ids: Items<Id>,
+    pub rubric_run_ids: Items<Id>,
+    pub recorded_report_ids: Items<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Content>,
+}
+impl Check for EvalSuiteRun {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.trigger.check()?;
+        self.state.check()?;
+        self.estimate.check()?;
+        self.usage.check()?;
+        self.limit_micro_usd.check()?;
+        self.trial_ids.check()?;
+        self.rubric_run_ids.check()?;
+        self.recorded_report_ids.check()?;
+        self.detail.check()?;
+        super::domain_rules::record(
+            "EvalSuiteRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunPolicy {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub revision: Revision,
+    pub enabled: bool,
+    pub auto_run_proposals: bool,
+    pub model_id: Id,
+    pub repetitions: Counter,
+    pub max_tokens: Counter,
+    pub limit_micro_usd: Counter,
+}
+impl Check for EvalSuiteRunPolicy {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.revision.check()?;
+        self.enabled.check()?;
+        self.auto_run_proposals.check()?;
+        self.model_id.check()?;
+        self.repetitions.check()?;
+        self.max_tokens.check()?;
+        self.limit_micro_usd.check()?;
+        super::domain_rules::record(
+            "EvalSuiteRunPolicy",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvalReportPage {
     pub items: Rows<EvalReport>,
@@ -24126,6 +24308,21 @@ pub enum DomainQuery {
     McpServerStatus {},
     #[serde(rename = "mcp_server.clients")]
     McpServerClients { page: PageRequest },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_estimate")]
+    EvalsSuiteRunEstimate {
+        project_id: ProjectId,
+        suite_id: Id,
+        suite_revision: Revision,
+        model_id: Id,
+        repetitions: Counter,
+        max_tokens: Counter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_micro_usd: Option<Counter>,
+    },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run")]
+    EvalsSuiteRun { project_id: ProjectId, run_id: Id },
     #[serde(rename = "evals.results")]
     EvalsResults { session_id: Id, page: PageRequest },
     #[schemars(extend("x-since" = 36))]
@@ -24363,6 +24560,8 @@ impl DomainQuery {
             Self::MaintenanceInspect { .. } => "maintenance.inspect",
             Self::McpServerStatus { .. } => "mcp_server.status",
             Self::McpServerClients { .. } => "mcp_server.clients",
+            Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
+            Self::EvalsSuiteRun { .. } => "evals.suite_run",
             Self::EvalsResults { .. } => "evals.results",
             Self::EvalsSkillDeliveryReport { .. } => "evals.skill_delivery_report",
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
@@ -25654,6 +25853,27 @@ impl Check for DomainQuery {
             Self::McpServerClients { page } => {
                 page.check()?;
             }
+            Self::EvalsSuiteRunEstimate {
+                project_id,
+                suite_id,
+                suite_revision,
+                model_id,
+                repetitions,
+                max_tokens,
+                limit_micro_usd,
+            } => {
+                project_id.check()?;
+                suite_id.check()?;
+                suite_revision.check()?;
+                model_id.check()?;
+                repetitions.check()?;
+                max_tokens.check()?;
+                limit_micro_usd.check()?;
+            }
+            Self::EvalsSuiteRun { project_id, run_id } => {
+                project_id.check()?;
+                run_id.check()?;
+            }
             Self::EvalsResults { session_id, page } => {
                 session_id.check()?;
                 page.check()?;
@@ -26307,6 +26527,12 @@ impl Revisioned for DomainQuery {
                 Err("operation predates its introduction".into())
             }
             Self::MaintenanceInspect { .. } if revision < 34 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsSuiteRun { .. } if revision < 41 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
             Self::EvalsSkillDeliveryReport { .. } if revision < 36 && alias.is_none() => {
@@ -28476,6 +28702,42 @@ pub enum DomainCommand {
         expected_revision: Revision,
         tags: ArtifactTags,
     },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.start_suite_run")]
+    EvalsStartSuiteRun {
+        project_id: ProjectId,
+        suite_id: Id,
+        suite_revision: Revision,
+        model_id: Id,
+        repetitions: Counter,
+        max_tokens: Counter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_micro_usd: Option<Counter>,
+        expected_estimate: Digest,
+    },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.schedule_suite_run")]
+    EvalsScheduleSuiteRun {
+        project_id: ProjectId,
+        suite_id: Id,
+        suite_revision: Revision,
+        model_id: Id,
+        repetitions: Counter,
+        max_tokens: Counter,
+    },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.configure_suite_runs")]
+    EvalsConfigureSuiteRuns {
+        project_id: ProjectId,
+        suite_id: Id,
+        expected_revision: Revision,
+        enabled: bool,
+        auto_run_proposals: bool,
+        model_id: Id,
+        repetitions: Counter,
+        max_tokens: Counter,
+        limit_micro_usd: Counter,
+    },
     #[serde(rename = "evals.grade")]
     EvalsGrade {
         session_id: Id,
@@ -28786,6 +29048,9 @@ impl DomainCommand {
             Self::TasksPrioritize { .. } => "tasks.prioritize",
             Self::TasksSetFeature { .. } => "tasks.set_feature",
             Self::ArtifactsTag { .. } => "artifacts.tag",
+            Self::EvalsStartSuiteRun { .. } => "evals.start_suite_run",
+            Self::EvalsScheduleSuiteRun { .. } => "evals.schedule_suite_run",
+            Self::EvalsConfigureSuiteRuns { .. } => "evals.configure_suite_runs",
             Self::EvalsGrade { .. } => "evals.grade",
             Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
             Self::EvalsDraftSuite { .. } => "evals.draft_suite",
@@ -30876,6 +31141,61 @@ impl Check for DomainCommand {
                 expected_revision.check()?;
                 tags.check()?;
             }
+            Self::EvalsStartSuiteRun {
+                project_id,
+                suite_id,
+                suite_revision,
+                model_id,
+                repetitions,
+                max_tokens,
+                limit_micro_usd,
+                expected_estimate,
+            } => {
+                project_id.check()?;
+                suite_id.check()?;
+                suite_revision.check()?;
+                model_id.check()?;
+                repetitions.check()?;
+                max_tokens.check()?;
+                limit_micro_usd.check()?;
+                expected_estimate.check()?;
+            }
+            Self::EvalsScheduleSuiteRun {
+                project_id,
+                suite_id,
+                suite_revision,
+                model_id,
+                repetitions,
+                max_tokens,
+            } => {
+                project_id.check()?;
+                suite_id.check()?;
+                suite_revision.check()?;
+                model_id.check()?;
+                repetitions.check()?;
+                max_tokens.check()?;
+            }
+            Self::EvalsConfigureSuiteRuns {
+                project_id,
+                suite_id,
+                expected_revision,
+                enabled,
+                auto_run_proposals,
+                model_id,
+                repetitions,
+                max_tokens,
+                limit_micro_usd,
+            } => {
+                project_id.check()?;
+                suite_id.check()?;
+                expected_revision.check()?;
+                enabled.check()?;
+                auto_run_proposals.check()?;
+                model_id.check()?;
+                repetitions.check()?;
+                max_tokens.check()?;
+                limit_micro_usd.check()?;
+            }
             Self::EvalsGrade { session_id, suite } => {
                 session_id.check()?;
                 suite.check()?;
@@ -31684,6 +32004,15 @@ impl Revisioned for DomainCommand {
             Self::MaintenanceScheduledPrune { .. } if revision < 34 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
+            Self::EvalsStartSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsScheduleSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsConfigureSuiteRuns { .. } if revision < 41 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
             Self::EvalsGradeMcpCommand { .. } if revision < 39 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
@@ -32474,6 +32803,21 @@ pub enum OperationResult {
     TasksSetFeature { value: WorkRecord },
     #[serde(rename = "artifacts.tag")]
     ArtifactsTag { value: MutationSummary },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_estimate")]
+    EvalsSuiteRunEstimate { value: EvalSuiteRunEstimate },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.start_suite_run")]
+    EvalsStartSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run")]
+    EvalsSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.schedule_suite_run")]
+    EvalsScheduleSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.configure_suite_runs")]
+    EvalsConfigureSuiteRuns { value: EvalSuiteRunPolicy },
     #[serde(rename = "evals.grade")]
     EvalsGrade { value: EvalReport },
     #[serde(rename = "evals.results")]
@@ -32996,6 +33340,11 @@ impl OperationResult {
             Self::TasksPrioritize { .. } => "tasks.prioritize",
             Self::TasksSetFeature { .. } => "tasks.set_feature",
             Self::ArtifactsTag { .. } => "artifacts.tag",
+            Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
+            Self::EvalsStartSuiteRun { .. } => "evals.start_suite_run",
+            Self::EvalsSuiteRun { .. } => "evals.suite_run",
+            Self::EvalsScheduleSuiteRun { .. } => "evals.schedule_suite_run",
+            Self::EvalsConfigureSuiteRuns { .. } => "evals.configure_suite_runs",
             Self::EvalsGrade { .. } => "evals.grade",
             Self::EvalsResults { .. } => "evals.results",
             Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
@@ -33410,6 +33759,11 @@ impl Check for OperationResult {
             Self::TasksPrioritize { value } => value.check()?,
             Self::TasksSetFeature { value } => value.check()?,
             Self::ArtifactsTag { value } => value.check()?,
+            Self::EvalsSuiteRunEstimate { value } => value.check()?,
+            Self::EvalsStartSuiteRun { value } => value.check()?,
+            Self::EvalsSuiteRun { value } => value.check()?,
+            Self::EvalsScheduleSuiteRun { value } => value.check()?,
+            Self::EvalsConfigureSuiteRuns { value } => value.check()?,
             Self::EvalsGrade { value } => value.check()?,
             Self::EvalsResults { value } => value.check()?,
             Self::EvalsGradeMcpCommand { value } => value.check()?,
@@ -33845,6 +34199,21 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::MaintenanceScheduledPrune { .. } if revision < 34 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsStartSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsScheduleSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsConfigureSuiteRuns { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsGradeMcpCommand { .. } if revision < 39 && alias.is_none() => {

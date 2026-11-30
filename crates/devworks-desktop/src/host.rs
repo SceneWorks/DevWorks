@@ -293,7 +293,7 @@ impl std::fmt::Display for StartError {
 
 /// The booted host: the runtime handle and the host-bound user identity.
 pub struct Host {
-    running_image: Option<devworks_core::protocol::provider::Digest>,
+    signed_build_source: Option<Arc<crate::build_evaluation::SignedBuildSource>>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
     async_runtime: tokio::runtime::Handle,
@@ -846,6 +846,17 @@ async fn compose(
         Counter::new(info.restore_epoch).map_err(|e| StartError::Thread(e.to_owned()))?,
         Revision::new(1).expect("positive"),
     );
+    let signed_build_source = config.running_image.clone().map(|image| {
+        Arc::new(crate::build_evaluation::SignedBuildSource::new(
+            &runtime,
+            updates.clone(),
+            ctx.clone(),
+            image,
+        ))
+    });
+    if let Some(source) = &signed_build_source {
+        runtime.install_suite_builds(source.clone());
+    }
     runtime
         .runs()
         .install_launcher(Arc::new(
@@ -870,7 +881,7 @@ async fn compose(
     }
     runtime.notification_wakeup();
     Ok(Host {
-        running_image: config.running_image.clone(),
+        signed_build_source,
         runtime,
         navigation,
         async_runtime: tokio::runtime::Handle::current(),
@@ -1429,14 +1440,9 @@ impl Backend for DesktopBackend {
         if !self.host.runtime.control_quiet_since(received) {
             return Err("Starting an evaluation requires direct desktop input.".into());
         }
-        let selected = self
+        let source = self
             .host
-            .updates
-            .evaluation_candidate(&self.host.ctx, proposal)
-            .map_err(|e| e.to_string())?;
-        let image = self
-            .host
-            .running_image
+            .signed_build_source
             .as_ref()
             .ok_or("The running executable could not be measured.")?;
         let ctx = self
@@ -1447,13 +1453,10 @@ impl Backend for DesktopBackend {
         crate::build_evaluation::run(
             &self.host.runtime,
             &self.host.async_runtime,
-            &self.host.ctx,
             &ctx,
             proposal,
             input,
-            &self.host.updates,
-            selected,
-            image,
+            source,
         )?;
         self.review_app_update(proposal)
     }

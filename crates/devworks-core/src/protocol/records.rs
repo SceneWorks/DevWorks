@@ -14383,6 +14383,188 @@ impl Check for EvalRevisionSource {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSuiteRunTrigger {
+    OnDemand {},
+    Proposal {
+        proposal_id: Id,
+        proposal_revision: Revision,
+    },
+    Scheduled {
+        job_run_id: Id,
+    },
+}
+impl Check for EvalSuiteRunTrigger {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::OnDemand {} => {}
+            Self::Proposal {
+                proposal_id,
+                proposal_revision,
+            } => {
+                proposal_id.check()?;
+                proposal_revision.check()?;
+            }
+            Self::Scheduled { job_run_id } => {
+                job_run_id.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSuiteRunState {
+    Queued,
+    Running,
+    Complete,
+    Paused,
+    Cancelled,
+    Unavailable,
+}
+impl Check for EvalSuiteRunState {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunEstimate {
+    pub fingerprint: Digest,
+    pub expected_trials: Counter,
+    pub expected_votes: Counter,
+    pub expected_recorded_runs: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_micro_usd: Option<Counter>,
+    pub monetary_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<EvalSuitePackage>,
+}
+impl Check for EvalSuiteRunEstimate {
+    fn check(&self) -> Result<(), String> {
+        self.fingerprint.check()?;
+        self.expected_trials.check()?;
+        self.expected_votes.check()?;
+        self.expected_recorded_runs.check()?;
+        self.estimated_micro_usd.check()?;
+        self.monetary_complete.check()?;
+        self.package.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunEstimate",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunUsage {
+    pub attempts: Counter,
+    pub reported_micro_usd: Counter,
+    pub estimated_micro_usd: Counter,
+    pub spent_micro_usd: Counter,
+    pub reserved_micro_usd: Counter,
+    pub free_attempts: Counter,
+    pub untracked_attempts: Counter,
+    pub monetary_incomplete_attempts: Counter,
+    pub unknown_tail_attempts: Counter,
+}
+impl Check for EvalSuiteRunUsage {
+    fn check(&self) -> Result<(), String> {
+        self.attempts.check()?;
+        self.reported_micro_usd.check()?;
+        self.estimated_micro_usd.check()?;
+        self.spent_micro_usd.check()?;
+        self.reserved_micro_usd.check()?;
+        self.free_attempts.check()?;
+        self.untracked_attempts.check()?;
+        self.monetary_incomplete_attempts.check()?;
+        self.unknown_tail_attempts.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunUsage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRun {
+    pub id: Id,
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub suite_revision: Revision,
+    pub trigger: EvalSuiteRunTrigger,
+    pub state: EvalSuiteRunState,
+    pub estimate: EvalSuiteRunEstimate,
+    pub usage: EvalSuiteRunUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_micro_usd: Option<Counter>,
+    pub trial_ids: Items<Id>,
+    pub rubric_run_ids: Items<Id>,
+    pub recorded_report_ids: Items<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Content>,
+}
+impl Check for EvalSuiteRun {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.trigger.check()?;
+        self.state.check()?;
+        self.estimate.check()?;
+        self.usage.check()?;
+        self.limit_micro_usd.check()?;
+        self.trial_ids.check()?;
+        self.rubric_run_ids.check()?;
+        self.recorded_report_ids.check()?;
+        self.detail.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunPolicy {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub revision: Revision,
+    pub enabled: bool,
+    pub auto_run_proposals: bool,
+    pub model_id: Id,
+    pub repetitions: Counter,
+    pub max_tokens: Counter,
+    pub limit_micro_usd: Counter,
+}
+impl Check for EvalSuiteRunPolicy {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.revision.check()?;
+        self.enabled.check()?;
+        self.auto_run_proposals.check()?;
+        self.model_id.check()?;
+        self.repetitions.check()?;
+        self.max_tokens.check()?;
+        self.limit_micro_usd.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunPolicy",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvalReportPage {
     pub items: Rows<EvalReport>,

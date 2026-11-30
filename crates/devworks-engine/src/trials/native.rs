@@ -171,6 +171,7 @@ impl Repetitions {
 
 #[derive(Clone)]
 pub struct NativeTrials {
+    suite_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     builds: Option<build::BuildTrials>,
     managed_assignments: Option<managed_assignment::ManagedAssignments>,
@@ -329,6 +330,7 @@ impl NativeTrials {
         processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
     ) -> Self {
         Self {
+            suite_custody: None,
             instructions: None,
             builds: None,
             managed_assignments: None,
@@ -348,6 +350,14 @@ impl NativeTrials {
             },
         }
     }
+    pub(crate) fn with_suite_custody(
+        mut self,
+        custody: Arc<dyn devworks_core::services::usage::host::AttemptCustody>,
+    ) -> Self {
+        self.suite_custody = Some(custody);
+        self
+    }
+
     pub fn with_instructions(
         mut self,
         instructions: Arc<devworks_core::services::instructions::InstructionService>,
@@ -1117,6 +1127,19 @@ impl NativeTrials {
             .await
     }
 
+    pub(crate) async fn repetition_with_source(
+        &self,
+        ctx: &InvocationContext,
+        source_ctx: &InvocationContext,
+        arm: &Id,
+        repetition: u16,
+        cancel: Cancellation,
+    ) -> Result<TrialReceipt, StorageError> {
+        let (manifest, case) = self.inputs(ctx, arm).await?;
+        self.execute_repetition(ctx, source_ctx, &manifest, &case, repetition, cancel)
+            .await
+    }
+
     async fn execute_repetition(
         &self,
         ctx: &InvocationContext,
@@ -1315,11 +1338,21 @@ impl NativeTrials {
                     ctx.clone(),
                     OperationId(ctx.invocation_id().clone()),
                 );
-                let grant =
-                    tokio::task::spawn_blocking(move || person_grant(store.as_ref(), &owner, &op))
-                        .await
-                        .map_err(|_| invalid("trial inference session unavailable"))?
-                        .map_err(|_| StorageError::ScopeDenied)?;
+                let managed_suite = self.suite_custody.is_some();
+                let grant = tokio::task::spawn_blocking(move || {
+                    if managed_suite {
+                        crate::package_host::inference::evaluation_grant(
+                            store.as_ref(),
+                            &owner,
+                            &op,
+                        )
+                    } else {
+                        person_grant(store.as_ref(), &owner, &op)
+                    }
+                })
+                .await
+                .map_err(|_| invalid("trial inference session unavailable"))?
+                .map_err(|_| StorageError::ScopeDenied)?;
                 let agent = Agent {
                     owner: self,
                     grant,
@@ -1578,7 +1611,8 @@ impl TrialInference for Agent<'_> {
             turn.request_id.clone(),
             self.arm.model.clone(),
         )
-        .with_evaluation_route(self.route.clone());
+        .with_evaluation_route(self.route.clone())
+        .with_evaluation_custody(a.suite_custody.clone());
         let call = SamplingCall {
             ordinal: turn.turn,
             messages: vec![SamplingMessage {

@@ -3,6 +3,8 @@
 //! calls submitted through the gateway under that principal, its transcript, usage and outcome
 //! recorded. No model inference: every provider response is scripted.
 use super::*;
+#[path = "suite_runs.rs"]
+mod suite_runs;
 use devworks_core::protocol::provider::TranscriptBody;
 
 struct JobEntropy;
@@ -36,6 +38,7 @@ impl devworks_core::ports::AuthorityPort for JobAuthority {
 /// How the scripted transport answers its `n`th request.
 enum Answer {
     Text(&'static str),
+    Paid(&'static str),
     Tool {
         name: &'static str,
         arguments: &'static str,
@@ -115,7 +118,7 @@ impl StreamingHttp for JobWire {
             headers: vec![("content-type".into(), "text/event-stream".into())],
         };
         let (delta, finish) = match self.script.get(index).unwrap_or(&Answer::Text("extra")) {
-            Answer::Text(text) => (json!({"content": text}), "stop"),
+            Answer::Text(text) | Answer::Paid(text) => (json!({"content": text}), "stop"),
             Answer::Tool { name, arguments } => (
                 json!({"tool_calls":[{"index":0,"id":"job-call-1","type":"function",
                     "function":{"name":name,"arguments":arguments}}]}),
@@ -129,7 +132,11 @@ impl StreamingHttp for JobWire {
                 ));
             }
         };
-        let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        let mut frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        if matches!(self.script.get(index), Some(Answer::Paid(_))) {
+            frame["usage"] =
+                json!({"prompt_tokens":100,"completion_tokens":128,"total_tokens":228});
+        }
         Ok(Box::new(AgentStream {
             head,
             body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
@@ -187,11 +194,21 @@ fn seed_job_prompt(f: &Fx) -> Value {
 /// Saves `PROMPT` as the user's live artifact `artifact` in `project` (`None`: the workspace),
 /// its blob written where the artifact store keeps it, and returns its reference.
 fn seed_prompt_in(f: &Fx, artifact: &'static str, project: Option<&'static str>) -> Value {
-    let digest = devworks_core::fingerprint::sha256_hex(PROMPT.as_bytes());
+    seed_text_in(f, artifact, project, PROMPT)
+}
+
+fn seed_text_in(
+    f: &Fx,
+    artifact: &'static str,
+    project: Option<&'static str>,
+    text: &str,
+) -> Value {
+    let digest = devworks_core::fingerprint::sha256_hex(text.as_bytes());
+    let size = text.len();
     let relative = format!("artifacts/sha256/{}/{digest}.fixture", &digest[..2]);
     let path = f.h.root.join(&relative);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, PROMPT).unwrap();
+    std::fs::write(&path, text).unwrap();
     let blob = digest.clone();
     let version = format!("{artifact}-v1");
     let version_id = version.clone();
@@ -200,7 +217,7 @@ fn seed_prompt_in(f: &Fx, artifact: &'static str, project: Option<&'static str>)
             ArtifactScope::Project(ProjectId(id(p)))
         });
         tx.artifacts()
-            .put_blob(&blob, PROMPT.len() as i64, "fixture", &relative)?;
+            .put_blob(&blob, size as i64, "fixture", &relative)?;
         tx.artifacts().insert_artifact(&StoredArtifact {
             id: id(artifact),
             origin_project_id: scope.project().cloned(),
@@ -222,7 +239,7 @@ fn seed_prompt_in(f: &Fx, artifact: &'static str, project: Option<&'static str>)
             artifact_id: id(artifact),
             version_no: 1,
             blob_digest: blob,
-            byte_count: PROMPT.len() as i64,
+            byte_count: size as i64,
             blob_generation: "fixture".into(),
             media_type: "text/markdown".into(),
             created_at_ms: T0,
@@ -231,7 +248,7 @@ fn seed_prompt_in(f: &Fx, artifact: &'static str, project: Option<&'static str>)
         })
     });
     json!({"artifactId":artifact,"versionId":version,"sha256":digest,
-        "byteLength":PROMPT.len().to_string(),"mediaType":"text/markdown"})
+        "byteLength":size.to_string(),"mediaType":"text/markdown"})
 }
 
 fn job_command(

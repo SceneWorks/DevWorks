@@ -20,13 +20,19 @@ const CANARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trial-canary"));
 const CANARY: &[u8] = &[];
 
 pub struct NativeBuildTrialBoundary;
+impl NativeBuildTrialBoundary {
+    /// The build includes the canary required to prove confinement at each launch.
+    pub fn supports_host() -> bool {
+        !CANARY.is_empty()
+    }
+}
 impl ExecutionBoundary for NativeBuildTrialBoundary {
     fn policy(&self) -> Digest {
         sha256_hex(HELPER.as_bytes()).try_into().expect("SHA-256")
     }
     fn open(&self, bytes: Box<[u8]>, cancel: Cancellation) -> BoundaryReply<'_, ConfinedImage> {
         Box::pin(async move {
-            if CANARY.is_empty() {
+            if !Self::supports_host() {
                 return Err("native Linux build confinement unavailable");
             }
             if cancel.is_cancelled() {

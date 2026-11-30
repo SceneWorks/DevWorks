@@ -16,6 +16,7 @@ pub mod production_tools;
 pub mod records;
 pub(crate) mod router_rollback;
 pub mod rubric;
+pub mod runs;
 pub mod skill_delivery;
 pub(crate) mod treatment;
 pub mod trial;
@@ -172,6 +173,66 @@ impl EvalService {
         }
     }
 
+    /// Grade a pinned, terminal recorded source and revalidate the suite and its package
+    /// provenance in the same write that publishes the report.
+    pub fn grade_suite_run(
+        &self,
+        store: &dyn ApplicationStore,
+        run: &runs::Run,
+        session_id: &Id,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<EvalReport>, StorageError> {
+        if !run.plan.sessions.contains(session_id) {
+            return Err(StorageError::ScopeDenied);
+        }
+        let report = read_snapshot(store, &ReadOptions::default(), |snapshot| {
+            let session = snapshot
+                .sessions()
+                .session(session_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if session.project_id.as_ref() != Some(&run.plan.request.project_id)
+                || !automatic::automatically_eligible(snapshot.runs(), &session)?
+            {
+                return Ok(None);
+            }
+            let selected = runs::selection(
+                snapshot.instructions(),
+                snapshot.packages(),
+                &run.plan.request,
+            )?;
+            if selected.revision.content_digest != run.plan.content.as_str() {
+                return Err(StorageError::ScopeDenied);
+            }
+            let binding = selected
+                .suite
+                .as_ref()
+                .map(|suite| suite.measurement.binding())
+                .transpose()?;
+            let report = build_report(
+                snapshot,
+                &session,
+                &selected.snapshot,
+                self.clock.now_ms().get(),
+                stopped,
+                true,
+                binding.as_ref(),
+                selected.package.as_ref(),
+            )?;
+            Ok(Some((report, binding)))
+        })?;
+        let Some((report, binding)) = report else {
+            return Ok(None);
+        };
+        if stopped() {
+            return Err(StorageError::Cancelled);
+        }
+        let run = run.clone();
+        run_write(store, WriteOptions::observed(), move |tx| {
+            run.validate(tx)?;
+            persist(tx, &report, true, binding.as_ref()).map(Some)
+        })
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "The grading write keeps owner, suite, capture and cancellation explicit"
@@ -231,6 +292,7 @@ impl EvalService {
                 stopped,
                 true,
                 binding.as_ref(),
+                None,
             )?;
             Ok(prior
                 .as_ref()
@@ -459,6 +521,34 @@ fn matched(check: &EvalDeterministicCheck, entry: &StoredEntry) -> bool {
         EvalPredicate::RecordFieldEquals { .. } => false,
     }
 }
+fn exact_package_call(
+    read: &dyn ReadSnapshot,
+    session: &StoredSession,
+    entry: &StoredEntry,
+    package: &EvalSuitePackage,
+) -> Result<bool, StorageError> {
+    use crate::services::packages::invoke;
+    let Ok(TranscriptBody::ToolCallRecorded { tool_call }) =
+        serde_json::from_value(entry.body.clone())
+    else {
+        return Ok(false);
+    };
+    let operation = invoke::tool_operation_id(&session.id, &tool_call.call);
+    Ok(read.operations().operation(&operation)?.is_some_and(|op| {
+        op.capability == invoke::CAPABILITY
+            && op.payload["packageId"].as_str() == Some(package.package_id.as_str())
+            && op.payload["digest"].as_str() == Some(package.manifest_digest.as_str())
+            && op.payload["contributionId"].as_str() == Some(tool_call.capability_id.as_str())
+            && op.payload["sessionId"].as_str() == Some(session.id.as_str())
+            && op.payload["projectId"].as_str()
+                == session
+                    .project_id
+                    .as_ref()
+                    .map(|project| project.0.as_str())
+            && op.payload["call"] == serde_json::json!(tool_call.call)
+    }))
+}
+
 fn evaluate(
     read: &dyn SessionRead,
     session: &StoredSession,
@@ -663,6 +753,10 @@ fn session_measurement(suite: &EvalSuiteSnapshot) -> Result<String, StorageError
 }
 
 /// The evaluator holds only coherent read interfaces and never replays the observed work.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep capture, cancellation and exact package evidence explicit"
+)]
 fn build_report(
     snapshot: &dyn ReadSnapshot,
     session: &StoredSession,
@@ -671,6 +765,7 @@ fn build_report(
     stopped: impl Fn() -> bool,
     abort_on_cancel: bool,
     binding: Option<&Digest>,
+    package: Option<&EvalSuitePackage>,
 ) -> Result<EvalReport, StorageError> {
     let measurement = session_measurement(suite)?;
     let evidence = snapshot_evidence_digest(snapshot, session, suite, &stopped)?;
@@ -686,6 +781,12 @@ fn build_report(
     if let Some(binding) = binding {
         identity.push('|');
         identity.push_str(binding.as_str());
+    }
+    if let Some(package) = package {
+        identity.push_str("|exact-package-");
+        identity.push_str(package.manifest_digest.as_str());
+        identity.push('|');
+        identity.push_str(package.contribution_id.0.as_str());
     }
     let identity = sha256_hex(identity.as_bytes());
     if let Some(existing) = snapshot
@@ -755,7 +856,16 @@ fn build_report(
                     omitted[n] += 1;
                     continue;
                 }
-                let (outcome, detail) = evaluate(snapshot.sessions(), session, check, entry)?;
+                let (outcome, detail) = if let Some(package) = package
+                    && !exact_package_call(snapshot, session, entry, package)?
+                {
+                    (
+                        EvalOutcome::EvidenceUnavailable,
+                        "Exact approved package-version evidence unavailable",
+                    )
+                } else {
+                    evaluate(snapshot.sessions(), session, check, entry)?
+                };
                 let instance = EvalInstanceResult {
                     check_id: check.id.clone(),
                     source: Some(source(entry)),
@@ -1063,6 +1173,7 @@ impl CommandHandler for EvalService {
                 self.clock.now_ms().get(),
                 || env.stopped(self.clock.now_ms().get()),
                 true,
+                None,
                 None,
             )
             .map(Ok)

@@ -1,0 +1,285 @@
+use super::*;
+use devworks_core::ports::usage::PublishedTariff;
+use devworks_core::protocol::results::DomainDecision;
+use devworks_core::services::evals::runs;
+use devworks_core::services::jobs::{argument_schema, capability_id};
+use devworks_engine::trials::{FrozenTrial, TrialCase};
+
+const REVISION: u32 = 41;
+const FINISH: &str = r#"{"answer":"complete"}"#;
+
+fn seed_suite(f: &Fx) {
+    let source = json!({
+        "source":"Scripted suite case",
+        "capturedAtMs":T0,
+        "task":"Report the expected one-word answer.",
+        "files":{},
+        "readOnly":true,
+        "checksPass":true,
+        "reviewApproved":true,
+        "grade":{"expectedAnswer":"complete"}
+    });
+    let case: TrialCase = serde_json::from_value(source.clone()).unwrap();
+    let frozen = FrozenTrial::freeze(case).unwrap();
+    let resource = seed_text_in(f, "suite-case-artifact", None, &source.to_string());
+    let doc = seed_text_in(f, "suite-doc-artifact", None, "# Suite");
+    let suite_source = json!({
+        "checks":[{"id":"finish","ruleRef":"EVAL-10","measurement":"Proxy",
+            "predicate":{"kind":"ToolSucceeded","operation":"skills.read"}}],
+        "measures":[{"kind":"Role","name":"worker"}],
+        "exceptions":[],
+        "comparison":{
+            "targetMetric":"finish",
+            "metrics":[{"checkId":"finish","direction":"higher_is_better",
+                "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding",
+                "confidence":0.95,"minimumEffect":0.1,"minimumSample":1,"minimumCoverage":1.0,"provisional":false}],
+            "caseProjects":{"cases/finish.json":{"project":"project-b",
+                "caseIdentity":frozen.case_identity(),"snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),
+                "checkId":"finish","scorerDigest":frozen.measurement_digest(&id("finish"))}}
+        }
+    });
+    let root = f.h.root.to_string_lossy().into_owned();
+    let source_path = f.h.root.join("paid-suite").to_string_lossy().into_owned();
+    f.tx(move |_, tx| {
+        let suite = id("paid-suite");
+        let mut item = StoredInstructionItem {
+            id: suite.clone(), kind: InstructionKind::Suite, name: "Paid fixture".into(),
+            scope: ConfigScope::Workspace, origin: InstructionOrigin::Harness,
+            root_path: Some(root), source_path: Some(source_path), latest_revision: 0, active_revision: None,
+            enabled: true, materialized_digest: None, observed_digest: None,
+            present: true, version: 1, created_at_ms: T0, updated_at_ms: T0, confined_project: None,
+        };
+        tx.instructions().insert_instruction_item(&item)?;
+        tx.instructions().insert_instruction_revision(&StoredInstructionRevision {
+            instruction_id: suite, revision: 1, content: doc,
+            content_digest: "a".repeat(64), state: InstructionRevisionState::Approved,
+            author: ActorId(id("user-a")), origin: json!({"kind":"HumanSaved","suite":suite_source}),
+            resources: json!([{"path":"cases/finish.json","artifact":resource,
+                "sha256":resource["sha256"],"byteCount":resource["byteLength"],"executable":false}]),
+            applicability: vec![], approval_id: None, created_at_ms: T0,
+            decided_at_ms: Some(T0), confined_project: None,
+        })?;
+        item.latest_revision = 1;
+        item.active_revision = Some(1);
+        item.version = 2;
+        tx.instructions().update_instruction_item(&item)
+    });
+}
+
+fn seed_paid_model(f: &Fx) {
+    seed_local_route(f);
+    f.tx(|_, tx| {
+        let mut connection = tx.router().connection(&id("watch-connection"))?.unwrap();
+        connection.local_free = false;
+        connection.revision += 1;
+        tx.router().put_connection(&connection, Some(1))?;
+        tx.usage().put_price_override(
+            &StoredPriceOverride {
+                model_id: id("watch-model"),
+                revision: 2,
+                mode: "Set".into(),
+                tariffs: ["Input", "Output"]
+                    .into_iter()
+                    .map(|charge| PublishedTariff {
+                        upstream_model_id: "fixture-model".into(),
+                        service_tier: "Default".into(),
+                        context_lower_exclusive: None,
+                        context_upper_inclusive: None,
+                        modality: "Text".into(),
+                        charge_kind: charge.into(),
+                        cache_ttl_seconds: None,
+                        unit: "Token".into(),
+                        units: 1_000_000,
+                        amount_usd: if charge == "Output" { "1" } else { "0" }.into(),
+                        region: None,
+                        endpoint_profile: None,
+                    })
+                    .collect(),
+                updated_by: ActorId(id("user-a")),
+                updated_at_ms: T0,
+            },
+            1,
+        )
+    });
+}
+
+fn query(f: &Fx, app: &devworks_engine::Runtime, operation: &str, mut body: Value) -> Value {
+    body["kind"] = json!(operation);
+    let frame = json!({"protocol":PROTOCOL,"mode":"Query","queryId":"eval-query","schemaRevision":REVISION,"body":body});
+    let reply = serde_json::to_value(
+        app.query(&f.user, operation, frame.to_string().as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(reply["result"]["value"].is_object(), "{reply}");
+    reply["result"]["value"].clone()
+}
+
+async fn wait_eval(f: &Fx, app: &devworks_engine::Runtime, run: &Id) -> Value {
+    within("suite terminal result", async {
+        loop {
+            let current = query(
+                f,
+                app,
+                runs::READ,
+                json!({"projectId":"project-a","runId":run}),
+            );
+            if !matches!(current["state"].as_str(), Some("Queued" | "Running")) {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+}
+
+#[test]
+fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap() {
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_paid_model(&f);
+    seed_suite(&f);
+    let wire = JobWire::new(vec![
+        Answer::Paid(FINISH),
+        Answer::Paid(FINISH),
+        Answer::Paid(FINISH),
+        Answer::Paid(FINISH),
+    ]);
+    runtime().block_on(async {
+        let mut ports = job_ports(&f, wire.clone());
+        ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
+        ports.git = Some(devworks_engine::git::GitComposition {
+            config: devworks_core::services::git::GitConfig {
+                filesystem: Some(Arc::new(devworks_adapters::fs::NativeFilesystem::new())),
+                transport: Some(Arc::new(
+                    devworks_adapters::git_transport::NativeGitTransportFiles,
+                )),
+                ..Default::default()
+            },
+            github_http: None,
+        });
+        let app = boot(ports).await.unwrap();
+        let args = json!({"projectId":"project-a","suiteId":"paid-suite","suiteRevision":"1",
+            "modelId":"watch-model","repetitions":"2","maxTokens":"128"});
+        let mut estimate_args = args.clone();
+        estimate_args["limitMicroUsd"] = json!("128");
+        let estimate = query(&f, &app, runs::ESTIMATE, estimate_args.clone());
+        assert_eq!(estimate["expectedTrials"], "2", "{estimate}");
+        assert_eq!(estimate["monetaryComplete"], true, "{estimate}");
+        assert!(wire.requests().is_empty());
+        estimate_args["expectedEstimate"] = estimate["fingerprint"].clone();
+        estimate_args["kind"] = json!(runs::START);
+        let command = json!({"protocol":PROTOCOL,"mode":"Command","requestKey":"suite-test",
+            "schemaRevision":REVISION,"body":estimate_args});
+        let run = match app
+            .command(&f.user, runs::START, command.to_string().as_bytes())
+            .unwrap()
+        {
+            CommandReply::Recorded { receipt, .. } => match receipt.decision {
+                DomainDecision::Accepted { operation_id } => operation_id.0,
+                other => panic!("suite command decision {other:?}"),
+            },
+            other => panic!("suite command reply {other:?}"),
+        };
+        let manual = wait_eval(&f, &app, &run).await;
+        assert_eq!(manual["state"], "Paused", "{manual}, {:?}", wire.requests());
+        assert_eq!(manual["usage"]["attempts"], "1", "{manual}");
+        assert_eq!(manual["usage"]["estimatedMicroUsd"], "128", "{manual}");
+        assert_eq!(manual["trialIds"].as_array().unwrap().len(), 1, "{manual}");
+
+        let schema = argument_schema(
+            runs::SCHEDULE,
+            devworks_core::registry::SchemaRevision(REVISION),
+        )
+        .unwrap();
+        let job = job_command(
+            &f,
+            &app,
+            "jobs.create",
+            "suite-job",
+            3,
+            json!({
+                "scope":{"kind":"Project","projectId":"project-a"},"title":"Run suite periodically",
+                "schedule":{"kind":"Interval","seconds":"3600"},"enabled":true,
+                "definition":{"kind":"Native","capabilityId":capability_id(runs::SCHEDULE),
+                    "arguments":{"schema":schema,"value":args}}
+            }),
+        );
+        let job = id(job["id"].as_str().unwrap());
+        f.h.advance(3_600_000 + 1_000);
+        let run = within("scheduled suite occurrence", async {
+            loop {
+                let _ = app.scheduler().tick().await;
+                if let Some(run) = read(&*f.store, |r| Ok(r.jobs().job_runs(&job, None, 4)?.pop()))
+                {
+                    break run.id;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        let finished = wait_run(&f, &app, &run, terminal).await;
+        assert_eq!(finished.status, "Succeeded", "{finished:?}");
+        let scheduled = wait_eval(&f, &app, &finished.inner_operation_id.unwrap().0).await;
+        assert_eq!(scheduled["state"], "Complete", "{scheduled}");
+        assert_eq!(
+            scheduled["trigger"],
+            json!({"kind":"Scheduled","jobRunId":run})
+        );
+        assert_eq!(
+            scheduled["usage"]["estimatedMicroUsd"], "256",
+            "{scheduled}"
+        );
+        assert!(scheduled.get("limitMicroUsd").is_none(), "{scheduled}");
+        let attempts = read(&*f.store, |r| {
+            r.usage().inference_attempts(
+                &UsageAttemptFilter {
+                    job_run_id: Some(run),
+                    ..Default::default()
+                },
+                None,
+                10,
+            )
+        });
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(wire.requests().len(), 3);
+        let policy = job_command(&f, &app, runs::CONFIGURE, "proposal-suite-policy", REVISION, json!({
+            "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"1","enabled":true,
+            "autoRunProposals":true,"modelId":"watch-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"128"
+        }));
+        assert_eq!(policy["revision"], "2");
+        let role = AgentRole::Worker;
+        let key = role.instructions_key();
+        let entries = json!([{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key)
+            .unwrap().schema_ref(),"value":"Review the approved case fixture and then report the answer."}}]);
+        let content = devworks_core::fingerprint::canonical_digest(&entries).unwrap();
+        let layer = read(&*f.store, |r| devworks_core::settings::model::current_layer(r.configuration(), &ConfigScope::Workspace));
+        let proposal = job_command(&f, &app, "approvals.propose", "suite-settings-proposal", 3, json!({
+            "scope":{"kind":"Workspace"},"operationKind":"settings.configure",
+            "target":{"id":"workspace","revision":layer.revision.to_string()},"contentDigest":content,
+            "summary":"Review worker instructions","payload":{"kind":"Settings","entries":entries}
+        }));
+        let proposal_id = proposal["id"].clone();
+        let linked_run = within("proposal run estimate persisted", async {
+            loop {
+                let expected = proposal_id.clone();
+                let event = read(&*f.store, |r| {
+                    Ok(r.history().page(&EventFilter::All, 0, 500)?.events.into_iter().find(|event| {
+                        event.kind == "EvalSuiteRunEstimated" && event.payload["trigger"]["proposalId"] == expected
+                    }))
+                });
+                if let Some(event) = event {
+                    assert_eq!(event.payload["estimate"]["expectedTrials"], "2");
+                    break id(event.payload["runId"].as_str().unwrap());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await;
+        let proposed = wait_eval(&f, &app, &linked_run).await;
+        assert_eq!(proposed["state"], "Paused", "{proposed}");
+        assert_eq!(proposed["trigger"]["proposalId"], proposal_id);
+        assert_eq!(proposed["usage"]["estimatedMicroUsd"], "128", "{proposed}");
+        assert_eq!(wire.requests().len(), 4);
+        app.shutdown().await;
+    });
+}

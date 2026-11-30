@@ -793,9 +793,14 @@
         "accept_exception",
         "grade_mcp_command",
         "mcp_results",
-        "skill_delivery_report"
+        "skill_delivery_report",
+        "suite_run_estimate",
+        "start_suite_run",
+        "suite_run",
+        "schedule_suite_run",
+        "configure_suite_runs"
       ],
-      "effectAndAuthority": "Scoped recorded-session grading with immutable supplied measurement and bounded report reads; no inference or work/repository/Knowledge mutation. Versioned shared and harness suites: agent drafts activate only through their own exact human-approved proposal, and only a person accepts an exception",
+      "effectAndAuthority": "Scoped recorded grading and accounted isolated trials with immutable approved measurements. Agent drafts activate only through exact human approval, and only a person accepts an exception.",
       "status": "DW-71 deterministic walking-skeleton contract; remaining EVAL surface has separate tracked acceptance"
     },
     {

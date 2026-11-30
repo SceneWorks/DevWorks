@@ -526,12 +526,14 @@ impl UpdateService {
     ) -> Result<(), StorageError> {
         let cancelled = cancel.is_cancelled();
         let version = self.running.version.clone();
+        let installed = self.running.installed_binary_digest.clone();
         run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             let now = tx.now_ms();
             let mut state = tx.updates()?.update_state()?;
             if state.generation != generation || state.approval.is_some() {
                 return Ok(());
             }
+            let mut created = false;
             match result {
                 _ if cancelled => {
                     update_failure(&mut state, ReleaseError::cancelled(), now);
@@ -561,6 +563,7 @@ impl UpdateService {
                         .zip(stage.as_ref())
                         .is_some_and(|(old, new)| &old.stage == new);
                     if !unchanged {
+                        created = stage.is_some();
                         state.update = stage.map(|stage| {
                             let id = tx.new_id(IdKind::Operation);
                             let proposal_id = tx.new_id(IdKind::Operation);
@@ -599,7 +602,29 @@ impl UpdateService {
                 }
                 Err(error) => update_failure(&mut state, error, now),
             }
-            tx.updates()?.save_update_state(&state)
+            tx.updates()?.save_update_state(&state)?;
+            if created
+                && let (Some(old), Some(update)) = (&installed, &state.update)
+                && update.record.state == OperationState::NeedsInput
+            {
+                let change = build_change(old, &update.stage)?;
+                let evaluation = adoption::evaluate(
+                    &mut Reader::Write(tx),
+                    &crate::ports::storage::ConfigScope::Workspace,
+                    &change,
+                )?;
+                crate::services::evals::runs::queue_proposal(
+                    tx,
+                    crate::services::evals::runs::ProposalSourceKind::ApplicationUpdate,
+                    &update.proposal_id,
+                    update.record.revision.get(),
+                    &update.stage.manifest_digest,
+                    None,
+                    None,
+                    &json!({"subjects":[evaluation]}),
+                )?;
+            }
+            Ok(())
         })
     }
 
