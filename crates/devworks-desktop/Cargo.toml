@@ -23,9 +23,14 @@ devworks-adapters = { path = "../devworks-adapters" }
 devworks-core = { path = "../devworks-core" }
 devworks-engine = { path = "../devworks-engine" }
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
+# CommonMark's code-block copy button uses glyphs in egui's bundled fallback fonts.
+egui = { version = "=0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+# Render local Help without installing network or file image loaders.
+egui_commonmark = { version = "=0.26.0", default-features = false }
 base64 = "=0.22.1"
 jiff = "=0.2.39"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 rfd = "=0.17.2"
 serde.workspace = true
 serde_json.workspace = true

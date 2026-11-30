@@ -74,6 +74,7 @@ impl HelpScreen {
         self.scope = HelpScope::Screen(screen.to_owned());
         self.selected = None;
         self.read = None;
+        self.markdown.clear();
         self.read_error = None;
         self.read_generation = self.read_generation.wrapping_add(1);
         self.reading = false;
@@ -136,6 +137,7 @@ impl HelpScreen {
         self.selected = Some((topic, version));
         self.read_cursors = vec![None];
         self.read = None;
+        self.markdown.clear();
         self.read_help_passage(cx);
     }
     /// Reads the same scope again: every page shown is re-read, so the rows the user loaded
@@ -181,6 +183,7 @@ impl HelpScreen {
             // Keep the exact selection, but start its reread with a fresh cursor. A late reply
             // from the previous snapshot cannot overwrite the newly adopted one.
             self.read_cursors = vec![None];
+            self.markdown.clear();
             self.read_generation = self.read_generation.wrapping_add(1);
             self.reading = false;
             self.read_error = None;
@@ -321,6 +324,9 @@ impl HelpScreen {
                             | HelpReadView::Unavailable { snapshot, .. } => snapshot.clone(),
                         };
                         self.help_snapshot(snapshot);
+                        if let HelpReadView::Available { passage, .. } = &view {
+                            self.markdown.observe(passage);
+                        }
                         self.read = Some(view);
                     }
                     Err(error) => self.read_error = Some(error.describe()),
