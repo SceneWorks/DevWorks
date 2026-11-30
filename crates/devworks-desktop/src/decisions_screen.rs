@@ -223,6 +223,27 @@ pub struct ApprovalText {
     pub(crate) error: Option<String>,
 }
 
+/// The proposal owner attaches the comparison it can still substantiate for this review.
+fn eval_evidence_status(result: &serde_json::Value) -> &'static str {
+    let suites = result["suites"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let with_comparison = suites
+        .iter()
+        .filter(|suite| suite["comparison"].is_object())
+        .count();
+    if !suites.is_empty() && with_comparison == suites.len() {
+        "Recorded comparison evidence"
+    } else if with_comparison > 0 {
+        "Some suite comparisons lack current evidence"
+    } else if result["pairedContrast"].is_object() {
+        "Paired contrast available"
+    } else {
+        "Current comparison evidence unavailable"
+    }
+}
+
 /// Show measured behavior and coverage alongside the signed-off result.
 pub(crate) fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or("unknown").to_owned();
@@ -231,6 +252,7 @@ pub(crate) fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
         text(&result["subject"]["subject"]["name"]),
         text(&result["label"])
     ));
+    ui.label(eval_evidence_status(result));
     for suite in result["suites"].as_array().into_iter().flatten() {
         let comparison = &suite["comparison"];
         ui.label(format!(
@@ -239,6 +261,9 @@ pub(crate) fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
             suite["revision"],
             text(&suite["label"])
         ));
+        if !comparison.is_object() {
+            ui.label("Current comparison evidence unavailable");
+        }
         for metric in comparison["metrics"].as_array().into_iter().flatten() {
             let target = if metric["metric"] == comparison["targetMetric"] {
                 " (target)"
@@ -814,6 +839,8 @@ pub(crate) fn approval_detail(
         .as_ref()
         .and_then(|v| v.0.get("evaluation"));
     let override_required = evaluation.is_some_and(|v| v["overrideRequired"] == true);
+    ui.separator();
+    ui.heading("Evaluation comparison");
     if let Some(results) = evaluation.and_then(|v| v["subjects"].as_array()) {
         for result in results {
             eval_summary(ui, result);
@@ -832,6 +859,8 @@ pub(crate) fn approval_detail(
         if override_required {
             ui.label("This change requires an explicit override. Record why you accept the evaluation result.");
         }
+    } else {
+        ui.label("No evaluation comparison is attached to this proposal.");
     }
     let desktop_takeover = p.operation_kind.0 == "desktop.request_control";
     if desktop_takeover {

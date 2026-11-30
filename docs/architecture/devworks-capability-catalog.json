@@ -793,6 +793,7 @@
         "accept_exception",
         "grade_mcp_command",
         "mcp_results",
+        "suite_results",
         "skill_delivery_report"
       ],
       "effectAndAuthority": "Scoped recorded-session grading with immutable supplied measurement and bounded report reads; no inference or work/repository/Knowledge mutation. Versioned shared and harness suites: agent drafts activate only through their own exact human-approved proposal, and only a person accepts an exception",

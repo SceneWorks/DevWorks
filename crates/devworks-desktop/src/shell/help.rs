@@ -3,7 +3,7 @@ use super::Shell;
 use crate::{
     backend::{Reply, Unresolved},
     help_ops::{self, HelpSlot},
-    help_screen::{HelpAction, HelpScope, HelpScreen},
+    help_screen::{HelpAction, HelpScope, HelpScreen, SuiteHelp},
     memory::RouteMemory,
     ops::Failure,
     paged::{Applied, Page},
@@ -31,18 +31,28 @@ impl Shell {
         self.with_typed(|help: &mut HelpScreen, cx| help.open_context(cx, screen));
         self.route = Route::Help;
     }
+
+    pub(crate) fn open_suite_help(&mut self, mut suite: SuiteHelp) {
+        self.with_typed(|help: &mut HelpScreen, cx| {
+            help.back = Some(cx.route());
+            suite.text = None;
+            help.suite = Some(suite);
+            help.read_suite_help(cx);
+        });
+        self.route = Route::Help;
+    }
 }
 
 impl Screen for HelpScreen {
     type Slot = HelpSlot;
     const ID: ScreenId = ScreenId::Help;
     fn load(&mut self, cx: &mut Cx, _route: Route) {
-        if !self.topics.loaded && !self.topics.loading() {
+        if self.suite.is_none() && !self.topics.loaded && !self.topics.loading() {
             self.refresh_help(cx);
         }
     }
     fn refresh(&mut self, cx: &mut Cx, _route: Route) {
-        if !self.topics.loading() {
+        if self.suite.is_none() && !self.topics.loading() {
             self.probe_help(cx);
         }
     }
@@ -71,6 +81,7 @@ impl HelpScreen {
         if cx.route() != Route::Help {
             self.back = Some(cx.route());
         }
+        self.suite = None;
         self.scope = HelpScope::Screen(screen.to_owned());
         self.selected = None;
         self.read = None;
@@ -79,6 +90,28 @@ impl HelpScreen {
         self.reading = false;
         self.load_help_topics(cx, false);
     }
+    fn read_suite_help(&mut self, cx: &mut Cx) {
+        let Some(suite) = &mut self.suite else {
+            return;
+        };
+        self.read_generation = self.read_generation.wrapping_add(1);
+        let artifact = suite.artifact.clone();
+        let project = suite.project.clone();
+        suite.text = None;
+        if !cx.task(
+            HelpSlot::SuiteRead(self.read_generation),
+            "Reading exact suite documentation",
+            move |b| {
+                let bytes = crate::ops::read_artifact_bytes_in(b, project.as_ref(), &artifact)?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| "The suite documentation is not UTF-8.".to_owned())?;
+                Ok(crate::backend::TaskOutput::DocumentSource(Some(text)))
+            },
+        ) {
+            suite.text = Some(Err("Help service is unavailable.".into()));
+        }
+    }
+
     /// Reads the topics of the scope from the first page (it was opened, searched or changed).
     fn load_help_topics(&mut self, cx: &mut Cx, append: bool) {
         let fetch = if append {
@@ -206,6 +239,16 @@ impl HelpScreen {
     }
     fn apply_reply(&mut self, cx: &mut Cx, slot: HelpSlot, reply: Reply) {
         match (slot, reply) {
+            (HelpSlot::SuiteRead(generation), Reply::Task(result)) => {
+                if generation == self.read_generation
+                    && let Some(suite) = &mut self.suite
+                {
+                    suite.text = Some(result.and_then(|result| match result {
+                        crate::backend::TaskOutput::DocumentSource(Some(text)) => Ok(text),
+                        _ => Err("Unexpected suite documentation response.".into()),
+                    }));
+                }
+            }
             (HelpSlot::HelpRead(generation), _) if generation != self.read_generation => {}
             (HelpSlot::HelpTopics(generation, _), Reply::Query(outcome)) => {
                 match help_ops::topics(outcome) {
@@ -422,8 +465,10 @@ impl HelpScreen {
                     }
                 }
                 HelpAction::ReloadPassage => self.read_help_passage(cx),
+                HelpAction::Refresh if self.suite.is_some() => self.read_suite_help(cx),
                 HelpAction::Refresh => self.refresh_help(cx),
                 HelpAction::Back => {
+                    self.suite = None;
                     if let Some(route) = self.back.take() {
                         cx.navigate(route);
                     }

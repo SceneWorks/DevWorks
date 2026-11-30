@@ -576,6 +576,7 @@ pub enum Slot {
     AddOns(crate::addons_ops::AddonsSlot),
     Knowledge(crate::knowledge_ops::KnowledgeSlot),
     Dreaming(crate::dreaming_screen::DreamingSlot),
+    Evals(crate::evals_screen::EvalsSlot),
     Purge(crate::purge_ops::PurgeSlot),
 }
 impl Slot {
@@ -605,6 +606,7 @@ impl Slot {
             Self::AddOns(_) => ScreenId::AddOns,
             Self::Knowledge(_) => ScreenId::Knowledge,
             Self::Dreaming(_) => ScreenId::Dreaming,
+            Self::Evals(_) => ScreenId::Evals,
             Self::Purge(_) => ScreenId::Purge,
         }
     }

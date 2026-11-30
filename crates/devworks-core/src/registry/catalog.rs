@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 408] = [
+pub(super) static CATALOG: [OperationDescriptor; 409] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -11312,6 +11312,33 @@ pub(super) static CATALOG: [OperationDescriptor; 408] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "evals.suite_results",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_results",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_results",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteResultsInput",
+            decode: decode_evals_suite_results_query,
+            input_schema: schema_of::<ops::evals::SuiteResultsInput>,
+        }],
+        result_type: "EvalSuiteResultsPage",
+        result_schema: schema_of::<EvalSuiteResultsPage>,
+        completion: false,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
+    },
+    OperationDescriptor {
         name: "evals.skill_delivery_report",
         family: "evals",
         owner: "EvaluationService",
@@ -11901,11 +11928,12 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "evals.accept_exception" => Some(400),
         "evals.grade_mcp_command" => Some(401),
         "evals.mcp_results" => Some(402),
-        "evals.skill_delivery_report" => Some(403),
-        "watch.create" => Some(404),
-        "watch.list" => Some(405),
-        "watch.inspect" => Some(406),
-        "watch.cancel" => Some(407),
+        "evals.suite_results" => Some(403),
+        "evals.skill_delivery_report" => Some(404),
+        "watch.create" => Some(405),
+        "watch.list" => Some(406),
+        "watch.inspect" => Some(407),
+        "watch.cancel" => Some(408),
         _ => None,
     }
 }
@@ -16224,6 +16252,18 @@ fn decode_evals_mcp_results_query(
         revision,
         v,
         |i| OperationInput::Evals(ops::evals::Input::McpResults(i)),
+    )
+}
+fn decode_evals_suite_results_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteResultsInput>(
+        "evals.suite_results",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteResults(i)),
     )
 }
 fn decode_evals_skill_delivery_report_query(

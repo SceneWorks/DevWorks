@@ -853,3 +853,60 @@ fn automatic_mcp_grades_join_the_approved_failure_review_without_an_adoption() {
         evals.drain().await;
     });
 }
+
+#[test]
+fn suite_results_merge_recorded_sources_and_bind_page_to_the_exact_visible_scope() {
+    let h = Harness::new();
+    runtime().block_on(async {
+        let store = h.open();
+        seed(&*store);
+        session(&*store, "project-recorded", true, Some("root"));
+        session(&*store, "workspace-recorded", true, None);
+        write(&*store, |tx| Command::new("suite-mcp-command", "Applied").append(tx)).unwrap();
+        let person = principal(&*store, "operator", PrincipalKind::Human);
+        let project_agent = principal(&*store, "suite-agent", PrincipalKind::Agent)
+            .with_lineage(Some(ProjectId(id(PROJECT))), None, None);
+        let app = boot(composition(&h, store.clone(), vec![])).await.unwrap();
+        let mut measurement = exact();
+        let evaluator = EvalService::new(h.ids.clone(), h.clock());
+        for session in ["project-recorded", "workspace-recorded"] {
+            evaluator.grade_automatically(&*store, &id(session), &measurement).unwrap();
+        }
+        measurement.revision = devworks_core::protocol::Revision::new(2).unwrap();
+        let mcp_report = grade(&app, &person, "suite-mcp-command", &measurement);
+        let list = |ctx: &InvocationContext, project: Option<&str>, revision: Option<&str>, cursor: Option<&Value>| {
+            let mut body = json!({"kind":"evals.suite_results","suiteId":measurement.id,"page":{"limit":1}});
+            if let Some(project) = project { body["projectId"] = json!(project); }
+            if let Some(revision) = revision { body["suiteRevision"] = json!(revision); }
+            if let Some(cursor) = cursor { body["page"]["cursor"] = cursor.clone(); }
+            let envelope = json!({"mode":"Query","protocol":"1.0-draft.1","schemaRevision":41,"queryId":"suite-results","body":body});
+            match app.query(ctx, "evals.suite_results", &serde_json::to_vec(&envelope).unwrap()) {
+                Ok(DomainQueryReply::Result { result, .. }) => Ok(serde_json::to_value(result).unwrap()["value"].clone()),
+                Ok(DomainQueryReply::Rejected { fault, .. }) => Err(fault.code),
+                Err(error) => panic!("{error:?}"),
+            }
+        };
+        let first = list(&person, Some(PROJECT), None, None).unwrap();
+        assert_eq!(first["items"][0]["kind"], "RecordedMcpCommand");
+        assert_eq!(first["items"][0]["report"], mcp_report);
+        assert_eq!(first["hasMore"], true);
+        let cursor = &first["nextCursor"];
+        let second = list(&person, Some(PROJECT), None, Some(cursor)).unwrap();
+        assert_eq!(second["items"][0]["kind"], "RecordedSession");
+        assert_eq!(second["items"][0]["report"]["sessionId"], "project-recorded");
+        assert_eq!(second["hasMore"], false);
+        assert_eq!(list(&person, Some(PROJECT), Some("1"), Some(cursor)), Err(DomainErrorCode::CursorExpired));
+        assert_eq!(list(&person, Some(PROJECT), Some("1"), None).unwrap(), second);
+        assert_eq!(list(&person, Some("other"), None, Some(cursor)), Err(DomainErrorCode::CursorExpired));
+        assert!(list(&person, Some("other"), None, None).unwrap()["items"].as_array().unwrap().is_empty());
+        let workspace = list(&person, None, None, None).unwrap();
+        assert_eq!(workspace["items"][0]["report"]["sessionId"], "workspace-recorded");
+        assert_eq!(workspace["hasMore"], false);
+        assert_eq!(list(&project_agent, None, None, None), Err(DomainErrorCode::PermissionDenied));
+        assert_eq!(list(&project_agent, Some("other"), None, None), Err(DomainErrorCode::PermissionDenied));
+        let from_agent = list(&project_agent, Some(PROJECT), None, None).unwrap();
+        assert_eq!(from_agent["items"], first["items"]);
+        assert_eq!(list(&project_agent, Some(PROJECT), None, Some(cursor)), Err(DomainErrorCode::CursorExpired));
+        app.shutdown().await;
+    });
+}

@@ -213,6 +213,7 @@ pub struct Shell {
     pub help: crate::help_screen::HelpScreen,
     pub knowledge: KnowledgeScreen,
     pub dreaming: crate::dreaming_screen::DreamingScreen,
+    pub evals: crate::evals_screen::EvalsScreen,
     pub conventions: crate::conventions_screen::ConventionsScreen,
     pub artifacts: crate::artifacts_screen::ArtifactsScreen,
     pub resources: crate::artifacts_screen::ResourcesScreen,
@@ -437,6 +438,7 @@ screens!(
     AddOns => addons,
     Knowledge => knowledge,
     Dreaming => dreaming,
+    Evals => evals,
     Purge => purge,
     Placeholder => placeholder,
     ;
@@ -476,6 +478,7 @@ impl Shell {
             settings,
             help: Default::default(),
             knowledge: KnowledgeScreen::new(),
+            evals: Default::default(),
             dreaming: Default::default(),
             conventions: crate::conventions_screen::ConventionsScreen::default(),
             artifacts: Default::default(),
@@ -673,6 +676,7 @@ impl Shell {
                     self.with_typed(|s: &mut SettingsScreen, cx| s.show_connections_topic(cx))
                 }
                 Effect::OpenHelp(screen) => self.open_help_context(&screen),
+                Effect::OpenSuiteHelp(suite) => self.open_suite_help(*suite),
                 Effect::ReviewEvalBuildRollback(id) => {
                     if let Some(client) = &mut self.client {
                         self.updates.review_eval_build_rollback(client, id);
@@ -864,6 +868,7 @@ impl Shell {
         );
         let project = match self.route {
             Route::Knowledge => Some(knowledge_project.as_str()),
+            Route::Evals => self.selected_project.as_deref(),
             _ if screen.group == NavGroup::Project => self.selected_project.as_deref(),
             _ => None,
         }
@@ -1090,6 +1095,9 @@ impl Shell {
         }
         if self.route == Route::Dreaming {
             self.with_screen(ScreenId::Dreaming, |s, cx| s.load(cx, Route::Dreaming));
+        }
+        if self.route == Route::Evals {
+            self.with_screen(ScreenId::Evals, |s, cx| s.load(cx, Route::Evals));
         }
         // The Project tab follows the selection at once, never showing another project's files.
         if self.route == Route::Artifacts {

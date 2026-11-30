@@ -1484,6 +1484,16 @@ impl EvalRead for Unmodelled {
     ) -> Result<Vec<StoredMcpEvalRun>, StorageError> {
         unmodelled()
     }
+    fn eval_suite_report_keys(
+        &self,
+        _: Option<&ProjectId>,
+        _: &Id,
+        _: Option<i64>,
+        _: Option<(i64, bool, &Id)>,
+        _: u16,
+    ) -> Result<Vec<EvalSuiteReportKey>, StorageError> {
+        unmodelled()
+    }
     fn eval_run(&self, _: &Id) -> Result<Option<StoredEvalRun>, StorageError> {
         unmodelled()
     }

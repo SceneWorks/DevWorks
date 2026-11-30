@@ -874,6 +874,9 @@ pub enum OperationResult {
     #[schemars(extend("x-since" = 39))]
     #[serde(rename = "evals.mcp_results")]
     EvalsMcpResults { value: EvalMcpCommandPage },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_results")]
+    EvalsSuiteResults { value: EvalSuiteResultsPage },
     #[schemars(extend("x-since" = 36))]
     #[serde(rename = "evals.skill_delivery_report")]
     EvalsSkillDeliveryReport { value: EvalSkillDeliveryPage },
@@ -1300,6 +1303,7 @@ impl OperationResult {
             Self::EvalsAcceptException { .. } => "evals.accept_exception",
             Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
+            Self::EvalsSuiteResults { .. } => "evals.suite_results",
             Self::EvalsSkillDeliveryReport { .. } => "evals.skill_delivery_report",
             Self::WatchCreate { .. } => "watch.create",
             Self::WatchList { .. } => "watch.list",
@@ -1714,6 +1718,7 @@ impl Check for OperationResult {
             Self::EvalsAcceptException { value } => value.check()?,
             Self::EvalsGradeMcpCommand { value } => value.check()?,
             Self::EvalsMcpResults { value } => value.check()?,
+            Self::EvalsSuiteResults { value } => value.check()?,
             Self::EvalsSkillDeliveryReport { value } => value.check()?,
             Self::WatchCreate { value } => value.check()?,
             Self::WatchList { value } => value.check()?,
@@ -2126,6 +2131,9 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsMcpResults { .. } if revision < 39 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteResults { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSkillDeliveryReport { .. } if revision < 36 && alias.is_none() => {
