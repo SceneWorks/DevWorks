@@ -16,6 +16,7 @@ pub mod production_tools;
 pub mod records;
 pub(crate) mod router_rollback;
 pub mod rubric;
+pub mod runs;
 pub mod skill_delivery;
 pub(crate) mod treatment;
 pub mod trial;
@@ -170,6 +171,39 @@ impl EvalService {
             Err(StorageError::RevisionConflict(_)) => Ok(None),
             result => result,
         }
+    }
+
+    /// Grade a pinned, terminal recorded source and revalidate the suite and its package
+    /// provenance in the same write that publishes the report.
+    pub fn grade_suite_run(
+        &self, store: &dyn ApplicationStore, run: &runs::Run, session_id: &Id,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<EvalReport>, StorageError> {
+        if !run.plan.sessions.contains(session_id) {
+            return Err(StorageError::ScopeDenied);
+        }
+        let report = read_snapshot(store, &ReadOptions::default(), |snapshot| {
+            let session = snapshot.sessions().session(session_id)?.ok_or(StorageError::ScopeDenied)?;
+            if session.project_id.as_ref() != Some(&run.plan.request.project_id)
+                || !automatic::automatically_eligible(snapshot.runs(), &session)?
+            {
+                return Ok(None);
+            }
+            let selected = runs::selection(snapshot.instructions(), snapshot.packages(), &run.plan.request)?;
+            if selected.revision.content_digest != run.plan.content.as_str() {
+                return Err(StorageError::ScopeDenied);
+            }
+            let binding = selected.suite.as_ref().map(|suite| suite.measurement.binding()).transpose()?;
+            let report = build_report(snapshot, &session, &selected.snapshot, self.clock.now_ms().get(), stopped, true, binding.as_ref())?;
+            Ok(Some((report, binding)))
+        })?;
+        let Some((report, binding)) = report else { return Ok(None); };
+        if stopped() { return Err(StorageError::Cancelled); }
+        let run = run.clone();
+        run_write(store, WriteOptions::observed(), move |tx| {
+            run.validate(tx)?;
+            persist(tx, &report, true, binding.as_ref()).map(Some)
+        })
     }
 
     #[allow(

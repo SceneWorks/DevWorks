@@ -5225,6 +5225,88 @@
         "disposition": "Label"
       }
     },
+    "EvalSuiteRunTrigger": {
+      "kind": "union",
+      "variants": {
+        "OnDemand": {},
+        "Proposal": {
+          "proposal_id": "Id",
+          "proposal_revision": "Revision"
+        },
+        "Scheduled": {
+          "job_run_id": "Id"
+        }
+      }
+    },
+    "EvalSuiteRunState": {
+      "kind": "enum",
+      "values": [
+        "Queued",
+        "Running",
+        "Complete",
+        "Paused",
+        "Cancelled",
+        "Unavailable"
+      ]
+    },
+    "EvalSuiteRunEstimate": {
+      "kind": "record",
+      "fields": {
+        "fingerprint": "Digest",
+        "expected_trials": "Counter",
+        "expected_votes": "Counter",
+        "expected_recorded_runs": "Counter",
+        "estimated_micro_usd": "?Counter",
+        "monetary_complete": "bool",
+        "package": "?EvalSuitePackage"
+      }
+    },
+    "EvalSuiteRunUsage": {
+      "kind": "record",
+      "fields": {
+        "attempts": "Counter",
+        "reported_micro_usd": "Counter",
+        "estimated_micro_usd": "Counter",
+        "spent_micro_usd": "Counter",
+        "reserved_micro_usd": "Counter",
+        "free_attempts": "Counter",
+        "untracked_attempts": "Counter",
+        "monetary_incomplete_attempts": "Counter",
+        "unknown_tail_attempts": "Counter"
+      }
+    },
+    "EvalSuiteRun": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "trigger": "EvalSuiteRunTrigger",
+        "state": "EvalSuiteRunState",
+        "estimate": "EvalSuiteRunEstimate",
+        "usage": "EvalSuiteRunUsage",
+        "limit_micro_usd": "?Counter",
+        "trial_ids": "Items<Id>",
+        "rubric_run_ids": "Items<Id>",
+        "recorded_report_ids": "Items<Id>",
+        "detail": "?Content"
+      }
+    },
+    "EvalSuiteRunPolicy": {
+      "kind": "record",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "revision": "Revision",
+        "enabled": "bool",
+        "auto_run_proposals": "bool",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "Counter"
+      }
+    },
     "EvalReportPage": {
       "kind": "record",
       "fields": {
@@ -13004,6 +13086,93 @@
       "authority": "Scoped",
       "rules": "Replaces the tag set (empty clears it) of a live, explicitly retained artifact the caller sees and whose owner scope its authorized scope covers, under the expected artifact revision; an equal set is NoChange. Receipt replies are never retagged."
     },
+    "evals.suite_run_estimate": {
+      "operation": "evals.suite_run_estimate",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "?Counter"
+      },
+      "result": "EvalSuiteRunEstimate",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Preview the approved suite revision in the project, with expected trial, vote and recorded-run counts and a routed, explicitly partial cost estimate. Binds the selected suite, package, settings and applicable quote revisions. Does not send inference.",
+      "introducedRevision": 41
+    },
+    "evals.start_suite_run": {
+      "operation": "evals.start_suite_run",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "?Counter",
+        "expected_estimate": "Digest"
+      },
+      "result": "EvalSuiteRun",
+      "effect": "Journaled",
+      "authority": "Scoped",
+      "rules": "Queue the exact committed estimate for a scoped on-demand suite run under the caller's spending authority. Persist the run and its routed usage before sending. A limit can pause the run; unpriced usage is reported with partial coverage.",
+      "introducedRevision": 41
+    },
+    "evals.suite_run": {
+      "operation": "evals.suite_run",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "run_id": "Id"
+      },
+      "result": "EvalSuiteRun",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Read one scoped durable suite run, including the estimate, state, evidence and priced, estimated, free and untracked usage. Does not rerun the suite.",
+      "introducedRevision": 41
+    },
+    "evals.schedule_suite_run": {
+      "operation": "evals.schedule_suite_run",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter"
+      },
+      "result": "EvalSuiteRun",
+      "effect": "Journaled",
+      "authority": "HostMaintenance",
+      "rules": "Run the exact authorized suite and model for one native schedule occurrence. Capture the estimate and attribute usage to the schedule occurrence and suite. Scheduled runs have no spending ceiling.",
+      "introducedRevision": 41
+    },
+    "evals.configure_suite_runs": {
+      "operation": "evals.configure_suite_runs",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "expected_revision": "Revision",
+        "enabled": "bool",
+        "auto_run_proposals": "bool",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "Counter"
+      },
+      "result": "EvalSuiteRunPolicy",
+      "effect": "Local",
+      "authority": "HumanConfiguration",
+      "rules": "A person authorizes one project's suite settings and capped automated spending. Eligible proposals queue covered runs automatically. Authorized tools can run the approved settings within the ceiling.",
+      "introducedRevision": 41
+    },
     "evals.grade": {
       "operation": "evals.grade",
       "mode": "Command",
@@ -13489,6 +13658,11 @@
     "agents.list": [
       21
     ],
+    "evals.suite_run_estimate": [41],
+    "evals.start_suite_run": [41],
+    "evals.suite_run": [41],
+    "evals.schedule_suite_run": [41],
+    "evals.configure_suite_runs": [41],
     "evals.grade_mcp_command": [39],
     "evals.skill_delivery_report": [
       36
@@ -15032,6 +15206,11 @@
     "mcp_server.configure": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "mcp_server.clients": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "mcp_server.set_client_access": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_run_estimate": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.start_suite_run": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.suite_run": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.schedule_suite_run": {"assignmentScope": "assignmentDenied","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.configure_suite_runs": {"assignmentScope": "assignmentDenied","nativeExecution": false,"approvalRequired": false,"humanOnly": true},
     "evals.grade": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.grade_mcp_command": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

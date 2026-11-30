@@ -293,7 +293,25 @@ pub fn person_grant(
     context: &InvocationContext,
     invocation: &OperationId,
 ) -> Result<SamplingGrant, &'static str> {
-    open_grant(store, context, invocation, None)
+    open_grant(store, context, invocation, None, false)
+}
+
+/// An attributed suite run gets its own accounting session.
+pub(crate) fn evaluation_grant(
+    store: &dyn ApplicationStore,
+    context: &InvocationContext,
+    invocation: &OperationId,
+) -> Result<SamplingGrant, &'static str> {
+    open_grant(store, context, invocation, None, true)
+}
+
+pub(crate) fn is_evaluation_session(session: &StoredSession, ctx: &InvocationContext, operation: &OperationId) -> bool {
+    !session.closed()
+        && session.agent_id == *ctx.principal()
+        && session.created_by == *ctx.principal()
+        && session.project_id.as_ref() == ctx.project_id()
+        && session.root_id.as_ref() == ctx.root_id()
+        && session.id == devworks_core::services::evals::runs::usage_session(&operation.0)
 }
 
 /// [`person_grant`], and for an event handler the exact version `(package, digest)` the person
@@ -303,6 +321,7 @@ fn open_grant(
     context: &InvocationContext,
     invocation: &OperationId,
     approval: Option<(&str, &str)>,
+    evaluation: bool,
 ) -> Result<SamplingGrant, &'static str> {
     let person = context.principal().clone();
     if context.principal_kind() != PrincipalKind::Human {
@@ -312,7 +331,14 @@ fn open_grant(
         return Err("the context is not the invocation's own");
     }
     let (project, root) = (context.project_id().cloned(), context.root_id().cloned());
-    let session_id = person_session_id(&person, project.as_ref(), root.as_ref());
+    let session_id = if evaluation {
+        if project.is_none() {
+            return Err("suite evaluation needs a project");
+        }
+        devworks_core::services::evals::runs::usage_session(&invocation.0)
+    } else {
+        person_session_id(&person, project.as_ref(), root.as_ref())
+    };
     let (opened_for, opened_project, opened_root) = (person.clone(), project.clone(), root.clone());
     let opened = session_id.clone();
     let approval = approval.map(|(package, digest)| (package.to_owned(), digest.to_owned()));
@@ -344,7 +370,13 @@ fn open_grant(
             return Err(StorageError::ScopeDenied);
         }
         match tx.sessions().session(&opened)? {
-            Some(existing) if is_person_session(&existing, &opened_for) => Ok(()),
+            Some(existing) if if evaluation {
+                !existing.closed() && existing.agent_id == opened_for
+                    && existing.created_by == opened_for && existing.project_id == opened_project
+                    && existing.root_id == opened_root
+            } else {
+                is_person_session(&existing, &opened_for)
+            } => Ok(()),
             Some(_) => Err(StorageError::ScopeDenied),
             None => {
                 let now = tx.now_ms();
@@ -355,7 +387,7 @@ fn open_grant(
                     agent_id: opened_for.clone(),
                     project_id: opened_project,
                     root_id: opened_root,
-                    title: "Package inference".into(),
+                    title: if evaluation { "Suite evaluation" } else { "Package inference" }.into(),
                     context_epoch: 0,
                     revision: 1,
                     created_by: opened_for,
@@ -418,7 +450,7 @@ pub fn event_grant(
         epoch,
         policy,
     );
-    open_grant(store, &context, invocation, Some((package, digest)))
+    open_grant(store, &context, invocation, Some((package, digest)), false)
 }
 
 /// Runs `request` for the package call `action_key` of the invocation whose tool call is

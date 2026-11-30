@@ -58,6 +58,7 @@ pub struct McpSampling {
     /// Who asked: an MCP server's sampling, or a package's brokered inference.
     origin: Origin,
     evaluation_route: Option<devworks_core::services::router::AuxiliaryRoute>,
+    evaluation_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
 }
 
 /// Who a routed text inference during a tool call answers.
@@ -102,6 +103,7 @@ impl McpSampling {
             router,
             origin: Origin::Mcp,
             evaluation_route: None,
+            evaluation_custody: None,
         }
     }
 
@@ -188,6 +190,14 @@ impl McpSampling {
                 Id::new(format!("pkgi-{digest}")).expect("bounded digest ID")
             }
         }
+    }
+
+    pub(crate) fn with_evaluation_custody(
+        mut self,
+        custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+    ) -> Self {
+        self.evaluation_custody = custody;
+        self
     }
 
     /// Whether the invocation is a person's or an event handler's (run as a person), not an
@@ -277,7 +287,7 @@ impl McpSampling {
         } else {
             let invocation = self.plan(grant, call)?;
             self.providers
-                .produce_cancellable(invocation, cancel)
+                .produce_with_custody(invocation, cancel, self.evaluation_custody.clone())
                 .await
                 .map_err(unavailable("routed sampling inference was refused"))?
                 .result

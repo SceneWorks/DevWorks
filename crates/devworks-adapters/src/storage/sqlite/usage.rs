@@ -698,9 +698,14 @@ fn exact_aggregate<T>(result: rusqlite::Result<T>) -> Result<T, StorageError> {
         other => db(other),
     }
 }
-fn feature_totals(c: &Connection, id: &Id) -> Result<StoredFeatureUsageTotals, StorageError> {
-    let mut out = exact_aggregate(c.query_row(
-        "SELECT count(*), coalesce(sum(b.priced_micro_usd),0),\
+fn canonical_totals(
+    c: &Connection,
+    id: &Id,
+    owner_column: &str,
+) -> Result<StoredFeatureUsageTotals, StorageError> {
+    exact_aggregate(c.query_row(
+        &format!(
+            "SELECT count(*), coalesce(sum(b.priced_micro_usd),0),\
             coalesce(sum(b.reserved_micro_usd),0),
          coalesce(sum(CASE WHEN \
             b.classification='ReportedCharge' THEN b.priced_micro_usd ELSE 0 END),\
@@ -718,7 +723,8 @@ fn feature_totals(c: &Connection, id: &Id) -> Result<StoredFeatureUsageTotals, S
             OR b.unknown_tail=1),0)
          FROM usage_attempts a LEFT JOIN \
             usage_attempt_balances b ON b.attempt_id=a.attempt_id WHERE \
-            a.feature_id=?1",
+            a.{owner_column}=?1"
+        ),
         [id.as_str()],
         |r| {
             Ok(StoredFeatureUsageTotals {
@@ -735,7 +741,10 @@ fn feature_totals(c: &Connection, id: &Id) -> Result<StoredFeatureUsageTotals, S
                 ..StoredFeatureUsageTotals::default()
             })
         },
-    ))?;
+    ))
+}
+fn feature_totals(c: &Connection, id: &Id) -> Result<StoredFeatureUsageTotals, StorageError> {
+    let mut out = canonical_totals(c, id, "feature_id")?;
     let (legacy, untracked, subtotal) = exact_aggregate(c.query_row(
         "SELECT count(*),coalesce(sum(classification='Untracked'),0),\
             coalesce(sum(priced_micro_usd),0)
@@ -1010,6 +1019,12 @@ macro_rules! usage_reads {
                 id: &Id,
             ) -> Result<StoredFeatureUsageTotals, StorageError> {
                 feature_totals(self.conn, id)
+            }
+            fn session_usage_totals(
+                &self,
+                session: &Id,
+            ) -> Result<StoredFeatureUsageTotals, StorageError> {
+                canonical_totals(self.conn, session, "session_id")
             }
             fn usage_origins(
                 &self,

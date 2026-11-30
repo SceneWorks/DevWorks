@@ -580,6 +580,7 @@ pub struct Runtime {
     #[cfg(any(test, feature = "test-support"))]
     scheduled_inference: Option<Arc<crate::scheduled_inference::ScheduledInference>>,
     evals: Arc<EvalSupervisor>,
+    suite_worker: Arc<crate::evals::runs::Worker>,
     approvals: Arc<ApprovalService>,
     resumes: Arc<ResumeDispatcher>,
     prices: Option<Arc<crate::prices::PriceSupervisor>>,
@@ -663,6 +664,7 @@ struct Engine {
     monitor: Arc<Monitor>,
     notifications: Option<Arc<OsNotificationSupervisor>>,
     evals: Arc<EvalSupervisor>,
+    suite_worker: Arc<crate::evals::runs::Worker>,
     admission_closed: Arc<std::sync::RwLock<bool>>,
     admitter: Arc<Admitter>,
     scheduler: Arc<Scheduler>,
@@ -820,6 +822,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         }
         None => None,
     };
+    let suite_git_transport = git.as_ref().and_then(|g| g.config.transport.clone());
     let github = git
         .as_ref()
         .and_then(|composition| composition.config.github.clone())
@@ -1031,6 +1034,24 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     let eval_service = Arc::new(
         EvalService::new(ids.clone(), clock.clone()).with_recorded_artifacts(artifacts.clone()),
     );
+    let suite_worker = crate::evals::runs::Worker::new(store.clone(), artifacts.clone(), eval_service.clone());
+    consumers.push(suite_worker.consumer());
+    let suite_git = suite_git_transport.and_then(|files| {
+        let git = devworks_core::services::process::executables::PathExecutables::from_settings(store.clone())
+            .lookup("git")?;
+        Some((git.canonical, files))
+    });
+    let mut use_cases = use_cases;
+    if let Some(router) = use_cases.inference_router() {
+        let suite_service = Arc::new(devworks_core::services::evals::runs::Service::new(
+            ids.clone(), router, suite_git.is_some() && config.providers.is_some(),
+            store.clone(), artifacts.clone(),
+        ));
+        suite_worker.install_service(suite_service.clone());
+        for operation in devworks_core::services::evals::runs::OPERATIONS {
+            use_cases.register(operation, Some(suite_service.clone()), Some(suite_service.clone()));
+        }
+    }
     let use_cases = use_cases
         .with_evals(eval_service.clone())
         .with_projects(Arc::new(projects))
@@ -1554,6 +1575,18 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         }
         None => None,
     };
+    if let (Some((git, files)), Some(provider), Some(router)) =
+        (suite_git, &providers, use_cases.inference_router())
+    {
+        let mut trials = crate::trials::native::NativeTrials::new(
+            store.clone(), artifacts.clone(), provider.clone(), router.clone(), git,
+            files, process_host.clone(),
+        );
+        if let Some(instructions) = &instructions {
+            trials = trials.with_instructions(instructions.clone());
+        }
+        suite_worker.install(trials, provider.clone(), router);
+    }
     if let (Some(service), Some(provider), Some(router)) =
         (&analysis, &providers, use_cases.inference_router())
         && !service.install_model(Arc::new(crate::repository_analysis::Model {
@@ -1815,6 +1848,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         monitor,
         notifications,
         evals,
+        suite_worker,
         admission_closed,
         admitter,
         scheduler,
@@ -1929,6 +1963,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         monitor,
         notifications,
         evals,
+        suite_worker,
         admission_closed,
         admitter,
         scheduler,
@@ -2806,6 +2841,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         #[cfg(any(test, feature = "test-support"))]
         scheduled_inference,
         evals,
+        suite_worker,
         approvals,
         resumes,
         prices,
@@ -3076,6 +3112,11 @@ impl Runtime {
         &self.evals
     }
     /// Scoped human calibration and results remain available with providers offline.
+    /// Install the native host's verified application build trial owner.
+    pub fn install_suite_builds(&self, source: Arc<dyn crate::evals::runs::SuiteBuildSource>) -> bool {
+        self.suite_worker.install_builds(source)
+    }
+
     pub fn rubric_reviews(&self) -> crate::evals::rubric::RubricReviews {
         crate::evals::rubric::RubricReviews::new(self.store.clone())
     }

@@ -1004,7 +1004,8 @@ impl NativeProviders {
             })?
             .ok_or(StorageError::ScopeDenied)?;
             return if context.principal_kind() == PrincipalKind::Human
-                && crate::package_host::inference::is_person_session(&session, context.principal())
+                && (crate::package_host::inference::is_person_session(&session, context.principal())
+                    || crate::package_host::inference::is_evaluation_session(&session, context, &nested.tool_operation))
             {
                 Ok(())
             } else {

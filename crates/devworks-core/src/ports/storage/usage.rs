@@ -289,6 +289,8 @@ pub trait UsageRead {
     fn attempt_balance(&self, attempt: &Id) -> Result<Option<StoredAttemptBalance>, StorageError>;
     fn feature_budget(&self, feature: &Id) -> Result<Option<StoredFeatureBudget>, StorageError>;
     fn feature_usage_totals(&self, feature: &Id) -> Result<StoredFeatureUsageTotals, StorageError>;
+    /// Canonical attempt totals for one session; legacy feature-only facts are absent.
+    fn session_usage_totals(&self, session: &Id) -> Result<StoredFeatureUsageTotals, StorageError>;
     fn usage_origins(
         &self,
         filter: &UsageOriginFilter,

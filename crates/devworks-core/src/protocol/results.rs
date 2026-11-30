@@ -877,6 +877,21 @@ pub enum OperationResult {
     #[schemars(extend("x-since" = 36))]
     #[serde(rename = "evals.skill_delivery_report")]
     EvalsSkillDeliveryReport { value: EvalSkillDeliveryPage },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_estimate")]
+    EvalsSuiteRunEstimate { value: EvalSuiteRunEstimate },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.start_suite_run")]
+    EvalsStartSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run")]
+    EvalsSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.schedule_suite_run")]
+    EvalsScheduleSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.configure_suite_runs")]
+    EvalsConfigureSuiteRuns { value: EvalSuiteRunPolicy },
     #[schemars(extend("x-since" = 8))]
     #[serde(rename = "watch.create")]
     WatchCreate { value: WatcherRecord },
@@ -1301,6 +1316,11 @@ impl OperationResult {
             Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
             Self::EvalsMcpResults { .. } => "evals.mcp_results",
             Self::EvalsSkillDeliveryReport { .. } => "evals.skill_delivery_report",
+            Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
+            Self::EvalsStartSuiteRun { .. } => "evals.start_suite_run",
+            Self::EvalsSuiteRun { .. } => "evals.suite_run",
+            Self::EvalsScheduleSuiteRun { .. } => "evals.schedule_suite_run",
+            Self::EvalsConfigureSuiteRuns { .. } => "evals.configure_suite_runs",
             Self::WatchCreate { .. } => "watch.create",
             Self::WatchList { .. } => "watch.list",
             Self::WatchInspect { .. } => "watch.inspect",
@@ -1715,6 +1735,11 @@ impl Check for OperationResult {
             Self::EvalsGradeMcpCommand { value } => value.check()?,
             Self::EvalsMcpResults { value } => value.check()?,
             Self::EvalsSkillDeliveryReport { value } => value.check()?,
+            Self::EvalsSuiteRunEstimate { value } => value.check()?,
+            Self::EvalsStartSuiteRun { value } => value.check()?,
+            Self::EvalsSuiteRun { value } => value.check()?,
+            Self::EvalsScheduleSuiteRun { value } => value.check()?,
+            Self::EvalsConfigureSuiteRuns { value } => value.check()?,
             Self::WatchCreate { value } => value.check()?,
             Self::WatchList { value } => value.check()?,
             Self::WatchInspect { value } => value.check()?,
@@ -2129,6 +2154,21 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSkillDeliveryReport { .. } if revision < 36 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsStartSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsScheduleSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsConfigureSuiteRuns { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::WatchCreate { .. } if revision < 8 && alias.is_none() => {

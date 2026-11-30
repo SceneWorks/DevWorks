@@ -5,6 +5,7 @@ pub mod adoption;
 pub mod failures;
 mod monitor;
 pub mod rubric;
+pub mod runs;
 mod scope;
 use crate::store;
 use crate::workers::Ticker;

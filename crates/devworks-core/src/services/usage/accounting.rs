@@ -634,6 +634,7 @@ pub(crate) fn admit_attempt(
             job_run_revision = Some(owned.revision);
             if owned.agent_actor.as_ref() != Some(ctx.principal())
                 && ctx.principal_kind() != crate::context::PrincipalKind::Host
+                && !crate::services::evals::runs::authorized_job_attempt(tx, ctx, &owned)?
             {
                 return Err(StorageError::ScopeDenied);
             }

@@ -4318,6 +4318,9 @@ impl UsageRead for Unmodelled {
     fn feature_usage_totals(&self, _: &Id) -> Result<StoredFeatureUsageTotals, StorageError> {
         unmodelled()
     }
+    fn session_usage_totals(&self, _: &Id) -> Result<StoredFeatureUsageTotals, StorageError> {
+        unmodelled()
+    }
     fn usage_origins(
         &self,
         _: &UsageOriginFilter,
