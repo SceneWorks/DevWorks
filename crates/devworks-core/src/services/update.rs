@@ -635,6 +635,16 @@ impl UpdateService {
             {
                 return Err(StorageError::ScopeDenied);
             }
+            let current = state
+                .update
+                .as_mut()
+                .filter(|offer| {
+                    offer.proposal_id == approval.proposal
+                        && offer.record.id == approval.update
+                        && offer.record.signature_verified
+                        && offer.stage == approval.stage
+                })
+                .ok_or(StorageError::ScopeDenied)?;
             let op = tx
                 .operations()
                 .operation(&approval.operation)?
@@ -664,7 +674,6 @@ impl UpdateService {
                 OperationState::Dispatching,
                 Some(json!({"kind":"VerifiedUpdateShutdown"})),
             )?;
-            let current = state.update.as_mut().ok_or(StorageError::ViewUnavailable)?;
             current.record.state = OperationState::Dispatching;
             current.record.revision = rev(current.record.revision.get() + 1);
             tx.updates()?.save_update_state(&state)

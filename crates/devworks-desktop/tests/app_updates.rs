@@ -636,6 +636,21 @@ fn eval_regression_stages_only_compatible_retained_signed_predecessor_for_human_
     let approval = engine.host().updates().pending_approval().unwrap().unwrap();
     assert_eq!(approval.stage, previous);
     let owner = engine.host().updates();
+    let replace_manifest = |digest: String| {
+        run_write(
+            engine.host().runtime().store().as_ref(),
+            WriteOptions::observed(),
+            |tx| {
+                let mut state = tx.updates()?.update_state()?;
+                state.update.as_mut().unwrap().stage.manifest_digest = digest;
+                tx.updates()?.save_update_state(&state)
+            },
+        )
+        .unwrap();
+    };
+    replace_manifest("0".repeat(64));
+    assert!(owner.begin_install(&approval).is_err());
+    replace_manifest(previous.manifest_digest);
     owner.begin_install(&approval).unwrap();
     owner
         .finish(
