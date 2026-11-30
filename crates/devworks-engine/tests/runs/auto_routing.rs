@@ -755,7 +755,14 @@ pub(super) fn price_decisions(f: &Fx) {
         devworks_core::services::prices::PriceService::new(f.h.ids.clone(), clock.clone(), false),
     ));
     for model in ["decision-a", "decision-b"] {
-        let prices=["Input","Output"].map(|kind|json!({"upstreamModelId":format!("{model}-upstream"),"modality":"Text","serviceTier":"Standard","chargeKind":kind,"unit":"Token","units":"1000000","amountUsd":"1"}));
+        // The SystemOne owner reserves for both cache paths, even when this response has no cache usage.
+        let prices = ["Input", "Output", "CacheRead", "CacheWrite"].map(|kind| {
+            json!({
+                "upstreamModelId":format!("{model}-upstream"),
+                "endpointProfile":"SystemOne","modality":"Text","serviceTier":"Standard",
+                "chargeKind":kind,"unit":"Token","units":"1000000","amountUsd":"1"
+            })
+        });
         let frame = json!({"protocol":PROTOCOL,"mode":"Command","schemaRevision":3,"requestKey":format!("test-price-{model}"),"body":{"kind":"router.price_override","modelId":model,"expectedRevision":"1","change":{"kind":"Set","tariffs":prices}}});
         applied(
             &cases

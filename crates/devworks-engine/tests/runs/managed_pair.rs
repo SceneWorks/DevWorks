@@ -153,6 +153,12 @@ async fn automatic_suite(
     assert_eq!(output["state"], "Complete", "{output}");
     assert_eq!(output["estimate"]["monetaryComplete"], false, "{output}");
     assert_eq!(output["trialIds"].as_array().unwrap().len(), 4, "{output}");
+    assert_eq!(
+        output["usage"]["monetaryIncompleteAttempts"], "0",
+        "{output}"
+    );
+    assert_eq!(output["usage"]["untrackedAttempts"], "0", "{output}");
+    assert_eq!(output["usage"]["reservedMicroUsd"], "0", "{output}");
     assert!(
         output["usage"]["estimatedMicroUsd"]
             .as_str()
