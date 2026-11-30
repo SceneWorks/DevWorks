@@ -194,7 +194,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
     seed_suite(&f);
     let release_paid = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wire = JobWire::new(vec![
-        Answer::Paid(FINISH),
+        Answer::Paid(r#"{"answer":"outside acceptance"}"#),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
@@ -237,11 +237,23 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
             },
             other => panic!("suite command reply {other:?}"),
         };
+        let manual_run_id = run.clone();
         let manual = wait_eval(&f, &app, &run).await;
         assert_eq!(manual["state"], "Paused", "{manual}, {:?}", wire.requests());
         assert_eq!(manual["usage"]["attempts"], "1", "{manual}");
         assert_eq!(manual["usage"]["estimatedMicroUsd"], "128", "{manual}");
         assert_eq!(manual["trialIds"].as_array().unwrap().len(), 1, "{manual}");
+        let evidence = query(
+            &f, &app, "evals.suite_run_evidence",
+            json!({"projectId":"project-a","runId":manual_run_id,"evidenceKind":"Trial","evidenceId":manual["trialIds"][0]}),
+        );
+        assert_eq!(evidence["kind"], "Trial", "{evidence}");
+        assert_eq!(evidence["outcome"], "failed", "{evidence}");
+        assert_eq!(evidence["checkId"], "finish", "{evidence}");
+        assert_eq!(evidence["score"], 0.0, "{evidence}");
+        assert!(!evidence["stepIds"].as_array().unwrap().is_empty());
+        assert!(!evidence.to_string().contains("outside acceptance"), "{evidence}");
+
 
         let schema = argument_schema(
             runs::SCHEDULE,
@@ -278,6 +290,16 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert_eq!(finished.status, "Succeeded", "{finished:?}");
         let scheduled = wait_eval(&f, &app, &finished.inner_operation_id.unwrap().0).await;
         assert_eq!(scheduled["state"], "Complete", "{scheduled}");
+        let foreign = json!({
+            "protocol":PROTOCOL, "mode":"Query", "queryId":"foreign-suite-evidence", "schemaRevision":REVISION,
+            "body":{"kind":"evals.suite_run_evidence","projectId":"project-a","runId":manual_run_id,
+                "evidenceKind":"Trial","evidenceId":scheduled["trialIds"][0]},
+        });
+        assert_ne!(manual["trialIds"][0], scheduled["trialIds"][0]);
+        let foreign = app.query(&f.user, "evals.suite_run_evidence", foreign.to_string().as_bytes()).unwrap();
+        assert!(matches!(foreign, devworks_core::protocol::results::DomainQueryReply::Rejected { fault, .. }
+            if fault.code == devworks_core::protocol::DomainErrorCode::NotFound));
+
         assert_eq!(
             scheduled["trigger"],
             json!({"kind":"Scheduled","jobRunId":run})
