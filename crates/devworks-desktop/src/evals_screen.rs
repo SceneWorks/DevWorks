@@ -1,5 +1,6 @@
 //! Desktop projection of the shared eval operations and their revision-bound evidence.
 mod ops;
+mod policy;
 mod results;
 mod runs;
 
@@ -37,6 +38,8 @@ pub enum EvalsSlot {
     ReadRun(u64, Id),
     RunHistory(u64),
     ReadRunEvidence(u64, Id, Id),
+    ReadPolicy(u64),
+    SavePolicy(u64),
     Write(Option<ProjectId>),
     PrepareDocument,
     SaveDocument,
@@ -81,6 +84,7 @@ pub struct EvalsScreen {
     mcp: bool,
     exception: Option<Exception>,
     runs: runs::Runs,
+    policy: policy::PolicyPanel,
 }
 
 fn message(ui: &mut Ui, result: &Option<Result<String, String>>) {
@@ -149,6 +153,9 @@ impl Screen for EvalsScreen {
 
     fn apply(&mut self, cx: &mut Cx, slot: EvalsSlot, reply: Reply) {
         match (slot, reply) {
+            (slot @ (EvalsSlot::ReadPolicy(_) | EvalsSlot::SavePolicy(_)), reply) => {
+                self.policy.apply(slot, reply);
+            }
             (
                 slot @ (EvalsSlot::Estimate(_)
                 | EvalsSlot::StartRun(_)
@@ -425,6 +432,7 @@ impl EvalsScreen {
         self.exception = None;
         self.revision_only = false;
         self.runs.clear();
+        self.policy.clear();
         self.mcp = false;
         self.evidence_source.clear();
         self.notice = None;
@@ -718,6 +726,9 @@ impl EvalsScreen {
             can_run,
             self.revision_only,
         );
+        if can_run && let Some(project) = &self.project {
+            self.policy.ui(cx, ui, project, suite);
+        }
         ui.separator();
         ui.heading("Results by revision");
         if ui

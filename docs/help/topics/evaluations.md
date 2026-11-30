@@ -30,6 +30,12 @@ Select the project and the active suite revision. Choose a model, repetition cou
 
 Use **Suite run history** to compare campaign verdicts and coverage by revision. Select a saved run or enter its ID to inspect it. Use **Inspect suite run** to check the saved state, usage, spending and available evidence references. The run shows whether it started on demand, for a proposal or from a scheduled job. Open a trial receipt, rubric vote or recorded report to read its verdict, coverage and durable source references. The same evidence is available through `evals.suite_run_evidence`. A spending-limited run may pause when the remaining budget cannot cover another attempt.
 
+### Evaluate proposals and schedule a suite
+
+In **Suite run policy**, select the model, repetitions, output token limit and spending limit for this project and suite. Enable the policy and select **Evaluate new matching proposals**, then save it. The policy applies when a new matching proposal is created. Add a live assignment ID for Managed Auto when the host has a qualified signed worker for the approved cases.
+
+To schedule the suite, open **Jobs**, choose the same project and create a **Maintenance** job with capability `evals.schedule_suite_run`. Set the normal schedule and timezone. In **Arguments (JSON)**, provide `projectId`, `suiteId`, `suiteRevision`, `modelId`, `repetitions` and `maxTokens`. Use decimal strings for the revision, repetitions and output token limit. Scheduled runs report usage and cost and have no spending limit.
+
 ## Eval suites
 
 An eval suite is a folder kept apart from the skills, roles and other subjects it measures. Shared suites are read in place from `~/.agents/evals` and never written. DevWorks keeps its own suites in the `evals` folder of its data folder. A suite folder holds:
