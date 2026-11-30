@@ -301,7 +301,13 @@ impl Fx {
     ) -> Result<Value, Value> {
         body["kind"] = json!(op);
         // Skill reads keep their first revision; the suite reads exist from revision 23.
-        let revision = if op.starts_with("evals.") { R } else { 1 };
+        let revision = if op.starts_with("evals.") {
+            R
+        } else if op == "approvals.inspect" {
+            3
+        } else {
+            1
+        };
         let frame = serde_json::to_vec(
             &json!({"mode":"Query","protocol":"1.0-draft.1","queryId":"q","schemaRevision":revision,"body":body}),
         )
