@@ -192,6 +192,10 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
     let f = Fx::new();
     seed_paid_model(&f);
     seed_suite(&f);
+    let mut quoted_price = read(&*f.store, |read| {
+        read.usage().price_override(&id("watch-model"))
+    })
+    .unwrap();
     let release_paid = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wire = JobWire::new(vec![
         Answer::Paid(r#"{"answer":"outside acceptance"}"#),
@@ -201,6 +205,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         Answer::PaidAfter(FINISH, release_paid.clone()),
         Answer::Refuse,
         Answer::Block,
+        Answer::Paid(FINISH),
     ]);
     runtime().block_on(async {
         let mut ports = job_ports(&f, wire.clone());
@@ -446,6 +451,37 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert_eq!(cancelled["usage"]["attempts"], "1", "{cancelled}");
         assert_eq!(cancelled["usage"]["reservedMicroUsd"], "0", "{cancelled}");
         assert_eq!(wire.requests().len(), 7);
+
+        quoted_price.revision = 4;
+        f.tx(move |_, tx| tx.usage().put_price_override(&quoted_price, 3));
+        job_command(&f, &app, runs::CONFIGURE, "suite-agent-policy", REVISION, json!({
+            "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"4","enabled":true,
+            "autoRunProposals":false,"modelId":"watch-model","repetitions":"1","maxTokens":"128",
+            "limitMicroUsd":"128"
+        }));
+        let actor = f.agent.clone().with_lineage(Some(ProjectId(id("project-a"))), None, None);
+        let mut request = json!({"kind":runs::ESTIMATE,"projectId":"project-a","suiteId":"paid-suite",
+            "suiteRevision":"1","modelId":"watch-model","repetitions":"1","maxTokens":"128",
+            "limitMicroUsd":"128"});
+        let frame = json!({"protocol":PROTOCOL,"mode":"Query","schemaRevision":REVISION,
+            "queryId":"suite-agent-estimate","body":request});
+        let quote = serde_json::to_value(app.query(
+            &actor, runs::ESTIMATE, frame.to_string().as_bytes()
+        ).unwrap()).unwrap();
+        assert_eq!(quote["result"]["value"]["expectedTrials"], "1", "{quote}");
+        request["kind"] = json!(runs::START);
+        request["expectedEstimate"] = quote["result"]["value"]["fingerprint"].clone();
+        let frame = json!({"protocol":PROTOCOL,"mode":"Command","schemaRevision":REVISION,
+            "requestKey":"suite-agent-start","body":request});
+        let started = app.command(&actor, runs::START, frame.to_string().as_bytes()).unwrap();
+        let DomainDecision::Accepted { operation_id } = decision(&started) else {
+            panic!("The agent's approved suite was rejected: {started:?}");
+        };
+        let completed = wait_eval(&f, &app, &operation_id.0).await;
+        assert_eq!(completed["state"], "Complete", "{completed}");
+        assert_eq!(completed["usage"]["attempts"], "1", "{completed}");
+        assert_eq!(completed["usage"]["estimatedMicroUsd"], "128", "{completed}");
+        assert_eq!(wire.requests().len(), 8);
         app.shutdown().await;
     });
 }

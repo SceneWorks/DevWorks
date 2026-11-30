@@ -252,6 +252,9 @@ fn assert_agent_eval_tools(engine: &Engine) {
         "evals_suite_query",
         "evals_suite_history_query",
         "evals_suite_results_query",
+        "evals_suite_run_estimate_query",
+        "evals_start_suite_run_command",
+        "evals_suite_run_query",
         "evals_suite_run_history_query",
         "evals_suite_run_evidence_query",
         "evals_grade_command",
@@ -262,6 +265,7 @@ fn assert_agent_eval_tools(engine: &Engine) {
     for name in [
         "approvals_record_human_decision_command",
         "evals_accept_exception_command",
+        "evals_configure_suite_runs_command",
     ] {
         assert!(!tools.iter().any(|tool| tool.wire_name == name), "{name}");
     }
