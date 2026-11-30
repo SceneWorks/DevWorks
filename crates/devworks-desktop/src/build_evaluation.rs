@@ -2,15 +2,20 @@
 //! The update owner supplies the signed candidate. The approved suite owns the grading resources.
 use devworks_core::{
     context::InvocationContext,
-    ports::storage::{Cancellation, ConfigScope},
-    protocol::{Id, Revision, provider::Digest},
+    ports::storage::{ApplicationStore, Cancellation, ConfigScope, StorageError, Unavailable},
+    protocol::{
+        Id, Revision,
+        provider::{ArtifactRef, Digest},
+    },
     services::{
+        artifacts::{ArtifactService, evidence::EvidenceFailure},
         evals::{comparison::*, trial::BuildArm},
         update::{BuildEvaluationCandidate, UpdateService},
     },
 };
 use devworks_engine::{
     Runtime,
+    evals::runs::SuiteBuildSource,
     trials::{
         build::{AuthorizedPair, BuildTrials, public_case},
         measurement::FrozenMeasurement,
@@ -19,23 +24,116 @@ use devworks_engine::{
 };
 use std::sync::Arc;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SignedBuildSource {
+    store: Arc<dyn ApplicationStore>,
+    artifacts: Arc<ArtifactService>,
+    updates: Arc<UpdateService>,
+    workspace: InvocationContext,
+    image: Digest,
+}
+
+impl SignedBuildSource {
+    pub(super) fn new(
+        runtime: &Runtime,
+        updates: Arc<UpdateService>,
+        workspace: InvocationContext,
+        image: Digest,
+    ) -> Self {
+        Self {
+            store: runtime.store().clone(),
+            artifacts: runtime.artifacts().clone(),
+            updates,
+            workspace,
+            image,
+        }
+    }
+
+    fn selection(&self, proposal: &Id) -> Result<BuildEvaluationCandidate, StorageError> {
+        self.updates.evaluation_candidate(&self.workspace, proposal)
+    }
+
+    fn prepare_verified(
+        &self,
+        trial: &InvocationContext,
+        proposal: &Id,
+        stage: &BuildEvaluationCandidate,
+    ) -> Result<(BuildTrials, [ArtifactRef; 2]), StorageError> {
+        let project = trial
+            .project_id()
+            .cloned()
+            .ok_or(StorageError::ScopeDenied)?;
+        let mut installed = crate::running_image::open_image().ok_or_else(|| {
+            StorageError::unavailable(Unavailable::Io, "The running executable is unavailable.")
+        })?;
+        let installed_length = installed
+            .metadata()
+            .map_err(|_| {
+                StorageError::unavailable(Unavailable::Io, "The running executable is unreadable.")
+            })?
+            .len();
+        let grant = AuthorizedPair::from_verified_update(
+            stage,
+            &self.image,
+            proposal,
+            project,
+            installed_length,
+        )
+        .map_err(|error| StorageError::InvalidRecord(error.into()))?;
+        let mut candidate = self.updates.trial_entrypoint(stage)?;
+        let publish = |role, stream: &mut dyn std::io::Read| {
+            self.artifacts
+                .publish_build_image(self.store.as_ref(), trial, &grant, role, stream)
+                .map_err(|error| match error {
+                    EvidenceFailure::Storage(error) => error,
+                    EvidenceFailure::Refused(reason) => StorageError::InvalidRecord(format!(
+                        "Could not retain the {role:?} build: {reason:?}"
+                    )),
+                })
+        };
+        let images = [
+            publish(BuildArm::Baseline, &mut installed)?,
+            publish(BuildArm::Candidate, candidate.as_mut())?,
+        ];
+        let trials = BuildTrials::native(
+            grant,
+            Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
+        );
+        Ok((trials, images))
+    }
+}
+
+impl SuiteBuildSource for SignedBuildSource {
+    fn prepare(
+        &self,
+        trial: &InvocationContext,
+        proposal: &Id,
+    ) -> Result<(BuildTrials, [ArtifactRef; 2]), StorageError> {
+        if !devworks_adapters::build_trial::NativeBuildTrialBoundary::supports_host() {
+            return Err(StorageError::unavailable(
+                Unavailable::UnsupportedRuntime,
+                "Native Linux build confinement is unavailable on this host.",
+            ));
+        }
+        let stage = self.selection(proposal)?;
+        self.prepare_verified(trial, proposal, &stage)
+    }
+}
+
 pub(super) fn run(
     runtime: &Runtime,
     handle: &tokio::runtime::Handle,
-    workspace: &InvocationContext,
     ctx: &InvocationContext,
     proposal: &Id,
     experiment: crate::backend::BuildEvaluationInput,
-    updates: &UpdateService,
-    stage: BuildEvaluationCandidate,
-    image: &Digest,
+    source: &SignedBuildSource,
 ) -> Result<(), String> {
+    let stage = source
+        .selection(proposal)
+        .map_err(|error| error.to_string())?;
     let project = ctx
         .project_id()
         .cloned()
         .ok_or("A trial project is required.")?;
-    let store = runtime.store().as_ref();
     if !(1..=1000).contains(&experiment.repetitions)
         || !(1..=4096).contains(&experiment.max_output_tokens)
     {
@@ -59,42 +157,16 @@ pub(super) fn run(
     if cases.len() * usize::from(experiment.repetitions) > 1000 {
         return Err("The paired comparison supports up to 1,000 trials per arm.".into());
     }
-    let mut installed =
-        crate::running_image::open_image().ok_or("The running executable is unavailable.")?;
-    let installed_length = installed
-        .metadata()
-        .map_err(|_| "The running executable is unreadable.")?
-        .len();
-    let grant = AuthorizedPair::from_verified_update(
-        &stage,
-        image,
-        proposal,
-        project.clone(),
-        installed_length,
-    )?;
-    let mut candidate = updates
-        .trial_entrypoint(&stage)
-        .map_err(|_| "The signed staged executable is unavailable.")?;
-    let publish = |role, stream: &mut dyn std::io::Read| {
-        runtime
-            .artifacts()
-            .publish_build_image(store, ctx, &grant, role, stream)
-            .map_err(|e| format!("Could not retain the {role:?} build: {e:?}"))
-    };
-    let images = [
-        publish(BuildArm::Baseline, &mut installed)?,
-        publish(BuildArm::Candidate, candidate.as_mut())?,
-    ];
+    let (builds, images) = source
+        .prepare_verified(ctx, proposal, &stage)
+        .map_err(|error| error.to_string())?;
     let service = runtime
         .trial_executor(
             "/usr/bin/git".into(),
             Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
         ) // dev-host: allow-path system Git on the qualified Linux host
         .ok_or("Native trial execution is unavailable.")?
-        .with_builds(BuildTrials::native(
-            grant,
-            Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
-        ));
+        .with_builds(builds);
     let subject = SubjectComparison {
         subject: stage.change().subject.clone(),
         source_id: stage.change().source_id.clone(),
@@ -185,7 +257,7 @@ pub(super) fn run(
             runtime
                 .evals()
                 .record_proposal_comparison(
-                    workspace,
+                    &source.workspace,
                     ConfigScope::Workspace,
                     stage.change().clone(),
                     stage.preparation().to_owned(),
@@ -211,7 +283,7 @@ pub(super) fn run(
             runtime
                 .evals()
                 .record_proposal_contrast(
-                    workspace,
+                    &source.workspace,
                     ConfigScope::Workspace,
                     stage.change().clone(),
                     stage.preparation().to_owned(),
