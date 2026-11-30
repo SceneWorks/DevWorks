@@ -387,6 +387,58 @@ macro_rules! eval_reads {
                 )
             }
 
+            fn eval_suite_report_keys(
+                &self,
+                project: Option<&ProjectId>,
+                suite: &Id,
+                suite_revision: Option<i64>,
+                before: Option<(i64, bool, &Id)>,
+                limit: u16,
+            ) -> Result<Vec<EvalSuiteReportKey>, StorageError> {
+                page_limit(limit)?;
+                let (created_at, is_mcp, id) = before
+                    .map(|(at, mcp, id)| (at, u8::from(mcp), id.as_str()))
+                    .unwrap_or((i64::MAX, 2, ""));
+                let mut query = db(self.conn.prepare_cached(
+                    "WITH recorded AS (
+                        SELECT id, created_at, 0 AS is_mcp, session_id AS source_id
+                        FROM eval_runs
+                        WHERE project_id IS ?1 AND suite_id = ?2 AND created_at <= ?4
+                          AND (?3 IS NULL OR suite_revision = ?3)
+                          AND (created_at, 0, id) < (?4, ?5, ?6)
+                        ORDER BY created_at DESC, id DESC LIMIT ?7
+                    ), incoming AS (
+                        SELECT id, CAST(json_extract(report_json, '$.createdAtMs') AS INTEGER) AS created_at,
+                               1 AS is_mcp, command_id AS source_id
+                        FROM mcp_eval_runs
+                        WHERE project_id = ?1 AND json_extract(report_json, '$.suite.id') = ?2
+                          AND CAST(json_extract(report_json, '$.createdAtMs') AS INTEGER) <= ?4
+                          AND (?3 IS NULL OR CAST(json_extract(report_json, '$.suite.revision') AS INTEGER) = ?3)
+                          AND (CAST(json_extract(report_json, '$.createdAtMs') AS INTEGER), 1, id) < (?4, ?5, ?6)
+                        ORDER BY created_at DESC, id DESC LIMIT ?7
+                    )
+                    SELECT id, created_at, is_mcp, source_id FROM recorded
+                    UNION ALL SELECT id, created_at, is_mcp, source_id FROM incoming
+                    ORDER BY created_at DESC, is_mcp DESC, id DESC LIMIT ?7",
+                ))?;
+                let rows = db(query.query_map(
+                    params![project.map(|p| p.0.as_str()), suite.as_str(), suite_revision,
+                            created_at, is_mcp, id, limit],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                ))?;
+                db(rows.collect::<rusqlite::Result<Vec<(String, i64, bool, String)>>>())?
+                    .into_iter()
+                    .map(|(id, created_at_ms, is_mcp, source_id)| {
+                        Ok(EvalSuiteReportKey {
+                            id: id_of(id)?,
+                            created_at_ms,
+                            is_mcp,
+                            source_id: id_of(source_id)?,
+                        })
+                    })
+                    .collect()
+            }
+
             fn eval_run(&self, id: &Id) -> Result<Option<StoredEvalRun>, StorageError> {
                 Ok(runs(self.conn, "id=?1", [id.as_str()])?.into_iter().next())
             }

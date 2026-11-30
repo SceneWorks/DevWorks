@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 413] = [
+pub(super) static CATALOG: [OperationDescriptor; 414] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -11312,27 +11312,27 @@ pub(super) static CATALOG: [OperationDescriptor; 413] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
-        name: "evals.skill_delivery_report",
+        name: "evals.suite_results",
         family: "evals",
         owner: "EvaluationService",
         envelope: Envelope::Domain,
         selector: Some(Selector {
             pointer: "/body/kind",
-            equals: "evals.skill_delivery_report",
+            equals: "evals.suite_results",
         }),
         modes: &[ModeBinding {
-            operation: "evals.skill_delivery_report",
+            operation: "evals.suite_results",
             mode: Mode::Query,
             authority: AuthorityClass::ScopedRead,
             effect: EffectClass::ReadOnly,
-            input_type: "evals::SkillDeliveryReportInput",
-            decode: decode_evals_skill_delivery_report_query,
-            input_schema: schema_of::<ops::evals::SkillDeliveryReportInput>,
+            input_type: "evals::SuiteResultsInput",
+            decode: decode_evals_suite_results_query,
+            input_schema: schema_of::<ops::evals::SuiteResultsInput>,
         }],
-        result_type: "EvalSkillDeliveryPage",
-        result_schema: schema_of::<EvalSkillDeliveryPage>,
+        result_type: "EvalSuiteResultsPage",
+        result_schema: schema_of::<EvalSuiteResultsPage>,
         completion: false,
-        revisions: &[SchemaRevision(36)],
+        revisions: &[SchemaRevision(41)],
         native_execution: false,
         approval_required: false,
         human_only: false,
@@ -11472,6 +11472,33 @@ pub(super) static CATALOG: [OperationDescriptor; 413] = [
         approval_required: false,
         human_only: true,
         assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
+        name: "evals.skill_delivery_report",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.skill_delivery_report",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.skill_delivery_report",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SkillDeliveryReportInput",
+            decode: decode_evals_skill_delivery_report_query,
+            input_schema: schema_of::<ops::evals::SkillDeliveryReportInput>,
+        }],
+        result_type: "EvalSkillDeliveryPage",
+        result_schema: schema_of::<EvalSkillDeliveryPage>,
+        completion: false,
+        revisions: &[SchemaRevision(36)],
+        native_execution: false,
+        approval_required: false,
+        human_only: false,
+        assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
         name: "watch.create",
@@ -12036,16 +12063,17 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "evals.accept_exception" => Some(400),
         "evals.grade_mcp_command" => Some(401),
         "evals.mcp_results" => Some(402),
-        "evals.skill_delivery_report" => Some(403),
+        "evals.suite_results" => Some(403),
         "evals.suite_run_estimate" => Some(404),
         "evals.start_suite_run" => Some(405),
         "evals.suite_run" => Some(406),
         "evals.schedule_suite_run" => Some(407),
         "evals.configure_suite_runs" => Some(408),
-        "watch.create" => Some(409),
-        "watch.list" => Some(410),
-        "watch.inspect" => Some(411),
-        "watch.cancel" => Some(412),
+        "evals.skill_delivery_report" => Some(409),
+        "watch.create" => Some(410),
+        "watch.list" => Some(411),
+        "watch.inspect" => Some(412),
+        "watch.cancel" => Some(413),
         _ => None,
     }
 }
@@ -16366,16 +16394,16 @@ fn decode_evals_mcp_results_query(
         |i| OperationInput::Evals(ops::evals::Input::McpResults(i)),
     )
 }
-fn decode_evals_skill_delivery_report_query(
+fn decode_evals_suite_results_query(
     v: Value,
     revision: SchemaRevision,
 ) -> Result<Decoded, AdmissionError> {
-    decode_domain_body::<ops::evals::SkillDeliveryReportInput>(
-        "evals.skill_delivery_report",
+    decode_domain_body::<ops::evals::SuiteResultsInput>(
+        "evals.suite_results",
         Mode::Query,
         revision,
         v,
-        |i| OperationInput::Evals(ops::evals::Input::SkillDeliveryReport(i)),
+        |i| OperationInput::Evals(ops::evals::Input::SuiteResults(i)),
     )
 }
 fn decode_evals_suite_run_estimate_query(
@@ -16436,6 +16464,18 @@ fn decode_evals_configure_suite_runs_command(
         revision,
         v,
         |i| OperationInput::Evals(ops::evals::Input::ConfigureSuiteRuns(i)),
+    )
+}
+fn decode_evals_skill_delivery_report_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SkillDeliveryReportInput>(
+        "evals.skill_delivery_report",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SkillDeliveryReport(i)),
     )
 }
 fn decode_watch_create_command(

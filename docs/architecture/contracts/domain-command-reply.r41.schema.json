@@ -9147,6 +9147,70 @@
       ],
       "type": "object"
     },
+    "EvalSuiteResult": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "RecordedSession",
+              "type": "string"
+            },
+            "report": {
+              "$ref": "#/$defs/EvalReport"
+            }
+          },
+          "required": [
+            "kind",
+            "report"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "RecordedMcpCommand",
+              "type": "string"
+            },
+            "report": {
+              "$ref": "#/$defs/EvalMcpCommandReport"
+            }
+          },
+          "required": [
+            "kind",
+            "report"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EvalSuiteResultsPage": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "type": "boolean"
+        },
+        "items": {
+          "$ref": "#/$defs/List_EvalSuiteResult_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "hasMore"
+      ],
+      "type": "object"
+    },
     "EvalSuiteRun": {
       "additionalProperties": false,
       "properties": {
@@ -13999,6 +14063,14 @@
         "$ref": "#/$defs/EvalSuiteResource"
       },
       "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_EvalSuiteResult_0_500": {
+      "items": {
+        "$ref": "#/$defs/EvalSuiteResult"
+      },
+      "maxItems": 500,
       "minItems": 0,
       "type": "array"
     },
@@ -21998,6 +22070,24 @@
           ],
           "type": "object",
           "x-since": 39
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.suite_results",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuiteResultsPage"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 41
         },
         {
           "additionalProperties": false,

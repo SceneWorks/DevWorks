@@ -13395,6 +13395,48 @@
           "additionalProperties": false,
           "properties": {
             "kind": {
+              "const": "evals.suite_results",
+              "type": "string"
+            },
+            "page": {
+              "$ref": "#/$defs/PageRequest"
+            },
+            "projectId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Id"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "suiteId": {
+              "$ref": "#/$defs/Id"
+            },
+            "suiteRevision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Revision"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "suiteId",
+            "page"
+          ],
+          "type": "object",
+          "x-since": 41
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
               "const": "evals.suites",
               "type": "string"
             },

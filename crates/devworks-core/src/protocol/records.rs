@@ -14814,6 +14814,47 @@ impl Check for EvalMcpCommandPage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSuiteResult {
+    RecordedSession { report: EvalReport },
+    RecordedMcpCommand { report: EvalMcpCommandReport },
+}
+impl Check for EvalSuiteResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::RecordedSession { report } => {
+                report.check()?;
+            }
+            Self::RecordedMcpCommand { report } => {
+                report.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteResultsPage {
+    pub items: Rows<EvalSuiteResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalSuiteResultsPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteResultsPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub enum EvalSuiteOrigin {
     Shared,
     Harness,

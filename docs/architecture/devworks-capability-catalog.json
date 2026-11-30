@@ -793,15 +793,16 @@
         "accept_exception",
         "grade_mcp_command",
         "mcp_results",
-        "skill_delivery_report",
+        "suite_results",
         "suite_run_estimate",
         "start_suite_run",
         "suite_run",
         "schedule_suite_run",
-        "configure_suite_runs"
+        "configure_suite_runs",
+        "skill_delivery_report"
       ],
-      "effectAndAuthority": "Scoped recorded grading and accounted isolated trials with immutable approved measurements. Agent drafts activate only through exact human approval, and only a person accepts an exception.",
-      "status": "DW-71 deterministic walking-skeleton contract; remaining EVAL surface has separate tracked acceptance"
+      "effectAndAuthority": "Recorded grading is scoped and uses immutable measurement. Live suite runs use the internal router, attribute usage, and observe the applicable spending limit. Native scheduled runs report usage without a spending limit. People approve exact suite drafts and accept exceptions.",
+      "status": "Evaluation contracts with native acceptance tracked in DW-F13"
     },
     {
       "family": "watch",

@@ -5405,6 +5405,25 @@
         "has_more": "bool"
       }
     },
+    "EvalSuiteResult": {
+      "kind": "union",
+      "variants": {
+        "RecordedSession": {
+          "report": "EvalReport"
+        },
+        "RecordedMcpCommand": {
+          "report": "EvalMcpCommandReport"
+        }
+      }
+    },
+    "EvalSuiteResultsPage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<EvalSuiteResult>",
+        "next_cursor": "?Cursor",
+        "has_more": "bool"
+      }
+    },
     "EvalSuiteOrigin": {
       "kind": "enum",
       "values": [
@@ -13240,6 +13259,21 @@
       "rules": "Page immutable reports for an attributed incoming MCP command of the selected project. Current project access is required. Revoking an MCP client preserves its historical evidence.",
       "introducedRevision": 39
     },
+    "evals.suite_results": {
+      "operation": "evals.suite_results",
+      "mode": "Query",
+      "fields": {
+        "suite_id": "Id",
+        "project_id": "?ProjectId",
+        "suite_revision": "?Revision",
+        "page": "PageRequest"
+      },
+      "result": "EvalSuiteResultsPage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Page the newest immutable recorded session and incoming MCP command reports for one suite and optional exact suite revision. Select one project, or omit the project for workspace-owned sessions. Current project, session and command evidence visibility still applies. Supplied draft measurements retain their own digest and never qualify as approval evidence through this read.",
+      "introducedRevision": 41
+    },
     "evals.suites": {
       "operation": "evals.suites",
       "mode": "Query",
@@ -13668,6 +13702,7 @@
       36
     ],
     "evals.mcp_results": [39],
+    "evals.suite_results": [41],
     "evals.suites": [37, 38],
     "evals.suite": [37, 38],
     "evals.suite_history": [37, 38],
@@ -15216,6 +15251,7 @@
     "evals.grade_mcp_command": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.skill_delivery_report": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.mcp_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suites": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite_history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

@@ -11,6 +11,7 @@ use crate::shell::Dialogs;
 use crate::shell::indexing::IndexAction;
 use crate::virtual_list::Scrolls;
 use devworks_core::ports::storage::ProjectPurgeClientScope;
+use devworks_core::protocol::ProjectId;
 use devworks_core::protocol::records::{ProjectRecord, RepositoryRecord, RouteCatalogModel};
 use eframe::egui::Ui;
 use serde_json::Value;
@@ -50,6 +51,7 @@ pub enum ScreenId {
     AddOns,
     Knowledge,
     Dreaming,
+    Evals,
     /// The permanent project purge review (a window over every screen).
     Purge,
     /// Routes whose content belongs to a later item: a designed unavailable state.
@@ -81,6 +83,7 @@ impl ScreenId {
             Self::AddOns => "addons",
             Self::Knowledge => "knowledge",
             Self::Dreaming => "dreaming",
+            Self::Evals => "evals",
             Self::Purge => "purge",
             Self::Placeholder => "placeholder",
         }
@@ -141,6 +144,7 @@ pub enum Effect {
     OpenConnections,
     /// Opens Help on the topics of a screen or settings category (its ID).
     OpenHelp(String),
+    OpenSuiteHelp(Box<crate::help_screen::SuiteHelp>),
     /// Inspects an approval (its ID), after any navigation asked for before it.
     InspectApproval(String),
     /// Selects a Knowledge entry, after any navigation asked for before it.
@@ -295,6 +299,23 @@ impl Cx<'_> {
             frame,
         )
     }
+    pub(crate) fn query_in(
+        &mut self,
+        project: Option<ProjectId>,
+        slot: impl Into<Slot>,
+        label: &str,
+        op: &'static str,
+        frame: impl FnOnce(&dyn Backend) -> Vec<u8>,
+    ) -> bool {
+        if self.online.is_err() {
+            return false;
+        }
+        self.client.as_deref_mut().is_some_and(|client| {
+            let request = frame(&**client.backend());
+            client.query_in(project, slot.into(), label, op, request)
+        })
+    }
+
     /// Submits the request `fetch` names for `list`, building the frame after its cursor; a
     /// request nothing took (offline, or closing) is abandoned so the list never waits for it.
     pub fn paged<T>(
@@ -332,6 +353,24 @@ impl Cx<'_> {
             frame,
         )
     }
+    pub(crate) fn command_in(
+        &mut self,
+        project: Option<ProjectId>,
+        slot: impl Into<Slot>,
+        label: &str,
+        op: &'static str,
+        frame: impl FnOnce(&dyn Backend) -> Vec<u8>,
+    ) -> bool {
+        let slot = slot.into();
+        if self.online.is_err() || self.waiting(&slot) {
+            return false;
+        }
+        self.client.as_deref_mut().is_some_and(|client| {
+            let request = frame(&**client.backend());
+            client.command_in(project, slot, label, op, request)
+        })
+    }
+
     /// Runs a multi-step task off the UI thread; `false` when nothing was submitted.
     pub fn task(
         &mut self,

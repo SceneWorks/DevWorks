@@ -20,6 +20,7 @@ pub enum Route {
     Artifacts,
     Knowledge,
     Dreaming,
+    Evals,
     Databases,
     Jobs,
     /// Every agent's watchers.
@@ -86,7 +87,7 @@ pub struct Pending {
     pub owner: &'static str,
 }
 
-pub static SCREENS: [Screen; 21] = [
+pub static SCREENS: [Screen; 22] = [
     Screen {
         route: Route::Chat,
         id: "chat",
@@ -242,6 +243,20 @@ pub static SCREENS: [Screen; 21] = [
         owner: ScreenId::Dreaming,
     },
     Screen {
+        route: Route::Evals,
+        id: "evals",
+        title: "Evals",
+        summary: "Suite revisions, recorded results and evidence.",
+        group: NavGroup::Intelligence,
+        help_topic: "evaluations",
+        subviews: &[],
+        inner_sidebar: None,
+        summary_strip: &[],
+        pending: None,
+        link: None,
+        owner: ScreenId::Evals,
+    },
+    Screen {
         route: Route::Databases,
         id: "databases",
         title: "Databases",
@@ -385,7 +400,7 @@ pub static SCREENS: [Screen; 21] = [
 ];
 
 /// The navigation order of the left sidebar (UI-14).
-pub const NAV_ORDER: [Route; 17] = [
+pub const NAV_ORDER: [Route; 18] = [
     Route::Chat,
     Route::Approvals,
     Route::Portfolio,
@@ -397,6 +412,7 @@ pub const NAV_ORDER: [Route; 17] = [
     Route::Artifacts,
     Route::Knowledge,
     Route::Dreaming,
+    Route::Evals,
     Route::Databases,
     Route::Jobs,
     Route::Watchers,

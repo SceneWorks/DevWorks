@@ -1,0 +1,434 @@
+use super::{EvalsSlot, message, ops};
+use crate::{
+    backend::{Reply, is_unknown},
+    frame, ops as common,
+    route::Route,
+    screen::{Cx, Effect},
+};
+use devworks_core::{
+    operations::evals,
+    protocol::{
+        CommandReply, Counter, Id, ProjectId, Revision,
+        records::{
+            EvalSuiteRecord, EvalSuiteRun, EvalSuiteRunEstimate, EvalSuiteRunState,
+            EvalSuiteRunTrigger,
+        },
+        results::{DomainDecision, OperationResult},
+    },
+};
+use eframe::egui::{self, Ui};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunRequest {
+    project: ProjectId,
+    suite: Id,
+    revision: Revision,
+    model: Id,
+    repetitions: Counter,
+    max_tokens: Counter,
+    limit: Option<Counter>,
+}
+
+pub(super) struct Runs {
+    model: String,
+    repetitions: String,
+    max_tokens: String,
+    limit: String,
+    generation: u64,
+    estimate: Option<(RunRequest, EvalSuiteRunEstimate)>,
+    pending_estimate: Option<RunRequest>,
+    run_id: String,
+    run: Option<EvalSuiteRun>,
+    notice: Option<Result<String, String>>,
+}
+
+impl Default for Runs {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            repetitions: "1".into(),
+            max_tokens: "1024".into(),
+            limit: String::new(),
+            generation: 0,
+            estimate: None,
+            pending_estimate: None,
+            run_id: String::new(),
+            run: None,
+            notice: None,
+        }
+    }
+}
+
+fn counter(text: &str) -> Option<Counter> {
+    Counter::new(text.trim().parse().ok()?).ok()
+}
+
+fn dollars(value: &Counter) -> String {
+    let micros = value.get();
+    format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
+fn estimate(ui: &mut Ui, estimate: &EvalSuiteRunEstimate) {
+    ui.label(format!(
+        "{} trial attempts · {} rubric votes · {} recorded runs",
+        estimate.expected_trials.get(),
+        estimate.expected_votes.get(),
+        estimate.expected_recorded_runs.get()
+    ));
+    let cost = estimate
+        .estimated_micro_usd
+        .as_ref()
+        .map_or("Cost estimate unavailable".to_owned(), |value| {
+            format!("Estimated cost {}", dollars(value))
+        });
+    ui.label(cost);
+    if !estimate.monetary_complete {
+        ui.label("Some usage has no price.");
+    }
+}
+
+impl Runs {
+    pub(super) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.estimate = None;
+        self.pending_estimate = None;
+        self.run_id.clear();
+        self.run = None;
+        self.notice = None;
+    }
+
+    fn request(&self, project: &ProjectId, suite: &EvalSuiteRecord) -> Option<RunRequest> {
+        let limit = if self.limit.trim().is_empty() {
+            None
+        } else {
+            Some(counter(&self.limit)?)
+        };
+        Some(RunRequest {
+            project: project.clone(),
+            suite: suite.id.clone(),
+            revision: suite.revision.clone(),
+            model: frame::id(self.model.trim())?,
+            repetitions: counter(&self.repetitions).filter(|n| n.get() > 0)?,
+            max_tokens: counter(&self.max_tokens).filter(|n| n.get() > 0)?,
+            limit,
+        })
+    }
+
+    pub(super) fn ui(
+        &mut self,
+        cx: &mut Cx,
+        ui: &mut Ui,
+        project: Option<&ProjectId>,
+        suite: &EvalSuiteRecord,
+    ) -> bool {
+        let Some(project) = project else {
+            return false;
+        };
+        let mut show_results = false;
+        ui.collapsing("Run suite on demand", |ui| {
+            if cx.catalog.is_empty() {
+                cx.load_router_catalog();
+            }
+            egui::ComboBox::from_id_salt("suite-run-model")
+                .selected_text(
+                    cx.catalog
+                        .iter()
+                        .find(|model| model.id.as_str() == self.model)
+                        .map_or("Select a model", |model| model.display_name.0.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for model in cx.catalog.iter().filter(|model| model.enabled) {
+                        ui.selectable_value(
+                            &mut self.model,
+                            model.id.as_str().to_owned(),
+                            &model.display_name.0,
+                        );
+                    }
+                });
+            ui.horizontal_wrapped(|ui| {
+                field(ui, &mut self.repetitions, "Repetitions");
+                field(ui, &mut self.max_tokens, "Max output tokens");
+                field(ui, &mut self.limit, "Spend limit in microdollars");
+            });
+            let requested = self.request(project, suite);
+            let can_launch =
+                suite.approved && suite.active_revision.as_ref() == Some(&suite.revision);
+            if !can_launch {
+                ui.label("Choose the active, approved revision to start a run.");
+            }
+            if ui
+                .add_enabled(
+                    can_launch && requested.is_some() && self.pending_estimate.is_none(),
+                    egui::Button::new("Get run estimate"),
+                )
+                .clicked()
+                && let Some(request) = requested.clone()
+            {
+                self.estimate = None;
+                self.notice = None;
+                let input = evals::Input::SuiteRunEstimate(evals::SuiteRunEstimateInput {
+                    project_id: request.project.clone(),
+                    suite_id: request.suite.clone(),
+                    suite_revision: request.revision.clone(),
+                    model_id: request.model.clone(),
+                    repetitions: request.repetitions.clone(),
+                    max_tokens: request.max_tokens.clone(),
+                    limit_micro_usd: request.limit.clone(),
+                });
+                if cx.query_in(
+                    Some(project.clone()),
+                    EvalsSlot::Estimate(self.generation),
+                    "Estimating suite run",
+                    input.operation(),
+                    |b| ops::request(b, input),
+                ) {
+                    self.pending_estimate = Some(request);
+                }
+            }
+            if self.pending_estimate.is_some() {
+                ui.spinner();
+            }
+            if let Some((bound, estimated)) = &self.estimate
+                && requested.as_ref() == Some(bound)
+                && can_launch
+            {
+                estimate(ui, estimated);
+                let slot = EvalsSlot::StartRun(project.clone());
+                if ui
+                    .add_enabled(
+                        !cx.waiting(&slot),
+                        egui::Button::new("Start this suite run"),
+                    )
+                    .clicked()
+                {
+                    let input = evals::Input::StartSuiteRun(evals::StartSuiteRunInput {
+                        project_id: bound.project.clone(),
+                        suite_id: bound.suite.clone(),
+                        suite_revision: bound.revision.clone(),
+                        model_id: bound.model.clone(),
+                        repetitions: bound.repetitions.clone(),
+                        max_tokens: bound.max_tokens.clone(),
+                        limit_micro_usd: bound.limit.clone(),
+                        expected_estimate: estimated.fingerprint.clone(),
+                    });
+                    if cx.command_in(
+                        Some(project.clone()),
+                        slot,
+                        "Starting suite run",
+                        input.operation(),
+                        |b| ops::request(b, input),
+                    ) {
+                        self.estimate = None;
+                        self.notice = None;
+                    }
+                }
+            }
+        });
+        ui.collapsing("Inspect suite run", |ui| {
+            field(ui, &mut self.run_id, "Suite run ID");
+            if ui
+                .add_enabled(
+                    frame::id(self.run_id.trim()).is_some(),
+                    egui::Button::new("Read run status"),
+                )
+                .clicked()
+            {
+                self.read(cx, project);
+            }
+            if let Some(run) = self
+                .run
+                .as_ref()
+                .filter(|run| run.id.as_str() == self.run_id.trim())
+            {
+                show_results = draw_run(ui, cx, run);
+            }
+        });
+        message(ui, &self.notice);
+        show_results
+    }
+
+    pub(super) fn refresh(&mut self, cx: &mut Cx, project: Option<&ProjectId>) {
+        if let Some(project) = project
+            && self.run.as_ref().is_some_and(|run| {
+                matches!(
+                    run.state,
+                    EvalSuiteRunState::Queued | EvalSuiteRunState::Running
+                ) && run.id.as_str() == self.run_id.trim()
+            })
+        {
+            self.read(cx, project);
+        }
+    }
+
+    fn read(&mut self, cx: &mut Cx, project: &ProjectId) {
+        let Some(id) = frame::id(self.run_id.trim()) else {
+            return;
+        };
+        if self.run.as_ref().is_some_and(|run| run.id != id) {
+            self.run = None;
+        }
+        let slot = EvalsSlot::ReadRun(self.generation, id.clone());
+        if cx.pending(&slot) {
+            return;
+        }
+        let input = evals::Input::SuiteRun(evals::SuiteRunInput {
+            project_id: project.clone(),
+            run_id: id,
+        });
+        cx.query_in(
+            Some(project.clone()),
+            slot,
+            "Reading suite run",
+            input.operation(),
+            |b| ops::request(b, input),
+        );
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        cx: &mut Cx,
+        project: Option<&ProjectId>,
+        slot: EvalsSlot,
+        reply: Reply,
+    ) {
+        match (slot, reply) {
+            (EvalsSlot::Estimate(generation), Reply::Query(reply))
+                if generation == self.generation =>
+            {
+                let Some(request) = self.pending_estimate.take() else {
+                    return;
+                };
+                match common::query_result(reply).and_then(|(result, _)| match result {
+                    OperationResult::EvalsSuiteRunEstimate { value } => Ok(value),
+                    other => Err(common::unexpected("evals.suite_run_estimate", &other)),
+                }) {
+                    Ok(value) => self.estimate = Some((request, value)),
+                    Err(error) => self.notice = Some(Err(error.describe())),
+                }
+            }
+            (EvalsSlot::StartRun(scope), Reply::Command(reply)) if project == Some(&scope) => {
+                if is_unknown(&reply) {
+                    self.notice = Some(Err("The start is unconfirmed. Use Confirm outcomes to retry the exact request.".into()));
+                } else if let Ok(CommandReply::Recorded { receipt, .. }) = &reply
+                    && let DomainDecision::Accepted { operation_id } = &receipt.decision
+                {
+                    self.run_id = operation_id.0.as_str().to_owned();
+                    self.notice = Some(Ok(format!("Suite run queued · {}", self.run_id)));
+                    self.read(cx, &scope);
+                } else if let Err(error) = common::command_result(reply) {
+                    self.notice = Some(Err(error.describe()));
+                }
+            }
+            (EvalsSlot::ReadRun(generation, id), Reply::Query(reply))
+                if generation == self.generation && id.as_str() == self.run_id.trim() =>
+            {
+                match common::query_result(reply).and_then(|(result, _)| match result {
+                    OperationResult::EvalsSuiteRun { value } => Ok(value),
+                    other => Err(common::unexpected("evals.suite_run", &other)),
+                }) {
+                    Ok(run)
+                        if run.id.as_str() == self.run_id.trim()
+                            && Some(&run.project_id) == project =>
+                    {
+                        self.run = Some(run)
+                    }
+                    Ok(_) => (),
+                    Err(error) => self.notice = Some(Err(error.describe())),
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+fn field(ui: &mut Ui, value: &mut String, label: &str) {
+    ui.label(label);
+    ui.add(egui::TextEdit::singleline(value).desired_width(130.0))
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, label));
+}
+
+fn draw_run(ui: &mut Ui, cx: &mut Cx, run: &EvalSuiteRun) -> bool {
+    ui.label(format!(
+        "{} · suite revision {} · {:?}",
+        run.id.as_str(),
+        run.suite_revision.as_str(),
+        run.state
+    ));
+    match &run.trigger {
+        EvalSuiteRunTrigger::OnDemand {} => {
+            ui.label("On demand");
+        }
+        EvalSuiteRunTrigger::Proposal {
+            proposal_id,
+            proposal_revision,
+        } => {
+            if ui
+                .button(format!(
+                    "Proposal {} · revision {}",
+                    proposal_id.as_str(),
+                    proposal_revision.as_str()
+                ))
+                .clicked()
+            {
+                cx.navigate(Route::Approvals);
+                cx.effects
+                    .push(Effect::InspectApproval(proposal_id.as_str().to_owned()));
+            }
+        }
+        EvalSuiteRunTrigger::Scheduled { job_run_id } => {
+            if ui
+                .button(format!("Scheduled job run {}", job_run_id.as_str()))
+                .clicked()
+            {
+                cx.effects
+                    .push(Effect::OpenJobs(run.project_id.0.as_str().to_owned()));
+            }
+        }
+    }
+    estimate(ui, &run.estimate);
+    ui.label(format!(
+        "{} attempts · {} spent · {} reserved · {} reported · {} estimated",
+        run.usage.attempts.get(),
+        dollars(&run.usage.spent_micro_usd),
+        dollars(&run.usage.reserved_micro_usd),
+        dollars(&run.usage.reported_micro_usd),
+        dollars(&run.usage.estimated_micro_usd)
+    ));
+    if let Some(limit) = &run.limit_micro_usd {
+        ui.label(format!("Spending limit {}", dollars(limit)));
+    }
+    if run.usage.monetary_incomplete_attempts.get() > 0 || run.usage.unknown_tail_attempts.get() > 0
+    {
+        ui.label(format!(
+            "{} attempts missing a price · {} attempts with incomplete usage",
+            run.usage.monetary_incomplete_attempts.get(),
+            run.usage.unknown_tail_attempts.get()
+        ));
+    }
+    if let Some(detail) = &run.detail {
+        ui.label(&detail.0);
+    }
+    for (label, ids) in [
+        ("Recorded reports", &run.recorded_report_ids.0),
+        ("Trial receipts", &run.trial_ids.0),
+        ("Rubric runs", &run.rubric_run_ids.0),
+    ] {
+        if !ids.is_empty() {
+            ui.collapsing(label, |ui| {
+                for id in ids {
+                    ui.monospace(id.as_str());
+                }
+            });
+        }
+    }
+    !run.recorded_report_ids.0.is_empty()
+        && ui
+            .button("View recorded results for this revision")
+            .clicked()
+}
+
+impl Runs {
+    pub(super) fn shown(&self) -> Option<&EvalSuiteRun> {
+        self.run.as_ref()
+    }
+}

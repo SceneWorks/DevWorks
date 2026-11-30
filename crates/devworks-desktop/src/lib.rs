@@ -54,6 +54,7 @@ pub mod documents_ops;
 pub mod documents_screen;
 pub mod dreaming_screen;
 pub mod embedding_spaces_screen;
+pub mod evals_screen;
 pub mod files;
 pub mod frame;
 #[cfg(test)]

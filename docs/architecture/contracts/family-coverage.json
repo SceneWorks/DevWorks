@@ -1,10 +1,10 @@
 {
   "status": "All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage",
   "date": "2026-11-24",
-  "catalogSha256": "a4bbba4f69fca2db01be4977fcb9a6e95c37905c13d71886d9cf10a49cbfeee7",
+  "catalogSha256": "9ef58418fbb0b36791028a05ae9dbc466f48d8a0162b28098f6fbb88a9a19edb",
   "familyCount": 50,
-  "operationCount": 413,
-  "concreteInputCandidates": 413,
+  "operationCount": 414,
+  "concreteInputCandidates": 414,
   "domainInputsPending": 0,
   "families": [
     {
@@ -21864,7 +21864,7 @@
     {
       "family": "evals",
       "owner": "EvaluationService",
-      "effectAndAuthority": "Scoped recorded grading and accounted isolated trials with immutable approved measurements. Agent drafts activate only through exact human approval, and only a person accepts an exception.",
+      "effectAndAuthority": "Recorded grading is scoped and uses immutable measurement. Live suite runs use the internal router, attribute usage, and observe the applicable spending limit. Native scheduled runs report usage without a spending limit. People approve exact suite drafts and accept exceptions.",
       "operations": [
         {
           "operation": "evals.grade",
@@ -22582,13 +22582,13 @@
           "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
         },
         {
-          "introducedRevision": 36,
-          "operation": "evals.skill_delivery_report",
+          "introducedRevision": 41,
+          "operation": "evals.suite_results",
           "inputSchema": "domain-request.schema.json",
-          "variant": "evals.skill_delivery_report",
+          "variant": "evals.suite_results",
           "selectionConstraint": {
             "pointer": "/body/kind",
-            "equals": "evals.skill_delivery_report"
+            "equals": "evals.suite_results"
           },
           "requestModes": [
             "Query"
@@ -22603,25 +22603,25 @@
           "resultSchema": "operation-result.schema.json",
           "resultSelectionConstraint": {
             "pointer": "/kind",
-            "equals": "evals.skill_delivery_report"
+            "equals": "evals.suite_results"
           },
-          "resultValueType": "EvalSkillDeliveryPage",
+          "resultValueType": "EvalSuiteResultsPage",
           "queryReplySchema": "domain-query-reply.schema.json",
           "commandReplySchema": null,
           "completionSchema": null,
           "schemaRevisions": [
             {
-              "revision": 36,
-              "inputSchema": "domain-request.r36.schema.json",
-              "resultSchema": "operation-result.r36.schema.json",
-              "queryReplySchema": "domain-query-reply.r36.schema.json",
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
           ],
           "authority": "Scoped",
           "effect": "Local",
-          "semanticRules": "Measure recorded skill eligibility, delivery and reads, and always-on context estimates for one visible workspace or project during a half-open UTC period. Outputs are paged from one read-only history snapshot. Missing native evidence and external MCP command records remain visible in coverage. No inference.",
+          "semanticRules": "Page the newest immutable recorded session and incoming MCP command reports for one suite and optional exact suite revision. Select one project, or omit the project for workspace-owned sessions. Current project, session and command evidence visibility still applies. Supplied draft measurements retain their own digest and never qualify as approval evidence through this read.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
@@ -22857,6 +22857,53 @@
           "authority": "HumanConfiguration",
           "effect": "Local",
           "semanticRules": "A person authorizes one project's suite settings and capped automated spending. Eligible proposals queue covered runs automatically. Authorized tools can run the approved settings within the ceiling.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented"
+        },
+        {
+          "introducedRevision": 36,
+          "operation": "evals.skill_delivery_report",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.skill_delivery_report",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.skill_delivery_report"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.skill_delivery_report"
+          },
+          "resultValueType": "EvalSkillDeliveryPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 36,
+              "inputSchema": "domain-request.r36.schema.json",
+              "resultSchema": "operation-result.r36.schema.json",
+              "queryReplySchema": "domain-query-reply.r36.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Measure recorded skill eligibility, delivery and reads, and always-on context estimates for one visible workspace or project during a half-open UTC period. Outputs are paged from one read-only history snapshot. Missing native evidence and external MCP command records remain visible in coverage. No inference.",
           "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
           "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
           "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",

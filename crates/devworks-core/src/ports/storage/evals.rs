@@ -39,6 +39,14 @@ pub struct StoredMcpEvalRun {
     pub report: Value,
 }
 
+/// The ordered key of an immutable recorded report, without loading its evidence yet.
+pub struct EvalSuiteReportKey {
+    pub id: Id,
+    pub created_at_ms: i64,
+    pub is_mcp: bool,
+    pub source_id: Id,
+}
+
 /// One immutable part of an evaluation run. Each owner assigns keys to its manifest, source and results.
 #[derive(Clone, Debug)]
 pub struct EvalEvidence {
@@ -157,6 +165,15 @@ pub trait EvalRead {
         after: Option<&Id>,
         limit: u16,
     ) -> Result<Vec<StoredMcpEvalRun>, StorageError>;
+    /// Newest-first keyset page of reports for one exact owning scope and suite.
+    fn eval_suite_report_keys(
+        &self,
+        project: Option<&ProjectId>,
+        suite: &Id,
+        suite_revision: Option<i64>,
+        before: Option<(i64, bool, &Id)>,
+        limit: u16,
+    ) -> Result<Vec<EvalSuiteReportKey>, StorageError>;
     fn eval_run(&self, id: &Id) -> Result<Option<StoredEvalRun>, StorageError>;
     /// Ascending opaque ID order, exclusive cursor; limit is `1..=MAX_PAGE`.
     fn eval_runs(

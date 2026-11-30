@@ -42,7 +42,17 @@ pub struct HelpScreen {
     pub generation_operation: Option<String>,
     pub notice: Option<String>,
     pub generation_notice: Option<(Tone, String)>,
+    pub(crate) suite: Option<SuiteHelp>,
 }
+#[derive(Debug)]
+pub struct SuiteHelp {
+    pub name: String,
+    pub revision: devworks_core::protocol::Revision,
+    pub artifact: devworks_core::protocol::provider::ArtifactRef,
+    pub project: Option<devworks_core::protocol::ProjectId>,
+    pub text: Option<Result<String, String>>,
+}
+
 #[derive(Clone)]
 pub enum HelpAction {
     Search,
@@ -90,6 +100,30 @@ impl HelpScreen {
         );
     }
     fn body(&mut self, ui: &mut Ui, online: Result<(), &str>, actions: &mut Vec<HelpAction>) {
+        if let Some(suite) = &self.suite {
+            ui.heading(format!(
+                "{} · suite revision {}",
+                suite.name,
+                suite.revision.as_str()
+            ));
+            ui.label("SUITE.md");
+            match &suite.text {
+                None => {
+                    ui.spinner();
+                }
+                Some(Err(error)) => {
+                    ui.colored_label(theme::RED, error);
+                }
+                Some(Ok(text)) => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("suite-help")
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(text).selectable(true).wrap());
+                        });
+                }
+            }
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.query)

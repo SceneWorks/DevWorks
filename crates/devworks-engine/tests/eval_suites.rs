@@ -301,7 +301,13 @@ impl Fx {
     ) -> Result<Value, Value> {
         body["kind"] = json!(op);
         // Skill reads keep their first revision; the suite reads exist from revision 23.
-        let revision = if op.starts_with("evals.") { R } else { 1 };
+        let revision = if op.starts_with("evals.") {
+            R
+        } else if op == "approvals.inspect" {
+            3
+        } else {
+            1
+        };
         let frame = serde_json::to_vec(
             &json!({"mode":"Query","protocol":"1.0-draft.1","queryId":"q","schemaRevision":revision,"body":body}),
         )
@@ -597,7 +603,15 @@ fn an_agent_suite_change_takes_effect_only_through_its_own_approved_proposal() {
         let proposal = applied(fx.command(&app, &agent, "evals.propose_suite", R, json!({"suiteId": draft["id"], "expectedRevision": "1", "contentDigest": draft["contentDigest"]})));
         assert_eq!(proposal["state"], "Pending");
         assert_eq!(proposal["operationKind"], "evals.activate_suite");
+        let agent_decision = app.record_human_decision(&agent, &fx.decide(&proposal, "Approve"));
+        assert!(!matches!(agent_decision, Ok(CommandReply::Recorded { receipt, .. }) if matches!(receipt.decision, DomainDecision::Applied { .. })));
+        assert_eq!(fx.query(&app, &user, "approvals.inspect", json!({"proposalId":proposal["id"]})).unwrap()["state"], "Pending");
         applied(app.record_human_decision(&user, &fx.decide(&proposal, "Approve")).unwrap());
+        let approved = fx.query(&app, &user, "approvals.inspect", json!({"proposalId":proposal["id"]})).unwrap();
+        let activation = approved.pointer("/payload/input").expect("exact approval retained input");
+        assert_eq!(activation["suiteId"], draft["id"]);
+        let agent_attempt = fx.command(&app, &agent, "evals.activate_suite", R, activation.clone());
+        assert!(!matches!(agent_attempt, CommandReply::Recorded { receipt, .. } if matches!(receipt.decision, DomainDecision::Applied { .. })));
         app.approval_resumes().tick().await.unwrap();
         let active = fx.query(&app, &user, "evals.suite", json!({"suiteId": draft["id"]})).unwrap();
         assert_eq!(active["activeRevision"], "1", "{active}");
