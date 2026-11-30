@@ -705,7 +705,8 @@ impl EvalsScreen {
                 message(ui, asset);
             });
         }
-        let can_run = !self.retained_lookup || !matches!(suite.origin, EvalSuiteOrigin::Package);
+        let can_run = !matches!(suite.origin, EvalSuiteOrigin::Package)
+            || suite.active_revision.as_ref() == Some(&suite.revision);
         if can_run {
             self.recorded_run_ui(cx, ui, suite, wait);
         }

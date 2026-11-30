@@ -1,5 +1,5 @@
 use crate::{decisions_screen::json_view, widgets};
-use devworks_core::protocol::{Id, provider::Digest, records::*};
+use devworks_core::protocol::{Id, Revision, provider::Digest, records::*};
 use eframe::egui;
 use std::collections::BTreeSet;
 

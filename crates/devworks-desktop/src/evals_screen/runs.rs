@@ -2,6 +2,7 @@ use super::{EvalsSlot, message, ops, refresh_page, results, state};
 use crate::{
     backend::{Reply, is_unknown},
     frame, ops as common,
+    paged::{Page, Paged},
     route::Route,
     screen::{Cx, Effect},
 };
