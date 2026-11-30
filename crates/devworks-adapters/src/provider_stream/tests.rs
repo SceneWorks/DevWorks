@@ -685,3 +685,106 @@ fn http_invalid_request_never_connects_and_native_connect_failure_is_not_sent() 
 
 #[path = "tests/subscription_limits.rs"]
 mod subscription_limits;
+
+#[test]
+#[ignore = "requires the opt-in frozen W03/W09 loopback fixture from tools/validation"]
+fn frozen_workload_reaches_the_native_compatible_chat_adapter() {
+    use devworks_core::protocol::provider::EndpointProfile;
+    use devworks_core::providers::decode::{DecodedFrame, DecodedOutcome, Decoder};
+    use devworks_core::providers::sse::{End, SseDecoder, SseLimits};
+
+    let endpoint = std::env::var("DEVWORKS_WORKLOAD_STREAM_ENDPOINT").unwrap();
+    let port: u16 = endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|value| value.strip_suffix("/v1"))
+        .expect("loopback fixture endpoint")
+        .parse()
+        .unwrap();
+    assert_ne!(port, 0);
+    let inputs =
+        std::path::PathBuf::from(std::env::var_os("DEVWORKS_WORKLOAD_STREAM_INPUTS").unwrap());
+    let scripts: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(inputs.join("W03/streams.json")).unwrap()).unwrap();
+    let scripts = scripts.as_array().unwrap();
+    assert_eq!(scripts.len(), 20);
+    let client = NativeStreamingHttp::direct().unwrap();
+    let cancellation = Cancellation::new();
+    let mut discovery = client
+        .open(
+            &HttpRequest::get(format!("{endpoint}/models")),
+            &limits(),
+            &cancellation,
+        )
+        .unwrap();
+    assert_eq!(discovery.head().status, 200);
+    let listing: serde_json::Value =
+        serde_json::from_slice(&all(discovery.as_mut()).unwrap()).unwrap();
+    discovery.close().unwrap();
+    let models = listing["data"].as_array().unwrap();
+    assert_eq!(models.len(), scripts.len());
+    for (published, script) in models.iter().zip(scripts) {
+        assert_eq!(published["id"], script["id"]);
+    }
+
+    let request = HttpRequest::post(
+        format!("{endpoint}/chat/completions"),
+        "application/json",
+        serde_json::to_vec(&serde_json::json!({
+            "model": scripts[0]["id"],
+            "messages": [{"role": "user", "content": "native fixture check"}],
+            "stream": true,
+        }))
+        .unwrap(),
+    );
+    let mut stream = client.open(&request, &limits(), &cancellation).unwrap();
+    assert_eq!(stream.head().status, 200);
+    assert_eq!(
+        stream.head().header("content-type"),
+        Some("text/event-stream")
+    );
+    let mut sse = SseDecoder::new(SseLimits {
+        max_line_bytes: 8192,
+        max_event_bytes: 8192,
+        max_stream_bytes: 64 * 1024,
+        max_events: 64,
+    })
+    .unwrap();
+    let mut decode = Decoder::new(EndpointProfile::CompatibleChat);
+    let mut frames = Vec::new();
+    let mut buffer = [0; 17];
+    loop {
+        let length = stream.read(&mut buffer, &cancellation).unwrap();
+        if length == 0 {
+            break;
+        }
+        for event in sse.push(&buffer[..length]).unwrap() {
+            frames.extend(decode.consume_data_event(event.event.as_deref(), &event.data));
+        }
+    }
+    assert_eq!(sse.finish().unwrap(), End::Complete);
+    frames.extend(decode.finish());
+    stream.close().unwrap();
+
+    let text: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            DecodedFrame::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<&str> = scripts[0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, expected);
+    let terminal: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            DecodedFrame::Terminal { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(terminal, [DecodedOutcome::Completed]);
+}

@@ -46,3 +46,86 @@ Use `prepare --context` with a JSON file to attach available build and host iden
 W04 counts the Rust module root and Swift package source in its exact source totals. Non-source project descriptors are separate. W04 selects standalone rename and delete targets so each variant keeps the Rust crate valid. W07 scripted chunks and labels support repeatable retrieval input and use the tracked document fixtures for extraction cases. W08 uses a temporary SQLite index to bound preparation cost while writing through the native queue. The seeder drops the index and compacts the stopped profile before verification. The installed runtime uses its normal durability and the shipped schema.
 
 W08 uses the repository's `FixedClock` and `T0` for the seeded cohort. Its `queue-clock.json` records the persisted ready timestamp. Start the observation with the fixture consumers paused and record the installed application's run-start clock reading. For seeded deliveries, subtract the fixed offset `runStartMs - fixtureReadyAtMs` from the runtime's age reading. This gives zero at workload start and the elapsed milliseconds for a delivery that remains eligible. For deliveries admitted during the run, use their own persisted eligibility timestamps. The full fail-once list splits 1,000 events equally across ordered and independent partitions. The preflight's single failure uses an independent partition.
+
+## Serve the W03 and W09 scripted streams
+
+Start this external responder on the same machine as the installed app. Use the SHA-256
+recorded by workload preparation. The responder checks the pinned manifest, the generator
+and workload definitions, and the three frozen stream and binding files it reads. Use the
+preparation command’s `verify` mode in the generating checkout to check the entire corpus,
+including any stopped SQLite profiles.
+
+```sh
+python3 tools/validation/stream_provider.py "$workload_run/full" \
+  --manifest-sha256 "$workload_manifest_sha256" \
+  --trace "$workload_run/stream-events.jsonl" \
+  --chunk-delay-ms 10
+```
+
+The first line on stdout is the endpoint, for example `http://127.0.0.1:49152/v1`.
+Configure that endpoint in the disposable app profile as an **OpenAI-compatible endpoint**
+(`CompatibleChat`) with no credential. The connection advertises `scripted-stream-0` through
+`scripted-stream-19`. Select each session’s assigned model directly. The model selects its
+frozen W03 chunks and carries the corresponding W09 work-root label in the trace. The driver
+must establish the actual root and session in DevWorks. Provider requests do not prove that
+association. If the machine uses a proxy, keep `127.0.0.1` on its bypass list.
+
+For a concurrent cohort, add `--release-file "$workload_run/release"` to the command. Use a
+fresh path outside the frozen corpus. Start all twenty requests and wait for twenty `ready`
+records with no `chunk` records. Then create the release file once from the driving process.
+Restart the responder for another held cohort. The receiver closes an unreleased response
+after `--hold-timeout` seconds (30 by default). It accepts only IPv4 loopback connections and
+limits requests to 1 MiB, 32 simultaneous connections, 20 active streams and 400 admitted
+streams per invocation. Stop it with Ctrl+C.
+
+The new JSONL trace records the manifest SHA-256, request and stream IDs, fixture work-root
+labels, active stream count, and monotonic and wall-clock nanoseconds. It distinguishes
+admission, headers ready, release, completed socket writes for each chunk, the terminal write,
+early peer disconnect, timeout, and close. Socket writes do not establish when the UI rendered
+a chunk or when DevWorks persisted it. The responder records neither prompts nor credentials,
+and runs no inference.
+
+Run the focused protocol checks against the same frozen corpus.
+
+```sh
+python3 tools/validation/test_stream_provider.py "$workload_run/full" \
+  --manifest-sha256 "$workload_manifest_sha256"
+```
+
+With a responder running without a release file and with the default chunk delay, run the
+opt-in native catalog discovery, streaming adapter, and CompatibleChat decoder checks.
+
+```sh
+DEVWORKS_WORKLOAD_STREAM_ENDPOINT="$fixture_endpoint" \
+DEVWORKS_WORKLOAD_STREAM_INPUTS="$workload_run/full" \
+  cargo test -p devworks-adapters --lib \
+  frozen_workload_reaches_the_native_compatible_chat -- --ignored
+```
+
+These checks establish fixture readiness. Retain separate measurements from the installed
+app for DW-60.
+
+## Record installed macOS startup and idle
+
+Run from an Accessibility-enabled terminal on the named test Mac. Use a fresh copy of
+the signed app from the referenced installer and keep the installer receipt with the
+run. Record competing work on the host and the relevant display and storage conditions.
+
+```sh
+eval "$(dev-host env --local-build --format sh)"
+w01_dir=$(mktemp -d "$TMPDIR/dw-w01.XXXXXX")
+swiftc -warnings-as-errors tools/validation/w01_macos.swift -o "$w01_dir/observe"
+"$w01_dir/observe" "$signed_installed_app" "$signed_installer" "$w01_dir/evidence"
+```
+
+The observer launches 20 fresh processes with one clean profile creation and
+19 reopens of that profile. Its monotonic interactivity upper bound ends when the
+normal Notifications control acknowledges an accessibility action. After a final
+launch and 30 seconds to settle, the observer samples the live app process tree for
+10 minutes. It requests a native window close at the end of each run.
+
+Retain the environment, launch and idle JSONL files, the app logs and the final
+profile shutdown receipt. For idle RSS report the root and sum of all observed
+processes separately. Derive percent of one core from CPU seconds accumulated
+by the tree divided by measured elapsed seconds. Report processes that appeared
+or disappeared between samples when interpreting the CPU total.
