@@ -199,6 +199,7 @@ def main():
                    for role, commit in [("baseline", BASE), ("candidate", current)]}
         baseline_version = tomllib.loads((sources["baseline"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         marked, version = release_revision(sources["candidate"], baseline_version)
+        commits = {"baseline": BASE, "candidate": marked}
         candidate_env = qualify["bundled_worker_env"](
             sources["candidate"], target, root / "bundled-worker",
             {**env, "DEVWORKS_RELEASE_BUILD": marked},
