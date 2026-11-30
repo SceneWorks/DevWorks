@@ -13,7 +13,7 @@ fn id(s: &str) -> Id {
 pub(super) fn approved_suite(
     store: &dyn ApplicationStore,
     subject: devworks_core::protocol::records::EvalSubjectRef,
-    case: &devworks_engine::trials::FrozenTrial,
+    cases: &[devworks_engine::trials::FrozenTrial],
     share_with_build_workers: bool,
     publish: impl Fn(&[u8]) -> ArtifactRef,
 ) -> devworks_core::services::evals::measurement::ResolvedSuite {
@@ -24,7 +24,11 @@ pub(super) fn approved_suite(
     };
     let c = id("completion");
     let definition=suite::Definition{measures:vec![subject],checks:vec![serde_json::from_value(json!({"id":"completion","ruleRef":"development fixture","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"public"}})).unwrap()]};
-    let path = "cases/disposable.json";
+    let cases: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, case)| (format!("cases/disposable-{index}.json"), case))
+        .collect();
     let criteria = measurement::SuiteCriteria {
         target_metric: c.clone(),
         metrics: vec![MetricDefinition {
@@ -40,29 +44,40 @@ pub(super) fn approved_suite(
             provisional: false,
             require_held_out_cases: false,
         }],
-        case_projects: [(
-            path.into(),
-            measurement::SuiteCaseProject {
-                share_with_build_workers,
-                project: devworks_core::protocol::ProjectId(id("held-out-origin")),
-                case_identity: case.case_identity(),
-                snapshot: Some(case.identity().to_owned().try_into().unwrap()),
-                fixture: Some(case.fixture_digest()),
-                check_id: Some(id("completion")),
-                scorer_digest: Some(case.measurement_digest(&id("completion"))),
-            },
-        )]
-        .into(),
+        case_projects: cases
+            .iter()
+            .map(|(path, case)| {
+                (
+                    path.clone(),
+                    measurement::SuiteCaseProject {
+                        share_with_build_workers,
+                        project: devworks_core::protocol::ProjectId(id("held-out-origin")),
+                        case_identity: case.case_identity(),
+                        snapshot: Some(case.identity().to_owned().try_into().unwrap()),
+                        fixture: Some(case.fixture_digest()),
+                        check_id: Some(id("completion")),
+                        scorer_digest: Some(case.measurement_digest(&id("completion"))),
+                    },
+                )
+            })
+            .collect(),
     };
     let docs = "# Build evaluation\n## What it measures\nA disposable task.\n## Graders\n### completion\nChecks: final response.\nCannot check: broader performance.\n## How to run\nRun both arms.\n## Reading results\nCompare the receipts.\n";
-    let files = [
-        ("suite.json", suite::definition_bytes(&definition)),
-        ("comparison.json", serde_json::to_vec(&criteria).unwrap()),
-        (path, serde_json::to_vec(case.private_snapshot()).unwrap()),
+    let mut files = vec![
+        ("suite.json".into(), suite::definition_bytes(&definition)),
+        (
+            "comparison.json".into(),
+            serde_json::to_vec(&criteria).unwrap(),
+        ),
     ];
+    files.extend(
+        cases
+            .into_iter()
+            .map(|(path, case)| (path, serde_json::to_vec(case.private_snapshot()).unwrap())),
+    );
     let borrowed: Vec<_> = files
         .iter()
-        .map(|(name, data)| (*name, data.as_slice()))
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
     let parsed = suite::parse(docs, &borrowed).unwrap();
     let source = publish(docs.as_bytes());
@@ -70,7 +85,7 @@ pub(super) fn approved_suite(
     let mut digests = vec![];
     for (path, data) in files {
         let reference = publish(&data);
-        digests.push((path.into(), reference.sha256.as_str().into(), false));
+        digests.push((path.clone(), reference.sha256.as_str().into(), false));
         resources.push(json!({"path":path,"artifact":reference,"sha256":reference.sha256,"byteCount":data.len(),"executable":false}));
     }
     let digest = suite::revision_digest(docs.as_bytes(), &digests);

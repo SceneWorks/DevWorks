@@ -374,7 +374,7 @@ async fn exercise_pair(native: Option<&std::path::Path>, release_fixture: bool) 
     let suite = build_suite::approved_suite(
         f.store.as_ref(),
         subject.clone(),
-        &case,
+        std::slice::from_ref(&case),
         release_fixture,
         artifact,
     );
@@ -698,8 +698,12 @@ async fn exercise_pair(native: Option<&std::path::Path>, release_fixture: bool) 
             .unwrap()
             .evaluation
             .unwrap();
-        assert_eq!(review["subjects"][0]["label"], "inconclusive");
-        assert!(review["subjects"][0]["suites"][0]["comparison"]["evidenceDigest"].is_string());
+        // One approved case proves actual execution, but cannot authorize the proposal.
+        assert_eq!(review["subjects"][0]["label"], "unvalidated");
+        let comparison = &review["subjects"][0]["suites"][0]["comparison"];
+        assert!(comparison["evidenceDigest"].is_string(), "{review}");
+        assert_eq!(comparison["metrics"][0]["baselineRuns"], 1);
+        assert_eq!(comparison["metrics"][0]["candidateRuns"], 1);
         assert!(updater.pending_approval().unwrap().is_none());
         replacement();
         for arm in &receipts {

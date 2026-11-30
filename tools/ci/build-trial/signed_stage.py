@@ -129,9 +129,11 @@ def check_receipts(root, images, commits, selection):
         rows = db.execute("SELECT body FROM eval_evidence WHERE project_id=? AND evidence_key='trial/receipt'",
                           (project,)).fetchall()
         receipts = [json.loads(row[0]) for row in rows]
-        assert len(receipts) == 2
-        assert {r["build"]["role"] for r in receipts} == {"baseline", "candidate"}
-        assert len({r["snapshot"] for r in receipts}) == len({r["proposalPreparation"] for r in receipts}) == 1
+        assert len(receipts) == 4
+        snapshots = {r["snapshot"] for r in receipts}
+        assert len(snapshots) == 2 and len({r["proposalPreparation"] for r in receipts}) == 1
+        for snapshot in snapshots:
+            assert {r["build"]["role"] for r in receipts if r["snapshot"] == snapshot} == {"baseline", "candidate"}
         assert len({r["measurementBinding"] for r in receipts}) == 1
         attempts = set()
         for receipt in receipts:
@@ -151,7 +153,7 @@ def check_receipts(root, images, commits, selection):
                 assert s["inference"]["model"] == "build-qualification-model"
                 attempts.add(s["inference"]["attempt"])
             print("Signed desktop native receipt", json.dumps(receipt), flush=True)
-        assert len(attempts) == 4
+        assert len(attempts) == 8
         summaries = db.execute("SELECT body_json FROM configuration_revisions WHERE namespace LIKE 'eval.proposal.%'").fetchall()
         reports = [report for row in summaries if "evidenceDigest" in (report := json.loads(row[0]))]
         assert len(reports) == 1
@@ -160,8 +162,8 @@ def check_receipts(root, images, commits, selection):
         assert len(bytes.fromhex(report["evidenceDigest"])) == 32 and report["targetMetric"] == "completion"
         metric, = report["metrics"]
         for arm in ["baseline", "candidate"]:
-            assert metric[arm + "Runs"] == 1 and metric[arm + "Rate"] == 1.0
-            assert metric[arm + "Coverage"]["graded"] == metric[arm + "Coverage"]["passed"] == "1"
+            assert metric[arm + "Runs"] == 2 and metric[arm + "Rate"] == 1.0
+            assert metric[arm + "Coverage"]["graded"] == metric[arm + "Coverage"]["passed"] == "2"
         print("DW-75 report used by the signed-stage approval", json.dumps(report), flush=True)
 
 
@@ -235,7 +237,7 @@ def main():
             run("dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 1600x1200x24", "sh", "-c",
                 'openbox >/dev/null 2>&1 & exec /usr/bin/python3 -I "$@"', "qualification-ui",  # dev-host: allow-path distro Python and X session output
                 HERE / "signed_stage_ui.py", installed, root, mode, env=desktop_env, timeout=300)
-            assert digest(installed) == images["baseline"] and len(server.requests) == 4
+            assert digest(installed) == images["baseline"] and len(server.requests) == 8
             if mode == "evaluate":
                 check_receipts(root, images, commits, selection)
             else:

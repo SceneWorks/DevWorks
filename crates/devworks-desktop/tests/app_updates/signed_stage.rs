@@ -55,13 +55,18 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
     );
     let store = host.runtime().store().as_ref();
     let case = devworks_engine::trials::build::public_case().unwrap();
+    let mut second = case.private_snapshot().clone();
+    second.source = "devworks-public-filename-v2".into();
+    second.task = "Report the name of the single file in this fixture.".into();
+    *second.files.get_mut("example.txt").unwrap() = "A different public fixture.\n".into();
+    let second = devworks_engine::trials::FrozenTrial::freeze(second).unwrap();
     build_suite::approved_suite(
         store,
         EvalSubjectRef {
             kind: EvalSubjectKind::Build,
             name: BoundedText("DevWorks".into()),
         },
-        &case,
+        &[case, second],
         true,
         |bytes| {
             host.runtime()

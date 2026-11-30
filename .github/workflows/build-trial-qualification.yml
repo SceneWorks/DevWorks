@@ -57,11 +57,12 @@ jobs:
         if: ${{ !inputs.signed_stage }}
         run: python3 -I tools/ci/build-trial/qualify.py
       - name: Install the signed update desktop test dependencies
-        if: ${{ hashFiles('tools/ci/build-trial/signed_stage.py') != '' && (github.event_name == 'push' || inputs.signed_stage) }}
+        id: signed_dependencies
+        if: ${{ !cancelled() && hashFiles('tools/ci/build-trial/signed_stage.py') != '' && (github.event_name == 'push' || inputs.signed_stage) }}
         run: |
           sudo apt-get install -y --no-install-recommends \
-            at-spi2-core dbus-daemon gir1.2-atspi-2.0 libglib2.0-bin mesa-vulkan-drivers \
-            openbox openssl python3-gi xauth xdotool xvfb
+            at-spi2-core dbus-daemon dconf-gsettings-backend dconf-service gir1.2-atspi-2.0 \
+            gsettings-desktop-schemas libglib2.0-bin mesa-vulkan-drivers openbox openssl python3-gi xauth xdotool xvfb
       - name: Verify the signed update through the installed desktop review
-        if: ${{ hashFiles('tools/ci/build-trial/signed_stage.py') != '' && (github.event_name == 'push' || inputs.signed_stage) }}
+        if: ${{ !cancelled() && steps.signed_dependencies.outcome == 'success' }}
         run: python3 -I tools/ci/build-trial/signed_stage.py

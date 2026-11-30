@@ -91,7 +91,7 @@ def main():
             click(name("Run paired evaluation"))
             name("completion (target) · inconclusive", 160)
             for arm in ["Baseline", "Candidate"]:
-                wait_for(app, lambda nodes: any(n.get_name() == arm + " · 1 runs · 1 of 1 eligible observations graded"
+                wait_for(app, lambda nodes: any(n.get_name() == arm + " · 2 runs · 2 of 2 eligible observations graded"
                                                 for n in nodes), arm + " coverage")
         elif mode == "replacement":
             click(name("Review update"))
