@@ -134,6 +134,7 @@ def main():
                 build_desktop(source, target, root / role, os.environ)
                 (root / (role + ".commit")).write_text(commit)
         if not sessions_only:
+            qualification = {**os.environ, "DEVWORKS_TRIAL_QUALIFICATION": str(root)}
             subprocess.run(["cargo", "test", "--locked", "-p", "devworks-engine",
                             "--test", "providers",
                             "build_trials::native_build_pair_runs_through_trial_and_comparison_owners",
