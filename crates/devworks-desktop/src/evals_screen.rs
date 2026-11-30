@@ -1,6 +1,7 @@
 //! Desktop projection of the shared eval operations and their revision-bound evidence.
 mod ops;
 mod results;
+mod runs;
 
 use crate::{
     backend::{Reply, TaskOutput, is_unknown, screen_slot},
@@ -31,6 +32,9 @@ pub enum EvalsSlot {
     History(u64),
     Results(u64),
     Asset(u64),
+    Estimate(u64),
+    StartRun(ProjectId),
+    ReadRun(u64, Id),
     Write(Option<ProjectId>),
     PrepareDocument,
     SaveDocument,
@@ -70,6 +74,7 @@ pub struct EvalsScreen {
     evidence_source: String,
     mcp: bool,
     exception: Option<Exception>,
+    runs: runs::Runs,
 }
 
 fn message(ui: &mut Ui, result: &Option<Result<String, String>>) {
@@ -120,6 +125,7 @@ impl Screen for EvalsScreen {
 
     fn refresh(&mut self, cx: &mut Cx, _: Route) {
         self.load(cx, Route::Evals);
+        self.runs.refresh(cx, self.project.as_ref());
     }
 
     fn remove_purged(&mut self, scope: &ProjectPurgeClientScope) {
@@ -137,6 +143,12 @@ impl Screen for EvalsScreen {
 
     fn apply(&mut self, cx: &mut Cx, slot: EvalsSlot, reply: Reply) {
         match (slot, reply) {
+            (
+                slot @ (EvalsSlot::Estimate(_) | EvalsSlot::StartRun(_) | EvalsSlot::ReadRun(..)),
+                reply,
+            ) => {
+                self.runs.apply(cx, self.project.as_ref(), slot, reply);
+            }
             (EvalsSlot::Suites(generation), Reply::Query(q)) => {
                 let page = common::query_result(q).and_then(|(result, _)| match result {
                     OperationResult::EvalsSuites { value } => Ok(suite_page(value)),
@@ -366,6 +378,7 @@ impl EvalsScreen {
         self.asset = None;
         self.exception = None;
         self.revision_only = false;
+        self.runs.clear();
         self.mcp = false;
         self.evidence_source.clear();
         self.notice = None;
@@ -619,6 +632,13 @@ impl EvalsScreen {
             });
         }
         self.recorded_run_ui(cx, ui, suite, wait);
+        if self.runs.ui(cx, ui, self.project.as_ref(), suite)
+            && let Some(run) = self.runs.shown()
+        {
+            let (suite_id, revision) = (run.suite_id.clone(), run.suite_revision.clone());
+            self.revision_only = true;
+            self.select(cx, suite_id, Some(revision));
+        }
         ui.separator();
         ui.heading("Results by revision");
         if ui

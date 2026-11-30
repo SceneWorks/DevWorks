@@ -24,6 +24,12 @@ Expand a result and its failing check to inspect the recorded evidence, the sour
 
 Agent tools use the same `evals.suites`, `evals.suite`, `evals.suite_history`, `evals.suite_results`, `evals.grade`, `evals.grade_mcp_command` and `evals.draft_suite` operations. Their existing tool access and project reach govern which requests are available. An agent can propose its exact draft. A person's decision is required for adoption or an exception.
 
+### Run an approved suite on demand
+
+Select the project and the active suite revision. Choose a model, repetition count, output token ceiling and spending limit in **Run suite on demand**. **Get run estimate** shows the expected trial, rubric and recorded counts and the estimated cost. If an input changes, get a fresh estimate before starting. The same permitted operations are available to agents through `evals.suite_run_estimate`, `evals.start_suite_run` and `evals.suite_run`.
+
+Use **Inspect suite run** to check the saved state, usage, spending and available evidence references. The run shows whether it started on demand, for a proposal or from a scheduled job. Use its exact revision to read linked recorded results. A spending-limited run may pause when the remaining budget cannot cover another attempt.
+
 ## Eval suites
 
 An eval suite is a folder kept apart from the skills, roles and other subjects it measures. Shared suites are read in place from `~/.agents/evals` and never written. DevWorks keeps its own suites in the `evals` folder of its data folder. A suite folder holds:
