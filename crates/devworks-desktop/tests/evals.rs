@@ -99,10 +99,17 @@ fn native_eval_uses_exact_suite_help_and_links_failing_evidence() {
     assert!(has_text(&h, "recorded-text · Harness · revision 1"));
     click(&mut h, Role::DisclosureTriangle, "Grade recorded work");
     h.get_by_role_and_label(Role::TextInput, "Recorded session ID")
+        .focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, "Recorded session ID")
         .type_text("eval-native-session");
     settle(&mut h);
     click(&mut h, Role::Button, "Run recorded grading");
-    assert!(has_text(&h, "Saved the recorded evaluation."));
+    assert!(
+        has_text(&h, "Saved the recorded evaluation."),
+        "{:?}",
+        labels(&h, Role::Label)
+    );
     assert!(has_text(&h, "0.0% passed · 1 graded of 1 eligible"));
     assert!(has_text(&h, "Latest results by revision"));
 
@@ -116,6 +123,9 @@ fn native_eval_uses_exact_suite_help_and_links_failing_evidence() {
     assert!(has_text(&h, "entry eval-native-message · sequence 1"));
     assert!(has_text(&h, "Open source session"));
     click(&mut h, Role::Button, "Review exception");
+    h.get_by_role_and_label(Role::TextInput, "Exception reason")
+        .focus();
+    h.step();
     h.get_by_role_and_label(Role::TextInput, "Exception reason")
         .type_text("Expected variation in this exact case.");
     settle(&mut h);

@@ -136,7 +136,6 @@ pub(super) fn query(
                     .suite_revision
                     .as_ref()
                     .is_some_and(|r| *r != report.suite.revision)
-                || report.created_at_ms.get() != row.created_at_ms
             {
                 return Err(invalid("recorded evaluation report identity"));
             }
