@@ -115,7 +115,7 @@ fn query(f: &Fx, app: &devworks_engine::Runtime, operation: &str, mut body: Valu
     reply["result"]["value"].clone()
 }
 
-async fn wait_eval(f: &Fx, app: &devworks_engine::Runtime, run: &Id) -> Value {
+pub(crate) async fn wait_eval(f: &Fx, app: &devworks_engine::Runtime, run: &Id) -> Value {
     within("suite terminal result", async {
         loop {
             let current = query(
@@ -162,7 +162,7 @@ fn stage_role_proposal(
     proposal["id"].clone()
 }
 
-async fn wait_proposal_run(f: &Fx, proposal_id: &Value) -> Id {
+pub(crate) async fn wait_proposal_run(f: &Fx, proposal_id: &Value, expected_trials: &str) -> Id {
     within("proposal run estimate persisted", async {
         loop {
             let expected = proposal_id.clone();
@@ -177,7 +177,7 @@ async fn wait_proposal_run(f: &Fx, proposal_id: &Value) -> Id {
                     }))
             });
             if let Some(event) = event {
-                assert_eq!(event.payload["estimate"]["expectedTrials"], "2");
+                assert_eq!(event.payload["estimate"]["expectedTrials"], expected_trials);
                 break id(event.payload["runId"].as_str().unwrap());
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -200,6 +200,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         Answer::Paid(FINISH),
         Answer::PaidAfter(FINISH, release_paid.clone()),
         Answer::Refuse,
+        Answer::Block,
     ]);
     runtime().block_on(async {
         let mut ports = job_ports(&f, wire.clone());
@@ -278,7 +279,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         let run = within("scheduled suite occurrence", async {
             loop {
                 let _ = app.scheduler().tick().await;
-                if let Some(run) = read(&*f.store, |r| Ok(r.jobs().job_runs(&job, None, 4)?.pop()))
+                if let Some(run) = read(&*f.store, |r| Ok(r.jobs().job_runs(&job, None, 1)?.pop()))
                 {
                     break run.id;
                 }
@@ -286,6 +287,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
             }
         })
         .await;
+        let first_occurrence = run.clone();
         let finished = wait_run(&f, &app, &run, terminal).await;
         assert_eq!(finished.status, "Succeeded", "{finished:?}");
         let scheduled = wait_eval(&f, &app, &finished.inner_operation_id.unwrap().0).await;
@@ -344,10 +346,10 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
             "autoRunProposals":true,"modelId":"watch-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"128"
         }));
         assert_eq!(policy["revision"], "2");
-        assert_eq!(query(&f, &app, runs::POLICY, policy_query), policy);
+        assert_eq!(query(&f, &app, runs::POLICY, policy_query), json!({"revision":"2","policy":policy}));
         let proposal_id = stage_role_proposal(&f, &app, "suite-settings-proposal",
             "Review the approved case fixture and then report the answer.");
-        let linked_run = wait_proposal_run(&f, &proposal_id).await;
+        let linked_run = wait_proposal_run(&f, &proposal_id, "2").await;
         let proposed = wait_eval(&f, &app, &linked_run).await;
         assert_eq!(proposed["state"], "Paused", "{proposed}");
         assert_eq!(proposed["trigger"]["proposalId"], proposal_id);
@@ -360,7 +362,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         }));
         let proposal_id = stage_role_proposal(&f, &app, "suite-settings-untracked",
             "Use the approved fixture, review its content, and report the answer.");
-        let run = wait_proposal_run(&f, &proposal_id).await;
+        let run = wait_proposal_run(&f, &proposal_id, "2").await;
         within("priced proposal baseline sent", async {
             while wire.requests().len() < 5 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -387,7 +389,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         }));
         let proposal_id = stage_role_proposal(&f, &app, "suite-settings-missing",
             "Review this suite fixture using the proposed instruction without a current model.");
-        let run = wait_proposal_run(&f, &proposal_id).await;
+        let run = wait_proposal_run(&f, &proposal_id, "2").await;
         let unavailable = wait_eval(&f, &app, &run).await;
         assert_eq!(unavailable["state"], "Unavailable", "{unavailable}");
         assert_eq!(unavailable["trigger"]["proposalId"], proposal_id);
@@ -414,6 +416,36 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert_eq!(refused["trialIds"].as_array().unwrap().len(), 1, "{refused}");
         assert!(refused["detail"].as_str().unwrap().contains("0 of 1"), "{refused}");
         assert_eq!(wire.requests().len(), 6);
+
+        f.h.advance(3_600_000 + 1_000);
+        let active = within("a second scheduled suite occurrence sends one request", async {
+            loop {
+                let _ = app.scheduler().tick().await;
+                if wire.requests().len() == 7
+                    && let Some(run) = read(&*f.store, |r| Ok(r.jobs().job_runs(&job, None, 1)?.pop()))
+                    && run.id != first_occurrence
+                    && run.inner_operation_id.is_some()
+                {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await;
+        let frame = json!({"protocol":PROTOCOL,"mode":"Command","requestKey":"suite-job-cancel",
+            "schemaRevision":2,"body":{"kind":"jobs.cancel","jobId":active.job_id,"runId":active.id,
+            "expectedRevision":active.revision.to_string()}});
+        assert!(matches!(
+            decision(&app.command(&f.user, "jobs.cancel", frame.to_string().as_bytes()).unwrap()),
+            DomainDecision::Accepted { .. }
+        ));
+        let stopped = wait_run(&f, &app, &active.id, terminal).await;
+        assert_eq!(stopped.status, "Cancelled", "{stopped:?}");
+        let cancelled = wait_eval(&f, &app, &active.inner_operation_id.unwrap().0).await;
+        assert_eq!(cancelled["state"], "Cancelled", "{cancelled}");
+        assert_eq!(cancelled["trigger"]["jobRunId"], active.id.as_str());
+        assert_eq!(cancelled["usage"]["attempts"], "1", "{cancelled}");
+        assert_eq!(cancelled["usage"]["reservedMicroUsd"], "0", "{cancelled}");
+        assert_eq!(wire.requests().len(), 7);
         app.shutdown().await;
     });
 }

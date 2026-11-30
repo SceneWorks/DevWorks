@@ -4,7 +4,7 @@
 //! recorded. No model inference: every provider response is scripted.
 use super::*;
 #[path = "suite_runs.rs"]
-mod suite_runs;
+pub(crate) mod suite_runs;
 use devworks_core::protocol::provider::TranscriptBody;
 
 struct JobEntropy;
@@ -223,7 +223,7 @@ fn seed_prompt_in(f: &Fx, artifact: &'static str, project: Option<&'static str>)
     seed_text_in(f, artifact, project, PROMPT, false)
 }
 
-fn seed_text_in(
+pub(super) fn seed_text_in(
     f: &Fx,
     artifact: &'static str,
     project: Option<&'static str>,
@@ -282,7 +282,7 @@ fn seed_text_in(
         "byteLength":size.to_string(),"mediaType":"text/markdown"})
 }
 
-fn job_command(
+pub(super) fn job_command(
     f: &Fx,
     app: &devworks_engine::Runtime,
     op: &str,

@@ -1493,6 +1493,15 @@ fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
 }
 
 fn approved_suite_cases(f: &Fx, cases: &[FrozenTrial], origin: &str) -> Digest {
+    approved_suite_cases_with_artifacts(f, cases, origin, Vec::new())
+}
+
+fn approved_suite_cases_with_artifacts(
+    f: &Fx,
+    cases: &[FrozenTrial],
+    origin: &str,
+    artifacts: Vec<Value>,
+) -> Digest {
     use devworks_core::services::evals::measurement;
     let mut catalog = serde_json::Map::new();
     let resources = cases
@@ -1505,7 +1514,11 @@ fn approved_suite_cases(f: &Fx, cases: &[FrozenTrial], origin: &str) -> Digest {
             "fixture": case.fixture_digest(), "checkId": "check",
             "scorerDigest": case.measurement_digest(&id("check"))
         }));
-            json!({"path": path, "sha256": case.identity()})
+            let mut resource = json!({"path": path, "sha256": case.identity()});
+            if let Some(artifact) = artifacts.get(index) {
+                resource["artifact"] = artifact.clone();
+            }
+            resource
         })
         .collect::<Vec<_>>();
     f.tx(move|_,tx|{
