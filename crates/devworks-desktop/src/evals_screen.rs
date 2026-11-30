@@ -615,6 +615,7 @@ impl EvalsScreen {
             suite.name.0,
             suite.revision.as_str()
         ));
+        ui.add(egui::Label::new(format!("Suite ID {}", suite.id.as_str())).selectable(true));
         ui.label(format!(
             "{:?} · active revision {} · latest revision {}",
             suite.state,
