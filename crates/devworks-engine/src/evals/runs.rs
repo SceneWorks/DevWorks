@@ -337,7 +337,7 @@ impl Worker {
             && matches!(binding.change.subject.kind, EvalSubjectKind::Routing)
             && binding.change.subject.name.0 == devworks_core::settings::catalog::MANAGED_AUTO_KEY
         {
-            let assignment = binding.assignment.clone().ok_or_else(|| unavailable(
+            let assignment = run.managed_assignment_id.clone().ok_or_else(|| unavailable(
                 "Managed Auto evaluation needs a live source assignment. The proposal has no bound assignment.",
             ))?;
             let owner = ctx.clone();

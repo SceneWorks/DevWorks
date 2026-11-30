@@ -41,8 +41,9 @@ pub const ESTIMATE: &str = "evals.suite_run_estimate";
 pub const START: &str = "evals.start_suite_run";
 pub const READ: &str = "evals.suite_run";
 pub const SCHEDULE: &str = "evals.schedule_suite_run";
+pub const POLICY: &str = "evals.suite_run_policy";
 pub const CONFIGURE: &str = "evals.configure_suite_runs";
-pub const OPERATIONS: [&str; 5] = [ESTIMATE, START, READ, SCHEDULE, CONFIGURE];
+pub const OPERATIONS: [&str; 6] = [ESTIMATE, START, READ, SCHEDULE, CONFIGURE, POLICY];
 pub const CONSUMER: &str = "eval_suite_runs";
 const HEADER: &str = "suite/run";
 const TERMINAL: &str = "suite/terminal";
@@ -111,6 +112,7 @@ struct Policy {
     repetitions: u16,
     max_tokens: u32,
     limit_micro_usd: i64,
+    managed_assignment_id: Option<crate::protocol::AssignmentId>,
 }
 
 fn policy_key(suite: &Id) -> String {
@@ -676,6 +678,7 @@ pub struct Run {
     pub caller: ActorId,
     root: Option<RootId>,
     pub proposal: Option<proposal::Binding>,
+    pub managed_assignment_id: Option<crate::protocol::AssignmentId>,
     caller_kind: String,
     source_context: Value,
     store_id: StoreId,
@@ -1092,6 +1095,7 @@ fn enqueue(
         caller: ctx.principal().clone(),
         root: ctx.root_id().cloned(),
         proposal: None,
+        managed_assignment_id: None,
         caller_kind: ctx.principal_kind().as_str().into(),
         source_context: crate::services::approvals::save_source_context(ctx),
         store_id: info.store_id,
@@ -1285,6 +1289,12 @@ fn configure(
     )?;
     let (item, revision) = active_revision(tx.instructions(), &request)?;
     selection_in(tx.packages(), &request, item, revision)?;
+    if let Some(assignment) = &i.managed_assignment_id {
+        let owner = ctx
+            .clone()
+            .with_lineage(Some(i.project_id.clone()), None, None);
+        super::managed_profile::assignment::FrozenAssignment::capture_in(tx, &owner, assignment)?;
+    }
     let body = Policy {
         owner: ctx.principal().clone(),
         restore_epoch: tx.store().restore_epoch,
@@ -1295,6 +1305,7 @@ fn configure(
         repetitions: request.repetitions,
         max_tokens: request.max_tokens,
         limit_micro_usd: i.limit_micro_usd.get(),
+        managed_assignment_id: i.managed_assignment_id.clone(),
     };
     let scope = ConfigScope::Project(i.project_id.clone());
     let saved = tx.configuration().append_revision(
@@ -1306,17 +1317,57 @@ fn configure(
     )?;
     Ok(DomainDecision::Applied {
         result: OperationResult::EvalsConfigureSuiteRuns {
-            value: EvalSuiteRunPolicy {
-                project_id: i.project_id.clone(),
-                suite_id: i.suite_id.clone(),
-                revision: rev(saved.revision),
-                enabled: i.enabled,
-                auto_run_proposals: i.auto_run_proposals,
-                model_id: i.model_id.clone(),
-                repetitions: i.repetitions.clone(),
-                max_tokens: i.max_tokens.clone(),
-                limit_micro_usd: i.limit_micro_usd.clone(),
-            },
+            value: policy_view(&i.project_id, &i.suite_id, saved.revision, body),
+        },
+    })
+}
+
+fn policy_view(
+    project: &ProjectId,
+    suite: &Id,
+    revision: i64,
+    saved: Policy,
+) -> EvalSuiteRunPolicy {
+    EvalSuiteRunPolicy {
+        project_id: project.clone(),
+        suite_id: suite.clone(),
+        revision: rev(revision),
+        enabled: saved.enabled,
+        auto_run_proposals: saved.auto_run_proposals,
+        model_id: saved.model_id,
+        repetitions: counter(i64::from(saved.repetitions)),
+        max_tokens: counter(i64::from(saved.max_tokens)),
+        limit_micro_usd: counter(saved.limit_micro_usd),
+        managed_assignment_id: saved.managed_assignment_id,
+    }
+}
+
+fn read_policy(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+    suite: &Id,
+) -> Result<EvalSuiteRunPolicyStatus, StorageError> {
+    if ctx.principal_kind() != PrincipalKind::Human || ctx.root_id().is_some() {
+        return Err(StorageError::ScopeDenied);
+    }
+    visible(ctx, project, read.projects())?;
+    let saved = read
+        .configuration()
+        .current(&ConfigScope::Project(project.clone()), &policy_key(suite))?;
+    Ok(match saved {
+        Some(saved) => EvalSuiteRunPolicyStatus {
+            revision: rev(saved.revision),
+            policy: Some(policy_view(
+                project,
+                suite,
+                saved.revision,
+                decode(saved.body)?,
+            )),
+        },
+        None => EvalSuiteRunPolicyStatus {
+            revision: rev(1),
+            policy: None,
         },
     })
 }
@@ -1408,6 +1459,12 @@ impl QueryHandler for Service {
     ) -> Result<QueryAnswer, DomainFault> {
         let result = (|| -> Result<_, Failure> {
             let (project, result) = match query.input() {
+                OperationInput::Evals(ops::Input::SuiteRunPolicy(i)) => (
+                    &i.project_id,
+                    OperationResult::EvalsSuiteRunPolicy {
+                        value: read_policy(read, ctx, &i.project_id, &i.suite_id)?,
+                    },
+                ),
                 OperationInput::Evals(ops::Input::SuiteRunEstimate(i)) => {
                     visible(ctx, &i.project_id, read.projects())?;
                     let request = input(

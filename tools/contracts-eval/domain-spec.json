@@ -5304,7 +5304,15 @@
         "model_id": "Id",
         "repetitions": "Counter",
         "max_tokens": "Counter",
-        "limit_micro_usd": "Counter"
+        "limit_micro_usd": "Counter",
+        "managed_assignment_id": "?AssignmentId"
+      }
+    },
+    "EvalSuiteRunPolicyStatus": {
+      "kind": "record",
+      "fields": {
+        "revision": "Revision",
+        "policy": "?EvalSuiteRunPolicy"
       }
     },
     "EvalReportPage": {
@@ -13086,6 +13094,19 @@
       "authority": "Scoped",
       "rules": "Replaces the tag set (empty clears it) of a live, explicitly retained artifact the caller sees and whose owner scope its authorized scope covers, under the expected artifact revision; an equal set is NoChange. Receipt replies are never retagged."
     },
+    "evals.suite_run_policy": {
+      "operation": "evals.suite_run_policy",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id"
+      },
+      "result": "EvalSuiteRunPolicyStatus",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Read the exact proposal-run policy revision in one visible project as a person. Revision 1 with no policy is the initial state. Reading never authorizes or starts a run.",
+      "introducedRevision": 41
+    },
     "evals.suite_run_estimate": {
       "operation": "evals.suite_run_estimate",
       "mode": "Query",
@@ -13165,7 +13186,8 @@
         "model_id": "Id",
         "repetitions": "Counter",
         "max_tokens": "Counter",
-        "limit_micro_usd": "Counter"
+        "limit_micro_usd": "Counter",
+        "managed_assignment_id": "?AssignmentId"
       },
       "result": "EvalSuiteRunPolicy",
       "effect": "Local",
@@ -13658,6 +13680,7 @@
     "agents.list": [
       21
     ],
+    "evals.suite_run_policy": [41],
     "evals.suite_run_estimate": [41],
     "evals.start_suite_run": [41],
     "evals.suite_run": [41],
@@ -15206,6 +15229,7 @@
     "mcp_server.configure": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "mcp_server.clients": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "mcp_server.set_client_access": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_run_policy": {"assignmentScope": "assignmentDenied", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
     "evals.suite_run_estimate": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
     "evals.start_suite_run": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
     "evals.suite_run": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},

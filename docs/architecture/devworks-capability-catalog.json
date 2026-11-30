@@ -795,6 +795,7 @@
         "mcp_results",
         "skill_delivery_report",
         "suite_run_estimate",
+        "suite_run_policy",
         "start_suite_run",
         "suite_run",
         "schedule_suite_run",

@@ -299,11 +299,14 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         });
         assert_eq!(attempts.len(), 2);
         assert_eq!(wire.requests().len(), 3);
+        let policy_query = json!({"projectId":"project-a","suiteId":"paid-suite"});
+        assert_eq!(query(&f, &app, runs::POLICY, policy_query.clone()), json!({"revision":"1"}));
         let policy = job_command(&f, &app, runs::CONFIGURE, "proposal-suite-policy", REVISION, json!({
             "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"1","enabled":true,
             "autoRunProposals":true,"modelId":"watch-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"128"
         }));
         assert_eq!(policy["revision"], "2");
+        assert_eq!(query(&f, &app, runs::POLICY, policy_query), policy);
         let proposal_id = stage_role_proposal(&f, &app, "suite-settings-proposal",
             "Review the approved case fixture and then report the answer.");
         let linked_run = wait_proposal_run(&f, &proposal_id).await;

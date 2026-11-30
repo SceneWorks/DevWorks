@@ -14,7 +14,7 @@ use crate::protocol::provider::{ArtifactRef, Digest};
 use crate::protocol::records::*;
 #[allow(unused_imports)]
 use crate::protocol::support::*;
-use crate::protocol::{Counter, Id, ProjectId, Revision};
+use crate::protocol::{AssignmentId, Counter, Id, ProjectId, Revision};
 use crate::registry::Mode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -305,6 +305,24 @@ impl Revisioned for SuiteRunEstimateInput {
     fn retain_revision(&mut self, _: u32) {}
 }
 
+/// `evals.suite_run_policy` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunPolicyInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+}
+impl Check for SuiteRunPolicyInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunPolicyInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
 /// `evals.start_suite_run` Command input.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -393,6 +411,8 @@ pub struct ConfigureSuiteRunsInput {
     pub repetitions: Counter,
     pub max_tokens: Counter,
     pub limit_micro_usd: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_assignment_id: Option<AssignmentId>,
 }
 impl Check for ConfigureSuiteRunsInput {
     fn check(&self) -> Result<(), String> {
@@ -405,6 +425,7 @@ impl Check for ConfigureSuiteRunsInput {
         self.repetitions.check()?;
         self.max_tokens.check()?;
         self.limit_micro_usd.check()?;
+        self.managed_assignment_id.check()?;
         Ok(())
     }
 }
@@ -441,6 +462,8 @@ pub enum Input {
     SkillDeliveryReport(SkillDeliveryReportInput),
     /// `evals.suite_run_estimate` (Query).
     SuiteRunEstimate(SuiteRunEstimateInput),
+    /// `evals.suite_run_policy` (Query).
+    SuiteRunPolicy(SuiteRunPolicyInput),
     /// `evals.start_suite_run` (Command).
     StartSuiteRun(StartSuiteRunInput),
     /// `evals.suite_run` (Query).
@@ -466,6 +489,7 @@ impl Input {
             Self::McpResults(_) => "evals.mcp_results",
             Self::SkillDeliveryReport(_) => "evals.skill_delivery_report",
             Self::SuiteRunEstimate(_) => "evals.suite_run_estimate",
+            Self::SuiteRunPolicy(_) => "evals.suite_run_policy",
             Self::StartSuiteRun(_) => "evals.start_suite_run",
             Self::SuiteRun(_) => "evals.suite_run",
             Self::ScheduleSuiteRun(_) => "evals.schedule_suite_run",
@@ -487,6 +511,7 @@ impl Input {
             Self::McpResults(_) => Mode::Query,
             Self::SkillDeliveryReport(_) => Mode::Query,
             Self::SuiteRunEstimate(_) => Mode::Query,
+            Self::SuiteRunPolicy(_) => Mode::Query,
             Self::StartSuiteRun(_) => Mode::Command,
             Self::SuiteRun(_) => Mode::Query,
             Self::ScheduleSuiteRun(_) => Mode::Command,
@@ -509,6 +534,7 @@ impl Input {
             Self::McpResults(i) => serde_json::to_value(i),
             Self::SkillDeliveryReport(i) => serde_json::to_value(i),
             Self::SuiteRunEstimate(i) => serde_json::to_value(i),
+            Self::SuiteRunPolicy(i) => serde_json::to_value(i),
             Self::StartSuiteRun(i) => serde_json::to_value(i),
             Self::SuiteRun(i) => serde_json::to_value(i),
             Self::ScheduleSuiteRun(i) => serde_json::to_value(i),

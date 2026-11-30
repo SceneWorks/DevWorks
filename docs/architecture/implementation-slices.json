@@ -1520,6 +1520,7 @@
       "title": "Run suites on demand, on proposal and on schedule within budget",
       "operations": [
         "evals.suite_run_estimate",
+        "evals.suite_run_policy",
         "evals.start_suite_run",
         "evals.suite_run",
         "evals.schedule_suite_run",

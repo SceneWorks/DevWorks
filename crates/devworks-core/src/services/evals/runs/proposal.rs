@@ -78,6 +78,7 @@ struct Seed {
     binding: Binding,
     plan: Plan,
     policy_revision: i64,
+    managed_assignment_id: Option<crate::protocol::AssignmentId>,
     owner: ActorId,
     store: StoreId,
     restore_epoch: i64,
@@ -264,6 +265,10 @@ pub fn queue_proposal(
                     quotes: Vec::new(),
                     measured_package_contributions: selected.measured_package_contributions,
                 },
+                managed_assignment_id: policy
+                    .managed_assignment_id
+                    .clone()
+                    .or_else(|| binding.assignment.clone()),
                 owner: policy.owner.clone(),
                 policy_revision,
                 store: tx.store().store_id.clone(),
@@ -318,6 +323,7 @@ impl Seed {
             caller: self.owner.clone(),
             root: None,
             proposal: Some(self.binding.clone()),
+            managed_assignment_id: self.managed_assignment_id.clone(),
             caller_kind: PrincipalKind::Human.as_str().into(),
             source_context: Value::Null,
             store_id: self.store.clone(),

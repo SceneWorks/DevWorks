@@ -74,7 +74,7 @@ pub(super) const FAMILIES: [&str; 50] = [
     "watch",
 ];
 
-pub(super) static CATALOG: [OperationDescriptor; 413] = [
+pub(super) static CATALOG: [OperationDescriptor; 414] = [
     OperationDescriptor {
         name: "projects.list",
         family: "projects",
@@ -11366,6 +11366,33 @@ pub(super) static CATALOG: [OperationDescriptor; 413] = [
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
+        name: "evals.suite_run_policy",
+        family: "evals",
+        owner: "EvaluationService",
+        envelope: Envelope::Domain,
+        selector: Some(Selector {
+            pointer: "/body/kind",
+            equals: "evals.suite_run_policy",
+        }),
+        modes: &[ModeBinding {
+            operation: "evals.suite_run_policy",
+            mode: Mode::Query,
+            authority: AuthorityClass::ScopedRead,
+            effect: EffectClass::ReadOnly,
+            input_type: "evals::SuiteRunPolicyInput",
+            decode: decode_evals_suite_run_policy_query,
+            input_schema: schema_of::<ops::evals::SuiteRunPolicyInput>,
+        }],
+        result_type: "EvalSuiteRunPolicyStatus",
+        result_schema: schema_of::<EvalSuiteRunPolicyStatus>,
+        completion: false,
+        revisions: &[SchemaRevision(41)],
+        native_execution: false,
+        approval_required: false,
+        human_only: true,
+        assignment_scope: AssignmentScope::AssignmentDenied,
+    },
+    OperationDescriptor {
         name: "evals.start_suite_run",
         family: "evals",
         owner: "EvaluationService",
@@ -12038,14 +12065,15 @@ pub(super) fn index_of(name: &str) -> Option<usize> {
         "evals.mcp_results" => Some(402),
         "evals.skill_delivery_report" => Some(403),
         "evals.suite_run_estimate" => Some(404),
-        "evals.start_suite_run" => Some(405),
-        "evals.suite_run" => Some(406),
-        "evals.schedule_suite_run" => Some(407),
-        "evals.configure_suite_runs" => Some(408),
-        "watch.create" => Some(409),
-        "watch.list" => Some(410),
-        "watch.inspect" => Some(411),
-        "watch.cancel" => Some(412),
+        "evals.suite_run_policy" => Some(405),
+        "evals.start_suite_run" => Some(406),
+        "evals.suite_run" => Some(407),
+        "evals.schedule_suite_run" => Some(408),
+        "evals.configure_suite_runs" => Some(409),
+        "watch.create" => Some(410),
+        "watch.list" => Some(411),
+        "watch.inspect" => Some(412),
+        "watch.cancel" => Some(413),
         _ => None,
     }
 }
@@ -16388,6 +16416,18 @@ fn decode_evals_suite_run_estimate_query(
         revision,
         v,
         |i| OperationInput::Evals(ops::evals::Input::SuiteRunEstimate(i)),
+    )
+}
+fn decode_evals_suite_run_policy_query(
+    v: Value,
+    revision: SchemaRevision,
+) -> Result<Decoded, AdmissionError> {
+    decode_domain_body::<ops::evals::SuiteRunPolicyInput>(
+        "evals.suite_run_policy",
+        Mode::Query,
+        revision,
+        v,
+        |i| OperationInput::Evals(ops::evals::Input::SuiteRunPolicy(i)),
     )
 }
 fn decode_evals_start_suite_run_command(
