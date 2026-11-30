@@ -140,6 +140,12 @@ fn native_settings_sections_open_exact_topics_and_keep_unsaved_settings() {
     click(&mut h, Role::Button, "Provider connections");
     press(&mut h, "Help for Provider connections");
     assert_eq!(selected(&h).0, "settings-connections");
+    assert!(h.query_by_label("Default endpoints").is_some());
+    assert!(h.query_by_label("Default base endpoint").is_some());
+    assert!(!has_text(&h, "| Profile | Default base endpoint |"));
+    assert!(!has_text(&h, "**SystemOne decision models**"));
+    click(&mut h, Role::Link, "Routing");
+    assert_eq!(selected(&h).0, "routing-context");
     press(&mut h, "Back to previous screen");
     assert!(h.state().settings.show_connections);
     assert_eq!(h.state().settings.drafts(), drafts);
@@ -500,6 +506,12 @@ fn native_help_pages_search_results_and_reads_the_complete_maintained_source_exa
     };
     assert_eq!(passage.offset.get(), hops::PASSAGE_CHARS as i64);
     assert!(!passage.has_more);
+    let (continued_code, _) = passage.text.0.split_once("\n```").unwrap();
+    assert!(
+        h.get_all_by_role(Role::MultilineTextInput)
+            .any(|node| { node.accesskit_node().value().as_deref() == Some(continued_code) }),
+        "the continuation of the fenced JSON is still a code block"
+    );
     let source = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../docs/help/topics/sdk-echo-source.md"),
@@ -646,6 +658,8 @@ fn native_help_regeneration_reports_actual_completion_and_registration_facts() {
             topic.version.0
         ),
     );
+    assert!(has_text(&h, "Exact input contract"));
+    assert!(!has_text(&h, "AUTO:START"));
     click(&mut h, Role::DisclosureTriangle, "Capability reference");
     assert!(has_text(&h, "Registered"));
     assert!(has_text(&h, &capability.authority.0));
@@ -875,7 +889,7 @@ fn native_installed_package_help_has_exact_unicode_passages_and_stale_version_co
     let root = Root::new("help-installed-package");
     let engine = start(&root);
     let first = format!(
-        "# Local Unicode guide\n\nOffline guide marker.\n{}\nEnd of first guide.\n",
+        "# Local Unicode guide\n\nOffline guide marker.\n\n[External guide](https://example.invalid/guide)\n\n{}\nEnd of first guide.\n",
         "段😀".repeat(9000)
     );
     let digest = install_guide(&engine, &root, "1.0.0", &first, false);
@@ -903,6 +917,19 @@ fn native_installed_package_help_has_exact_unicode_passages_and_stale_version_co
     };
     assert_eq!(passage.text.0.chars().count(), hops::PASSAGE_CHARS as usize);
     let prefix = passage.text.0.clone();
+    h.get_by_role_and_label(Role::Link, "External guide")
+        .scroll_to_me();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Link, "External guide")
+        .click();
+    h.step();
+    assert!(
+        !h.output()
+            .platform_output
+            .commands
+            .iter()
+            .any(|command| matches!(command, egui::OutputCommand::OpenUrl(_)))
+    );
     press(&mut h, "Next Help passage");
     let Some(HelpReadView::Available { passage, .. }) = &h.state().help.read else {
         panic!("Unicode continuation")
