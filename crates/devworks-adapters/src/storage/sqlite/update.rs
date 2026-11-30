@@ -559,6 +559,7 @@ mod tests {
         let installed = approval.stage.clone();
         let mut previous = installed.clone();
         previous.manifest_digest = "b".repeat(64);
+        previous.manifest.files[0].content.sha256 = "b".repeat(64);
         let expected = (installed.clone(), previous.clone());
         run_write(&store, WriteOptions::host_state(), move |tx| {
             let repo = tx.updates()?;
@@ -614,6 +615,23 @@ mod tests {
         .unwrap();
         assert_eq!(state.installed_stage.as_ref(), Some(&expected.0));
         assert_eq!(state.previous_stage.as_ref(), Some(&expected.1));
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let mut completed = state.update.unwrap().record;
+        completed.state = OperationState::ObservedComplete;
+        completed.digest =
+            Digest::try_from(expected.1.manifest.entrypoint().content.sha256.clone()).unwrap();
+        // The earlier binary only writes the legacy record when its installation succeeds.
+        conn.execute(
+            "UPDATE app_update_state
+             SET record_json=json_set(record_json,'$.last',json(?1),'$.approval',NULL,'$.update',NULL)",
+            [serde_json::to_string(&completed).unwrap()],
+        )
+        .unwrap();
+        let reopened = read_with_retained(&conn).unwrap();
+        assert_eq!(reopened.last.unwrap().digest, completed.digest);
+        assert!(reopened.installed_stage.is_none() && reopened.previous_stage.is_none());
     }
 
     #[test]
