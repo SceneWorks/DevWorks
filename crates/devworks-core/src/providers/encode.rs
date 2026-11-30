@@ -7,7 +7,8 @@ use super::{
 };
 use crate::protocol::provider::{ArtifactRef, InferenceInput, InferencePurpose, InferenceRequest};
 use crate::protocol::records::OpenRouterConstraints;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub struct PreparationLimits {
@@ -1200,9 +1201,91 @@ enum ToolDialect {
     Chat,
     Responses,
 }
+
+const ROOT_COMBINATORS: [&str; 3] = ["oneOf", "allOf", "anyOf"];
+
+fn variant_properties(root: &Value) -> BTreeMap<&str, Vec<&Value>> {
+    let mut fields = BTreeMap::<&str, Vec<&Value>>::new();
+    let mut seen_refs = BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(schema) = pending.pop() {
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (name, property) in properties {
+                let candidates = fields.entry(name).or_default();
+                if !candidates.contains(&property) {
+                    candidates.push(property);
+                }
+            }
+        }
+        if let Some(pointer) = schema["$ref"].as_str().and_then(|r| r.strip_prefix("#"))
+            && seen_refs.insert(pointer)
+            && let Some(target) = root.pointer(pointer)
+        {
+            pending.push(target);
+        }
+        for keyword in ROOT_COMBINATORS {
+            if let Some(variants) = schema[keyword].as_array() {
+                pending.extend(variants.iter().rev());
+            }
+        }
+    }
+    fields
+}
+
+fn messages_tool_schema(schema: &Value) -> std::borrow::Cow<'_, Value> {
+    let Some(root) = schema
+        .as_object()
+        .filter(|root| ROOT_COMBINATORS.iter().any(|key| root.contains_key(*key)))
+    else {
+        return std::borrow::Cow::Borrowed(schema);
+    };
+    // Messages rejects these keywords at the schema root. Surface variant fields and the
+    // original composition rules as model guidance. The broker still checks the exact schema
+    // reference and receives the original flat tool arguments.
+    let mut wire = root.clone();
+    let rules: Map<_, _> = ROOT_COMBINATORS
+        .into_iter()
+        .filter_map(|key| wire.remove(key).map(|value| (key.to_owned(), value)))
+        .collect();
+    let mut properties = wire
+        .remove("properties")
+        .and_then(|value| match value {
+            Value::Object(fields) => Some(fields),
+            _ => None,
+        })
+        .unwrap_or_default();
+    for (name, candidates) in variant_properties(schema) {
+        properties
+            .entry(name)
+            .or_insert_with(|| match candidates.as_slice() {
+                [only] => (*only).clone(),
+                choices => json!({"anyOf": choices}),
+            });
+    }
+    wire.insert("type".into(), json!("object"));
+    wire.insert("properties".into(), Value::Object(properties));
+    let description = wire
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    wire.insert(
+        "description".into(),
+        json!(
+            format!(
+                "{description}\nInput variant rules: {}",
+                Value::Object(rules)
+            )
+            .trim()
+        ),
+    );
+    std::borrow::Cow::Owned(Value::Object(wire))
+}
+
 fn tool_definition(tool: &PreparedTool, dialect: ToolDialect) -> Value {
     let mut definition = match dialect {
-        ToolDialect::Messages => json!({"name":tool.wire_name,"input_schema":tool.schema}),
+        ToolDialect::Messages => {
+            json!({"name":tool.wire_name,"input_schema":messages_tool_schema(&tool.schema)})
+        }
         ToolDialect::Chat | ToolDialect::Responses => {
             json!({"name":tool.wire_name,"parameters":tool.schema})
         }

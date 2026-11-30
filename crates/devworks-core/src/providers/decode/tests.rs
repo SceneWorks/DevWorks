@@ -485,6 +485,7 @@ fn errors_remain_typed_and_partial_native_facts_survive() {
     for (code, kind) in [
         ("authentication_error", DecodeErrorKind::Authentication),
         ("permission_error", DecodeErrorKind::Permission),
+        ("billing_error", DecodeErrorKind::Billing),
         ("context_length_exceeded", DecodeErrorKind::ContextLimit),
         ("rate_limit_error", DecodeErrorKind::Cooldown),
         ("usage_limit_reached", DecodeErrorKind::Cooldown),
@@ -509,6 +510,46 @@ fn errors_remain_typed_and_partial_native_facts_survive() {
         );
         assert_eq!(usage(&frames)[0].output_tokens, Some(4));
         assert!(calls(&frames).is_empty());
+    }
+}
+
+#[test]
+fn anthropic_distinguishes_billing_and_spend_caps_from_rate_limits_and_malformed_requests() {
+    for (error, expected) in [
+        (
+            json!({"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}),
+            DecodeErrorKind::Billing,
+        ),
+        (
+            json!({"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits."}),
+            DecodeErrorKind::Billing,
+        ),
+        (
+            json!({"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}),
+            DecodeErrorKind::Billing,
+        ),
+        (
+            json!({"type":"rate_limit_error","message":"Try again later"}),
+            DecodeErrorKind::Cooldown,
+        ),
+        (
+            json!({"type":"invalid_request_error","message":"tools.47.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level"}),
+            DecodeErrorKind::Provider,
+        ),
+    ] {
+        for profile in [
+            EndpointProfile::AnthropicMessages,
+            EndpointProfile::ClaudeSubscriptionMessages,
+        ] {
+            let frames = Decoder::new(profile)
+                .consume_aggregate(&serde_json::to_vec(&json!({"error":error})).unwrap());
+            assert!(
+                frames.iter().any(
+                    |frame| matches!(frame, DecodedFrame::Error { error } if error.kind == expected)
+                ),
+                "{error}"
+            );
+        }
     }
 }
 

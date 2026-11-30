@@ -574,6 +574,10 @@ impl Chat {
                 Tone::Attention,
                 "The coordinator could not finish the reply. Check model availability below before sending again.",
             )),
+            BillingLimit => Some((
+                Tone::Attention,
+                "The selected provider reported a billing or spending limit. Check its balance or select another model.",
+            )),
             Cancelled => Some((Tone::Neutral, "Coordinator reply cancelled.")),
         }
     }
