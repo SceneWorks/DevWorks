@@ -5342,6 +5342,56 @@
         "has_more": "bool"
       }
     },
+    "EvalSuiteEvidenceKind": {
+      "kind": "enum",
+      "values": [
+        "Trial",
+        "Rubric",
+        "RecordedSession"
+      ]
+    },
+    "EvalRubricOutputCoverage": {
+      "kind": "record",
+      "fields": {
+        "output_id": "Id",
+        "outcome": "EvalOutcome",
+        "passed": "Counter",
+        "failed": "Counter",
+        "unclear": "Counter"
+      }
+    },
+    "EvalSuiteRunEvidence": {
+      "kind": "union",
+      "variants": {
+        "Trial": {
+          "id": "Id",
+          "check_id": "Id",
+          "repetition": "Counter",
+          "outcome": "EvalOutcome",
+          "score": "?Probability",
+          "case_digest": "?Digest",
+          "measurement_digest": "Digest",
+          "isolation_verified": "bool",
+          "step_ids": "Items<Id>",
+          "detection_limit": "Content"
+        },
+        "Rubric": {
+          "id": "Id",
+          "instance_id": "Id",
+          "rubric_id": "Id",
+          "rubric_revision": "Revision",
+          "expected_votes": "Counter",
+          "received_votes": "Counter",
+          "grader_errors": "Counter",
+          "blind": "bool",
+          "gate_eligible": "bool",
+          "outputs": "Items<EvalRubricOutputCoverage>"
+        },
+        "RecordedSession": {
+          "report": "EvalReport"
+        }
+      }
+    },
     "EvalSuiteOrigin": {
       "kind": "enum",
       "values": [
@@ -13105,6 +13155,22 @@
       "rules": "Page the newest immutable recorded session and incoming MCP command reports for one suite and optional exact suite revision. Select one project, or omit the project for workspace-owned sessions. Current project, session and command evidence visibility still applies. Supplied draft measurements retain their own digest and never qualify as approval evidence through this read.",
       "introducedRevision": 41
     },
+    "evals.suite_run_evidence": {
+      "operation": "evals.suite_run_evidence",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "run_id": "Id",
+        "evidence_kind": "EvalSuiteEvidenceKind",
+        "evidence_id": "Id",
+        "instance_index": "?Counter"
+      },
+      "result": "EvalSuiteRunEvidence",
+      "effect": "Local",
+      "authority": "Scoped",
+      "introducedRevision": 41,
+      "rules": "Read one exact evidence member of a visible completed, paused or unavailable suite run. The same project, work scope and caller or human reach as the parent run applies before receipt lookup. Trial and rubric projections keep their verdicts, coverage and durable source identities. Private trial actions, observations and judge text stay with the evidence owner."
+    },
     "evals.suites": {
       "operation": "evals.suites",
       "mode": "Query",
@@ -13529,6 +13595,7 @@
     ],
     "evals.mcp_results": [39],
     "evals.suite_results": [41],
+    "evals.suite_run_evidence": [41],
     "evals.suites": [37, 38],
     "evals.suite": [37, 38],
     "evals.suite_history": [37, 38],
@@ -15073,6 +15140,7 @@
     "evals.skill_delivery_report": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.mcp_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_run_evidence": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suites": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.suite_history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

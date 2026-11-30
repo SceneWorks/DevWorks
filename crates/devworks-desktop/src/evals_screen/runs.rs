@@ -1,4 +1,4 @@
-use super::{EvalsSlot, message, ops};
+use super::{EvalsSlot, message, ops, results};
 use crate::{
     backend::{Reply, is_unknown},
     frame, ops as common,
@@ -10,8 +10,8 @@ use devworks_core::{
     protocol::{
         CommandReply, Counter, Id, ProjectId, Revision,
         records::{
-            EvalSuiteRecord, EvalSuiteRun, EvalSuiteRunEstimate, EvalSuiteRunState,
-            EvalSuiteRunTrigger,
+            EvalSuiteEvidenceKind, EvalSuiteRecord, EvalSuiteRun, EvalSuiteRunEstimate,
+            EvalSuiteRunEvidence, EvalSuiteRunState, EvalSuiteRunTrigger,
         },
         results::{DomainDecision, OperationResult},
     },
@@ -29,6 +29,12 @@ struct RunRequest {
     limit: Option<Counter>,
 }
 
+struct Evidence {
+    run: Id,
+    id: Id,
+    result: Option<Result<EvalSuiteRunEvidence, String>>,
+}
+
 pub(super) struct Runs {
     model: String,
     repetitions: String,
@@ -39,6 +45,7 @@ pub(super) struct Runs {
     pending_estimate: Option<RunRequest>,
     run_id: String,
     run: Option<EvalSuiteRun>,
+    evidence: Option<Evidence>,
     notice: Option<Result<String, String>>,
 }
 
@@ -54,6 +61,7 @@ impl Default for Runs {
             pending_estimate: None,
             run_id: String::new(),
             run: None,
+            evidence: None,
             notice: None,
         }
     }
@@ -94,6 +102,7 @@ impl Runs {
         self.pending_estimate = None;
         self.run_id.clear();
         self.run = None;
+        self.evidence = None;
         self.notice = None;
     }
 
@@ -120,11 +129,10 @@ impl Runs {
         ui: &mut Ui,
         project: Option<&ProjectId>,
         suite: &EvalSuiteRecord,
-    ) -> bool {
+    ) {
         let Some(project) = project else {
-            return false;
+            return;
         };
-        let mut show_results = false;
         ui.collapsing("Run suite on demand", |ui| {
             if cx.catalog.is_empty() {
                 cx.load_router_catalog();
@@ -240,11 +248,27 @@ impl Runs {
                 .as_ref()
                 .filter(|run| run.id.as_str() == self.run_id.trim())
             {
-                show_results = draw_run(ui, cx, run);
+                let run_id = run.id.clone();
+                if let Some((kind, evidence_id)) = draw_run(ui, cx, run) {
+                    self.read_evidence(cx, project, run_id.clone(), kind, evidence_id);
+                }
+                if let Some(evidence) = self.evidence.as_ref().filter(|e| e.run == run_id) {
+                    ui.group(|ui| {
+                        ui.heading("Run evidence");
+                        match &evidence.result {
+                            None => {
+                                ui.spinner();
+                            }
+                            Some(Err(error)) => {
+                                ui.colored_label(crate::theme::RED, error);
+                            }
+                            Some(Ok(result)) => draw_evidence(ui, cx, result),
+                        }
+                    });
+                }
             }
         });
         message(ui, &self.notice);
-        show_results
     }
 
     pub(super) fn refresh(&mut self, cx: &mut Cx, project: Option<&ProjectId>) {
@@ -282,6 +306,40 @@ impl Runs {
             input.operation(),
             |b| ops::request(b, input),
         );
+    }
+
+    fn read_evidence(
+        &mut self,
+        cx: &mut Cx,
+        project: &ProjectId,
+        run_id: Id,
+        evidence_kind: EvalSuiteEvidenceKind,
+        evidence_id: Id,
+    ) {
+        let slot = EvalsSlot::ReadRunEvidence(self.generation, run_id.clone(), evidence_id.clone());
+        if cx.pending(&slot) {
+            return;
+        }
+        let input = evals::Input::SuiteRunEvidence(evals::SuiteRunEvidenceInput {
+            project_id: project.clone(),
+            run_id: run_id.clone(),
+            evidence_kind,
+            evidence_id: evidence_id.clone(),
+            instance_index: None,
+        });
+        if cx.query_in(
+            Some(project.clone()),
+            slot,
+            "Reading suite run evidence",
+            input.operation(),
+            |b| ops::request(b, input),
+        ) {
+            self.evidence = Some(Evidence {
+                run: run_id,
+                id: evidence_id,
+                result: None,
+            });
+        }
     }
 
     pub(super) fn apply(
@@ -336,6 +394,26 @@ impl Runs {
                     Err(error) => self.notice = Some(Err(error.describe())),
                 }
             }
+            (EvalsSlot::ReadRunEvidence(generation, run, id), Reply::Query(reply))
+                if generation == self.generation =>
+            {
+                if let Some(evidence) = self
+                    .evidence
+                    .as_mut()
+                    .filter(|r| r.run == run && r.id == id)
+                {
+                    evidence.result = Some(
+                        common::query_result(reply)
+                            .and_then(|(result, _)| match result {
+                                OperationResult::EvalsSuiteRunEvidence { value } => Ok(value),
+                                other => {
+                                    Err(common::unexpected("evals.suite_run_evidence", &other))
+                                }
+                            })
+                            .map_err(|error| error.describe()),
+                    );
+                }
+            }
             _ => (),
         }
     }
@@ -347,7 +425,7 @@ fn field(ui: &mut Ui, value: &mut String, label: &str) {
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, label));
 }
 
-fn draw_run(ui: &mut Ui, cx: &mut Cx, run: &EvalSuiteRun) -> bool {
+fn draw_run(ui: &mut Ui, cx: &mut Cx, run: &EvalSuiteRun) -> Option<(EvalSuiteEvidenceKind, Id)> {
     ui.label(format!(
         "{} · suite revision {} · {:?}",
         run.id.as_str(),
@@ -408,27 +486,143 @@ fn draw_run(ui: &mut Ui, cx: &mut Cx, run: &EvalSuiteRun) -> bool {
     if let Some(detail) = &run.detail {
         ui.label(&detail.0);
     }
-    for (label, ids) in [
-        ("Recorded reports", &run.recorded_report_ids.0),
-        ("Trial receipts", &run.trial_ids.0),
-        ("Rubric runs", &run.rubric_run_ids.0),
+    let mut read = None;
+    for (label, kind, ids) in [
+        (
+            "Recorded reports",
+            EvalSuiteEvidenceKind::RecordedSession,
+            &run.recorded_report_ids.0,
+        ),
+        (
+            "Trial receipts",
+            EvalSuiteEvidenceKind::Trial,
+            &run.trial_ids.0,
+        ),
+        (
+            "Rubric runs",
+            EvalSuiteEvidenceKind::Rubric,
+            &run.rubric_run_ids.0,
+        ),
     ] {
         if !ids.is_empty() {
             ui.collapsing(label, |ui| {
                 for id in ids {
-                    ui.monospace(id.as_str());
+                    if ui.link(id.as_str()).clicked() {
+                        read = Some((kind.clone(), id.clone()));
+                    }
                 }
             });
         }
     }
-    !run.recorded_report_ids.0.is_empty()
-        && ui
-            .button("View recorded results for this revision")
-            .clicked()
+    read
 }
 
-impl Runs {
-    pub(super) fn shown(&self) -> Option<&EvalSuiteRun> {
-        self.run.as_ref()
+fn draw_evidence(ui: &mut Ui, cx: &mut Cx, result: &EvalSuiteRunEvidence) {
+    match result {
+        EvalSuiteRunEvidence::Trial {
+            id,
+            check_id,
+            repetition,
+            outcome,
+            score,
+            case_digest,
+            measurement_digest,
+            isolation_verified,
+            step_ids,
+            detection_limit,
+        } => {
+            ui.strong(format!(
+                "{} · {}",
+                results::outcome_label(outcome),
+                id.as_str()
+            ));
+            ui.label(format!(
+                "Check {} · repetition {}",
+                check_id.as_str(),
+                repetition.get()
+            ));
+            if let Some(score) = score {
+                ui.label(format!("Score {:.1}%", score.get() * 100.0));
+            }
+            ui.label(if *isolation_verified {
+                "Isolation verified"
+            } else {
+                "Isolation evidence unavailable"
+            });
+            ui.label(&detection_limit.0);
+            if let Some(case) = case_digest {
+                ui.label(format!("Case {}", case.as_str()));
+            }
+            ui.label(format!("Measurement {}", measurement_digest.as_str()));
+            if !step_ids.0.is_empty() {
+                ui.collapsing("Recorded step references", |ui| {
+                    for step in &step_ids.0 {
+                        ui.monospace(step.as_str());
+                    }
+                });
+            }
+        }
+        EvalSuiteRunEvidence::Rubric {
+            id,
+            instance_id,
+            rubric_id,
+            rubric_revision,
+            expected_votes,
+            received_votes,
+            grader_errors,
+            blind,
+            gate_eligible,
+            outputs,
+        } => {
+            ui.strong(format!(
+                "{} · rubric {} revision {}",
+                id.as_str(),
+                rubric_id.as_str(),
+                rubric_revision.as_str()
+            ));
+            ui.label(format!(
+                "Instance {} · {} of {} votes received · {} grader errors",
+                instance_id.as_str(),
+                received_votes.get(),
+                expected_votes.get(),
+                grader_errors.get()
+            ));
+            ui.label(if *blind {
+                "Blind presentation"
+            } else {
+                "Producer identity was visible"
+            });
+            ui.label(if *gate_eligible {
+                "Eligible as comparison evidence"
+            } else {
+                "Ineligible as comparison evidence"
+            });
+            for output in &outputs.0 {
+                ui.label(format!(
+                    "{} · {} · {} pass · {} fail · {} unclear",
+                    output.output_id.as_str(),
+                    results::outcome_label(&output.outcome),
+                    output.passed.get(),
+                    output.failed.get(),
+                    output.unclear.get()
+                ));
+            }
+        }
+        EvalSuiteRunEvidence::RecordedSession { report } => {
+            ui.strong(format!(
+                "{} · {}",
+                results::outcome_label(&report.outcome),
+                report.id.as_str()
+            ));
+            ui.label(results::coverage_label(&report.coverage));
+            if ui.button("Open recorded session").clicked() {
+                cx.open_session(report.session_id.as_str().to_owned());
+            }
+            crate::decisions_screen::json_view(
+                ui,
+                "Recorded instances and their evidence",
+                &report.runs,
+            );
+        }
     }
 }

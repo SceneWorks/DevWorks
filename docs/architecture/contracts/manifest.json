@@ -244,7 +244,7 @@
     },
     {
       "file": "domain-command-reply.r41.schema.json",
-      "sha256": "18c7ba75689a00162211edfe6ac9a51259bff29e288b56127b1958d71d533407"
+      "sha256": "078f599a20b972d31df49eea6193c2a825eebd0a556e5be50ba3655bec66fce1"
     },
     {
       "file": "domain-command-reply.r5.schema.json",
@@ -420,7 +420,7 @@
     },
     {
       "file": "domain-query-reply.r41.schema.json",
-      "sha256": "b2986a764e2b75fb8ef93ee3175c4ccec3edcb772a151bc836f5d42b9036ef38"
+      "sha256": "5ac35b21baa1f74f7a8278e7d928912552c4434ff02288ff058f686ed12b8979"
     },
     {
       "file": "domain-query-reply.r5.schema.json",
@@ -588,7 +588,7 @@
     },
     {
       "file": "domain-request.r41.schema.json",
-      "sha256": "faaee2caa89bdbfa604154ca4d2c849dce2f563b148909870af744a221650cf0"
+      "sha256": "0143ca3a26167a63d7130721318efff4454453417df22fad7738343d2a47f99c"
     },
     {
       "file": "domain-request.r5.schema.json",
@@ -824,7 +824,7 @@
     },
     {
       "file": "operation-completion.r41.schema.json",
-      "sha256": "7d414624ec649c050cb919536802f7e7ce334a25cc57e60fce50dd3af80ed478"
+      "sha256": "3597afe709dcc21e1e01fab246704b48feae26bfeb350582e171fa7a1c09edfe"
     },
     {
       "file": "operation-completion.r5.schema.json",
@@ -1000,7 +1000,7 @@
     },
     {
       "file": "operation-result.r41.schema.json",
-      "sha256": "35e60e154067e8399b966cb00243aac4c8f1f14550673e1dce999bde1c6bc598"
+      "sha256": "6612f0e4504d5cf5722bfadd431c7f81f1dee0787d3c92be4d88cf381f3eaaab"
     },
     {
       "file": "operation-result.r5.schema.json",

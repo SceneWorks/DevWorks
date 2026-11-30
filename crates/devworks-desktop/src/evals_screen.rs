@@ -35,6 +35,7 @@ pub enum EvalsSlot {
     Estimate(u64),
     StartRun(ProjectId),
     ReadRun(u64, Id),
+    ReadRunEvidence(u64, Id, Id),
     Write(Option<ProjectId>),
     PrepareDocument,
     SaveDocument,
@@ -144,7 +145,10 @@ impl Screen for EvalsScreen {
     fn apply(&mut self, cx: &mut Cx, slot: EvalsSlot, reply: Reply) {
         match (slot, reply) {
             (
-                slot @ (EvalsSlot::Estimate(_) | EvalsSlot::StartRun(_) | EvalsSlot::ReadRun(..)),
+                slot @ (EvalsSlot::Estimate(_)
+                | EvalsSlot::StartRun(_)
+                | EvalsSlot::ReadRun(..)
+                | EvalsSlot::ReadRunEvidence(..)),
                 reply,
             ) => {
                 self.runs.apply(cx, self.project.as_ref(), slot, reply);
@@ -632,13 +636,7 @@ impl EvalsScreen {
             });
         }
         self.recorded_run_ui(cx, ui, suite, wait);
-        if self.runs.ui(cx, ui, self.project.as_ref(), suite)
-            && let Some(run) = self.runs.shown()
-        {
-            let (suite_id, revision) = (run.suite_id.clone(), run.suite_revision.clone());
-            self.revision_only = true;
-            self.select(cx, suite_id, Some(revision));
-        }
+        self.runs.ui(cx, ui, self.project.as_ref(), suite);
         ui.separator();
         ui.heading("Results by revision");
         if ui

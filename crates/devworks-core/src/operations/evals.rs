@@ -278,6 +278,31 @@ impl Revisioned for SuiteResultsInput {
     fn retain_revision(&mut self, _: u32) {}
 }
 
+/// `evals.suite_run_evidence` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunEvidenceInput {
+    pub project_id: ProjectId,
+    pub run_id: Id,
+    pub evidence_kind: EvalSuiteEvidenceKind,
+    pub evidence_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_index: Option<Counter>,
+}
+impl Check for SuiteRunEvidenceInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.run_id.check()?;
+        self.evidence_kind.check()?;
+        self.evidence_id.check()?;
+        self.instance_index.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunEvidenceInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
 /// `evals.skill_delivery_report` Query input.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -327,6 +352,8 @@ pub enum Input {
     McpResults(McpResultsInput),
     /// `evals.suite_results` (Query).
     SuiteResults(SuiteResultsInput),
+    /// `evals.suite_run_evidence` (Query).
+    SuiteRunEvidence(SuiteRunEvidenceInput),
     /// `evals.skill_delivery_report` (Query).
     SkillDeliveryReport(SkillDeliveryReportInput),
 }
@@ -345,6 +372,7 @@ impl Input {
             Self::GradeMcpCommand(_) => "evals.grade_mcp_command",
             Self::McpResults(_) => "evals.mcp_results",
             Self::SuiteResults(_) => "evals.suite_results",
+            Self::SuiteRunEvidence(_) => "evals.suite_run_evidence",
             Self::SkillDeliveryReport(_) => "evals.skill_delivery_report",
         }
     }
@@ -362,6 +390,7 @@ impl Input {
             Self::GradeMcpCommand(_) => Mode::Command,
             Self::McpResults(_) => Mode::Query,
             Self::SuiteResults(_) => Mode::Query,
+            Self::SuiteRunEvidence(_) => Mode::Query,
             Self::SkillDeliveryReport(_) => Mode::Query,
         }
     }
@@ -380,6 +409,7 @@ impl Input {
             Self::GradeMcpCommand(i) => serde_json::to_value(i),
             Self::McpResults(i) => serde_json::to_value(i),
             Self::SuiteResults(i) => serde_json::to_value(i),
+            Self::SuiteRunEvidence(i) => serde_json::to_value(i),
             Self::SkillDeliveryReport(i) => serde_json::to_value(i),
         }
     }

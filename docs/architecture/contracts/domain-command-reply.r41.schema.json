@@ -8665,6 +8665,34 @@
       ],
       "type": "object"
     },
+    "EvalRubricOutputCoverage": {
+      "additionalProperties": false,
+      "properties": {
+        "failed": {
+          "$ref": "#/$defs/Counter"
+        },
+        "outcome": {
+          "$ref": "#/$defs/EvalOutcome"
+        },
+        "outputId": {
+          "$ref": "#/$defs/Id"
+        },
+        "passed": {
+          "$ref": "#/$defs/Counter"
+        },
+        "unclear": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "outputId",
+        "outcome",
+        "passed",
+        "failed",
+        "unclear"
+      ],
+      "type": "object"
+    },
     "EvalRunResult": {
       "additionalProperties": false,
       "properties": {
@@ -9210,6 +9238,145 @@
         "hasMore"
       ],
       "type": "object"
+    },
+    "EvalSuiteRunEvidence": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "caseDigest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "checkId": {
+              "$ref": "#/$defs/Id"
+            },
+            "detectionLimit": {
+              "$ref": "#/$defs/Text0To65536"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "isolationVerified": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "Trial",
+              "type": "string"
+            },
+            "measurementDigest": {
+              "$ref": "#/$defs/Digest"
+            },
+            "outcome": {
+              "$ref": "#/$defs/EvalOutcome"
+            },
+            "repetition": {
+              "$ref": "#/$defs/Counter"
+            },
+            "score": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Probability"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "stepIds": {
+              "$ref": "#/$defs/List_Id_0_128"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "checkId",
+            "repetition",
+            "outcome",
+            "measurementDigest",
+            "isolationVerified",
+            "stepIds",
+            "detectionLimit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "blind": {
+              "type": "boolean"
+            },
+            "expectedVotes": {
+              "$ref": "#/$defs/Counter"
+            },
+            "gateEligible": {
+              "type": "boolean"
+            },
+            "graderErrors": {
+              "$ref": "#/$defs/Counter"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "instanceId": {
+              "$ref": "#/$defs/Id"
+            },
+            "kind": {
+              "const": "Rubric",
+              "type": "string"
+            },
+            "outputs": {
+              "$ref": "#/$defs/List_EvalRubricOutputCoverage_0_128"
+            },
+            "receivedVotes": {
+              "$ref": "#/$defs/Counter"
+            },
+            "rubricId": {
+              "$ref": "#/$defs/Id"
+            },
+            "rubricRevision": {
+              "$ref": "#/$defs/Revision"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "instanceId",
+            "rubricId",
+            "rubricRevision",
+            "expectedVotes",
+            "receivedVotes",
+            "graderErrors",
+            "blind",
+            "gateEligible",
+            "outputs"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "RecordedSession",
+              "type": "string"
+            },
+            "report": {
+              "$ref": "#/$defs/EvalReport"
+            }
+          },
+          "required": [
+            "kind",
+            "report"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "EvalSuiteSnapshot": {
       "additionalProperties": false,
@@ -13750,6 +13917,14 @@
       },
       "maxItems": 128,
       "minItems": 1,
+      "type": "array"
+    },
+    "List_EvalRubricOutputCoverage_0_128": {
+      "items": {
+        "$ref": "#/$defs/EvalRubricOutputCoverage"
+      },
+      "maxItems": 128,
+      "minItems": 0,
       "type": "array"
     },
     "List_EvalRunResult_0_500": {
@@ -21716,6 +21891,24 @@
             },
             "value": {
               "$ref": "#/$defs/EvalSuiteResultsPage"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object",
+          "x-since": 41
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.suite_run_evidence",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuiteRunEvidence"
             }
           },
           "required": [
