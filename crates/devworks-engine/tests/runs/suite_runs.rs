@@ -115,22 +115,23 @@ fn query(f: &Fx, app: &devworks_engine::Runtime, operation: &str, mut body: Valu
     reply["result"]["value"].clone()
 }
 
-pub(crate) async fn wait_eval(f: &Fx, app: &devworks_engine::Runtime, run: &Id) -> Value {
-    within("suite terminal result", async {
-        loop {
-            let current = query(
-                f,
-                app,
-                runs::READ,
-                json!({"projectId":"project-a","runId":run}),
-            );
-            if !matches!(current["state"].as_str(), Some("Queued" | "Running")) {
-                return current;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+async fn wait_eval(f: &Fx, app: &devworks_engine::Runtime, run: &Id) -> Value {
+    within("suite terminal result", wait_suite_terminal(f, app, run)).await
+}
+
+pub(crate) async fn wait_suite_terminal(f: &Fx, app: &devworks_engine::Runtime, run: &Id) -> Value {
+    loop {
+        let current = query(
+            f,
+            app,
+            runs::READ,
+            json!({"projectId":"project-a","runId":run}),
+        );
+        if !matches!(current["state"].as_str(), Some("Queued" | "Running")) {
+            return current;
         }
-    })
-    .await
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
 }
 
 fn stage_role_proposal(

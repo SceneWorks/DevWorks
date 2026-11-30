@@ -144,9 +144,12 @@ async fn automatic_suite(
     );
     assert!(app.install_suite_managed_source(Arc::new(worker)));
     let proposal = stage(f, app, &f.agent);
-    use super::super::scheduled_inference::suite_runs::{wait_eval, wait_proposal_run};
+    use super::super::scheduled_inference::suite_runs::{wait_proposal_run, wait_suite_terminal};
     let run = wait_proposal_run(f, &json!(proposal), "4").await;
-    let output = wait_eval(f, app, &run).await;
+    // Each of the four arms independently verifies and confines the full native image.
+    let output = tokio::time::timeout(Duration::from_secs(180), wait_suite_terminal(f, app, &run))
+        .await
+        .expect("signed automatic managed suite did not finish");
     assert_eq!(output["state"], "Complete", "{output}");
     assert_eq!(output["estimate"]["monetaryComplete"], false, "{output}");
     assert_eq!(output["trialIds"].as_array().unwrap().len(), 4, "{output}");
