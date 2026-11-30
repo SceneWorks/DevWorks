@@ -251,7 +251,7 @@ pub(super) fn spawn_helper(
             .current_dir(&install.control)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(native_error)?;
         let mut child = Launched::new(child);
@@ -381,7 +381,7 @@ fn apply(
         .args([CANDIDATE, &journal.transaction])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .map_err(native_error)?;
     let mut child = Launched::new(child);
