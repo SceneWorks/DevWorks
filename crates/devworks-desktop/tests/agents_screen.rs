@@ -341,6 +341,72 @@ fn rows(h: &egui_kittest::Harness<'_, devworks_desktop::shell::Shell>) -> Vec<St
         .collect()
 }
 
+#[test]
+fn chat_current_opens_an_assignment_beyond_the_first_agents_page() {
+    use devworks_core::ports::storage::run_write;
+    use devworks_core::protocol::AssignmentId;
+
+    let root = Root::new("current-later-agent");
+    let engine = start(&root);
+    let b = engine.backend();
+    let (project, _, mut agents) = staffed(&engine, &*b, "Shop agents");
+    let worker = agents.remove(1);
+    let last = format!("zz-current-agent-{:03}", ops::PAGE_LIMIT);
+    run_write(
+        engine.host().runtime().store().as_ref(),
+        WriteOptions::fixture(),
+        move |tx| {
+            let context = tx.runs().agent_assignment_context(&worker.id)?.unwrap();
+            let session = tx.sessions().session(&worker.session_id)?.unwrap();
+            for i in 1..=ops::PAGE_LIMIT {
+                let assignment_id =
+                    AssignmentId(Id::new(format!("zz-current-agent-{i:03}")).unwrap());
+                let session = devworks_core::ports::storage::StoredSession {
+                    id: Id::new(format!("fixture-session-{i:03}")).unwrap(),
+                    conversation_id: Id::new(format!("fixture-conversation-{i:03}")).unwrap(),
+                    ..session.clone()
+                };
+                tx.sessions().insert_session(&session)?;
+                tx.runs().insert_assignment(&StoredAssignment {
+                    id: assignment_id.clone(),
+                    session_id: session.id,
+                    ..worker.clone()
+                })?;
+                tx.runs()
+                    .insert_agent_assignment_context(&StoredAgentAssignmentContext {
+                        assignment_id,
+                        role_id: Id::new(if i == ops::PAGE_LIMIT {
+                            "last-worker"
+                        } else {
+                            "worker"
+                        })
+                        .unwrap(),
+                        ..context.clone()
+                    })?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    let first_page =
+        ops::agents_page(b.query("agents.list", &ops::agents_list(&*b, &project, true, None)))
+            .unwrap();
+    assert!(first_page.next.is_some());
+    assert!(
+        first_page
+            .items
+            .iter()
+            .all(|agent| agent.assignment_id.0.as_str() != last)
+    );
+
+    let mut h = harness(shell(&engine, &root, Script::default()), 1500.0, 1000.0);
+    click(&mut h, Role::Link, "Worker last-worker · ready");
+    assert_eq!(h.state().route(), Route::Agents);
+    assert_eq!(h.state().selected_project(), Some(project.as_str()));
+    assert!(has_text(&h, &format!("Assignment {last}")));
+    assert!(has_text(&h, "Open transcript"));
+}
+
 /// More messages than one page are reached with Load more; a failed first read is shown.
 #[test]
 fn agent_messages_page_through_load_more_and_show_a_failed_read() {

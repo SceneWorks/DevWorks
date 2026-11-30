@@ -590,6 +590,8 @@ impl Shell {
                     project,
                     assignment,
                 } => {
+                    self.agents
+                        .follow_assignment(project.clone(), assignment.clone());
                     self.select_project(Some(project));
                     let view = self.routes.entry(Route::Agents).or_default();
                     view.tab = 0;
