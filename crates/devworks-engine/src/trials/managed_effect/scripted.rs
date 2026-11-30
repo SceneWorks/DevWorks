@@ -102,6 +102,36 @@ impl NativeTrials {
 }
 
 impl NativeTrials {
+    /// Exercise the same custody callback the usage watchdog invokes between claim and dispatch.
+    pub async fn check_managed_unsent_reservation(
+        &self,
+        profile: Arc<ManagedProfile>,
+        reference: ManagedEffectRef,
+    ) -> Result<(), StorageError> {
+        let effect = Box::pin(self.resolve_managed(profile, reference))
+            .await?
+            .effect;
+        let effect = Arc::into_inner(effect).ok_or(StorageError::Busy)?;
+        store::write(&self.store, WriteOptions::host_state(), move |tx| {
+            let mut effect = effect;
+            effect.reservation = recovery::current_reservation(&effect, tx, false)?;
+            effect.native_request = recovery::physical(&effect.request, effect.reservation);
+            let claim = effect
+                .row(tx.evals(), &recovery::claim_part(effect.reservation))?
+                .ok_or(StorageError::ScopeDenied)?;
+            let id: Id = decoded(claim["attempt"].clone())?;
+            let attempt = tx
+                .usage()
+                .inference_attempt(&id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if attempt.state != AttemptState::Admitted {
+                return Err(StorageError::ScopeDenied);
+            }
+            effect.before_send(tx, &attempt)
+        })
+        .await
+    }
+
     pub fn pause_dispatched_replay(
         &self,
     ) -> (

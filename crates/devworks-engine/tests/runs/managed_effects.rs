@@ -1200,12 +1200,15 @@ async fn run_case(
     }
     if !typed {
         owner.interrupt_managed_once(ManagedInterruption::BeforeDispatch);
-        assert!(
+        assert!(matches!(
             owner
                 .managed_effect(profile.clone(), ref_for(0), Cancellation::new())
-                .await
-                .is_err()
-        );
+                .await,
+            Err(StorageError::Busy)
+        ));
+        Box::pin(owner.check_managed_unsent_reservation(profile.clone(), ref_for(0)))
+            .await
+            .expect("a watchdog poll must retain the exact unsent claim");
         assert!(wire.requests.lock().unwrap().is_empty());
         assert!(
             matches!(&recover()[..],[ManagedRecovery::BeforeSend{reference,..}] if *reference==ref_for(0))
