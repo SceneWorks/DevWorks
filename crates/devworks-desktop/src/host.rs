@@ -2353,6 +2353,10 @@ fn production_host_composes_managed_assignments_with_the_running_image() {
     let engine = Engine::start(config).expect("native desktop boot");
     let runtime = engine.host().runtime();
     assert!(runtime.managed_assignments().is_some());
+    assert_eq!(
+        runtime.has_suite_managed_worker(),
+        cfg!(devworks_bundled_managed_worker)
+    );
     let recorded = run_write(&**runtime.store(), WriteOptions::recovery(), |tx| {
         Ok(tx.running_image())
     })

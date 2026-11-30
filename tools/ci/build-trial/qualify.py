@@ -109,6 +109,14 @@ def build_desktop(source, target, image, env):
     return digest
 
 
+def bundled_worker_env(source, target, worker, env):
+    subprocess.run(["cargo", "build", "--locked", "-p", "devworks-engine",
+                    "--bin", "devworks-trial-worker", "--target-dir", target],
+                   cwd=source, env=env, check=True)
+    shutil.copy2(target / "debug/devworks-trial-worker", worker)
+    return {**env, "DEVWORKS_BUNDLED_MANAGED_WORKER": str(worker)}
+
+
 def main():
     if sys.argv[1:] == ["--host-preflight"]:
         host_preflight()
@@ -137,13 +145,11 @@ def main():
             if not sessions_only:
                 env = os.environ.copy()
                 if role == "candidate":
-                    subprocess.run(["cargo", "build", "--locked", "-p", "devworks-engine",
-                                    "--bin", "devworks-trial-worker", "--target-dir", target],
-                                   cwd=source, env=env, check=True)
                     worker = root / "bundled-worker"
-                    shutil.copy2(target / "debug/devworks-trial-worker", worker)
-                    env.update(DEVWORKS_RELEASE_BUILD=commit,
-                               DEVWORKS_BUNDLED_MANAGED_WORKER=str(worker))
+                    candidate_env = bundled_worker_env(
+                        source, target, worker, {**env, "DEVWORKS_RELEASE_BUILD": commit}
+                    )
+                    env = candidate_env
                 image = root / role
                 build_desktop(source, target, image, env)
                 if role == "candidate" and worker.read_bytes() not in image.read_bytes():
@@ -151,6 +157,10 @@ def main():
                 (root / (role + ".commit")).write_text(commit)
         if not sessions_only:
             qualification = {**os.environ, "DEVWORKS_TRIAL_QUALIFICATION": str(root)}
+            subprocess.run(["cargo", "test", "--locked", "-p", "devworks-desktop", "--lib",
+                            "host::production_host_composes_managed_assignments_with_the_running_image",
+                            "--", "--exact", "--nocapture"], check=True, cwd=sources[1],
+                           env=candidate_env)
             subprocess.run(["cargo", "test", "--locked", "-p", "devworks-engine",
                             "--test", "providers",
                             "build_trials::native_build_pair_runs_through_trial_and_comparison_owners",

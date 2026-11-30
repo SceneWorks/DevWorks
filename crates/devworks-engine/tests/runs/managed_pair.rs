@@ -84,6 +84,7 @@ enum AutomaticCase {
     Approved,
     PrivateCase,
     Withdrawn,
+    AssignmentWithdrawnWhileJudging,
 }
 
 async fn automatic_suite(
@@ -110,12 +111,27 @@ async fn automatic_suite(
             )
         })
         .collect();
+    let rubric = matches!(scenario, AutomaticCase::AssignmentWithdrawnWhileJudging).then(|| {
+        seed_text_in(
+            f,
+            "managed-judge",
+            None,
+            &json!({
+                "id":"assignment-fence","revision":"1","rule_reference":"Check the result",
+                "measurement":"Proxy","instructions":"Accept a completed answer.",
+                "judge":{"model":"watch-model","max_tokens":128,"temperature":0.0,"votes":3}
+            })
+            .to_string(),
+            true,
+        )
+    });
     approved_suite_cases_with_artifacts(
         f,
         cases,
         "held-out-origin",
         artifacts,
         !matches!(scenario, AutomaticCase::PrivateCase),
+        rubric,
     );
     job_command(
         f,
@@ -138,17 +154,30 @@ async fn automatic_suite(
         .expect("automatic managed suite did not finish");
     if !matches!(scenario, AutomaticCase::Approved) {
         assert_eq!(output["state"], "Unavailable", "{output}");
-        let sends = wire.requests.lock().unwrap().len();
-        if matches!(scenario, AutomaticCase::PrivateCase) {
-            assert_eq!(sends, 0);
-            assert!(
-                output
-                    .to_string()
-                    .contains("keeps one or more cases private")
-            );
-        } else {
-            assert_eq!(sends, 1, "No new send may follow withdrawal.");
+        let requests = wire.requests.lock().unwrap();
+        match scenario {
+            AutomaticCase::PrivateCase => {
+                assert!(requests.is_empty());
+                assert!(
+                    output
+                        .to_string()
+                        .contains("keeps one or more cases private")
+                );
+            }
+            AutomaticCase::Withdrawn => {
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "No new send may follow suite withdrawal."
+                );
+            }
+            AutomaticCase::AssignmentWithdrawnWhileJudging => {
+                assert_eq!(requests.iter().filter(|r| is_rubric_request(r)).count(), 1);
+                assert!(is_rubric_request(requests.last().unwrap()));
+            }
+            AutomaticCase::Approved => unreachable!(),
         }
+        drop(requests);
         assert_eq!(
             preview(f, app, &f.user, &proposal)["reviewedContent"]["evaluation"]["overrideRequired"],
             true
@@ -292,7 +321,17 @@ async fn attach(
 
 struct NativeWire {
     requests: Arc<AutoWire>,
-    withdraw_suite: std::sync::Mutex<Option<Arc<dyn ApplicationStore>>>,
+    withdrawal: Arc<Mutex<Option<Withdrawal>>>,
+}
+
+enum Withdrawal {
+    Suite(Arc<dyn ApplicationStore>),
+    AssignmentOnJudge(Arc<dyn ApplicationStore>, AssignmentId),
+}
+
+fn is_rubric_request(body: &Value) -> bool {
+    body.to_string()
+        .contains("Apply the rubric to the anonymous outputs")
 }
 
 impl StreamingHttp for NativeWire {
@@ -303,23 +342,46 @@ impl StreamingHttp for NativeWire {
         cancel: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let classifier = self.requests.open(request, limits, cancel)?;
-        if let Some(store) = self.withdraw_suite.lock().unwrap().take() {
-            run_write(store.as_ref(), WriteOptions::host_state(), |tx| {
-                let mut suite = tx
-                    .instructions()
-                    .instruction_item(&id("managed-suite"))?
-                    .unwrap();
-                suite.version += 1;
-                suite.enabled = false;
-                tx.instructions().update_instruction_item(&suite)
-            })
-            .unwrap();
-        }
         let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        let judging = is_rubric_request(&body);
+        let withdrawal = self
+            .withdrawal
+            .lock()
+            .unwrap()
+            .take_if(|action| judging || matches!(action, Withdrawal::Suite(_)));
+        match withdrawal {
+            Some(Withdrawal::Suite(store)) => {
+                run_write(store.as_ref(), WriteOptions::host_state(), |tx| {
+                    let mut suite = tx
+                        .instructions()
+                        .instruction_item(&id("managed-suite"))?
+                        .unwrap();
+                    suite.version += 1;
+                    suite.enabled = false;
+                    tx.instructions().update_instruction_item(&suite)
+                })
+                .unwrap();
+            }
+            Some(Withdrawal::AssignmentOnJudge(store, assignment)) => {
+                run_write(store.as_ref(), WriteOptions::host_state(), move |tx| {
+                    let mut source = tx.runs().assignment(&assignment)?.unwrap();
+                    let expected = source.revision;
+                    source.state = AssignmentState::Completed;
+                    source.slot_held = false;
+                    source.revision += 1;
+                    tx.runs().update_assignment(&source, expected)
+                })
+                .unwrap();
+            }
+            None => {}
+        }
         let classifying = body
             .to_string()
             .contains("Return exactly one of Low, Mid, High, Max.");
         let text = match (body["model"].as_str().unwrap(), classifying) {
+            (_, _) if judging => {
+                r#"[{"verdict":"pass","reason":"Completed"},{"verdict":"pass","reason":"Completed"}]"#
+            }
             ("gpt-6-luna", true) => "Low",
             ("fixture-model" | "low-a-upstream" | "gpt-6-luna", false) => {
                 assert!(!body.to_string().contains("private expected answer"));
@@ -395,6 +457,7 @@ fn native_managed_policy_pair_reaches_the_current_settings_approval() {
             AutomaticCase::Approved,
             AutomaticCase::PrivateCase,
             AutomaticCase::Withdrawn,
+            AutomaticCase::AssignmentWithdrawnWhileJudging,
         ] {
             qualify(Path::new(&path), false, Some(scenario)).await;
         }
@@ -424,13 +487,15 @@ async fn qualify(directory: &Path, worker: bool, automatic: Option<AutomaticCase
     super::super::auto_routing::seed_systemone(&f);
     super::super::auto_routing::price_decisions(&f);
     let wire = Arc::new(AutoWire::default());
+    let withdrawal = Arc::new(Mutex::new(
+        matches!(automatic, Some(AutomaticCase::Withdrawn))
+            .then(|| Withdrawal::Suite(f.store.clone())),
+    ));
     let mut ports = systemone_ports(
         &f,
         Arc::new(NativeWire {
             requests: wire.clone(),
-            withdraw_suite: std::sync::Mutex::new(
-                matches!(automatic, Some(AutomaticCase::Withdrawn)).then(|| f.store.clone()),
-            ),
+            withdrawal: withdrawal.clone(),
         }),
     );
     ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
@@ -562,6 +627,12 @@ async fn qualify(directory: &Path, worker: bool, automatic: Option<AutomaticCase
         .unwrap()
     });
     if let Some(scenario) = automatic {
+        if matches!(scenario, AutomaticCase::AssignmentWithdrawnWhileJudging) {
+            *withdrawal.lock().unwrap() = Some(Withdrawal::AssignmentOnJudge(
+                f.store.clone(),
+                assignment.clone(),
+            ));
+        }
         let proposal =
             automatic_suite(&f, &app, &project, &assignment, &cases, &wire, scenario).await;
         app.shutdown().await;

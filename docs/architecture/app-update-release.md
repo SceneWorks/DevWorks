@@ -19,6 +19,7 @@ On GNU Linux x86-64, build the isolated Managed Auto trial worker from the same 
 ```sh
 cargo build --locked --release -p devworks-engine --bin devworks-trial-worker
 DEVWORKS_BUNDLED_MANAGED_WORKER="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/release/devworks-trial-worker" \
+  DEVWORKS_RELEASE_BUILD="$(git rev-parse HEAD)" \
   cargo build --locked --release -p devworks-desktop
 ```
 

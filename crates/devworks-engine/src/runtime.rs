@@ -3144,6 +3144,11 @@ impl Runtime {
         self.suite_worker.attach_managed_runtime(self);
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn has_suite_managed_worker(&self) -> bool {
+        self.suite_worker.has_managed_worker()
+    }
+
     pub fn rubric_reviews(&self) -> crate::evals::rubric::RubricReviews {
         crate::evals::rubric::RubricReviews::new(self.store.clone())
     }

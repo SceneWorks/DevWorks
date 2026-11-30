@@ -15,14 +15,16 @@ use devworks_core::ports::storage::*;
 use devworks_core::protocol::provider::{ArtifactRef, Digest};
 use devworks_core::protocol::records::{EvalSubjectKind, EvalSuiteRunState, EvalSuiteRunTrigger};
 use devworks_core::protocol::results::OperationResult;
-use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::protocol::{AssignmentId, Id, ProjectId};
 use devworks_core::services::artifacts::ArtifactService;
 use devworks_core::services::effect::{EffectOutcome, JournaledEffect};
 use devworks_core::services::evals::comparison::{
     self, CaseOrigin, ComparisonCohorts, NativeTrialPair, RubricSelection, WorkSource,
 };
 use devworks_core::services::evals::{
-    EvalService, rubric,
+    EvalService,
+    managed_profile::assignment::FrozenAssignment,
+    rubric,
     runs::{self, Run, Selection, Terminal},
     trial::{BuildArm, TrialReceipt, load_step},
 };
@@ -98,6 +100,17 @@ impl Worker {
     pub(crate) fn attach_managed_runtime(&self, runtime: &Arc<crate::Runtime>) {
         self.managed_runtime
             .send_replace(Some(Arc::downgrade(runtime)));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn has_managed_worker(&self) -> bool {
+        self.managed_worker.is_some()
+            && self
+                .managed_runtime
+                .borrow()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some()
     }
 
     async fn managed_runtime(
@@ -483,11 +496,39 @@ impl Worker {
                 quality.record(&candidate, end);
                 settings.get_or_insert(baseline.settings.clone());
                 let outputs = self.outputs(project, &[&baseline, &candidate]).await?;
+                let managed_judges = if managed.is_some()
+                    && !outputs.is_empty()
+                    && !prepared.rubrics.is_empty()
+                {
+                    let (Some(base), Some(candidate)) = (&baseline.managed, &candidate.managed)
+                    else {
+                        return Err(StorageError::ScopeDenied);
+                    };
+                    if base.source_assignment != candidate.source_assignment
+                        || base.source_state != candidate.source_state
+                    {
+                        return Err(unavailable(
+                            "The managed assignment changed between the baseline and candidate trials.",
+                        ));
+                    }
+                    Some(
+                        judges
+                            .clone()
+                            .with_suite_custody(Arc::new(ManagedRubricCustody {
+                                suite: custody.clone(),
+                                owner: ctx.clone(),
+                                assignment: candidate.source_assignment.clone(),
+                                source: candidate.source_state.clone(),
+                            })),
+                    )
+                } else {
+                    None
+                };
                 selections.extend(
                     self.judge(
                         run,
                         ctx,
-                        judges,
+                        managed_judges.as_ref().unwrap_or(judges),
                         &prepared.rubrics,
                         outputs,
                         custody,
@@ -1120,6 +1161,53 @@ fn exceeds_limit(spent: i64, reserved: i64, limit: i64) -> bool {
 }
 
 impl AttemptCustody for Custody {
+    fn before_send(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        self.account(tx, attempt)
+    }
+    fn claim(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        self.account(tx, attempt)
+    }
+    fn dispatch(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        self.account(tx, attempt)
+    }
+}
+
+/// A judge may run after both arms finish. Keep the assignment fence in the
+/// provider transaction even though the trial profiles have already closed.
+struct ManagedRubricCustody {
+    suite: Arc<Custody>,
+    owner: InvocationContext,
+    assignment: AssignmentId,
+    source: Digest,
+}
+
+impl ManagedRubricCustody {
+    fn account(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        if FrozenAssignment::capture_in(tx, &self.owner, &self.assignment)?.digest()? != self.source
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        self.suite.account(tx, attempt)
+    }
+}
+
+impl AttemptCustody for ManagedRubricCustody {
     fn before_send(
         &self,
         tx: &mut dyn WriteTransaction,

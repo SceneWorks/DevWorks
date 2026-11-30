@@ -191,7 +191,11 @@ impl ArtifactService {
             agent_session: None,
             root: None,
             assignment: None,
-            title: format!("DevWorks {role:?} build"),
+            title: if authority.bundled_evaluator().is_some() {
+                "DevWorks Managed Auto evaluation worker".into()
+            } else {
+                format!("DevWorks {role:?} build")
+            },
             media_type: pin.media_type.clone(),
             tags: vec![],
             source: json!({"kind":"VerifiedBuildTrialImage","role":role,"sourceCommit":pin.source_commit,"selection":authority.commitment()}),

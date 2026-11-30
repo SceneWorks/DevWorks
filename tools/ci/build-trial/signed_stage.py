@@ -199,11 +199,18 @@ def main():
                    for role, commit in [("baseline", BASE), ("candidate", current)]}
         baseline_version = tomllib.loads((sources["baseline"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         marked, version = release_revision(sources["candidate"], baseline_version)
-        commits = {"baseline": BASE, "candidate": marked}
-        images = {role: qualify["build_desktop"](sources[role], target, root / role,
-                      {**env, "DEVWORKS_RELEASE_BUILD": commit}) for role, commit in commits.items()}
+        candidate_env = qualify["bundled_worker_env"](
+            sources["candidate"], target, root / "bundled-worker",
+            {**env, "DEVWORKS_RELEASE_BUILD": marked},
+        )
+        images = {
+            "baseline": qualify["build_desktop"](sources["baseline"], target, root / "baseline",
+                                               {**env, "DEVWORKS_RELEASE_BUILD": BASE}),
+            "candidate": qualify["build_desktop"](sources["candidate"], target, root / "candidate",
+                                                candidate_env),
+        }
         assert images["baseline"] != images["candidate"]
-        artifact_env = {**env, "DEVWORKS_RELEASE_BUILD": marked, "DEVWORKS_STAGE_SETUP": str(root),
+        artifact_env = {**candidate_env, "DEVWORKS_STAGE_SETUP": str(root),
                         "DEVWORKS_STAGE_METADATA": str(root / "release.json")}
         def fixture(name, setup=root):
             run("cargo", "test", "--locked", "--target-dir", target, "-p", "devworks-desktop", "--test", "app_updates",

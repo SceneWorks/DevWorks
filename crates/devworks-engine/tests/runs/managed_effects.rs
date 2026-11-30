@@ -1496,7 +1496,7 @@ fn approved_suite(f: &Fx, case: &FrozenTrial) -> Digest {
 }
 
 fn approved_suite_cases(f: &Fx, cases: &[FrozenTrial], origin: &str) -> Digest {
-    approved_suite_cases_with_artifacts(f, cases, origin, Vec::new(), true)
+    approved_suite_cases_with_artifacts(f, cases, origin, Vec::new(), true, None)
 }
 
 fn approved_suite_cases_with_artifacts(
@@ -1505,10 +1505,11 @@ fn approved_suite_cases_with_artifacts(
     origin: &str,
     artifacts: Vec<Value>,
     share_with_worker: bool,
+    rubric: Option<Value>,
 ) -> Digest {
     use devworks_core::services::evals::measurement;
     let mut catalog = serde_json::Map::new();
-    let resources = cases
+    let mut resources = cases
         .iter()
         .enumerate()
         .map(|(index, case)| {
@@ -1526,6 +1527,11 @@ fn approved_suite_cases_with_artifacts(
             resource
         })
         .collect::<Vec<_>>();
+    if let Some(rubric) = rubric {
+        resources.push(json!({
+            "path":"rubrics/assignment-fence.json","sha256":rubric["sha256"],"artifact":rubric
+        }));
+    }
     f.tx(move|_,tx|{
         let mut item=StoredInstructionItem {
             id:id("managed-suite"),kind:InstructionKind::Suite,name:"Managed suite".into(),scope:ConfigScope::Workspace,
