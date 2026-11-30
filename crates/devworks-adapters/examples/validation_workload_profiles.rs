@@ -76,23 +76,36 @@ fn planning(store: &SqliteStore, full: bool) -> Result<(), StorageError> {
                     item.search_key = item.title.to_lowercase();
                     tx.work().update_work(&item, revision - 1)?;
                 }
+                let command_id = format!("w02-command-{n}");
+                let operation = if revision == 1 {
+                    "tasks.create"
+                } else {
+                    "tasks.edit"
+                };
                 let actor = tx.store().host_actor.clone();
                 tx.history().append(NewEvent {
                     id: EventId(id(&format!("w02-event-{n}"))),
                     actor,
                     project_id: Some(ProjectId(id(&project_for_group(group)))),
-                    root_id: Some(RootId(task_id)),
+                    root_id: Some(RootId(task_id.clone())),
                     operation_id: None,
-                    aggregate_kind: "work".into(),
-                    aggregate_id: task(task_index),
-                    aggregate_revision: revision,
-                    kind: if revision == 1 {
-                        "WorkCreated"
-                    } else {
-                        "WorkEdited"
-                    }
-                    .into(),
-                    payload: json!({"changed": ["title"]}),
+                    aggregate_kind: "command".into(),
+                    aggregate_id: command_id.clone(),
+                    aggregate_revision: 1,
+                    kind: "CommandDecided".into(),
+                    payload: json!({
+                        "operation": operation,
+                        "contract": devworks_core::protocol::CONTRACT,
+                        "schemaRevision": 3,
+                        "requestDigest": devworks_core::fingerprint::sha256_hex(command_id.as_bytes()),
+                        "decision": "Applied",
+                        "subject": {
+                            "kind": "root",
+                            "id": task_id.as_str(),
+                            "dimension": "Work",
+                            "revision": revision
+                        }
+                    }),
                 })?;
             }
             Ok(())
@@ -202,7 +215,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "projects": count(&conn, "SELECT count(*) FROM projects")?,
             "featuresOrIssues": count(&conn, "SELECT count(*) FROM work_items WHERE parent_feature_id IS NULL")?,
             "tasks": count(&conn, "SELECT count(*) FROM work_items WHERE parent_feature_id IS NOT NULL")?,
-            "historyEvents": count(&conn, "SELECT count(*) FROM events WHERE aggregate_kind = 'work'")?,
+            "historyEvents": count(&conn, "SELECT count(*) FROM events WHERE kind = 'CommandDecided' AND aggregate_kind = 'command' AND aggregate_id LIKE 'w02-command-%'")?,
         })
     } else if case == "W03" {
         json!({
