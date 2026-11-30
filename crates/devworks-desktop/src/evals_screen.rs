@@ -499,16 +499,15 @@ impl EvalsScreen {
 
     fn suites_ui(&mut self, cx: &mut Cx, ui: &mut Ui) {
         ui.heading("Suites");
-        let project = self.project.as_ref().and_then(|id| {
-            cx.projects
+        if let Some(id) = &self.project {
+            let name = cx
+                .projects
                 .list
                 .items
                 .iter()
                 .find(|p| p.id == *id)
-                .map(|p| p.name.0.as_str())
-        });
-        if let Some(project) = project {
-            ui.label(format!("Results in {project}"));
+                .map_or(id.0.as_str(), |p| p.name.0.as_str());
+            ui.label(format!("Results in {name}"));
         } else {
             ui.label("Workspace results");
         }
@@ -654,12 +653,12 @@ impl EvalsScreen {
             .iter()
             .find(|current| current.id == suite.id)
             .unwrap_or(suite);
-        let action = self
-            .results
-            .items
-            .iter()
-            .filter_map(|r| results::report(ui, r, suite, current))
-            .last();
+        let mut action = None;
+        for row in &self.results.items {
+            if let Some(selected) = results::report(ui, row, suite, current) {
+                action = Some(selected);
+            }
+        }
         if let Some(action) = action {
             self.evidence_action(cx, current.latest_revision.clone(), action);
         }
