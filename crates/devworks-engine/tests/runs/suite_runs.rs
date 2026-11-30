@@ -290,6 +290,22 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert_eq!(finished.status, "Succeeded", "{finished:?}");
         let scheduled = wait_eval(&f, &app, &finished.inner_operation_id.unwrap().0).await;
         assert_eq!(scheduled["state"], "Complete", "{scheduled}");
+        let history = query(
+            &f, &app, "evals.suite_run_history",
+            json!({"projectId":"project-a","suiteId":"paid-suite","suiteRevision":"1","page":{"limit":1}}),
+        );
+        assert_eq!(history["items"][0]["id"], scheduled["id"], "{history}");
+        assert_eq!(history["items"][0]["trialPassed"], "2", "{history}");
+        let older = query(
+            &f, &app, "evals.suite_run_history",
+            json!({"projectId":"project-a","suiteId":"paid-suite","suiteRevision":"1","page":{"limit":1,"cursor":history["nextCursor"]}}),
+        );
+        assert_eq!(older["items"][0]["id"], manual["id"], "{older}");
+        assert_eq!(older["items"][0]["trialFailed"], "1", "{older}");
+        assert_eq!(older["items"][0]["expectedTrials"], "2", "{older}");
+        assert!(!older["hasMore"].as_bool().unwrap());
+        assert_eq!(query(&f, &app, "evals.suite_run_history",
+                json!({"projectId":"project-a","suiteId":"paid-suite","suiteRevision":"2","page":{"limit":1}}))["items"], json!([]));
         let foreign = json!({
             "protocol":PROTOCOL, "mode":"Query", "queryId":"foreign-suite-evidence", "schemaRevision":REVISION,
             "body":{"kind":"evals.suite_run_evidence","projectId":"project-a","runId":manual_run_id,
