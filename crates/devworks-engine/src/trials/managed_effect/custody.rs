@@ -163,10 +163,24 @@ impl AttemptCustody for Effect {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.authorize(tx)?;
+        let current = tx
+            .usage()
+            .inference_attempt(&attempt.attempt_id)?
+            .ok_or(StorageError::ScopeDenied)?;
         if let Some(suite) = &self.suite_custody {
-            suite.before_send(tx, attempt)?;
+            suite.before_send(tx, &current)?;
         }
-        if self.row(tx.evals(), "dispatch")? != Some(json!(attempt.attempt_id)) {
+        let dispatch = self.row(tx.evals(), "dispatch")?;
+        if current.state == AttemptState::Admitted {
+            // The usage watchdog can see a live reservation before its dispatch write.
+            if dispatch.is_some()
+                || recovery::current_reservation(self, tx, true)? != self.reservation
+                || self.row(tx.evals(), &recovery::claim_part(self.reservation))?
+                    != Some(self.claim_body(&current)?)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+        } else if dispatch != Some(json!(current.attempt_id)) {
             return Err(StorageError::ScopeDenied);
         }
         Ok(())
