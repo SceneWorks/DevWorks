@@ -11,14 +11,22 @@ on:
     paths:
       - .github/workflows/build-trial-qualification.yml
       - tools/ci/build-trial/**
+      - crates/devworks-desktop/build.rs
+      - crates/devworks-desktop/src/build_evaluation.rs
+      - crates/devworks-desktop/src/host.rs
       - crates/devworks-desktop/src/main.rs
       - crates/devworks-desktop/tests/production_build_identity.rs
       - crates/devworks-engine/src/trials/**
+      - crates/devworks-engine/src/bin/devworks-trial-worker.rs
+      - crates/devworks-engine/src/evals/runs.rs
       - crates/devworks-engine/tests/providers/build_trials.rs
       - crates/devworks-engine/tests/runs/managed_*.rs
       - crates/devworks-adapters/src/build_trial/**
       - crates/devworks-adapters/build.rs
       - crates/devworks-core/src/ports/build_trials.rs
+      - crates/devworks-core/src/services/evals/builds.rs
+      - crates/devworks-core/src/services/evals/adoption.rs
+      - crates/devworks-core/src/services/evals/adoption/settings.rs
 permissions:
   contents: read
 concurrency:

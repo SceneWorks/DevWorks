@@ -115,11 +115,14 @@ impl NativeTrials {
         let host = self.builds.as_ref().ok_or(StorageError::ViewUnavailable)?;
         host.current(
             &key.project,
-            &Id::new("devworks-app").expect("known signed build subject"),
+            &Id::new("devworks-app").expect("known build subject"),
             task,
         )
         .map_err(|_| StorageError::ScopeDenied)?;
-        if !host.authority.permits_public_case(&key.case_identity) {
+        if !host
+            .authority
+            .permits_managed_case(profile.assignment_producer(), &key.case_identity)
+        {
             return Err(StorageError::ScopeDenied);
         }
         let opened = host

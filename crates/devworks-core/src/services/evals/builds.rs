@@ -39,12 +39,54 @@ pub struct ReleasePair {
 /// The host binds exact arm identities to a verified release selection or signed import.
 #[derive(Clone)]
 pub struct AuthorizedPair {
-    pair: ReleasePair,
+    selection: Selection,
     identity: Digest,
     proposal: Option<(super::adoption::Change, String)>,
     staged_release: Option<super::trial::StagedBuild>,
 }
+
+#[derive(Clone)]
+enum Selection {
+    Release(ReleasePair),
+    BundledWorker {
+        project: ProjectId,
+        image: ReleaseImage,
+        evaluator: Digest,
+    },
+}
+
 impl AuthorizedPair {
+    /// Pin the desktop-owned worker. The managed trial owner separately authorizes
+    /// the exact proposal, assignment and case before releasing any inputs.
+    pub fn for_bundled_worker(
+        project: ProjectId,
+        evaluator: Digest,
+        image: ReleaseImage,
+    ) -> Result<Self, &'static str> {
+        if evaluator == image.revision.content || !Self::valid_image(&image) {
+            return Err("incompatible bundled trial worker");
+        }
+        let identity = crate::fingerprint::canonical_digest(&serde_json::json!([
+            "bundled-managed-worker-v1",
+            project,
+            evaluator,
+            image
+        ]))
+        .map_err(|_| "invalid bundled worker identity")?
+        .try_into()
+        .map_err(|_| "invalid bundled worker identity")?;
+        Ok(Self {
+            selection: Selection::BundledWorker {
+                project,
+                image,
+                evaluator,
+            },
+            identity,
+            proposal: None,
+            staged_release: None,
+        })
+    }
+
     pub fn verify(
         key: &[u8; 32],
         expected: &Digest,
@@ -138,32 +180,46 @@ impl AuthorizedPair {
             || pair.architecture != std::env::consts::ARCH
             || pair.worker_protocol != 1
             || pair.baseline.revision.content == pair.candidate.revision.content
-            || [&pair.baseline, &pair.candidate].iter().any(|pin| {
-                !crate::fingerprint::is_lower_hex(&pin.source_commit, 40)
-                    || pin.revision.revision.get() != 1
-                    || pin.media_type.is_empty()
-                    || pin.media_type.len() > 128
-                    || !(1..=1_073_741_824).contains(&pin.byte_length)
-            })
+            || !Self::valid_image(&pair.baseline)
+            || !Self::valid_image(&pair.candidate)
         {
             return Err("incompatible build authorization");
         }
         Ok(Self {
-            pair,
+            selection: Selection::Release(pair),
             identity,
             proposal: None,
             staged_release: None,
         })
     }
 
-    pub(crate) fn image(&self, role: BuildArm) -> &ReleaseImage {
-        match role {
-            BuildArm::Baseline => &self.pair.baseline,
-            BuildArm::Candidate => &self.pair.candidate,
+    fn valid_image(pin: &ReleaseImage) -> bool {
+        crate::fingerprint::is_lower_hex(&pin.source_commit, 40)
+            && pin.revision.revision.get() == 1
+            && !pin.media_type.is_empty()
+            && pin.media_type.len() <= 128
+            && (1..=1_073_741_824).contains(&pin.byte_length)
+    }
+
+    pub(crate) fn image(&self, role: BuildArm) -> Option<&ReleaseImage> {
+        match (&self.selection, role) {
+            (Selection::Release(pair), BuildArm::Baseline) => Some(&pair.baseline),
+            (Selection::Release(pair), BuildArm::Candidate) => Some(&pair.candidate),
+            (Selection::BundledWorker { image, .. }, BuildArm::Candidate) => Some(image),
+            (Selection::BundledWorker { .. }, BuildArm::Baseline) => None,
         }
     }
     pub(crate) fn project(&self) -> &ProjectId {
-        &self.pair.project
+        match &self.selection {
+            Selection::Release(pair) => &pair.project,
+            Selection::BundledWorker { project, .. } => project,
+        }
+    }
+    pub(crate) fn bundled_evaluator(&self) -> Option<&Digest> {
+        match &self.selection {
+            Selection::BundledWorker { evaluator, .. } => Some(evaluator),
+            Selection::Release(_) => None,
+        }
     }
     pub(crate) fn commitment(&self) -> &Digest {
         &self.identity
@@ -175,9 +231,9 @@ impl AuthorizedPair {
         role: BuildArm,
         artifact: ArtifactRef,
     ) -> Result<BuildEvidence, StorageError> {
-        let pin = self.image(role);
-        if project != &self.pair.project
-            || subject != &self.pair.subject
+        let pin = self.image(role).ok_or(StorageError::ScopeDenied)?;
+        if project != self.project()
+            || subject.as_str() != "devworks-app"
             || pin.revision.content != artifact.sha256
             || artifact.byte_length.get() as u64 != pin.byte_length
             || artifact.media_type != pin.media_type
@@ -190,16 +246,21 @@ impl AuthorizedPair {
             authorization: self.identity.clone(),
             source_commit: pin.source_commit.clone(),
             artifact,
-            worker_protocol: self.pair.worker_protocol,
+            worker_protocol: 1,
         })
     }
     pub fn proposal(&self) -> Option<&(super::adoption::Change, String)> {
         self.proposal.as_ref()
     }
     pub fn permits_public_case(&self, identity: &Digest) -> bool {
-        self.pair.public_cases.contains(identity)
+        matches!(&self.selection, Selection::Release(pair) if pair.public_cases.contains(identity))
     }
-    pub fn revision(&self, role: BuildArm) -> SubjectRevision {
-        self.image(role).revision.clone()
+    pub fn permits_managed_case(&self, evaluator: &Digest, identity: &Digest) -> bool {
+        self.bundled_evaluator() == Some(evaluator) || self.permits_public_case(identity)
+    }
+    pub fn revision(&self, role: BuildArm) -> Result<SubjectRevision, StorageError> {
+        self.image(role)
+            .map(|image| image.revision.clone())
+            .ok_or(StorageError::ScopeDenied)
     }
 }

@@ -17,12 +17,30 @@ use devworks_engine::{
     Runtime,
     evals::runs::SuiteBuildSource,
     trials::{
-        build::{AuthorizedPair, BuildTrials, public_case},
+        build::{AuthorizedPair, BuildTrials, BundledManagedWorker, public_case},
         measurement::FrozenMeasurement,
         native::{SubjectField, TrialArm},
     },
 };
 use std::sync::Arc;
+
+#[cfg(devworks_bundled_managed_worker)]
+pub(super) fn bundled_managed_worker(image: Option<Digest>) -> Option<Arc<BundledManagedWorker>> {
+    let image = image?;
+    let commit = option_env!("DEVWORKS_RELEASE_BUILD")
+        .filter(|source| devworks_core::fingerprint::is_lower_hex(source, 40))?;
+    Some(Arc::new(BundledManagedWorker::new(
+        image,
+        commit,
+        std::borrow::Cow::Borrowed(include_bytes!(env!("DEVWORKS_BUNDLED_MANAGED_WORKER"))),
+        Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
+    )))
+}
+
+#[cfg(not(devworks_bundled_managed_worker))]
+pub(super) fn bundled_managed_worker(_: Option<Digest>) -> Option<Arc<BundledManagedWorker>> {
+    None
+}
 
 pub(super) struct SignedBuildSource {
     store: Arc<dyn ApplicationStore>,

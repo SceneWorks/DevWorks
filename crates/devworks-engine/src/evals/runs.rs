@@ -2,7 +2,7 @@
 //! native execution owners; this worker only selects and sequences the exact suite inputs.
 use crate::effect_consumer::{PanicReasons, STANDARD_RETRY, effect_consumer};
 use crate::providers::driver::NativeProviders;
-use crate::trials::build::BuildTrials;
+use crate::trials::build::{BuildTrials, BundledManagedWorker};
 use crate::trials::measurement::{FrozenMeasurement, MeasurementCase};
 use crate::trials::{
     FrozenTrial, TrialCase,
@@ -15,7 +15,7 @@ use devworks_core::ports::storage::*;
 use devworks_core::protocol::provider::{ArtifactRef, Digest};
 use devworks_core::protocol::records::{EvalSubjectKind, EvalSuiteRunState, EvalSuiteRunTrigger};
 use devworks_core::protocol::results::OperationResult;
-use devworks_core::protocol::{AssignmentId, Id, ProjectId};
+use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::artifacts::ArtifactService;
 use devworks_core::services::effect::{EffectOutcome, JournaledEffect};
 use devworks_core::services::evals::comparison::{
@@ -30,7 +30,7 @@ use devworks_core::services::router::InferenceRouter;
 use devworks_core::services::usage::host::AttemptCustody;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 pub use devworks_core::protocol::records::{
     EvalSuiteRun as SuiteRun, EvalSuiteRunEstimate as SuiteRunEstimate,
@@ -49,7 +49,8 @@ pub(crate) struct Worker {
     live: OnceLock<Live>,
     service: OnceLock<Arc<runs::Service>>,
     builds: OnceLock<Arc<dyn SuiteBuildSource>>,
-    managed: OnceLock<ManagedSource>,
+    managed_worker: Option<Arc<BundledManagedWorker>>,
+    managed_runtime: tokio::sync::watch::Sender<Option<Weak<crate::Runtime>>>,
 }
 
 struct Live {
@@ -67,28 +68,12 @@ pub trait SuiteBuildSource: Send + Sync {
     ) -> Result<(BuildTrials, [ArtifactRef; 2]), StorageError>;
 }
 
-/// A trusted host can select a previously verified managed worker for the exact approved
-/// trial case. The native comparison still verifies the signature-bound case and artifact.
-pub trait SuiteManagedSource: Send + Sync {
-    fn prepare(
-        &self,
-        trial: &InvocationContext,
-        proposal: &Id,
-        assignment: &AssignmentId,
-        case: &Digest,
-    ) -> Result<(BuildTrials, (BuildArm, ArtifactRef)), StorageError>;
-}
-
-struct ManagedSource {
-    runtime: std::sync::Weak<crate::Runtime>,
-    source: Arc<dyn SuiteManagedSource>,
-}
-
 impl Worker {
     pub(crate) fn new(
         store: Arc<dyn ApplicationStore>,
         artifacts: Arc<ArtifactService>,
         grading: Arc<EvalService>,
+        managed_worker: Option<Arc<BundledManagedWorker>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
@@ -97,7 +82,8 @@ impl Worker {
             live: OnceLock::new(),
             service: OnceLock::new(),
             builds: OnceLock::new(),
-            managed: OnceLock::new(),
+            managed_worker,
+            managed_runtime: tokio::sync::watch::Sender::new(None),
         })
     }
 
@@ -109,17 +95,32 @@ impl Worker {
         self.builds.set(source).is_ok()
     }
 
-    pub(crate) fn install_managed(
+    pub(crate) fn attach_managed_runtime(&self, runtime: &Arc<crate::Runtime>) {
+        self.managed_runtime
+            .send_replace(Some(Arc::downgrade(runtime)));
+    }
+
+    async fn managed_runtime(
         &self,
-        runtime: &Arc<crate::Runtime>,
-        source: Arc<dyn SuiteManagedSource>,
-    ) -> bool {
-        self.managed
-            .set(ManagedSource {
-                runtime: Arc::downgrade(runtime),
-                source,
-            })
-            .is_ok()
+        cancel: &Cancellation,
+    ) -> Result<Arc<crate::Runtime>, StorageError> {
+        let mut runtime = self.managed_runtime.subscribe();
+        // Recovery can claim a queued run before the desktop wraps the booted runtime in Arc.
+        let wake = Wake::new();
+        let generation = wake.generation();
+        cancel.wake_on_cancel(&wake);
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        let witness = tokio::select! { biased;
+            _ = wake.changed_after(generation) => return Err(StorageError::Cancelled),
+            ready = runtime.wait_for(Option::is_some) => ready,
+        }
+        .map_err(|_| StorageError::ViewUnavailable)?;
+        witness
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or(StorageError::ViewUnavailable)
     }
 
     pub(crate) fn install(
@@ -347,17 +348,36 @@ impl Worker {
                     read, &owner, &selected,
                 ).map(|_| ()).map_err(|_| unavailable("Managed Auto evaluation's bound assignment is no longer eligible."))
             }).await?;
-            let source = self.managed.get().ok_or_else(|| unavailable(
-                "Managed Auto evaluation needs a qualified signed worker grant for the suite's exact public cases.",
-            ))?;
-            let runtime = source
-                .runtime
-                .upgrade()
-                .ok_or(StorageError::ViewUnavailable)?;
+            let worker = self.managed_worker.as_ref().ok_or_else(|| {
+                unavailable("This app build does not include a worker for isolated Managed Auto evaluations.")
+            })?;
+            if prepared
+                .suite
+                .case_projects
+                .values()
+                .any(|case| !case.share_with_build_workers)
+            {
+                return Err(unavailable(
+                    "The approved suite keeps one or more cases private. Managed Auto evaluation needs cases approved for sharing with isolated workers.",
+                ));
+            }
+            let runtime = self.managed_runtime(cancel).await?;
             trials = trials.with_managed_runtime(&runtime).ok_or_else(|| {
                 unavailable("Managed Auto evaluation needs the native isolated profile factory.")
             })?;
-            Some((source.source.clone(), assignment))
+            let (worker, store, artifacts, owner) = (
+                worker.clone(),
+                self.store.clone(),
+                self.artifacts.clone(),
+                ctx.clone(),
+            );
+            let (builds, task) = tokio::task::spawn_blocking(move || {
+                worker.prepare(store.as_ref(), &artifacts, &owner)
+            })
+            .await
+            .map_err(|_| unavailable("Bundled Managed Auto worker preparation failed."))??;
+            trials = trials.with_builds(builds);
+            Some((task, assignment))
         } else {
             None
         };
@@ -390,25 +410,15 @@ impl Worker {
             trials = trials.with_builds(build);
             images = Some(exact);
         }
+        // Prepare every matched pair before the first dispatch. A case can be
+        // approved for the suite yet fail to describe the selected live assignment.
+        let mut ready = Vec::with_capacity(prepared.cases.len());
         for case in prepared.cases {
             let case_id = identity(
                 "suite-case",
                 &json!([case.path, case.frozen.case_identity()]),
             )?;
-            let (case_trials, arm_ids) = if let Some((source, assignment)) = &managed {
-                let (source, assignment_for_port, proposal, owner, identity) = (
-                    source.clone(),
-                    assignment.clone(),
-                    binding.proposal.clone(),
-                    ctx.clone(),
-                    case.frozen.case_identity(),
-                );
-                let (builds, task) = tokio::task::spawn_blocking(move || {
-                    source.prepare(&owner, &proposal, &assignment_for_port, &identity)
-                })
-                .await
-                .map_err(|_| unavailable("signed managed worker preparation failed"))??;
-                let qualified = trials.clone().with_builds(builds);
+            let arm_ids = if let Some((task, assignment)) = &managed {
                 let arm = TrialArm {
                     id: identity_for_managed_arm(run, &case)?,
                     // The managed owner resolves the exact Settings proposal itself.
@@ -422,19 +432,24 @@ impl Worker {
                     check_id: case.check.clone(),
                     measurement_binding: Some(measurement.clone()),
                 };
-                let ids = qualified
+                trials
                     .begin_managed_pair(
                         ctx,
                         arm,
                         assignment.clone(),
-                        task,
+                        (BuildArm::Candidate, task.clone()),
                         &case.frozen,
                         run.plan.request.repetitions,
                     )
-                    .await?;
-                (qualified, ids)
+                    .await
+                    .map_err(|error| match error {
+                        StorageError::ScopeDenied | StorageError::ViewUnavailable => unavailable(
+                            "The Managed Auto proposal, assignment or approved suite case changed or is unavailable.",
+                        ),
+                        other => other,
+                    })?
             } else {
-                let arm_ids = begin_pair(
+                begin_pair(
                     &trials,
                     run,
                     binding,
@@ -444,12 +459,14 @@ impl Worker {
                     &measurement,
                     images.as_ref(),
                 )
-                .await?;
-                (trials.clone(), arm_ids)
+                .await?
             };
+            ready.push((case_id, case, arm_ids));
+        }
+        for (case_id, case, arm_ids) in ready {
             for repetition in 1..=run.plan.request.repetitions {
                 self.check_next(custody, cancel).await?;
-                let baseline = case_trials
+                let baseline = trials
                     .repetition_with_source(ctx, &owner, &arm_ids[0], repetition, cancel.clone())
                     .await?;
                 if custody.paused.load(Ordering::SeqCst) {
@@ -457,7 +474,7 @@ impl Worker {
                 }
                 quality.record(&baseline, end);
                 self.check_next(custody, cancel).await?;
-                let candidate = case_trials
+                let candidate = trials
                     .repetition_with_source(ctx, &owner, &arm_ids[1], repetition, cancel.clone())
                     .await?;
                 if custody.paused.load(Ordering::SeqCst) {

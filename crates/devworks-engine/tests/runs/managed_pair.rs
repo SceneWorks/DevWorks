@@ -12,9 +12,9 @@ use devworks_core::{
         trial::{BuildArm, SubjectRevision, TrialReceipt, load_receipt},
     },
 };
-use devworks_engine::{
-    evals::runs::SuiteManagedSource,
-    trials::{FrozenTrial, build::BuildTrials},
+use devworks_engine::trials::{
+    FrozenTrial,
+    build::{BuildTrials, BundledManagedWorker},
 };
 use std::path::Path;
 
@@ -79,41 +79,22 @@ fn native_task(
     (builds, task)
 }
 
-struct QualifiedSuiteWorker {
-    project: ProjectId,
-    source: AssignmentId,
-    cases: Vec<Digest>,
-    builds: BuildTrials,
-    task: ArtifactRef,
-}
-
-impl SuiteManagedSource for QualifiedSuiteWorker {
-    fn prepare(
-        &self,
-        trial: &InvocationContext,
-        _proposal: &Id,
-        assignment: &AssignmentId,
-        case: &Digest,
-    ) -> Result<(BuildTrials, (BuildArm, ArtifactRef)), StorageError> {
-        if trial.project_id() != Some(&self.project)
-            || assignment != &self.source
-            || !self.cases.contains(case)
-        {
-            return Err(StorageError::ScopeDenied);
-        }
-        Ok((
-            self.builds.clone(),
-            (BuildArm::Candidate, self.task.clone()),
-        ))
-    }
+#[derive(Clone, Copy)]
+enum AutomaticCase {
+    Approved,
+    PrivateCase,
+    Withdrawn,
 }
 
 async fn automatic_suite(
     f: &Fx,
     app: &Arc<devworks_engine::Runtime>,
-    worker: QualifiedSuiteWorker,
+    project: &ProjectId,
+    assignment: &AssignmentId,
     cases: &[FrozenTrial],
-) {
+    wire: &AutoWire,
+    scenario: AutomaticCase,
+) -> Option<Id> {
     use super::super::scheduled_inference::{job_command, seed_text_in};
     use devworks_core::services::evals::runs;
     let artifacts: Vec<_> = cases
@@ -129,7 +110,13 @@ async fn automatic_suite(
             )
         })
         .collect();
-    approved_suite_cases_with_artifacts(f, cases, "held-out-origin", artifacts);
+    approved_suite_cases_with_artifacts(
+        f,
+        cases,
+        "held-out-origin",
+        artifacts,
+        !matches!(scenario, AutomaticCase::PrivateCase),
+    );
     job_command(
         f,
         app,
@@ -137,19 +124,37 @@ async fn automatic_suite(
         "enable-auto-managed-suite",
         41,
         json!({
-            "projectId":worker.project,"suiteId":"managed-suite","expectedRevision":"1",
+            "projectId":project,"suiteId":"managed-suite","expectedRevision":"1",
             "enabled":true,"autoRunProposals":true,"modelId":"watch-model","repetitions":"1",
-            "maxTokens":"4096","limitMicroUsd":"10000000","managedAssignmentId":worker.source
+            "maxTokens":"4096","limitMicroUsd":"10000000","managedAssignmentId":assignment
         }),
     );
-    assert!(app.install_suite_managed_source(Arc::new(worker)));
     let proposal = stage(f, app, &f.agent);
     use super::super::scheduled_inference::suite_runs::{wait_proposal_run, wait_suite_terminal};
     let run = wait_proposal_run(f, &json!(proposal), "4").await;
-    // Each of the four arms independently verifies and confines the full native image.
+    // Each arm independently measures and confines the app-bundled worker.
     let output = tokio::time::timeout(Duration::from_secs(180), wait_suite_terminal(f, app, &run))
         .await
-        .expect("signed automatic managed suite did not finish");
+        .expect("automatic managed suite did not finish");
+    if !matches!(scenario, AutomaticCase::Approved) {
+        assert_eq!(output["state"], "Unavailable", "{output}");
+        let sends = wire.requests.lock().unwrap().len();
+        if matches!(scenario, AutomaticCase::PrivateCase) {
+            assert_eq!(sends, 0);
+            assert!(
+                output
+                    .to_string()
+                    .contains("keeps one or more cases private")
+            );
+        } else {
+            assert_eq!(sends, 1, "No new send may follow withdrawal.");
+        }
+        assert_eq!(
+            preview(f, app, &f.user, &proposal)["reviewedContent"]["evaluation"]["overrideRequired"],
+            true
+        );
+        return None;
+    }
     assert_eq!(output["state"], "Complete", "{output}");
     assert_eq!(output["estimate"]["monetaryComplete"], false, "{output}");
     assert_eq!(output["trialIds"].as_array().unwrap().len(), 4, "{output}");
@@ -173,6 +178,24 @@ async fn automatic_suite(
         review["reviewedContent"]["evaluation"]["overrideRequired"], false,
         "{review}"
     );
+    let provenance = &review["reviewedContent"]["evaluation"]["subjects"][0]["suites"][0]["comparison"]
+        ["managedTrialProvenance"];
+    let digest = provenance["taskExecutable"].as_str().unwrap();
+    let blob = read(&*f.store, |s| s.artifacts().blob(digest)).unwrap();
+    let path = f.h.root.join(blob.relative_path);
+    let original = path.with_extension("original-bundled-worker");
+    let mut different = std::fs::read(&path).unwrap();
+    different[0] ^= 1;
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::write(&path, different).unwrap();
+    let stale = preview(f, app, &f.user, &proposal);
+    assert_eq!(
+        stale["reviewedContent"]["evaluation"]["overrideRequired"],
+        true
+    );
+    std::fs::rename(&original, &path).unwrap();
+    assert_eq!(preview(f, app, &f.user, &proposal), review);
+    Some(proposal)
 }
 
 fn preview(
@@ -267,7 +290,10 @@ async fn attach(
         .unwrap();
 }
 
-struct NativeWire(Arc<AutoWire>);
+struct NativeWire {
+    requests: Arc<AutoWire>,
+    withdraw_suite: std::sync::Mutex<Option<Arc<dyn ApplicationStore>>>,
+}
 
 impl StreamingHttp for NativeWire {
     fn open(
@@ -276,7 +302,19 @@ impl StreamingHttp for NativeWire {
         limits: &StreamLimits,
         cancel: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
-        let classifier = self.0.open(request, limits, cancel)?;
+        let classifier = self.requests.open(request, limits, cancel)?;
+        if let Some(store) = self.withdraw_suite.lock().unwrap().take() {
+            run_write(store.as_ref(), WriteOptions::host_state(), |tx| {
+                let mut suite = tx
+                    .instructions()
+                    .instruction_item(&id("managed-suite"))?
+                    .unwrap();
+                suite.version += 1;
+                suite.enabled = false;
+                tx.instructions().update_instruction_item(&suite)
+            })
+            .unwrap();
+        }
         let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
         let classifying = body
             .to_string()
@@ -351,42 +389,65 @@ fn native_managed_policy_pair_reaches_the_current_settings_approval() {
         .unwrap();
     runtime.block_on(Box::pin(async {
         for worker in [false, true] {
-            qualify(Path::new(&path), worker, false).await;
+            qualify(Path::new(&path), worker, None).await;
         }
-        qualify(Path::new(&path), false, true).await;
+        for scenario in [
+            AutomaticCase::Approved,
+            AutomaticCase::PrivateCase,
+            AutomaticCase::Withdrawn,
+        ] {
+            qualify(Path::new(&path), false, Some(scenario)).await;
+        }
     }));
     println!("native managed primary and delegated pairs reached settings approval");
 }
 
-async fn qualify(directory: &Path, worker: bool, automatic: bool) {
+async fn qualify(directory: &Path, worker: bool, automatic: Option<AutomaticCase>) {
     use devworks_engine::trials::native::{SubjectField, TrialArm};
+    let into_harness = |f: Fx| f.h;
     let h = Harness::new();
     let evaluator = sha256(&std::fs::read("/proc/self/exe").unwrap()); // dev-host: allow-path kernel identity of the running test executable
-    let sqlite_config = |h: &Harness| {
+    let sqlite_config = |h: &Harness, image: Digest| {
         let mut config = SqliteConfig::new(
             h.root.clone(),
             h.clock(),
             h.ids.clone(),
             ActorId(id("host")),
         );
-        config.running_image = Some(evaluator.clone());
+        config.running_image = Some(image);
         config
     };
-    let store = Arc::new(SqliteStore::open(sqlite_config(&h)).unwrap());
+    let store = Arc::new(SqliteStore::open(sqlite_config(&h, evaluator.clone())).unwrap());
     seed(&h);
     let f = Fx::over(h, store);
     seed_auto(&f, false);
     super::super::auto_routing::seed_systemone(&f);
     super::super::auto_routing::price_decisions(&f);
     let wire = Arc::new(AutoWire::default());
-    let mut ports = systemone_ports(&f, Arc::new(NativeWire(wire.clone())));
+    let mut ports = systemone_ports(
+        &f,
+        Arc::new(NativeWire {
+            requests: wire.clone(),
+            withdraw_suite: std::sync::Mutex::new(
+                matches!(automatic, Some(AutomaticCase::Withdrawn)).then(|| f.store.clone()),
+            ),
+        }),
+    );
     ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
     ports.config.managed_profiles = Some(Arc::new(SqliteManagedProfiles::new(
         f.h.root.clone(),
         f.h.clock(),
         f.h.ids.clone(),
     )));
-    if automatic {
+    if automatic.is_some() {
+        let worker = std::fs::read(directory.join("bundled-worker")).unwrap();
+        let source = std::fs::read_to_string(directory.join("candidate.commit")).unwrap();
+        ports.config.managed_worker = Some(Arc::new(BundledManagedWorker::new(
+            evaluator.clone(),
+            &source,
+            std::borrow::Cow::Owned(worker),
+            Arc::new(devworks_adapters::build_trial::NativeBuildTrialBoundary),
+        )));
         ports.git = Some(devworks_engine::git::GitComposition {
             config: devworks_core::services::git::GitConfig {
                 filesystem: Some(Arc::new(devworks_adapters::fs::NativeFilesystem::new())),
@@ -399,6 +460,7 @@ async fn qualify(directory: &Path, worker: bool, automatic: bool) {
         });
     }
     let app = Arc::new(boot(ports).await.unwrap());
+    app.attach_suite_managed_runtime();
     let project = ProjectId(id("project-a"));
     let owner = f
         .user
@@ -499,24 +561,28 @@ async fn qualify(directory: &Path, worker: bool, automatic: bool) {
         })
         .unwrap()
     });
-    let (builds, task) = native_task(&app, &owner, &project, directory, &cases);
-    if automatic {
-        automatic_suite(
-            &f,
-            &app,
-            QualifiedSuiteWorker {
-                project,
-                source: assignment,
-                cases: cases.iter().map(FrozenTrial::case_identity).collect(),
-                builds,
-                task,
-            },
-            &cases,
-        )
-        .await;
+    if let Some(scenario) = automatic {
+        let proposal =
+            automatic_suite(&f, &app, &project, &assignment, &cases, &wire, scenario).await;
         app.shutdown().await;
+        if let Some(proposal) = proposal {
+            drop(app);
+            let h = into_harness(f);
+            h.wait_released();
+            let changed = sha256(&std::fs::read(directory.join("candidate")).unwrap());
+            assert_ne!(evaluator, changed);
+            let store = Arc::new(SqliteStore::open(sqlite_config(&h, changed)).unwrap());
+            let f = Fx::over(h, store);
+            let app = boot(systemone_ports(&f, wire.clone())).await.unwrap();
+            assert_eq!(
+                preview(&f, &app, &f.user, &proposal)["reviewedContent"]["evaluation"]["overrideRequired"],
+                true
+            );
+            app.shutdown().await;
+        }
         return;
     }
+    let (builds, task) = native_task(&app, &owner, &project, directory, &cases);
     let measurement = approved_suite_cases(&f, &cases, "held-out-origin");
     let proposal = stage(&f, &app, &f.agent);
     let untested = preview(&f, &app, &f.user, &proposal);
@@ -708,10 +774,9 @@ async fn qualify(directory: &Path, worker: bool, automatic: bool) {
     app.shutdown().await;
     drop(trials);
     drop(app);
-    let into_harness = |f: Fx| f.h;
     let h = into_harness(f);
     h.wait_released();
-    let config = sqlite_config(&h);
+    let config = sqlite_config(&h, evaluator);
     let store = SqliteStore::open(config).unwrap();
     let history = read(&store, |snapshot| {
         snapshot

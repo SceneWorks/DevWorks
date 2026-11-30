@@ -21,6 +21,11 @@ name = "devworks-package-fixture"
 path = "src/bin/devworks-package-fixture.rs"
 required-features = ["test-support"]
 
+[[bin]]
+name = "devworks-trial-worker"
+path = "src/bin/devworks-trial-worker.rs"
+test = false
+
 [dependencies]
 getrandom = "=0.3.4"
 devworks-core = { path = "../devworks-core" }

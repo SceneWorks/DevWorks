@@ -135,7 +135,19 @@ def main():
             source = checkout(root, role, commit, cleanup)
             sources.append(source)
             if not sessions_only:
-                build_desktop(source, target, root / role, os.environ)
+                env = os.environ.copy()
+                if role == "candidate":
+                    subprocess.run(["cargo", "build", "--locked", "-p", "devworks-engine",
+                                    "--bin", "devworks-trial-worker", "--target-dir", target],
+                                   cwd=source, env=env, check=True)
+                    worker = root / "bundled-worker"
+                    shutil.copy2(target / "debug/devworks-trial-worker", worker)
+                    env.update(DEVWORKS_RELEASE_BUILD=commit,
+                               DEVWORKS_BUNDLED_MANAGED_WORKER=str(worker))
+                image = root / role
+                build_desktop(source, target, image, env)
+                if role == "candidate" and worker.read_bytes() not in image.read_bytes():
+                    raise RuntimeError("the exact qualified worker is missing from the desktop")
                 (root / (role + ".commit")).write_text(commit)
         if not sessions_only:
             qualification = {**os.environ, "DEVWORKS_TRIAL_QUALIFICATION": str(root)}

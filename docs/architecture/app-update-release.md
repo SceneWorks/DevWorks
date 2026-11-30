@@ -14,6 +14,16 @@ The app recognizes a Windows per-user installation in LocalAppData with an uncha
 
 ## Package the exact installed image
 
+On GNU Linux x86-64, build the isolated Managed Auto trial worker from the same source revision as the desktop and embed it in the desktop executable:
+
+```sh
+cargo build --locked --release -p devworks-engine --bin devworks-trial-worker
+DEVWORKS_BUNDLED_MANAGED_WORKER="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/release/devworks-trial-worker" \
+  cargo build --locked --release -p devworks-desktop
+```
+
+The existing release manifest covers the resulting desktop executable. Within DevWorks, the approved suite revision specifies which exact cases can go to the isolated worker through `shareWithBuildWorkers` in `comparison.json`.
+
 Run the built desktop executable with `--release-evidence` to read the compiled version, source revision, target, bundled Help digest and ordered schema migration witnesses. Use the OS-signed bytes in the bundle. Include every regular file in the signed inventory. Each file carries its path, executable flag, byte length and lowercase SHA-256 digest. Sort entries by path and concatenate their exact bytes in that order to make the archive. The archive's byte length and SHA-256 digest are independently committed. Relative paths use ordinary ASCII names and a slash separator.
 
 Use the corresponding `DevWorks-<target>.manifest.json`, `DevWorks-<target>.manifest.sig` and `DevWorks-<target>.bundle` assets on the published `v<version>` release. The format 1 manifest binds the product `SceneWorks/DevWorks`, release ID, tag, source build, target, owner, archive identity, Help digest and exact migration witnesses. The signature asset is the raw 64-byte Ed25519 signature over the manifest file. The native manifest record and its validation live in `crates/devworks-core/src/ports/update.rs`.

@@ -435,7 +435,7 @@ impl NativeTrials {
         let host = self
             .builds
             .as_ref()
-            .filter(|host| host.native && host.authority.permits_public_case(&case.case_identity()))
+            .filter(|host| host.native)
             .ok_or(StorageError::ViewUnavailable)?;
         let project = project(ctx, self.store.as_ref())?;
         let task = host.authority.bind(
@@ -497,6 +497,12 @@ impl NativeTrials {
                 }
             })
             .await?;
+        if !host
+            .authority
+            .permits_managed_case(&evaluator, &case.case_identity())
+        {
+            return Err(StorageError::ViewUnavailable);
+        }
         let campaign = campaign(ctx, &controls.id);
         let (source, routing, current_preparation) = self
             .managed_assignments
@@ -930,7 +936,7 @@ impl NativeTrials {
             let mut arm = controls.clone();
             arm.id = id.clone();
             arm.subject_field = SubjectField::Build;
-            arm.revision = host.authority.revision(role).revision;
+            arm.revision = host.authority.revision(role)?.revision;
             arms.push((arm, Some(bound), None));
         }
         self.begin_arms(ctx, arms, case, repetitions, None).await?;
@@ -1299,7 +1305,7 @@ impl NativeTrials {
                     .builds
                     .as_ref()
                     .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
-                if host.authority.revision(bound.role).revision != m.arm.revision {
+                if host.authority.revision(bound.role)?.revision != m.arm.revision {
                     return Err(StorageError::ScopeDenied);
                 }
                 host.open(

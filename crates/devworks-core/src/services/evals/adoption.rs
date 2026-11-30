@@ -574,10 +574,8 @@ fn measurement_matches(
         && cases.len() == suite.case_projects.len()
         && suite.case_projects.values().all(|approved| {
             cases.iter().any(|case| {
-                (!matches!(
-                    definition.subject.subject.kind,
-                    crate::protocol::records::EvalSubjectKind::Build
-                ) || approved.share_with_build_workers)
+                (!requires_worker_sharing(&definition.subject.subject)
+                    || approved.share_with_build_workers)
                     && case.case_identity.as_ref() == Some(&approved.case_identity)
                     && approved.snapshot.as_ref() == Some(&case.snapshot)
                     && approved.fixture.as_ref() == Some(&case.fixture)
@@ -641,10 +639,7 @@ pub fn authorize_trial_case(
         };
         if binding == Some(&suite.measurement.binding()?)
             && suite.case_projects.values().any(|approved| {
-                (!matches!(
-                    subject.kind,
-                    crate::protocol::records::EvalSubjectKind::Build
-                ) || approved.share_with_build_workers)
+                (!requires_worker_sharing(subject) || approved.share_with_build_workers)
                     && &approved.case_identity == case
                     && approved.snapshot.as_ref() == Some(snapshot)
                     && approved.fixture.as_ref() == Some(fixture)
@@ -657,6 +652,13 @@ pub fn authorize_trial_case(
     Err(StorageError::InvalidRecord(
         "trial case or scorer is outside the approved measurement".into(),
     ))
+}
+
+fn requires_worker_sharing(subject: &EvalSubjectRef) -> bool {
+    matches!(
+        subject.kind,
+        crate::protocol::records::EvalSubjectKind::Build
+    ) || super::managed_profile::measures_managed_auto(subject)
 }
 
 pub fn attach_contrast(

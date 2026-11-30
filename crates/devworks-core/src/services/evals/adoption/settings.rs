@@ -266,7 +266,7 @@ pub fn validate_managed_measurement(
                     && c.snapshot.as_ref() == Some(&key.snapshot)
                     && c.fixture.as_ref() == Some(fixture)
                     && match paired {
-                        Some((scorer, _)) => c.permits(check, scorer),
+                        Some((scorer, _)) => c.share_with_build_workers && c.permits(check, scorer),
                         None => c.project == key.project,
                     }
             })

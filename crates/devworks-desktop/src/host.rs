@@ -518,6 +518,8 @@ async fn compose(
         .with_store(&*store),
     );
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
+    runtime_config.managed_worker =
+        crate::build_evaluation::bundled_managed_worker(config.running_image.clone());
     runtime_config.managed_profiles = Some(Arc::new(
         devworks_adapters::storage::sqlite::managed_profiles::SqliteManagedProfiles::new(
             config.data_root.clone(),
@@ -805,6 +807,7 @@ async fn compose(
     };
     // Recovery and every required consumer start here, before any request below is admitted.
     let runtime = Arc::new(boot(composition).await.map_err(StartError::Boot)?);
+    runtime.attach_suite_managed_runtime();
     let web = runtime
         .web()
         .cloned()

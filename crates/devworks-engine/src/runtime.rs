@@ -342,6 +342,7 @@ impl std::fmt::Debug for StartupAdmission {
 pub struct RuntimeConfig {
     pub managed_profiles:
         Option<Arc<dyn devworks_core::services::evals::managed_profile::ProfileStores>>,
+    pub managed_worker: Option<Arc<crate::trials::build::BundledManagedWorker>>,
     pub startup_admission: Option<StartupAdmission>,
     /// The native desktop adapter. It remains registered when an OS permission is missing so
     /// inspect can report the actual capability state.
@@ -436,6 +437,7 @@ impl RuntimeConfig {
         Self {
             desktop: None,
             managed_profiles: None,
+            managed_worker: None,
             dispatcher: DispatcherConfig::new(owner),
             purge: None,
             workspace_archives: None,
@@ -1034,8 +1036,12 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     let eval_service = Arc::new(
         EvalService::new(ids.clone(), clock.clone()).with_recorded_artifacts(artifacts.clone()),
     );
-    let suite_worker =
-        crate::evals::runs::Worker::new(store.clone(), artifacts.clone(), eval_service.clone());
+    let suite_worker = crate::evals::runs::Worker::new(
+        store.clone(),
+        artifacts.clone(),
+        eval_service.clone(),
+        config.managed_worker.clone(),
+    );
     consumers.push(suite_worker.consumer());
     let suite_git = suite_git_transport.and_then(|files| {
         let git = devworks_core::services::process::executables::PathExecutables::from_settings(
@@ -3133,12 +3139,9 @@ impl Runtime {
         self.suite_worker.install_builds(source)
     }
 
-    /// Install the trusted host's verified managed worker source.
-    pub fn install_suite_managed_source(
-        self: &Arc<Self>,
-        source: Arc<dyn crate::evals::runs::SuiteManagedSource>,
-    ) -> bool {
-        self.suite_worker.install_managed(self, source)
+    /// Enable a configured worker to create its private runtime profile after boot.
+    pub fn attach_suite_managed_runtime(self: &Arc<Self>) {
+        self.suite_worker.attach_managed_runtime(self);
     }
 
     pub fn rubric_reviews(&self) -> crate::evals::rubric::RubricReviews {

@@ -32,7 +32,7 @@ pub struct SuiteCriteria {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SuiteCaseProject {
     /// The approved suite explicitly releases this exact case's public task and
-    /// disposable fixture to untrusted development-build workers. Historical cases are private.
+    /// disposable fixture to an isolated worker process. Historical cases are private.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_with_build_workers: bool,
     pub project: ProjectId,

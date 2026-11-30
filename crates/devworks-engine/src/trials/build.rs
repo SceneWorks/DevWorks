@@ -3,13 +3,88 @@
 use super::{worker, *};
 use devworks_core::{
     context::InvocationContext,
-    ports::storage::ApplicationStore,
-    protocol::ProjectId,
+    ports::storage::{ApplicationStore, StorageError},
+    protocol::{ProjectId, provider::ArtifactRef},
     services::{artifacts::ArtifactService, evals::trial::BuildEvidence},
 };
-use std::{io::Read, pin::Pin, time::Duration};
+use std::{borrow::Cow, io::Read, pin::Pin, time::Duration};
 
 pub use devworks_core::services::evals::builds::{AuthorizedPair, ReleaseImage, ReleasePair};
+
+/// The desktop supplies the executable bytes embedded by its own build. Suite
+/// records may select case inputs and an assignment, but cannot choose a worker.
+pub struct BundledManagedWorker {
+    evaluator: Digest,
+    image: ReleaseImage,
+    bytes: Cow<'static, [u8]>,
+    boundary: Arc<dyn devworks_core::ports::build_trials::ExecutionBoundary>,
+}
+
+impl std::fmt::Debug for BundledManagedWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundledManagedWorker")
+            .field("evaluator", &self.evaluator)
+            .field("image", &self.image)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BundledManagedWorker {
+    pub fn new(
+        evaluator: Digest,
+        source_commit: &str,
+        bytes: Cow<'static, [u8]>,
+        boundary: Arc<dyn devworks_core::ports::build_trials::ExecutionBoundary>,
+    ) -> Self {
+        let image = ReleaseImage {
+            source_commit: source_commit.to_owned(),
+            revision: devworks_core::services::evals::trial::SubjectRevision {
+                revision: devworks_core::protocol::Revision::new(1).expect("worker revision"),
+                content: sha256_hex(&bytes).try_into().expect("SHA-256"),
+            },
+            byte_length: bytes.len() as u64,
+            media_type: "application/octet-stream".into(),
+        };
+        Self {
+            evaluator,
+            image,
+            bytes,
+            boundary,
+        }
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        store: &dyn ApplicationStore,
+        artifacts: &ArtifactService,
+        ctx: &InvocationContext,
+    ) -> Result<(BuildTrials, ArtifactRef), StorageError> {
+        use devworks_core::services::artifacts::evidence::EvidenceFailure;
+        use devworks_core::services::evals::trial::BuildArm;
+        let project = ctx.project_id().cloned().ok_or(StorageError::ScopeDenied)?;
+        let authority =
+            AuthorizedPair::for_bundled_worker(project, self.evaluator.clone(), self.image.clone())
+                .map_err(|error| StorageError::InvalidRecord(error.into()))?;
+        let artifact = artifacts
+            .publish_build_image(
+                store,
+                ctx,
+                &authority,
+                BuildArm::Candidate,
+                &mut &self.bytes[..],
+            )
+            .map_err(|error| match error {
+                EvidenceFailure::Storage(error) => error,
+                EvidenceFailure::Refused(reason) => StorageError::InvalidRecord(format!(
+                    "Could not retain the bundled worker: {reason:?}"
+                )),
+            })?;
+        Ok((
+            BuildTrials::native(authority, self.boundary.clone()),
+            artifact,
+        ))
+    }
+}
 
 /// The built-in diagnostic case is available without access to any real project content.
 pub fn public_case() -> Result<FrozenTrial, &'static str> {

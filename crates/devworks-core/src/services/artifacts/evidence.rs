@@ -151,8 +151,8 @@ impl ArtifactService {
         )?)
     }
 
-    /// Retain only the specific project, role and image named in the verified
-    /// release selection. The storage owner still enforces the configured project
+    /// Retain only the specific project, role and image named by the host's
+    /// executable selection. The storage owner still enforces the configured project
     /// quota and existing ordinary uploads use their unchanged file-size policy.
     pub fn publish_build_image(
         &self,
@@ -163,13 +163,18 @@ impl ArtifactService {
         input: &mut dyn Read,
     ) -> Result<ArtifactRef, EvidenceFailure> {
         let project = authority.project();
-        let pin = authority.image(role);
+        let pin = authority
+            .image(role)
+            .ok_or(EvidenceFailure::Storage(StorageError::ScopeDenied))?;
         let authorized = read_snapshot(store, &ReadOptions::default(), |s| {
             Ok(ctx.project_id() == Some(project)
                 && ctx.root_id().is_none()
                 && ctx.principal_kind() == crate::context::PrincipalKind::Human
                 && ctx.store_id() == &s.stamp().store_id
                 && ctx.restore_epoch().get() == s.stamp().restore_epoch
+                && authority
+                    .bundled_evaluator()
+                    .is_none_or(|expected| s.running_image().as_ref() == Some(expected))
                 && s.actors().actor_kind(ctx.principal())?
                     == Some(crate::context::PrincipalKind::Human)
                 && s.projects()
