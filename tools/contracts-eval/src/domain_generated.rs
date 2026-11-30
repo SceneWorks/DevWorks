@@ -14635,6 +14635,8 @@ pub struct EvalSuiteRunPolicy {
     pub repetitions: Counter,
     pub max_tokens: Counter,
     pub limit_micro_usd: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_assignment_id: Option<AssignmentId>,
 }
 impl Check for EvalSuiteRunPolicy {
     fn check(&self) -> Result<(), String> {
@@ -14647,8 +14649,28 @@ impl Check for EvalSuiteRunPolicy {
         self.repetitions.check()?;
         self.max_tokens.check()?;
         self.limit_micro_usd.check()?;
+        self.managed_assignment_id.check()?;
         super::domain_rules::record(
             "EvalSuiteRunPolicy",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunPolicyStatus {
+    pub revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<EvalSuiteRunPolicy>,
+}
+impl Check for EvalSuiteRunPolicyStatus {
+    fn check(&self) -> Result<(), String> {
+        self.revision.check()?;
+        self.policy.check()?;
+        super::domain_rules::record(
+            "EvalSuiteRunPolicyStatus",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -24476,6 +24498,9 @@ pub enum DomainQuery {
     #[serde(rename = "mcp_server.clients")]
     McpServerClients { page: PageRequest },
     #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_policy")]
+    EvalsSuiteRunPolicy { project_id: ProjectId, suite_id: Id },
+    #[schemars(extend("x-since" = 41))]
     #[serde(rename = "evals.suite_run_estimate")]
     EvalsSuiteRunEstimate {
         project_id: ProjectId,
@@ -24747,6 +24772,7 @@ impl DomainQuery {
             Self::MaintenanceInspect { .. } => "maintenance.inspect",
             Self::McpServerStatus { .. } => "mcp_server.status",
             Self::McpServerClients { .. } => "mcp_server.clients",
+            Self::EvalsSuiteRunPolicy { .. } => "evals.suite_run_policy",
             Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
             Self::EvalsSuiteRun { .. } => "evals.suite_run",
             Self::EvalsResults { .. } => "evals.results",
@@ -26042,6 +26068,13 @@ impl Check for DomainQuery {
             Self::McpServerClients { page } => {
                 page.check()?;
             }
+            Self::EvalsSuiteRunPolicy {
+                project_id,
+                suite_id,
+            } => {
+                project_id.check()?;
+                suite_id.check()?;
+            }
             Self::EvalsSuiteRunEstimate {
                 project_id,
                 suite_id,
@@ -26740,6 +26773,9 @@ impl Revisioned for DomainQuery {
                 Err("operation predates its introduction".into())
             }
             Self::MaintenanceInspect { .. } if revision < 34 && alias.is_none() => {
+                Err("operation predates its introduction".into())
+            }
+            Self::EvalsSuiteRunPolicy { .. } if revision < 41 && alias.is_none() => {
                 Err("operation predates its introduction".into())
             }
             Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {
@@ -28956,6 +28992,8 @@ pub enum DomainCommand {
         repetitions: Counter,
         max_tokens: Counter,
         limit_micro_usd: Counter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed_assignment_id: Option<AssignmentId>,
     },
     #[serde(rename = "evals.grade")]
     EvalsGrade {
@@ -31404,6 +31442,7 @@ impl Check for DomainCommand {
                 repetitions,
                 max_tokens,
                 limit_micro_usd,
+                managed_assignment_id,
             } => {
                 project_id.check()?;
                 suite_id.check()?;
@@ -31414,6 +31453,7 @@ impl Check for DomainCommand {
                 repetitions.check()?;
                 max_tokens.check()?;
                 limit_micro_usd.check()?;
+                managed_assignment_id.check()?;
             }
             Self::EvalsGrade { session_id, suite } => {
                 session_id.check()?;
@@ -33023,6 +33063,9 @@ pub enum OperationResult {
     #[serde(rename = "artifacts.tag")]
     ArtifactsTag { value: MutationSummary },
     #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_policy")]
+    EvalsSuiteRunPolicy { value: EvalSuiteRunPolicyStatus },
+    #[schemars(extend("x-since" = 41))]
     #[serde(rename = "evals.suite_run_estimate")]
     EvalsSuiteRunEstimate { value: EvalSuiteRunEstimate },
     #[schemars(extend("x-since" = 41))]
@@ -33565,6 +33608,7 @@ impl OperationResult {
             Self::TasksPrioritize { .. } => "tasks.prioritize",
             Self::TasksSetFeature { .. } => "tasks.set_feature",
             Self::ArtifactsTag { .. } => "artifacts.tag",
+            Self::EvalsSuiteRunPolicy { .. } => "evals.suite_run_policy",
             Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
             Self::EvalsStartSuiteRun { .. } => "evals.start_suite_run",
             Self::EvalsSuiteRun { .. } => "evals.suite_run",
@@ -33986,6 +34030,7 @@ impl Check for OperationResult {
             Self::TasksPrioritize { value } => value.check()?,
             Self::TasksSetFeature { value } => value.check()?,
             Self::ArtifactsTag { value } => value.check()?,
+            Self::EvalsSuiteRunPolicy { value } => value.check()?,
             Self::EvalsSuiteRunEstimate { value } => value.check()?,
             Self::EvalsStartSuiteRun { value } => value.check()?,
             Self::EvalsSuiteRun { value } => value.check()?,
@@ -34428,6 +34473,9 @@ impl Revisioned for OperationResult {
                 Err("operation result predates its introduction".into())
             }
             Self::MaintenanceScheduledPrune { .. } if revision < 34 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunPolicy { .. } if revision < 41 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
             Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {

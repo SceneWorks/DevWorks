@@ -8505,6 +8505,16 @@
             "limitMicroUsd": {
               "$ref": "#/$defs/Counter"
             },
+            "managedAssignmentId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Id"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "maxTokens": {
               "$ref": "#/$defs/Counter"
             },
@@ -13243,6 +13253,28 @@
             "page"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.suite_run_policy",
+              "type": "string"
+            },
+            "projectId": {
+              "$ref": "#/$defs/Id"
+            },
+            "suiteId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId",
+            "suiteId"
+          ],
+          "type": "object",
+          "x-since": 41
         },
         {
           "additionalProperties": false,

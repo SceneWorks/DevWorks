@@ -407,6 +407,86 @@ fn package_suite_approval_versions_history_and_project_enablement() {
     assert_eq!(a.registry(), registry);
     assert_eq!(digest_of(&a.record("suite-pack")), digest_of(&installed));
 
+    // The recorded package run requires no provider or Git host. It freezes the exact approved
+    // version, then grades a terminal source from the selected project through the usual gateway.
+    let session_id = super::id("package-eval-session");
+    let session = session_id.clone();
+    write(&*a.store, move |tx| {
+        let user = ActorId(super::id("user-a"));
+        tx.sessions()
+            .insert_session(&devworks_core::ports::storage::StoredSession {
+                id: session,
+                conversation_id: super::id("package-eval-conversation"),
+                agent_id: user.clone(),
+                project_id: Some(ProjectId(super::id("project-a"))),
+                root_id: None,
+                title: "Recorded package session".into(),
+                context_epoch: 0,
+                revision: 1,
+                created_by: user.clone(),
+                created_at_ms: 1,
+                closed_at_ms: Some(2),
+                closed_by: Some(user),
+                next_sequence: 1,
+                checkpoint_sequence: 0,
+            })
+    })
+    .unwrap();
+    let mut run_request = json!({"projectId":"project-a","suiteId":id,"suiteRevision":"1",
+        "modelId":"unused-for-recorded-suite","repetitions":"1","maxTokens":"128"});
+    let estimate = query(
+        &a,
+        &a.user,
+        "evals.suite_run_estimate",
+        41,
+        run_request.clone(),
+    )
+    .unwrap();
+    assert_eq!(estimate["package"], approved["packageOrigin"]);
+    assert_eq!(estimate["expectedRecordedRuns"], "1", "{estimate}");
+    assert_eq!(estimate["expectedTrials"], "0");
+    assert_eq!(estimate["estimatedMicroUsd"], "0");
+    run_request["expectedEstimate"] = estimate["fingerprint"].clone();
+    let run = match command(&a, &a.user, "evals.start_suite_run", 41, run_request) {
+        DomainCommandReply::Recorded { receipt, .. } => match receipt.decision {
+            DomainDecision::Accepted { operation_id } => operation_id.0,
+            other => panic!("package suite run denied: {other:?}"),
+        },
+        other => panic!("package suite run not recorded: {other:?}"),
+    };
+    let report = a.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = query(
+                    &a,
+                    &a.user,
+                    "evals.suite_run",
+                    41,
+                    json!({"projectId":"project-a","runId":run}),
+                )
+                .unwrap();
+                if !matches!(view["state"].as_str(), Some("Queued" | "Running")) {
+                    break view;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(report["state"], "Complete", "{report}");
+    assert_eq!(report["recordedReportIds"].as_array().unwrap().len(), 1);
+    assert_eq!(report["usage"]["attempts"], "0");
+    let recorded = query(
+        &a,
+        &a.user,
+        "evals.results",
+        1,
+        json!({"sessionId":session_id, "page":{"limit":8}}),
+    )
+    .unwrap();
+    assert_eq!(recorded["items"][0]["suite"]["revision"], "1");
+
     assert_eq!(
         refused(command(
             &a,

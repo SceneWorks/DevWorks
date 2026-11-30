@@ -199,6 +199,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
         Answer::PaidAfter(FINISH, release_paid.clone()),
+        Answer::Refuse,
     ]);
     runtime().block_on(async {
         let mut ports = job_ports(&f, wire.clone());
@@ -298,11 +299,14 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         });
         assert_eq!(attempts.len(), 2);
         assert_eq!(wire.requests().len(), 3);
+        let policy_query = json!({"projectId":"project-a","suiteId":"paid-suite"});
+        assert_eq!(query(&f, &app, runs::POLICY, policy_query.clone()), json!({"revision":"1"}));
         let policy = job_command(&f, &app, runs::CONFIGURE, "proposal-suite-policy", REVISION, json!({
             "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"1","enabled":true,
             "autoRunProposals":true,"modelId":"watch-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"128"
         }));
         assert_eq!(policy["revision"], "2");
+        assert_eq!(query(&f, &app, runs::POLICY, policy_query), policy);
         let proposal_id = stage_role_proposal(&f, &app, "suite-settings-proposal",
             "Review the approved case fixture and then report the answer.");
         let linked_run = wait_proposal_run(&f, &proposal_id).await;
@@ -338,6 +342,40 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert_eq!(paused["usage"]["estimatedMicroUsd"], "128", "{paused}");
         assert_eq!(paused["usage"]["reservedMicroUsd"], "0", "{paused}");
         assert_eq!(wire.requests().len(), 5);
+
+        job_command(&f, &app, runs::CONFIGURE, "proposal-missing-model-policy", REVISION, json!({
+            "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"3","enabled":true,
+            "autoRunProposals":true,"modelId":"missing-model","repetitions":"1","maxTokens":"128","limitMicroUsd":"256"
+        }));
+        let proposal_id = stage_role_proposal(&f, &app, "suite-settings-missing",
+            "Review this suite fixture using the proposed instruction without a current model.");
+        let run = wait_proposal_run(&f, &proposal_id).await;
+        let unavailable = wait_eval(&f, &app, &run).await;
+        assert_eq!(unavailable["state"], "Unavailable", "{unavailable}");
+        assert_eq!(unavailable["trigger"]["proposalId"], proposal_id);
+        assert_eq!(unavailable["usage"]["attempts"], "0");
+        assert!(unavailable["detail"].as_str().unwrap().contains("model is unavailable"), "{unavailable}");
+        assert_eq!(wire.requests().len(), 5);
+
+        let mut args = json!({"projectId":"project-a","suiteId":"paid-suite","suiteRevision":"1",
+            "modelId":"watch-model","repetitions":"1","maxTokens":"128"});
+        let estimate = query(&f, &app, runs::ESTIMATE, args.clone());
+        args["expectedEstimate"] = estimate["fingerprint"].clone();
+        args["kind"] = json!(runs::START);
+        let frame = json!({"protocol":PROTOCOL,"mode":"Command","requestKey":"suite-refusal",
+            "schemaRevision":REVISION,"body":args});
+        let run = match app.command(&f.user, runs::START, frame.to_string().as_bytes()).unwrap() {
+            CommandReply::Recorded { receipt, .. } => match receipt.decision {
+                DomainDecision::Accepted { operation_id } => operation_id.0,
+                other => panic!("suite refusal fixture command decision {other:?}"),
+            },
+            other => panic!("suite refusal fixture command reply {other:?}"),
+        };
+        let refused = wait_eval(&f, &app, &run).await;
+        assert_eq!(refused["state"], "Unavailable", "{refused}");
+        assert_eq!(refused["trialIds"].as_array().unwrap().len(), 1, "{refused}");
+        assert!(refused["detail"].as_str().unwrap().contains("0 of 1"), "{refused}");
+        assert_eq!(wire.requests().len(), 6);
         app.shutdown().await;
     });
 }

@@ -15,7 +15,7 @@ use devworks_core::ports::storage::*;
 use devworks_core::protocol::provider::{ArtifactRef, Digest};
 use devworks_core::protocol::records::{EvalSubjectKind, EvalSuiteRunState, EvalSuiteRunTrigger};
 use devworks_core::protocol::results::OperationResult;
-use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::protocol::{AssignmentId, Id, ProjectId};
 use devworks_core::services::artifacts::ArtifactService;
 use devworks_core::services::effect::{EffectOutcome, JournaledEffect};
 use devworks_core::services::evals::comparison::{
@@ -24,7 +24,7 @@ use devworks_core::services::evals::comparison::{
 use devworks_core::services::evals::{
     EvalService, rubric,
     runs::{self, Run, Selection, Terminal},
-    trial::{TrialReceipt, load_step},
+    trial::{BuildArm, TrialReceipt, load_step},
 };
 use devworks_core::services::router::InferenceRouter;
 use devworks_core::services::usage::host::AttemptCustody;
@@ -49,6 +49,7 @@ pub(crate) struct Worker {
     live: OnceLock<Live>,
     service: OnceLock<Arc<runs::Service>>,
     builds: OnceLock<Arc<dyn SuiteBuildSource>>,
+    managed: OnceLock<ManagedSource>,
 }
 
 struct Live {
@@ -66,6 +67,23 @@ pub trait SuiteBuildSource: Send + Sync {
     ) -> Result<(BuildTrials, [ArtifactRef; 2]), StorageError>;
 }
 
+/// A trusted host can select a previously verified managed worker for the exact approved
+/// trial case. The native comparison still verifies the signature-bound case and artifact.
+pub trait SuiteManagedSource: Send + Sync {
+    fn prepare(
+        &self,
+        trial: &InvocationContext,
+        proposal: &Id,
+        assignment: &AssignmentId,
+        case: &Digest,
+    ) -> Result<(BuildTrials, (BuildArm, ArtifactRef)), StorageError>;
+}
+
+struct ManagedSource {
+    runtime: std::sync::Weak<crate::Runtime>,
+    source: Arc<dyn SuiteManagedSource>,
+}
+
 impl Worker {
     pub(crate) fn new(
         store: Arc<dyn ApplicationStore>,
@@ -79,6 +97,7 @@ impl Worker {
             live: OnceLock::new(),
             service: OnceLock::new(),
             builds: OnceLock::new(),
+            managed: OnceLock::new(),
         })
     }
 
@@ -88,6 +107,19 @@ impl Worker {
 
     pub(crate) fn install_builds(&self, source: Arc<dyn SuiteBuildSource>) -> bool {
         self.builds.set(source).is_ok()
+    }
+
+    pub(crate) fn install_managed(
+        &self,
+        runtime: &Arc<crate::Runtime>,
+        source: Arc<dyn SuiteManagedSource>,
+    ) -> bool {
+        self.managed
+            .set(ManagedSource {
+                runtime: Arc::downgrade(runtime),
+                source,
+            })
+            .is_ok()
     }
 
     pub(crate) fn install(
@@ -149,6 +181,9 @@ impl Worker {
         } else {
             Run::from_operation(operation)?
         };
+        if let Some(saved) = self.load(operation)? {
+            return Ok(saved);
+        }
         let mut end = Terminal {
             state: EvalSuiteRunState::Complete,
             trial_ids: Vec::new(),
@@ -236,6 +271,7 @@ impl Worker {
                 .measure_proposal(run, ctx, trials, &judges, prepared, custody, cancel, end)
                 .await;
         }
+        let mut quality = TrialQuality::default();
         for case in &prepared.cases {
             let arm = TrialArm {
                 id: identity("suite-arm", &json!([run.id, &case.path]))?,
@@ -259,7 +295,7 @@ impl Worker {
                 if custody.paused.load(Ordering::SeqCst) {
                     return Err(StorageError::Cancelled);
                 }
-                end.trial_ids.push(receipt.id.clone());
+                quality.record(&receipt, end);
                 let outputs = self
                     .outputs(&run.plan.request.project_id, &[&receipt])
                     .await?;
@@ -277,6 +313,7 @@ impl Worker {
                     .await?;
             }
         }
+        quality.finish(end);
         Ok(())
     }
 
@@ -296,23 +333,34 @@ impl Worker {
         end: &mut Terminal,
     ) -> Result<(), StorageError> {
         let binding = run.proposal.as_ref().ok_or(StorageError::ScopeDenied)?;
-        if matches!(binding.kind, runs::ProposalSourceKind::Settings)
+        let managed = if matches!(binding.kind, runs::ProposalSourceKind::Settings)
             && matches!(binding.change.subject.kind, EvalSubjectKind::Routing)
             && binding.change.subject.name.0 == devworks_core::settings::catalog::MANAGED_AUTO_KEY
         {
-            let assignment = binding.assignment.clone().ok_or_else(|| unavailable(
+            let assignment = run.managed_assignment_id.clone().ok_or_else(|| unavailable(
                 "Managed Auto evaluation needs a live source assignment. The proposal has no bound assignment.",
             ))?;
             let owner = ctx.clone();
+            let selected = assignment.clone();
             store::read(&self.store, move |read| {
                 devworks_core::services::evals::managed_profile::assignment::FrozenAssignment::capture(
-                    read, &owner, &assignment,
+                    read, &owner, &selected,
                 ).map(|_| ()).map_err(|_| unavailable("Managed Auto evaluation's bound assignment is no longer eligible."))
             }).await?;
-            return Err(unavailable(
+            let source = self.managed.get().ok_or_else(|| unavailable(
                 "Managed Auto evaluation needs a qualified signed worker grant for the suite's exact public cases.",
-            ));
-        }
+            ))?;
+            let runtime = source
+                .runtime
+                .upgrade()
+                .ok_or(StorageError::ViewUnavailable)?;
+            trials = trials.with_managed_runtime(&runtime).ok_or_else(|| {
+                unavailable("Managed Auto evaluation needs the native isolated profile factory.")
+            })?;
+            Some((source.source.clone(), assignment))
+        } else {
+            None
+        };
         let scope = binding.policy_scope()?;
         let owner = ctx
             .clone()
@@ -324,6 +372,7 @@ impl Worker {
         let mut settings = None;
         let mut cases = Vec::new();
         let mut images = None;
+        let mut quality = TrialQuality::default();
         if matches!(binding.kind, runs::ProposalSourceKind::ApplicationUpdate) {
             let source = self
                 .builds
@@ -346,34 +395,75 @@ impl Worker {
                 "suite-case",
                 &json!([case.path, case.frozen.case_identity()]),
             )?;
-            let arm_ids = begin_pair(
-                &trials,
-                run,
-                binding,
-                ctx,
-                &owner,
-                &case,
-                &measurement,
-                images.as_ref(),
-            )
-            .await?;
+            let (case_trials, arm_ids) = if let Some((source, assignment)) = &managed {
+                let (source, assignment_for_port, proposal, owner, identity) = (
+                    source.clone(),
+                    assignment.clone(),
+                    binding.proposal.clone(),
+                    ctx.clone(),
+                    case.frozen.case_identity(),
+                );
+                let (builds, task) = tokio::task::spawn_blocking(move || {
+                    source.prepare(&owner, &proposal, &assignment_for_port, &identity)
+                })
+                .await
+                .map_err(|_| unavailable("signed managed worker preparation failed"))??;
+                let qualified = trials.clone().with_builds(builds);
+                let arm = TrialArm {
+                    id: identity_for_managed_arm(run, &case)?,
+                    // The managed owner resolves the exact Settings proposal itself.
+                    subject: binding.proposal.clone(),
+                    revision: binding.revision.clone(),
+                    subject_field: SubjectField::Model,
+                    instructions: String::new(),
+                    model: run.plan.request.model_id.clone(),
+                    max_tokens: run.plan.request.max_tokens,
+                    temperature: None,
+                    check_id: case.check.clone(),
+                    measurement_binding: Some(measurement.clone()),
+                };
+                let ids = qualified
+                    .begin_managed_pair(
+                        ctx,
+                        arm,
+                        assignment.clone(),
+                        task,
+                        &case.frozen,
+                        run.plan.request.repetitions,
+                    )
+                    .await?;
+                (qualified, ids)
+            } else {
+                let arm_ids = begin_pair(
+                    &trials,
+                    run,
+                    binding,
+                    ctx,
+                    &owner,
+                    &case,
+                    &measurement,
+                    images.as_ref(),
+                )
+                .await?;
+                (trials.clone(), arm_ids)
+            };
             for repetition in 1..=run.plan.request.repetitions {
                 self.check_next(custody, cancel).await?;
-                let baseline = trials
+                let baseline = case_trials
                     .repetition_with_source(ctx, &owner, &arm_ids[0], repetition, cancel.clone())
                     .await?;
                 if custody.paused.load(Ordering::SeqCst) {
                     return Err(StorageError::Cancelled);
                 }
-                end.trial_ids.push(baseline.id.clone());
+                quality.record(&baseline, end);
                 self.check_next(custody, cancel).await?;
-                let candidate = trials
+                let candidate = case_trials
                     .repetition_with_source(ctx, &owner, &arm_ids[1], repetition, cancel.clone())
                     .await?;
                 if custody.paused.load(Ordering::SeqCst) {
                     return Err(StorageError::Cancelled);
                 }
-                end.trial_ids.push(candidate.id.clone());
+                quality.record(&candidate, end);
                 settings.get_or_insert(baseline.settings.clone());
                 let outputs = self.outputs(project, &[&baseline, &candidate]).await?;
                 selections.extend(
@@ -405,6 +495,10 @@ impl Worker {
                     CaseOrigin::Independent
                 },
             });
+        }
+        quality.finish(end);
+        if matches!(end.state, EvalSuiteRunState::Unavailable) {
+            return Ok(());
         }
         let frozen = FrozenMeasurement {
             suite: prepared.suite,
@@ -665,13 +759,6 @@ impl Worker {
         let step = custody.clone();
         store::write(&self.store, WriteOptions::host_state(), move |tx| {
             step.qualify(tx)?;
-            if let Some(limit) = step.run.plan.request.limit_micro_usd {
-                let usage = runs::usage_summary(tx.usage(), &step.run.usage_session())?;
-                if usage.spent_micro_usd.get() >= limit {
-                    step.paused.store(true, Ordering::SeqCst);
-                    return Err(StorageError::Cancelled);
-                }
-            }
             Ok(())
         })
         .await
@@ -802,6 +889,42 @@ async fn begin_pair(
     ids.try_into().map_err(|_| StorageError::ScopeDenied)
 }
 
+#[derive(Default)]
+struct TrialQuality {
+    usable: usize,
+    unavailable: usize,
+    reason: Option<String>,
+}
+impl TrialQuality {
+    fn record(&mut self, receipt: &TrialReceipt, end: &mut Terminal) {
+        end.trial_ids.push(receipt.id.clone());
+        if receipt.isolation_verified && receipt.unavailable.is_none() && receipt.passed.is_some() {
+            self.usable += 1;
+        } else {
+            self.unavailable += 1;
+            self.reason.get_or_insert_with(|| {
+                receipt.unavailable.clone().unwrap_or_else(|| {
+                    "A trial did not supply an isolated, gradable observation.".into()
+                })
+            });
+        }
+    }
+
+    fn finish(self, end: &mut Terminal) {
+        if self.usable == 0 {
+            end.state = EvalSuiteRunState::Unavailable;
+        }
+        if let Some(reason) = self.reason {
+            end.detail = Some(format!(
+                "{} of {} trials produced usable observations. {}",
+                self.usable,
+                self.usable + self.unavailable,
+                reason
+            ));
+        }
+    }
+}
+
 struct Case {
     path: String,
     check: Id,
@@ -843,6 +966,10 @@ fn resource_bytes(
                 ExactReadRefusal::Storage(error) => error,
             }
         })
+}
+
+fn identity_for_managed_arm(run: &Run, case: &Case) -> Result<Id, StorageError> {
+    identity("suite-managed-arm", &json!([run.id, case.path]))
 }
 
 fn identity(prefix: &str, payload: &serde_json::Value) -> Result<Id, StorageError> {

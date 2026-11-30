@@ -14544,6 +14544,8 @@ pub struct EvalSuiteRunPolicy {
     pub repetitions: Counter,
     pub max_tokens: Counter,
     pub limit_micro_usd: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_assignment_id: Option<AssignmentId>,
 }
 impl Check for EvalSuiteRunPolicy {
     fn check(&self) -> Result<(), String> {
@@ -14556,8 +14558,28 @@ impl Check for EvalSuiteRunPolicy {
         self.repetitions.check()?;
         self.max_tokens.check()?;
         self.limit_micro_usd.check()?;
+        self.managed_assignment_id.check()?;
         crate::protocol::rules::record(
             "EvalSuiteRunPolicy",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunPolicyStatus {
+    pub revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<EvalSuiteRunPolicy>,
+}
+impl Check for EvalSuiteRunPolicyStatus {
+    fn check(&self) -> Result<(), String> {
+        self.revision.check()?;
+        self.policy.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunPolicyStatus",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())

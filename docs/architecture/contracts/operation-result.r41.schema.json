@@ -9438,6 +9438,16 @@
         "limitMicroUsd": {
           "$ref": "#/$defs/Counter"
         },
+        "managedAssignmentId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "maxTokens": {
           "$ref": "#/$defs/Counter"
         },
@@ -9467,6 +9477,28 @@
         "repetitions",
         "maxTokens",
         "limitMicroUsd"
+      ],
+      "type": "object"
+    },
+    "EvalSuiteRunPolicyStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvalSuiteRunPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "revision"
       ],
       "type": "object"
     },
@@ -31435,6 +31467,24 @@
         "value"
       ],
       "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "evals.suite_run_policy",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/EvalSuiteRunPolicyStatus"
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ],
+      "type": "object",
+      "x-since": 41
     },
     {
       "additionalProperties": false,
