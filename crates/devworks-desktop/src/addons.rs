@@ -240,23 +240,34 @@ impl AddonsScreen {
                     actions.push(AddonsAction::RefreshInvocation);
                 }
             });
-            if let Some(error) = &self.invocation_error {
-                ui.label(RichText::new(error).color(theme::MUTED));
-            }
-            if let Some(failure) = &invocation.failure {
-                ui.label(RichText::new(&failure.0).color(theme::MUTED));
-            }
-            if !invocation.artifacts.0.is_empty() {
-                ui.collapsing("Returned artifacts", |ui| {
-                    for artifact in &invocation.artifacts.0 {
-                        ui.label(format!(
-                            "{} · version {} · {}",
-                            artifact.artifact_id.as_str(),
-                            artifact.version_id.as_str(),
-                            artifact.media_type,
-                        ));
-                    }
-                });
+            if self.invocation_error.is_some()
+                || invocation.failure.is_some()
+                || !invocation.artifacts.0.is_empty()
+            {
+                egui::ScrollArea::vertical()
+                    .id_salt("addon-invocation-outcome")
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(error) = &self.invocation_error {
+                            ui.label(RichText::new(error).color(theme::MUTED));
+                        }
+                        if let Some(failure) = &invocation.failure {
+                            ui.label(RichText::new(&failure.0).color(theme::MUTED));
+                        }
+                        if !invocation.artifacts.0.is_empty() {
+                            ui.collapsing("Returned artifacts", |ui| {
+                                for artifact in &invocation.artifacts.0 {
+                                    ui.label(format!(
+                                        "{} · version {} · {}",
+                                        artifact.artifact_id.as_str(),
+                                        artifact.version_id.as_str(),
+                                        artifact.media_type,
+                                    ));
+                                }
+                            });
+                        }
+                    });
             }
         }
         widgets::caption(
