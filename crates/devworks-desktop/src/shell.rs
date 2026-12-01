@@ -1430,6 +1430,11 @@ impl Shell {
             screens.remove(ScreenId::Knowledge.key());
         }
         PendingMemory {
+            restore_epoch: self
+                .client
+                .as_ref()
+                .map(Client::workspace_restore_epoch)
+                .filter(|&epoch| epoch != 0),
             conventions: screens
                 .remove(ScreenId::Conventions.key())
                 .unwrap_or_default(),
@@ -1494,7 +1499,16 @@ impl Shell {
                 screen.restore_pending(saved);
             }
         }
+        let provider_epoch_is_current = self.client.as_ref().is_some_and(|client| {
+            client.workspace_restore_epoch() == pending.restore_epoch.unwrap_or(0)
+        });
         for c in pending.commands {
+            // A restore resets provider authorization. A saved request must not enable or
+            // create a connection on the authority of an earlier workspace.
+            if c.operation == "router.configure" && !provider_epoch_is_current {
+                self.status = Some("Review and submit any pending provider changes again after restoring the workspace.".into());
+                continue;
+            }
             let slot = c.slot.clone();
             let Some(u) =
                 Unresolved::restored_dispatch(c.slot, c.label, &c.operation, c.frame, c.dispatch)

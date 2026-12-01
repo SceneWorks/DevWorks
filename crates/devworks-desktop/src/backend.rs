@@ -222,6 +222,10 @@ pub trait Backend: Send + Sync {
     fn control_epoch(&self) -> ControlEpoch {
         ControlEpoch::UNKNOWN
     }
+    /// The database restore epoch that owns this workspace's pending desktop requests.
+    fn workspace_restore_epoch(&self) -> i64 {
+        0
+    }
     fn systemone_completion(
         &self,
         _operation: &devworks_core::protocol::OperationId,
@@ -1388,6 +1392,10 @@ impl Client {
     /// its click ([`Backend::control_epoch`]).
     pub fn control_epoch(&self) -> ControlEpoch {
         self.backend.control_epoch()
+    }
+
+    pub(crate) fn workspace_restore_epoch(&self) -> i64 {
+        self.backend.workspace_restore_epoch()
     }
 
     /// Runs a multi-step task (for example: mint a ticket, hash the file, save the artifact).

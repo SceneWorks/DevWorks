@@ -10,13 +10,16 @@ use devworks_core::ports::storage::{
     ArchiveAction, ArchivePhase, Cancellation, ConfigScope, StoredWorkspaceArchive,
     WorkspaceArchive, read_snapshot,
 };
-use devworks_core::protocol::records::{McpTransport, SchemaConnection};
+use devworks_core::protocol::records::{ConnectionRecord, McpTransport, SchemaConnection};
 use devworks_core::protocol::results::{DomainDecision, OperationCompletion, OperationResult};
 use devworks_core::protocol::{CommandReply, Id};
+use devworks_core::services::router::connections::AccessError;
 use devworks_desktop::backend::Backend;
 use devworks_desktop::frame::fixture;
 use devworks_desktop::host::Engine;
+use devworks_desktop::memory::PendingCommand;
 use devworks_desktop::ops;
+use devworks_desktop::settings_ops::SettingsSlot;
 use eframe::egui::accesskit::Role;
 use rusqlite::Connection;
 use serde_json::json;
@@ -55,6 +58,35 @@ fn save_fixture_credential(backend: &dyn Backend) -> SecretRef {
     ))
     .unwrap();
     SecretRef::parse(&reference).unwrap()
+}
+
+const ARCHIVE_PROVIDER_NAME: &str = "Archive provider fixture";
+const ARCHIVE_PROVIDER_ENDPOINT: &str = "https://archive.invalid/v1";
+
+fn archive_provider(backend: &dyn Backend) -> ConnectionRecord {
+    ops::connection_records(backend.query(
+        "router.connections",
+        &ops::router_connections(backend, None),
+    ))
+    .unwrap()
+    .0
+    .into_iter()
+    .find(|connection| connection.name.0 == ARCHIVE_PROVIDER_NAME)
+    .expect("saved archive provider")
+}
+
+fn archive_provider_command(
+    backend: &dyn Backend,
+    existing: Option<&ConnectionRecord>,
+    enabled: bool,
+) -> Vec<u8> {
+    let mut input = json!({"kind":"Connection","name":ARCHIVE_PROVIDER_NAME,
+        "profile":"CompatibleChat","endpoint":ARCHIVE_PROVIDER_ENDPOINT,"enabled":enabled});
+    if let Some(existing) = existing {
+        input["connectionId"] = json!(existing.id);
+        input["expectedRevision"] = json!(existing.revision);
+    }
+    ops::router_configure(backend, serde_json::from_value(input).unwrap())
 }
 
 /// Records native MCP and database lookups without allowing an external connection.
@@ -341,6 +373,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     let boot = || {
         let mut config = config(&root.0);
         config.secrets = Some(secrets.clone());
+        config.connection_tick = None;
         Engine::start(config).unwrap()
     };
     let app = boot();
@@ -359,6 +392,17 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     );
     let old_external = save_external_credentials(b);
     check_external_credentials(&root, &app, &old_external, &secrets, true);
+    let enable = archive_provider_command(b, None, true);
+    assert!(ops::configured(b.command("router.configure", &enable)).unwrap());
+    let provider = archive_provider(b);
+    assert!(
+        app.host()
+            .runtime()
+            .connections()
+            .unwrap()
+            .access(&provider.id, None)
+            .is_ok()
+    );
     let connection = Connection::open(root.0.join("workspace.sqlite")).unwrap();
     connection.busy_timeout(Duration::from_secs(5)).unwrap();
     connection
@@ -413,6 +457,18 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     ));
     let published = destination.join(format!("devworks-backup-{}", op.0.as_str()));
     assert!(published.join("manifest.json").is_file());
+    let disable = archive_provider_command(b, Some(&provider), false);
+    assert!(ops::configured(b.command("router.configure", &disable)).unwrap());
+    let after_backup = archive_provider(b);
+    let mut memory = shell(&app, &root, Script::default()).memory();
+    memory.pending.commands.push(PendingCommand {
+        slot: SettingsSlot::Configure(1).into(),
+        label: "Turn on provider".into(),
+        operation: "router.configure".into(),
+        frame: archive_provider_command(b, Some(&after_backup), true),
+        dispatch: Default::default(),
+    });
+    memory.save(&root.memory()).unwrap();
     let bundle = root.dir("transferred-bundle");
     for child in std::fs::read_dir(&published).unwrap() {
         let child = child.unwrap();
@@ -588,6 +644,35 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         connections.resolve(&old_setting),
         Err(SecretUnavailable::NotFound)
     ));
+    let restored_provider = archive_provider(backend.as_ref());
+    assert_eq!(restored_provider.id, provider.id);
+    assert_eq!(restored_provider.revision, after_backup.revision);
+    assert_eq!(
+        restored_provider
+            .endpoint
+            .as_ref()
+            .map(|url| url.0.as_str()),
+        Some(ARCHIVE_PROVIDER_ENDPOINT)
+    );
+    assert!(matches!(
+        connections.access(&provider.id, None),
+        Err(AccessError::Disabled)
+    ));
+    let mut restored_shell = harness(shell(&reopened, &root, Script::default()), 1440.0, 900.0);
+    settle(&mut restored_shell);
+    assert_eq!(restored_shell.state().unconfirmed_count(), 0);
+    assert_eq!(
+        restored_shell.state().memory().pending.restore_epoch,
+        Some(restored.epoch)
+    );
+    assert!(matches!(
+        connections.access(&provider.id, None),
+        Err(AccessError::Disabled)
+    ));
+    drop(restored_shell);
+    let enable = archive_provider_command(backend.as_ref(), Some(&restored_provider), true);
+    assert!(ops::configured(backend.command("router.configure", &enable)).unwrap());
+    assert!(connections.access(&provider.id, None).is_ok());
     let new_setting = save_fixture_credential(backend.as_ref());
     assert!(connections.resolve(&new_setting).is_ok());
     check_external_credentials(&root, &reopened, &old_external, &secrets, false);
@@ -679,6 +764,10 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     let status = backend.workspace_archive_status().unwrap();
     assert_eq!(status.restored.unwrap().epoch, restored.epoch + 1);
     let connections = second_app.host().runtime().connections().unwrap();
+    assert!(matches!(
+        connections.access(&provider.id, None),
+        Err(AccessError::Disabled)
+    ));
     assert!(matches!(
         connections.resolve(&old_setting),
         Err(SecretUnavailable::NotFound)
