@@ -65,7 +65,9 @@ fn planning(store: &SqliteStore, full: bool) -> Result<(), StorageError> {
                 let group = group_for_task(task_index);
                 let revision = 1 + n / tasks;
                 let task_id = id(&task(task_index));
-                if revision > 1 {
+                let (operation, root_id, subject) = if revision == 1 {
+                    ("tasks.create", None, serde_json::Value::Null)
+                } else {
                     let mut item = tx.work().work(&task_id)?.ok_or_else(|| {
                         StorageError::InvalidRecord(
                             "workload task disappeared while seeding".into(),
@@ -75,19 +77,24 @@ fn planning(store: &SqliteStore, full: bool) -> Result<(), StorageError> {
                     item.title = format!("{} revision {revision}", task_id.as_str());
                     item.search_key = item.title.to_lowercase();
                     tx.work().update_work(&item, revision - 1)?;
-                }
-                let command_id = format!("w02-command-{n}");
-                let operation = if revision == 1 {
-                    "tasks.create"
-                } else {
-                    "tasks.edit"
+                    (
+                        "tasks.edit",
+                        Some(RootId(task_id.clone())),
+                        json!({
+                            "kind": "root",
+                            "id": task_id.as_str(),
+                            "dimension": "Work",
+                            "revision": revision
+                        }),
+                    )
                 };
+                let command_id = format!("w02-command-{n}");
                 let actor = tx.store().host_actor.clone();
                 tx.history().append(NewEvent {
                     id: EventId(id(&format!("w02-event-{n}"))),
                     actor,
                     project_id: Some(ProjectId(id(&project_for_group(group)))),
-                    root_id: Some(RootId(task_id.clone())),
+                    root_id,
                     operation_id: None,
                     aggregate_kind: "command".into(),
                     aggregate_id: command_id.clone(),
@@ -99,12 +106,7 @@ fn planning(store: &SqliteStore, full: bool) -> Result<(), StorageError> {
                         "schemaRevision": 3,
                         "requestDigest": devworks_core::fingerprint::sha256_hex(command_id.as_bytes()),
                         "decision": "Applied",
-                        "subject": {
-                            "kind": "root",
-                            "id": task_id.as_str(),
-                            "dimension": "Work",
-                            "revision": revision
-                        }
+                        "subject": subject
                     }),
                 })?;
             }
