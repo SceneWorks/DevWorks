@@ -133,6 +133,8 @@ pub struct WorkPendingMemory {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingMemory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_epoch: Option<i64>,
     #[serde(default)]
     pub conventions: Value,
     #[serde(default)]

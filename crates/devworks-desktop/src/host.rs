@@ -1666,6 +1666,9 @@ impl Backend for DesktopBackend {
     fn control_epoch(&self) -> ControlEpoch {
         self.host.runtime.desktop_control_epoch()
     }
+    fn workspace_restore_epoch(&self) -> i64 {
+        self.host.ctx.restore_epoch().get()
+    }
     fn human_decision(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
         self.host
             .runtime
