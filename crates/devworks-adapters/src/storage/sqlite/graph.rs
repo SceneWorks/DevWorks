@@ -122,6 +122,10 @@ pub(super) const UNRESOLVED_EDGES: &str = "SELECT count(*) FROM source_units u J
     n.node_id=e.target_node_id AND nu.action='Replace' AND \
     (json_type(e.payload_json,'$.targetUnit') IS NULL OR \
     n.unit_key=json_extract(e.payload_json,'$.targetUnit')))!=1)";
+// Keep this predicate aligned with graph_edges_named_repository.
+const NAMES_REPOSITORY: &str = "(json_type(e.payload_json,'$.sourceRepositoryId') IS NOT NULL OR \
+    json_type(e.payload_json,'$.targetRepositoryId') IS NOT NULL)";
+
 /// The visible edges naming a source or target repository (`graph_edges_named_repository`) of
 /// one-layer views (?1 scope, ?3 after, ?4 limit), in edge order.
 fn repository_edges_sql() -> String {
@@ -130,8 +134,7 @@ fn repository_edges_sql() -> String {
             e.unit_key,e.edge_id,e.source_node_id,e.target_node_id,e.kind,\
             e.payload_json FROM layers l CROSS JOIN graph_edges e INDEXED BY \
             graph_edges_named_repository WHERE e.generation_id=l.generation_id AND \
-            (json_type(e.payload_json,'$.sourceRepositoryId') IS NOT NULL OR \
-            json_type(e.payload_json,'$.targetRepositoryId') IS NOT NULL)) SELECT \
+            {NAMES_REPOSITORY}) SELECT \
             c.repo,c.view_id,c.generation_id,u.content_digest,c.unit_key,c.edge_id,\
             c.source_node_id,c.target_node_id,c.kind,c.payload_json FROM c JOIN \
             source_units u ON u.generation_id=c.generation_id AND \
@@ -159,15 +162,50 @@ fn repository_edges(
     if overlay {
         return Ok(None);
     }
-    probed(
-        conn,
-        scope,
-        false,
-        "null",
-        &repository_edges_sql(),
-        after,
+    let (count, after_json) = bounded(limit, after)?;
+    // If at most one page names a repository, the partial index is already cheap.
+    let more_than_one_page = format!(
+        "{SELECTED}SELECT EXISTS(SELECT 1 FROM layers l CROSS JOIN graph_edges e \
+         INDEXED BY graph_edges_named_repository WHERE e.generation_id=l.generation_id \
+         AND {NAMES_REPOSITORY} LIMIT 1 OFFSET ?2)"
+    );
+    let try_prefix: bool = db(db(conn.prepare_cached(&more_than_one_page))?
+        .query_row(params![scope_text, limit], |r| r.get(0)))?;
+    if try_prefix {
+        // Inspect a bounded prefix in page order. Unless it proves the named page's
+        // boundary, the partial index handles the result without scanning ordinary edges.
+        let probe_limit = limit.saturating_mul(2).min(GRAPH_MAX_PAGE);
+        let prefix = scan_edge_units(
+            conn,
+            &scope_text,
+            &edge_filter_json(&GraphEdgeFilter::default()),
+            false,
+            after,
+            probe_limit,
+        )?;
+        let named: Vec<_> = prefix
+            .items
+            .into_iter()
+            .filter(|edge| {
+                edge.edge.payload.get("sourceRepositoryId").is_some()
+                    || edge.edge.payload.get("targetRepositoryId").is_some()
+            })
+            .collect();
+        if !prefix.has_more || named.len() > usize::from(limit) {
+            return Ok(Some(page(named, limit)));
+        }
+    }
+    Ok(Some(page(
+        edge_rows(
+            conn,
+            &repository_edges_sql(),
+            &scope_text,
+            "null",
+            &after_json,
+            count,
+        )?,
         limit,
-    )
+    )))
 }
 
 /// The keyset continuation after ?3 in node order.
@@ -348,9 +386,68 @@ fn probed_nodes(
     ))
 }
 
-/// Broad keyset pages walk visible units in order, then use each unit's node primary key.
-/// No page sorts/materializes the payloads of every node in the repository. Exact-ID
-/// lookups retain the sargable composed lookup above (including ambiguity checks).
+// A concrete visible unit lets SQLite seek a generation/unit index in edge or node order.
+const SINGLE_VISIBLE_UNIT: &str = "WITH visible AS (SELECT json_extract(?1,'$.repo') repo,json_extract(?1,\
+            '$.view') view_id,json_extract(?1,'$.generation') generation_id,\
+            json_extract(?1,'$.content') content_digest,json_extract(?1,'$.unit') \
+            unit_key) ";
+
+fn visible_units_sql(has_unit_filter: bool, predicate: &str) -> String {
+    // Unit selection commutes with the per-(repository,unit) layer ranking: apply it before the
+    // window, keeping every layer's row of that unit without ranking unrelated files.
+    let composed = if has_unit_filter {
+        COMPOSED.replace(
+            "u.generation_id=l.generation_id)",
+            "u.generation_id=l.generation_id WHERE u.unit_key=json_extract(?2,'$.unit'))",
+        )
+    } else {
+        COMPOSED.to_owned()
+    };
+    format!(
+        "{composed}SELECT v.repo,v.view_id,v.generation_id,v.content_digest,\
+            v.unit_key FROM visible v WHERE (json_extract(?2,'$.unit') IS NULL OR \
+            v.unit_key=json_extract(?2,'$.unit')) AND (json_extract(?3,\
+            '$.repository_id') IS NULL OR (v.repo,v.unit_key)>=(json_extract(?3,\
+            '$.repository_id'),json_extract(?3,'$.unit_key'))) AND {predicate} ORDER BY v.repo,\
+            v.unit_key"
+    )
+}
+
+/// Walks visible units in order and seeks the requested rows in each unit. The cursor is
+/// applied to the one unit it names so we never sort all graph rows for a small page.
+fn scan_visible_units<T>(
+    conn: &Connection,
+    scope_json: &str,
+    filter_json: &str,
+    units_sql: &str,
+    after: Option<&GraphPosition>,
+    limit: u16,
+    mut read_unit: impl FnMut(&str, &str, bool, i64) -> Result<Vec<T>, StorageError>,
+) -> Result<GraphPage<T>, StorageError> {
+    let (count, after_json) = bounded(limit, after)?;
+    let mut units = db(conn.prepare_cached(units_sql))?;
+    let mut units = db(units.query(params![scope_json, filter_json, after_json]))?;
+    let mut found = Vec::new();
+    while let Some(unit) = db(units.next())? {
+        let repo: String = db(unit.get(0))?;
+        let view: String = db(unit.get(1))?;
+        let generation: String = db(unit.get(2))?;
+        let content: String = db(unit.get(3))?;
+        let unit_key: String = db(unit.get(4))?;
+        let same_unit = after.is_some_and(|after| {
+            after.repository_id.as_str() == repo && after.unit_key == unit_key
+        });
+        let bound = json!({"repo":repo,"view":view,"generation":generation,"content":content,"unit":unit_key}).to_string();
+        let remaining =
+            count - i64::try_from(found.len()).map_err(|_| invalid("graph page length"))?;
+        found.extend(read_unit(&bound, &after_json, same_unit, remaining)?);
+        if found.len() >= count as usize {
+            break;
+        }
+    }
+    Ok(page(found, limit))
+}
+
 fn scan_nodes(
     conn: &Connection,
     scope: &GraphScope,
@@ -358,8 +455,6 @@ fn scan_nodes(
     after: Option<&GraphPosition>,
     limit: u16,
 ) -> Result<GraphPage<GraphNode>, StorageError> {
-    let scope_json = scope_json(conn, scope)?;
-    let (count, after_json) = bounded(limit, after)?;
     let filter_json = json!({
         "pattern": filter.pattern,
         "name": filter
@@ -372,84 +467,41 @@ fn scan_nodes(
         "excludeUntrusted": filter.exclude_untrusted
     })
     .to_string();
-    // Unit selection commutes with the per-(repository,unit) layer ranking: apply it before the
-    // window, keeping every layer's row of that unit, so one file's nodes rank no other unit.
-    let composed = if filter.unit_key.is_some() {
-        COMPOSED.replace(
-            "u.generation_id=l.generation_id)",
-            "u.generation_id=l.generation_id WHERE u.unit_key=json_extract(?2,'$.unit'))",
-        )
-    } else {
-        COMPOSED.to_owned()
-    };
-    let units_sql = format!(
-        "{composed}SELECT v.repo,v.view_id,v.generation_id,v.content_digest,\
-            v.unit_key FROM visible v WHERE (json_extract(?2,'$.unit') IS NULL OR \
-            v.unit_key=json_extract(?2,'$.unit')) AND (json_extract(?3,\
-            '$.repository_id') IS NULL OR (v.repo,v.unit_key)>=(json_extract(?3,\
-            '$.repository_id'),json_extract(?3,'$.unit_key'))) ORDER BY v.repo,\
-            v.unit_key"
-    );
-    let mut units = db(conn.prepare_cached(&units_sql))?;
-    let mut units = db(units.query(params![scope_json, filter_json, after_json]))?;
-    let mut found = Vec::new();
-    while let Some(unit) = db(units.next())? {
-        let repo: String = db(unit.get(0))?;
-        let view: String = db(unit.get(1))?;
-        let generation: String = db(unit.get(2))?;
-        let content: String = db(unit.get(3))?;
-        let unit_key: String = db(unit.get(4))?;
-        let same_unit = after.is_some_and(|after| {
-            after.repository_id.as_str() == repo && after.unit_key == unit_key
-        });
-        let cursor = if same_unit {
-            "n.node_id>json_extract(?3,'$.item_id')"
-        } else {
-            "1"
-        };
-        let header = "WITH visible AS (SELECT json_extract(?1,'$.repo') repo,json_extract(?1,\
-            '$.view') view_id,json_extract(?1,'$.generation') generation_id,\
-            json_extract(?1,'$.content') content_digest,json_extract(?1,'$.unit') \
-            unit_key) ";
-        let sql = node_query(header, "1", cursor, "n.node_id");
-        let mut nodes = db(conn.prepare_cached(&sql))?;
-        let bound=json!({"repo":repo,"view":view,"generation":generation,"content":content,"unit":unit_key}).to_string();
-        let remaining =
-            count - i64::try_from(found.len()).map_err(|_| invalid("graph page length"))?;
-        let rows = db(db(
-            nodes.query_map(params![bound, filter_json, after_json, remaining], node_row)
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>())?;
-        for row in rows {
-            found.push(node_from(row)?);
-        }
-        if found.len() >= count as usize {
-            break;
-        }
-    }
-    Ok(page(found, limit))
+    scan_visible_units(
+        conn,
+        &scope_json(conn, scope)?,
+        &filter_json,
+        &visible_units_sql(filter.unit_key.is_some(), "1"),
+        after,
+        limit,
+        |bound, after_json, same_unit, remaining| {
+            let cursor = if same_unit {
+                "n.node_id>json_extract(?3,'$.item_id')"
+            } else {
+                "1"
+            };
+            let sql = node_query(SINGLE_VISIBLE_UNIT, "1", cursor, "n.node_id");
+            let mut statement = db(conn.prepare_cached(&sql))?;
+            let rows =
+                db(db(statement
+                    .query_map(params![bound, filter_json, after_json, remaining], node_row))?
+                .collect::<rusqlite::Result<Vec<_>>>())?;
+            rows.into_iter().map(node_from).collect()
+        },
+    )
 }
 
-fn edges(
-    conn: &Connection,
-    scope: &GraphScope,
-    filter: &GraphEdgeFilter,
-    after: Option<&GraphPosition>,
-    limit: u16,
-) -> Result<GraphPage<GraphEdge>, StorageError> {
-    let scope = scope_json(conn, scope)?;
-    let (limit, after) = bounded(limit, after)?;
-    let filter =
-        json!({"unit":filter.unit_key,"kinds":filter.kinds,"sources":filter.source_ids,"targets":filter.target_ids})
-            .to_string();
-    let sql = format!(
-        "{COMPOSED}SELECT v.repo,v.view_id,v.generation_id,v.content_digest,\
+const EDGE_KINDS: &str = "(json_array_length(?2,'$.kinds')=0 OR e.kind IN(SELECT \
+    value FROM json_each(?2,'$.kinds')))";
+
+fn edge_query(composed: &str, cursor: &str, order: &str) -> String {
+    format!(
+        "{composed}SELECT v.repo,v.view_id,v.generation_id,v.content_digest,\
             e.unit_key,e.edge_id,e.source_node_id,e.target_node_id,e.kind,\
             e.payload_json FROM visible v JOIN graph_edges e ON \
             e.generation_id=v.generation_id AND e.unit_key=v.unit_key WHERE \
             (json_extract(?2,'$.unit') IS NULL OR e.unit_key=json_extract(?2,\
-            '$.unit')) AND (json_array_length(?2,'$.kinds')=0 OR e.kind IN(SELECT \
-            value FROM json_each(?2,'$.kinds'))) AND (json_array_length(?2,\
+            '$.unit')) AND {EDGE_KINDS} AND (json_array_length(?2,\
             '$.sources')=0 OR EXISTS(SELECT 1 FROM json_each(?2,'$.sources') s \
             WHERE json_extract(s.value,\
             '$.repository_id')=coalesce(json_extract(e.payload_json,\
@@ -462,12 +514,19 @@ fn edges(
             '$.targetRepositoryId'),v.repo) AND json_extract(t.value,\
             '$.unit_key')=json_extract(e.payload_json,'$.targetUnit') AND \
             json_extract(t.value,'$.node_id')=e.target_node_id)) AND \
-            (json_extract(?3,'$.repository_id') IS NULL OR (v.repo,e.unit_key,\
-            e.edge_id)>(json_extract(?3,'$.repository_id'),json_extract(?3,\
-            '$.unit_key'),json_extract(?3,'$.item_id'))) ORDER BY v.repo,e.unit_key,\
-            e.edge_id LIMIT ?4"
-    );
-    let mut statement = db(conn.prepare_cached(&sql))?;
+            {cursor} ORDER BY {order} LIMIT ?4"
+    )
+}
+
+fn edge_rows(
+    conn: &Connection,
+    sql: &str,
+    scope: &str,
+    filter: &str,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<GraphEdge>, StorageError> {
+    let mut statement = db(conn.prepare_cached(sql))?;
     let rows = db(db(
         statement.query_map(params![scope, filter, after, limit], |r| {
             Ok((
@@ -485,8 +544,7 @@ fn edges(
         }),
     )?
     .collect::<rusqlite::Result<Vec<_>>>())?;
-    let items = rows
-        .into_iter()
+    rows.into_iter()
         .map(|r| {
             Ok(GraphEdge {
                 repository_id: id_of(r.0)?,
@@ -503,9 +561,80 @@ fn edges(
                 },
             })
         })
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    Ok(page(items, (limit - 1) as u16))
+        .collect()
 }
+
+fn scan_edge_units(
+    conn: &Connection,
+    scope_json: &str,
+    filter_json: &str,
+    has_unit_filter: bool,
+    after: Option<&GraphPosition>,
+    limit: u16,
+) -> Result<GraphPage<GraphEdge>, StorageError> {
+    // Skip empty or nonmatching units in SQLite. The per-unit seek still applies
+    // the edge cursor when it reaches the cursor's unit.
+    let has_edges = format!(
+        "EXISTS(SELECT 1 FROM graph_edges e WHERE \
+        e.generation_id=v.generation_id AND e.unit_key=v.unit_key AND {EDGE_KINDS})"
+    );
+    scan_visible_units(
+        conn,
+        scope_json,
+        filter_json,
+        &visible_units_sql(has_unit_filter, &has_edges),
+        after,
+        limit,
+        |bound, after_json, same_unit, remaining| {
+            let cursor = if same_unit {
+                "e.edge_id>json_extract(?3,'$.item_id')"
+            } else {
+                "1"
+            };
+            let sql = edge_query(SINGLE_VISIBLE_UNIT, cursor, "e.edge_id");
+            edge_rows(conn, &sql, bound, filter_json, after_json, remaining)
+        },
+    )
+}
+
+fn edge_filter_json(filter: &GraphEdgeFilter) -> String {
+    json!({"unit":filter.unit_key,"kinds":filter.kinds,"sources":filter.source_ids,"targets":filter.target_ids})
+        .to_string()
+}
+
+fn edges(
+    conn: &Connection,
+    scope: &GraphScope,
+    filter: &GraphEdgeFilter,
+    after: Option<&GraphPosition>,
+    limit: u16,
+) -> Result<GraphPage<GraphEdge>, StorageError> {
+    let filter_json = edge_filter_json(filter);
+    let scope_json = scope_json(conn, scope)?;
+    if filter.source_ids.is_empty() && filter.target_ids.is_empty() {
+        return scan_edge_units(
+            conn,
+            &scope_json,
+            &filter_json,
+            filter.unit_key.is_some(),
+            after,
+            limit,
+        );
+    }
+    let (count, after_json) = bounded(limit, after)?;
+    let sql = edge_query(
+        COMPOSED,
+        "(json_extract(?3,'$.repository_id') IS NULL OR (v.repo,e.unit_key,\
+            e.edge_id)>(json_extract(?3,'$.repository_id'),json_extract(?3,\
+            '$.unit_key'),json_extract(?3,'$.item_id')))",
+        "v.repo,e.unit_key,e.edge_id",
+    );
+    Ok(page(
+        edge_rows(conn, &sql, &scope_json, &filter_json, &after_json, count)?,
+        limit,
+    ))
+}
+
 /// The layers of the selected views, highest (lowest priority number) first.
 const LAYERS: &str = "WITH selected AS (SELECT json_extract(j.value,'$.repository_id') repo,\
     v.id view_id,v.baseline_id,v.branch_id,v.worktree_id FROM json_each(?1,\
@@ -611,44 +740,10 @@ fn probed(
             has_more: false,
         }));
     }
-    let mut statement = db(conn.prepare_cached(sql))?;
-    let rows = db(db(
-        statement.query_map(params![scope, filter_json, after, limit], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
-            ))
-        }),
-    )?
-    .collect::<rusqlite::Result<Vec<_>>>())?;
-    let items = rows
-        .into_iter()
-        .map(|r| {
-            Ok(GraphEdge {
-                repository_id: id_of(r.0)?,
-                view_id: id_of(r.1)?,
-                generation_id: id_of(r.2)?,
-                content_digest: r.3,
-                edge: StoredEdge {
-                    unit_key: r.4,
-                    edge_id: r.5,
-                    source_node_id: r.6,
-                    target_node_id: r.7,
-                    kind: r.8,
-                    payload: value(r.9)?,
-                },
-            })
-        })
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    Ok(Some(page(items, (limit - 1) as u16)))
+    Ok(Some(page(
+        edge_rows(conn, sql, &scope, filter_json, &after, limit)?,
+        (limit - 1) as u16,
+    )))
 }
 /// What an endpoint probe of [`incident_sql`] compares.
 #[derive(Clone, Copy, Debug)]
