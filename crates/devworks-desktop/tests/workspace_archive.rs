@@ -627,7 +627,13 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     ));
     let restored_provider = archive_provider(backend.as_ref());
     assert_eq!(restored_provider.id, provider.id);
-    assert_eq!(restored_provider.endpoint, provider.endpoint);
+    assert_eq!(
+        restored_provider
+            .endpoint
+            .as_ref()
+            .map(|url| url.0.as_str()),
+        Some(ARCHIVE_PROVIDER_ENDPOINT)
+    );
     assert!(matches!(
         connections.access(&provider.id, None),
         Err(AccessError::Disabled)
