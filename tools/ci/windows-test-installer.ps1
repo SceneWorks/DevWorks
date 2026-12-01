@@ -151,11 +151,21 @@ function Assert-TestMsiArchitecture($Database, [string]$Architecture) {
     }
 }
 
-function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, [ValidateSet('x64','arm64')][string]$Architecture = 'x64') {
+function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, [ValidateSet('x64','arm64')][string]$Architecture = 'x64', [switch]$ManagedRelease) {
     Assert-ExactFiles $Payload $script:payloadNames
     $recipe = Join-Path $Root 'packaging\windows\devworks-test.wxs'
+    $namesExpected = $script:payloadNames
+    $definitions = @("-dPayload=$Payload")
+    if ($ManagedRelease) {
+        $recipe = Join-Path $Root 'packaging\windows\devworks-release.wxs'
+        $namesExpected = @('DevWorks.exe', 'current', 'devworks-desktop.exe', 'devworks-pdf-worker.exe', 'pdf-notices.zip')
+        $digest = Get-Sha256 (Join-Path $Payload 'devworks-desktop.exe')
+        $pointer = Join-Path $env:RUNNER_TEMP 'managed-release-current'
+        [IO.File]::WriteAllText($pointer, $digest, [Text.Encoding]::ASCII)
+        $definitions += @("-dVersionDigest=$digest", "-dPointer=$pointer")
+    }
     $object = [IO.Path]::ChangeExtension($Installer, 'wixobj')
-    & (Join-Path $env:WIX 'bin\candle.exe') -nologo -arch $Architecture "-dPayload=$Payload" -out $object $recipe | Write-Host
+    & (Join-Path $env:WIX 'bin\candle.exe') -nologo -arch $Architecture @definitions -out $object $recipe | Write-Host
     if ($LASTEXITCODE -ne 0) { throw 'WiX recipe compilation failed' }
     & (Join-Path $env:WIX 'bin\light.exe') -nologo -spdb -out $Installer $object | Write-Host
     if ($LASTEXITCODE -ne 0) { throw 'WiX installer linking or validation failed' }
@@ -168,7 +178,7 @@ function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, 
     $names = @()
     while ($record = $files.Fetch()) { $names += ($record.StringData(1) -split '\|')[-1] }
     $null = $files.Close()
-    if (Compare-Object ($names | Sort-Object) ($script:payloadNames | Sort-Object) -CaseSensitive) {
+    if (Compare-Object ($names | Sort-Object) ($namesExpected | Sort-Object) -CaseSensitive) {
         throw 'The MSI carries an unexpected file inventory'
     }
     $streams = $database.OpenView('SELECT Name FROM _Streams')
@@ -192,24 +202,35 @@ function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, 
     $cabinetCount
 }
 
-function Get-TestInstallLayout {
+function Get-TestInstallLayout([switch]$ManagedRelease) {
+    $product = if ($ManagedRelease) { 'DevWorks' } else { 'DevWorks Test' }
+    $installed = if ($ManagedRelease) {
+        Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DevWorks'
+    } else { Join-Path $env:LOCALAPPDATA $product }
+    $profile = if ($ManagedRelease) { Join-Path $env:APPDATA $product } else {
+        Join-Path $env:LOCALAPPDATA 'DevWorks Test Data'
+    }
     @{
-        installed = Join-Path $env:LOCALAPPDATA 'DevWorks Test'
-        profile = Join-Path $env:LOCALAPPDATA 'DevWorks Test Data'
-        shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'DevWorks Test.lnk'
-        currentUser = 'HKCU:\Software\SceneWorks\DevWorks Test'
+        managed = $ManagedRelease.IsPresent
+        installed = $installed
+        profile = $profile
+        launcher = if ($ManagedRelease) { 'DevWorks.exe' } else { 'devworks-test-launcher.exe' }
+        shortcutArgs = if ($ManagedRelease) { '' } else { '--data-dir "{0}"' -f $profile }
+        shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
+        currentUser = "HKCU:\Software\SceneWorks\$product"
         machine = @(
-            'HKLM:\Software\SceneWorks\DevWorks Test',
-            'HKLM:\Software\WOW6432Node\SceneWorks\DevWorks Test'
+            "HKLM:\Software\SceneWorks\$product",
+            "HKLM:\Software\WOW6432Node\SceneWorks\$product"
         )
     }
 }
 
-function Invoke-TestMsi([string]$Installer, [string]$Action, [string]$Log) {
+function Invoke-TestMsi([string]$Installer, [string]$Action, [string]$Log, [int]$ExpectedExitCode = 0, [string[]]$Properties = @()) {
     $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
         $Action, ('"{0}"' -f $Installer), '/qn', '/norestart', '/l*v', ('"{0}"' -f $Log)
+        $Properties
     )
-    if ($process.ExitCode -ne 0) {
+    if ($process.ExitCode -ne $ExpectedExitCode) {
         Get-Content -LiteralPath $Log -Tail 80 | Write-Host
         throw "msiexec $Action failed with exit code $($process.ExitCode)"
     }
@@ -269,7 +290,7 @@ public static class DevWorksInstallerContext
 }
 
 function Confirm-TestInstallScope([string]$Installer, [hashtable]$Layout) {
-    Assert-ExactFiles $Layout.installed $script:payloadNames
+    if (-not $Layout.managed) { Assert-ExactFiles $Layout.installed $script:payloadNames }
     $productCode = Get-TestProductCode $Installer
     $contexts = @(Get-TestProductContexts $productCode)
     if ($contexts.Count -ne 1 -or $contexts[0] -ne 2 -or
@@ -279,17 +300,21 @@ function Confirm-TestInstallScope([string]$Installer, [hashtable]$Layout) {
     }
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($Layout.shortcut)
-    if ($link.TargetPath -ne (Join-Path $Layout.installed 'devworks-test-launcher.exe') -or
+    if ($link.TargetPath -ne (Join-Path $Layout.installed $Layout.launcher) -or
         $link.WorkingDirectory.TrimEnd('\') -ne $Layout.installed -or
-        $link.Arguments -ne ('--data-dir "{0}"' -f $Layout.profile)) {
+        $link.Arguments -ne $Layout.shortcutArgs) {
         throw 'The Start-menu shortcut does not launch the installed copy with its own profile'
     }
     $productCode
 }
 
 function Assert-TestInstallRemoved([hashtable]$Layout, [string]$ProductCode) {
-    if ((Test-Path -LiteralPath @($Layout.installed, $Layout.shortcut)) -contains $true -or
-        (Get-ItemProperty -LiteralPath $Layout.currentUser -Name Installed,Shortcut -ErrorAction SilentlyContinue) -or
+    $removed = @($Layout.shortcut)
+    if ($Layout.managed) {
+        $removed += @((Join-Path $Layout.installed $Layout.launcher), (Join-Path $Layout.installed 'current'))
+    } else { $removed += $Layout.installed }
+    if ((Test-Path -LiteralPath $removed) -contains $true -or
+        (Get-ItemProperty -LiteralPath $Layout.currentUser -Name Installed,Shortcut,Bootstrap -ErrorAction SilentlyContinue) -or
         @(Get-TestProductContexts $ProductCode).Count -ne 0) {
         throw 'The MSI did not remove the test installation and registration'
     }

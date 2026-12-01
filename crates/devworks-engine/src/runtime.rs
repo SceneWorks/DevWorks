@@ -579,6 +579,7 @@ pub struct Runtime {
     containers: Option<Arc<devworks_core::services::containers::service::ContainerService>>,
     desktop: Option<Arc<devworks_core::services::desktop::DesktopService>>,
     git: Option<Arc<devworks_core::services::git::GitService>>,
+    releases: Option<Arc<devworks_core::services::releases::DeliveryService>>,
     packages: Option<Arc<PackageHost>>,
     workspace_archives:
         Option<Arc<devworks_core::services::workspace_archive::WorkspaceArchiveService>>,
@@ -620,6 +621,7 @@ struct Engine {
     process_tools: Option<Arc<devworks_core::services::process::tools::ProcessToolService>>,
     containers: Option<Arc<devworks_core::services::containers::service::ContainerService>>,
     git: Option<Arc<devworks_core::services::git::GitService>>,
+    releases: Option<Arc<devworks_core::services::releases::DeliveryService>>,
     code_reviews: Option<Arc<devworks_core::services::reviews::ReviewService>>,
     github: Option<Arc<devworks_core::services::github::GitHubService>>,
     github_triage: Option<Arc<crate::github_triage::TriageWorker>>,
@@ -806,17 +808,17 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         }
         None => None,
     };
-    let github = git
+    let github_client = git
         .as_ref()
-        .and_then(|composition| composition.config.github.clone())
-        .map(|client| {
-            Arc::new(devworks_core::services::github::GitHubService::new(
-                store.clone(),
-                client,
-                ids.clone(),
-                clock.clone(),
-            ))
-        });
+        .and_then(|composition| composition.config.github.clone());
+    let github = github_client.clone().map(|client| {
+        Arc::new(devworks_core::services::github::GitHubService::new(
+            store.clone(),
+            client,
+            ids.clone(),
+            clock.clone(),
+        ))
+    });
     let git = git.and_then(|composition| {
         let fs = composition.config.filesystem.clone()?;
         let helpers = Arc::new(devworks_core::services::git::helper::SupervisedHelpers {
@@ -971,6 +973,27 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     if let Some(service) = &github {
         use_cases = use_cases.with_github(service.clone());
         consumers.push(crate::github::consumer(service.clone()));
+    }
+    let releases = github_client.map(|client| {
+        Arc::new(devworks_core::services::releases::DeliveryService::new(
+            store.clone(),
+            artifacts.clone(),
+            client,
+            ids.clone(),
+        ))
+    });
+    if let Some(service) = &releases {
+        use_cases = use_cases.with_releases(service.clone());
+        consumers.push(crate::effect_consumer::effect_consumer(
+            devworks_core::services::releases::EFFECT_CONSUMER,
+            service.clone(),
+            crate::effect_consumer::PanicReasons {
+                execute: "release effect panicked after dispatch",
+                observe: "release observation panicked",
+            },
+            crate::effect_consumer::STANDARD_RETRY,
+            None,
+        ));
     }
     if let Some(b) = &browser {
         use_cases = use_cases.with_browser(b.clone());
@@ -1461,6 +1484,9 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     if let Some(database) = &database {
         owners = owners.register(database.clone());
     }
+    if let Some(service) = &releases {
+        owners = owners.register(service.clone());
+    }
     if let Some(packages) = &package_service {
         packages.set_approval_control(control.clone());
         owners = owners.register(packages.clone());
@@ -1765,6 +1791,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         process_tools,
         containers,
         git,
+        releases,
         code_reviews,
         github,
         github_triage,
@@ -1879,6 +1906,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         process_tools,
         containers,
         git,
+        releases,
         code_reviews,
         github,
         github_triage,
@@ -2783,6 +2811,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         containers,
         desktop,
         git,
+        releases,
         shutdown_grace: config.shutdown_grace,
         shutdown_bound: config.shutdown_bound,
         report,
@@ -3523,6 +3552,55 @@ impl Runtime {
             )
             && let Some(bound) = devworks_core::context::HostIngress::new(&*self.store)
                 .workspace_maintenance_context(ctx, &decoded.input)
+        {
+            return self.command(&bound, operation, frame);
+        }
+        self.command(ctx, operation, frame)
+    }
+
+    pub fn capture_release_build(
+        &self,
+        ctx: &InvocationContext,
+        request: devworks_core::services::releases::BuildArtifactRequest,
+        received: ControlEpoch,
+    ) -> Result<devworks_core::protocol::provider::ArtifactRef, StorageError> {
+        if !self.control_quiet_since(received) {
+            return Err(StorageError::ScopeDenied);
+        }
+        let releases = self
+            .releases
+            .as_ref()
+            .ok_or(StorageError::ViewUnavailable)?;
+        let prepared = releases.prepare_build_archive(ctx, request)?;
+        let closed = self
+            .admission_closed
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        releases.finish_build_archive(prepared, !*closed && self.control_quiet_since(received))
+    }
+
+    /// Submit the exact delivery action from a native click while desktop control stayed quiet.
+    pub fn confirm_release_received(
+        &self,
+        ctx: &InvocationContext,
+        operation: &str,
+        frame: &[u8],
+        received: ControlEpoch,
+    ) -> CommandOutcome {
+        use devworks_core::operations::{OperationInput, releases::Input};
+        if matches!(operation, "releases.publish" | "releases.deploy")
+            && self.control_quiet_since(received)
+            && let Ok(decoded) = devworks_core::admission::decode(
+                devworks_core::admission::Selection {
+                    operation,
+                    mode: devworks_core::registry::Mode::Command,
+                },
+                frame,
+            )
+            && let OperationInput::Releases(Input::Publish(input) | Input::Deploy(input)) =
+                decoded.input
+            && let Some(bound) = devworks_core::context::HostIngress::new(&*self.store)
+                .human_release_context(ctx, &input)
         {
             return self.command(&bound, operation, frame);
         }

@@ -84,6 +84,148 @@ fn the_native_workspace_coordinator_replies_to_a_saved_home_message() {
     });
 }
 
+#[test]
+fn workspace_anthropic_reply_sends_compatible_tools_and_reports_a_confirmed_billing_limit() {
+    use devworks_core::ports::secrets::{Secret, SecretKey, SecretStore, SessionSecrets};
+    use devworks_core::services::router::connections::auth::Credential;
+    use devworks_engine::WorkspaceReplyStatus;
+
+    #[derive(Default)]
+    struct Wire(AtomicUsize);
+    impl StreamingHttp for Wire {
+        fn open(
+            &self,
+            request: &HttpRequest,
+            _: &StreamLimits,
+            _: &Cancellation,
+        ) -> Result<Box<dyn HttpStream>, TransportError> {
+            assert!(request.url.ends_with("/v1/messages"));
+            let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+            let tools = payload["tools"].as_array().unwrap();
+            assert!(!tools.is_empty());
+            for tool in tools {
+                let schema = &tool["input_schema"];
+                for keyword in ["oneOf", "allOf", "anyOf"] {
+                    assert!(
+                        schema.get(keyword).is_none(),
+                        "{} leaked {keyword}",
+                        tool["name"]
+                    );
+                }
+            }
+            assert!(tools.iter().any(|tool| {
+                tool["input_schema"]["description"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Input variant rules"))
+            }));
+            let (status, content_type, response) = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                let events = [
+                    json!({"type":"message_start","message":{"id":"msg_fixture","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":0}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A reply from Claude"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
+                    json!({"type":"message_stop"}),
+                ];
+                let response = events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>();
+                (200, "text/event-stream", response)
+            } else {
+                (
+                    400,
+                    "application/json",
+                    json!({"type":"error","error":{"type":"invalid_request_error",
+                    "message":"Your credit balance is too low to access the Anthropic API."}})
+                    .to_string(),
+                )
+            };
+            Ok(Box::new(AgentStream {
+                head: ResponseHead {
+                    status,
+                    headers: vec![("content-type".into(), content_type.into())],
+                },
+                body: Some(response.into_bytes()),
+            }))
+        }
+    }
+
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    let key = id("mock-anthropic-key");
+    let secrets = Arc::new(SessionSecrets::new());
+    secrets
+        .put(
+            &SecretKey::new(f.store.info().store_id.0.as_str(), key.clone()),
+            &Credential::ApiKey(Secret::new("fixture-only")).to_secret(),
+        )
+        .unwrap();
+    f.tx(move |_, tx| {
+        let mut connection = tx.router().connection(&id("watch-connection"))?.unwrap();
+        connection.id = id("anthropic-connection");
+        connection.profile = "AnthropicMessages".into();
+        connection.endpoint = "https://api.anthropic.com".into();
+        connection.credential_ref = Some(key);
+        connection.credential_revision = 1;
+        connection.credential_epoch = Some(tx.store().restore_epoch);
+        connection.checked_at_ms = Some(tx.now_ms());
+        tx.router().put_connection(&connection, None)?;
+        let mut model = tx.router().route_model(&id("watch-model"))?.unwrap();
+        model.id = id("anthropic-model");
+        model.endpoint_profile = connection.profile;
+        model.upstream_model_id = "claude-opus-5-5".into();
+        model.connection_id = Some(connection.id);
+        model.context_tokens = Some(128_000);
+        tx.router().put_route_model(&model, None)
+    });
+    let wire = Arc::new(Wire::default());
+    let mut ports = workspace_ports(&f, wire.clone());
+    ports.application.connections.as_mut().unwrap().secrets = secrets;
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let session = open_home(&f, &app);
+        send_workspace(
+            &f,
+            &app,
+            &session,
+            "anthropic-reply",
+            "Hello",
+            "anthropic-model",
+        );
+        wait_for_replies(&f, 1).await;
+        assert!(
+            read(&*f.store, |r| r.sessions().entries(&session, 0, 30))
+                .iter()
+                .any(|entry| entry.body["visibleText"] == "A reply from Claude")
+        );
+        send_workspace(
+            &f,
+            &app,
+            &session,
+            "billing-limit",
+            "Hello",
+            "anthropic-model",
+        );
+        within("workspace coordinator reports the billing limit", async {
+            loop {
+                match app.workspace_reply_status(&f.user, &session).unwrap() {
+                    Some(WorkspaceReplyStatus::BillingLimit) => break,
+                    Some(WorkspaceReplyStatus::Unavailable) => {
+                        panic!("lost the provider billing reason")
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await;
+        assert_eq!(wire.0.load(Ordering::SeqCst), 2);
+        assert!(read(&*f.store, |r| r.router().cooldowns()).is_empty());
+        app.shutdown().await;
+    });
+}
+
 pub(super) async fn wait_for_replies(f: &Fx, n: usize) {
     within("native workspace replies settle", async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -230,7 +372,10 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
         let session = open_home(&f, &app);
         send_workspace(&f, &app, &session, "windowed-home", "Check the selected tools", "watch-model");
         wait_for_replies(&f, 1).await;
-        {
+        let (offered, selection) = read(&*f.store, |snapshot| {
+            catalog.selected_tool_materials_with_fence(&f.user, snapshot)
+        });
+        let deselected = {
             let requests = wire.requests.lock().unwrap();
             let [first, second] = requests.as_slice() else {
                 panic!("expected two tool windows, found {}", requests.len());
@@ -249,7 +394,30 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
             assert!(selected.iter().all(|name| first_tools.contains(name) || second_tools.contains(name)));
             assert!(first.to_string().contains("successive windows"));
             assert!(second.to_string().contains("Check the selected tools"));
-        }
+            offered.iter().find(|tool| second_tools.contains(&tool.alias.wire_name)).unwrap()
+        };
+        let current = selection.clone();
+        f.tx(move |_, tx| current.check(tx.configuration()));
+        // Commit a real selection change between the catalog read and send admission.
+        let remaining = offered.iter()
+            .filter(|tool| tool.server_id == deselected.server_id
+                && tool.capability_id != deselected.capability_id)
+            .map(|tool| &tool.capability_id)
+            .collect::<Vec<_>>();
+        let change = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":8,
+            "requestKey":"deselect-later-window-tool",
+            "body":{"kind":"mcp.select_tools","scope":{"kind":"Workspace"},
+                "serverId":deselected.server_id,"expectedRevision":deselected.server_revision,
+                "expectedCatalogRevision":deselected.catalog_revision,"toolIds":remaining}});
+        applied(&app.command(&f.user, "mcp.select_tools", change.to_string().as_bytes()).unwrap());
+        let admission = f.tx(move |_, tx| Ok(selection.check(tx.configuration())));
+        assert!(matches!(admission, Err(StorageError::ScopeDenied)));
+        let (current, refreshed) = read(&*f.store, |snapshot| {
+            catalog.selected_tool_materials_with_fence(&f.user, snapshot)
+        });
+        assert_eq!(current.len(), 269);
+        assert!(current.iter().all(|tool| tool.capability_id != deselected.capability_id));
+        f.tx(move |_, tx| refreshed.check(tx.configuration()));
         app.shutdown().await;
     });
 }

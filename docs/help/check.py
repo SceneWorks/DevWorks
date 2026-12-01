@@ -184,7 +184,7 @@ def main():
     services = (ROOT / 'crates/devworks-core/src/services/mod.rs').read_text()
     owners = {
         'evals':'evaluations', 'approvals':'approvals', 'queue':'workflow', 'settings':'settings',
-        'git':'git-delivery', 'artifacts':'artifacts', 'sessions':'chat', 'history':'overview',
+        'git':'git-delivery', 'releases':'git-delivery', 'artifacts':'artifacts', 'sessions':'chat', 'history':'overview',
         'resources':'resources', 'runs':'work-controls', 'router':'routing-context', 'jobs':'jobs',
         'connections':'settings-connections', 'knowledge':'knowledge', 'diagnostics':'diagnostics',
         'browser':'browser', 'packages':'addons', 'web':'integrations', 'projects':'projects',

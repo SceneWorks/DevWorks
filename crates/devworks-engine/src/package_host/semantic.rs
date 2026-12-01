@@ -350,18 +350,18 @@ impl SemanticEnricher for Pack {
             .map_err(|_| "the exact semantic index is not readable")?;
         let result = match format {
             IndexFormat::Native => {
-                let doc =
-                    devworks_core::framing::parse(&bytes).map_err(|error| error.to_string())?;
+                let mut doc = devworks_core::framing::parse_bounded(&bytes, MAX_BYTES as usize)
+                    .map_err(|error| error.to_string())?;
                 host.service
                     .validator()
                     .validate(&output_schema, &doc)
                     .map_err(|_| "the native index does not match the declared output schema")?;
                 let units = doc
-                    .as_object()
+                    .as_object_mut()
                     .filter(|obj| obj.len() == 1)
-                    .and_then(|obj| obj.get("units"))
+                    .and_then(|obj| obj.remove("units"))
                     .ok_or("the native index must supply units")?;
-                serde_json::from_value(units.clone()).map_err(|error| error.to_string())
+                serde_json::from_value(units).map_err(|error| error.to_string())
             }
             IndexFormat::Scip => {
                 host.service

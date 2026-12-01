@@ -354,6 +354,30 @@ Auto-Merge.
 
 Allow DevWorks to submit a merge after the required checks, review, approval and repository policies pass for the exact PR head. Disable this setting to hold automatic submission while other authorized work continues.
 
+## delivery.releasePublishing
+
+Release publishing.
+
+- Default: `"AskMe"`
+- Scope: Workspace → Project → Repository
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: Delivery
+
+Choose whether agents can publish a prepared release, must ask for approval, or cannot publish. This setting is independent of Auto-Merge and deployment.
+
+## delivery.deployment
+
+Deployment.
+
+- Default: `"AskMe"`
+- Scope: Workspace → Project → Repository
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: Delivery
+
+Choose whether agents can deploy a prepared revision, must ask for approval, or cannot deploy. This setting is independent of Auto-Merge and release publishing.
+
 ## delivery.mandatoryReview
 
 Independent local review.

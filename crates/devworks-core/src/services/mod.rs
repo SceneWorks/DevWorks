@@ -43,6 +43,7 @@ pub mod prices;
 pub mod process;
 pub mod projects;
 pub mod queue;
+pub mod releases;
 pub mod resources;
 pub mod reviews;
 pub mod router;
@@ -239,6 +240,15 @@ impl UseCases {
 
     pub fn with_repository_documentation(mut self, service: Arc<git::GitService>) -> Self {
         self.register("repository_docs.generate", None, Some(service));
+        self
+    }
+
+    /// Native preparation and effects share a single release owner.
+    pub fn with_releases(mut self, service: Arc<releases::DeliveryService>) -> Self {
+        self.register("releases.inspect", Some(service.clone()), None);
+        for operation in ["releases.prepare", "releases.publish", "releases.deploy"] {
+            self.register(operation, None, Some(service.clone()));
+        }
         self
     }
 

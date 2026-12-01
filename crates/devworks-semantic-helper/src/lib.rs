@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const MAX_INPUT: usize = 8 * 1024 * 1024;
+pub const MAX_SOURCE_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
 type Analyze = fn(&[u8], &AtomicBool, u32) -> Result<Vec<u8>, Failure>;
 
@@ -148,7 +148,7 @@ impl Broker<'_> {
         let declared = String::from(artifact.byte_length.clone())
             .parse::<usize>()
             .map_err(|_| "invalid-source-artifact")?;
-        if declared > MAX_INPUT {
+        if declared > MAX_SOURCE_ARTIFACT_BYTES {
             return Err("source-budget".into());
         }
         let mut data = Vec::with_capacity(declared);

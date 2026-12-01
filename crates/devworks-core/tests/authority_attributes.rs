@@ -146,7 +146,7 @@ fn command_only(d: &OperationDescriptor) -> bool {
 /// The recorded native-execution decisions that changed behaviour (each now needs a reviewed
 /// native grant under Project scope). DW-382 added pull-request creation to this set.
 /// DW-53 generates repository documentation natively in an owned worktree.
-const NEWLY_NATIVE: [&str; 10] = [
+const NEWLY_NATIVE: [&str; 12] = [
     "git.pull_request",
     "git.integrate",
     "git.cleanup",
@@ -157,6 +157,8 @@ const NEWLY_NATIVE: [&str; 10] = [
     "database.direct_schema_change",
     "addons.run_workflow",
     "repository_docs.generate",
+    "releases.publish",
+    "releases.deploy",
 ];
 
 /// DW-37 gives only a human administrator control of database sensitive-column policy.

@@ -243,6 +243,23 @@ pub trait Backend: Send + Sync {
             "trusted native project purge confirmation ingress".into(),
         ))
     }
+    fn capture_release_build(
+        &self,
+        _request: devworks_core::services::releases::BuildArtifactRequest,
+        _received: ControlEpoch,
+    ) -> Result<devworks_core::protocol::provider::ArtifactRef, String> {
+        Err("GitHub Actions artifact capture is unavailable".into())
+    }
+    fn confirm_release(
+        &self,
+        _operation: &str,
+        _frame: &[u8],
+        _received: ControlEpoch,
+    ) -> CommandOutcome {
+        Err(devworks_core::gateway::GatewayFailure::NoUseCase(
+            "trusted native release confirmation ingress".into(),
+        ))
+    }
     /// Whether this host can delete a repository folder at all (its filesystem adapter performs
     /// destructive steps on this platform).
     fn repository_deletion_supported(&self) -> bool {
@@ -571,6 +588,7 @@ pub enum Reply {
 
 /// The output of a multi-step task.
 pub enum TaskOutput {
+    ReleaseArtifact(devworks_core::protocol::provider::ArtifactRef),
     /// The credential is already in SecretStore. Value is an opaque reference or null.
     SettingSecret {
         frame: Vec<u8>,
@@ -603,6 +621,7 @@ pub enum TaskOutput {
     },
     /// The saved status of a workspace reply.
     WorkspaceReplyStatus(Option<devworks_engine::WorkspaceReplyStatus>),
+    CurrentSummary(Box<crate::chat::current::Summary>),
     /// An authorized, volatile provider response snapshot.
     TextPreview(Option<devworks_engine::providers::live::LiveTurn>),
     /// Exact original document text or a completed local export.
@@ -699,6 +718,7 @@ fn resolve_dispatched(
         CommandDispatch::WorkspaceArchive => {
             backend.workspace_archive_command(operation, frame, received)
         }
+        CommandDispatch::Release => backend.confirm_release(operation, frame, received),
     })
 }
 
@@ -792,6 +812,7 @@ pub enum CommandDispatch {
     HumanDecision,
     ProjectPurge,
     WorkspaceArchive,
+    Release,
 }
 
 struct PendingQuery {
@@ -872,12 +893,19 @@ impl Unresolved {
         {
             return None;
         }
+        if dispatch == CommandDispatch::Release
+            && !matches!(operation, "releases.publish" | "releases.deploy")
+        {
+            return None;
+        }
         // Restored disk state can resolve an existing receipt, but cannot create
         // a new native Human confirmation. A missing original receipt requires
         // another explicit review; a dispatch flag is never consent.
         let dispatch = if matches!(
             dispatch,
-            CommandDispatch::ProjectPurge | CommandDispatch::WorkspaceArchive
+            CommandDispatch::ProjectPurge
+                | CommandDispatch::WorkspaceArchive
+                | CommandDispatch::Release
         ) {
             CommandDispatch::Generic
         } else {
@@ -1240,6 +1268,16 @@ impl Client {
             operation,
             frame,
             CommandDispatch::WorkspaceArchive,
+        )
+    }
+
+    pub fn confirm_release(&mut self, slot: Slot, operation: &'static str, frame: Vec<u8>) -> bool {
+        self.dispatched_command(
+            slot,
+            "Submitting delivery action",
+            operation,
+            frame,
+            CommandDispatch::Release,
         )
     }
 

@@ -158,6 +158,7 @@ pub struct InvocationContext {
     human_decision: Option<String>,
     human_project_purge: Option<String>,
     workspace_maintenance: Option<String>,
+    human_release: Option<String>,
     keep_working_project: Option<(ProjectId, i64)>,
     workspace_reply: Option<WorkspaceReply>,
     reviewed_operation: Option<ReviewedOperation>,
@@ -255,6 +256,21 @@ impl HostIngress {
         Some(bound)
     }
 
+    /// Binds one exact publication or deployment command received by native human controls.
+    pub fn human_release_context(
+        &self,
+        context: &InvocationContext,
+        input: &crate::protocol::data::ReleaseCommandRequest,
+    ) -> Option<InvocationContext> {
+        if context.store_id != self.store_id || context.principal_kind != PrincipalKind::Human {
+            return None;
+        }
+        let value = serde_json::to_value(input).ok()?;
+        let mut bound = context.clone();
+        bound.human_release = Some(crate::fingerprint::canonical_digest(&value).ok()?);
+        Some(bound)
+    }
+
     /// Binds an explicitly enabled native project scheduler to its own invocation namespace
     /// and to the archive epoch the person enabled. The regular gateway still checks authority.
     pub fn keep_working_context(
@@ -336,6 +352,7 @@ impl InvocationContext {
             human_decision: None,
             human_project_purge: None,
             workspace_maintenance: None,
+            human_release: None,
             keep_working_project: None,
             workspace_reply: None,
             reviewed_operation: None,
@@ -394,6 +411,20 @@ impl InvocationContext {
             && self.assignment_id.is_none()
             && self.job_run_id.is_none()
             && self.capability_registration.is_none()
+    }
+
+    pub(crate) fn human_release_matches(
+        &self,
+        input: &crate::protocol::data::ReleaseCommandRequest,
+    ) -> bool {
+        self.principal_kind == PrincipalKind::Human
+            && self.human_release.as_ref().is_some_and(|witness| {
+                serde_json::to_value(input)
+                    .ok()
+                    .and_then(|value| crate::fingerprint::canonical_digest(&value).ok())
+                    .as_ref()
+                    == Some(witness)
+            })
     }
 
     pub fn reviewed_operation(&self) -> Option<&ReviewedOperation> {

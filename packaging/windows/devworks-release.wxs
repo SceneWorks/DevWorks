@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="DevWorks" Language="1033" Version="0.1.0"
+           Manufacturer="SceneWorks" UpgradeCode="749CCA52-06C9-4E67-9FCD-639802807128">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="EXISTINGDEVWORKSROOT">
+      <DirectorySearch Id="FindExistingManagedRoot" Path="[LocalAppDataFolder]Programs\DevWorks" Depth="0" />
+    </Property>
+    <Condition Message="Install DevWorks for the current Windows user.">NOT ALLUSERS</Condition>
+    <Condition Message="Use DevWorks to update an installed application.">NOT Installed OR REMOVE = "ALL"</Condition>
+    <Condition Message="An existing DevWorks managed installation was found.">
+      Installed OR NOT EXISTINGDEVWORKSROOT
+    </Condition>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <SetDirectory Id="ManagedRoot" Value="[LocalAppDataFolder]Programs\DevWorks" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ManagedRoot" Name="DevWorks">
+          <Component Id="ManagedLauncher" Guid="829DBF76-F52C-4222-9271-A9DA7D1D006B" Win64="yes">
+            <File Id="LauncherExe" Name="DevWorks.exe" Source="$(var.Payload)\devworks-desktop.exe" />
+              <!-- Removing the product retires its launcher and activation pointer, not the
+                   updater's separately created versions or the user profile. -->
+            <File Id="CurrentPointer" Source="$(var.Pointer)" Name="current" />
+            <RegistryValue Root="HKCU" Key="Software\SceneWorks\DevWorks" Name="Installed"
+                           Type="integer" Value="1" KeyPath="yes" />
+            <RemoveFolder Id="RemoveManagedRoot" On="uninstall" />
+          </Component>
+          <Directory Id="VersionRoot" Name="versions">
+            <Directory Id="InitialVersion" Name="$(var.VersionDigest)">
+              <Component Id="VersionFiles" Guid="CF2065FC-0C2B-4F32-B5D2-4C037C386443" Win64="yes">
+                <File Id="DesktopExe" Source="$(var.Payload)\devworks-desktop.exe" />
+                <File Id="WorkerExe" Source="$(var.Payload)\devworks-pdf-worker.exe" />
+                <File Id="NoticesZip" Source="$(var.Payload)\pdf-notices.zip" />
+                <RegistryValue Root="HKCU" Key="Software\SceneWorks\DevWorks" Name="Bootstrap"
+                               Type="string" Value="$(var.VersionDigest)" KeyPath="yes" />
+                <RemoveFolder Id="RemoveInitialVersion" On="uninstall" />
+                <RemoveFolder Id="RemoveVersionRoot" Directory="VersionRoot" On="uninstall" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="ManagedShortcut" Guid="51CD8895-FAB1-436C-AB67-E2600A699CC6" Win64="yes">
+          <Shortcut Id="StartMenu" Name="DevWorks" Target="[ManagedRoot]DevWorks.exe" WorkingDirectory="ManagedRoot" />
+          <RegistryValue Root="HKCU" Key="Software\SceneWorks\DevWorks" Name="Shortcut"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="DevWorks" Title="DevWorks" Level="1">
+      <ComponentRef Id="ManagedLauncher" />
+      <ComponentRef Id="VersionFiles" />
+      <ComponentRef Id="ManagedShortcut" />
+    </Feature>
+  </Product>
+</Wix>

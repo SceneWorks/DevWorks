@@ -29,6 +29,7 @@ pub enum WorkspaceReplyStatus {
     Running,
     NeedsReconciliation,
     Unavailable,
+    BillingLimit,
     Cancelled,
 }
 
@@ -103,15 +104,26 @@ pub(crate) fn status(
             .operation(&operation)?
             .filter(|op| op.capability == CAPABILITY)
             .and_then(|op| op.attempts.into_iter().last());
-        Ok(ended
-            .filter(|attempt| {
-                attempt.observations.iter().any(|value| {
-                    value["replySettlement"]["kind"] == "WorkspaceReplyUnavailable"
-                        || value["reconciliation"]["evidence"]["kind"]
-                            == "WorkspaceReplyUnavailable"
+        Ok(ended.and_then(|attempt| {
+            attempt.observations.iter().rev().find_map(|value| {
+                [
+                    &value["replySettlement"],
+                    &value["reconciliation"]["evidence"],
+                ]
+                .into_iter()
+                .find(|settlement| settlement["kind"] == "WorkspaceReplyUnavailable")
+                .map(|settlement| {
+                    if settlement["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.starts_with("Billing:"))
+                    {
+                        BillingLimit
+                    } else {
+                        Unavailable
+                    }
                 })
             })
-            .map(|_| Unavailable))
+        }))
     })
 }
 

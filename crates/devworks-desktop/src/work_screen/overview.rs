@@ -39,7 +39,7 @@ impl WorkCtl<'_, '_> {
             .map(|workflow| columns(&workflow.rows.items))
             .unwrap_or_default();
         let user = devworks_desktop_user();
-        let messages_tab = mem.tab.min(2) == 2;
+        let messages_tab = mem.tab == 2;
         let work = &mut self.work;
         let (_, tab) = widgets::pane(
             ui,
@@ -47,7 +47,7 @@ impl WorkCtl<'_, '_> {
                 title: screen.title,
                 summary: screen.summary,
                 tabs: &OVERVIEW_TABS,
-                tab: mem.tab.min(2),
+                tab: mem.tab.min(3),
             },
             &mut actions,
             |ui, actions| {
@@ -182,12 +182,20 @@ impl WorkCtl<'_, '_> {
                     }
                 } else if tab == 1 {
                     activity(ui, work, &cols, &user, actions);
-                } else {
+                } else if tab == 2 {
                     if work.messages.project.as_deref() == project.as_deref() {
                         message_board(ui, &mut work.messages, open, actions);
                     } else {
                         widgets::caption(ui, "Loading this project's messages…");
                     }
+                } else if let Some(project) = &project {
+                    crate::shell::work::releases::view(
+                        ui,
+                        project,
+                        work.releases.entry(project.clone()).or_default(),
+                        open,
+                        actions,
+                    );
                 }
             },
         );
