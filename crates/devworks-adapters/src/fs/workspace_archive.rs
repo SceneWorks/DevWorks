@@ -215,7 +215,7 @@ impl ArchiveDirectory {
         self.flush()
     }
 
-    pub(crate) fn publish_child(&self, source: &Self, name: &str) -> Result<(), StorageError> {
+    pub(crate) fn publish_child(&self, source: Self, name: &str) -> Result<(), StorageError> {
         member(name)?;
         let sibling = source
             .location()
@@ -225,6 +225,13 @@ impl ArchiveDirectory {
         if self.child(sibling)?.identity() != source.identity() {
             return Err(StorageError::ScopeDenied);
         }
+        #[cfg(windows)]
+        {
+            let source_path = self.path.join(sibling);
+            super::windows::publish_directory(&self.handle, source.handle, &source_path, name)
+                .map_err(archive_io)?;
+        }
+        #[cfg(not(windows))]
         rename_new(&self.handle, &self.path, sibling, name).map_err(archive_io)?;
         self.flush().map_err(|_| StorageError::CommitUnknown)
     }
@@ -930,7 +937,7 @@ impl WorkspaceArchiveFiles for NativeWorkspaceArchives {
             copy_members(&self.stage(id)?, &archive, manifest, cancellation)?;
             seal(&archive, manifest, cancellation)?;
             permit()?;
-            root.publish_child(&archive, &export_name(id))
+            root.publish_child(archive, &export_name(id))
         })();
         copied?;
         if self.observe_publication(destination, id, manifest, cancellation)? {
@@ -969,5 +976,35 @@ mod tests {
         assert!(directory.create_folder("backup-test").is_err());
         assert!(ArchiveDirectory::open(backup.location(), Some(directory.identity())).is_err());
         assert!(backup.open_member("../manifest.json", 64).is_err());
+    }
+
+    #[test]
+    fn directory_publication_preserves_the_staged_identity_and_refuses_replacement() {
+        let root = devworks_test_support::TempRoot::new("devworks-archive-publish").created();
+        let directory = ArchiveDirectory::open(root.path(), None).unwrap();
+        let stage = directory.create_folder("pending").unwrap();
+        let identity = stage.identity();
+        let occupied = directory.create_folder("occupied").unwrap();
+        let cancel = Cancellation::default();
+        stage.publish_manifest(b"staged", &cancel).unwrap();
+        occupied.publish_manifest(b"existing", &cancel).unwrap();
+        drop(occupied);
+
+        assert!(directory.publish_child(stage, "occupied").is_err());
+        assert_eq!(
+            std::fs::read(directory.location().join("occupied").join(MANIFEST_MEMBER)).unwrap(),
+            b"existing"
+        );
+        let stage = directory.child("pending").unwrap();
+        assert_eq!(stage.identity(), identity);
+        directory.publish_child(stage, "complete").unwrap();
+
+        assert!(directory.child("pending").is_err());
+        let complete = directory.child("complete").unwrap();
+        assert_eq!(complete.identity(), identity);
+        assert_eq!(
+            std::fs::read(complete.location().join(MANIFEST_MEMBER)).unwrap(),
+            b"staged"
+        );
     }
 }
