@@ -383,7 +383,10 @@ fn fence_candidate(
         return Err(invalid("cannot seal the restore candidate"));
     }
     writer.close().map_err(|(_, error)| conn::db_err(error))?;
-    File::open(path)
+    // Windows FlushFileBuffers requires a write-capable handle for this flush.
+    File::options()
+        .write(true)
+        .open(path)
         .and_then(|file| file.sync_all())
         .map_err(io)
 }
