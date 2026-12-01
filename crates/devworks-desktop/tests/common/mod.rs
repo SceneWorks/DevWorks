@@ -624,26 +624,38 @@ impl Held {
         release: impl FnOnce() + Send + 'static,
     ) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::RecvTimeoutError;
 
+        let (frames_done, wait_for_frames) = std::sync::mpsc::channel();
         let (finish, finished) = std::sync::mpsc::channel();
-        let released = Arc::new(AtomicBool::new(false));
-        let watchdog = released.clone();
+        let frames_or_timeout = Arc::new(AtomicBool::new(false));
+        let watchdog = frames_or_timeout.clone();
         let releaser = std::thread::spawn(move || {
-            let _ = finished.recv_timeout(HOLD);
-            watchdog.store(true, Ordering::Release);
+            let wait_for_assertions = match wait_for_frames.recv_timeout(HOLD) {
+                Ok(()) => true,
+                Err(RecvTimeoutError::Timeout) => watchdog.swap(true, Ordering::AcqRel),
+                Err(RecvTimeoutError::Disconnected) => false,
+            };
+            if wait_for_assertions {
+                let _ = finished.recv();
+            }
             release();
         });
         trigger(h);
-        while !held(h.state()) && !released.load(Ordering::Acquire) {
+        while !held(h.state()) && !frames_or_timeout.load(Ordering::Acquire) {
             h.step();
         }
         let reached = held(h.state());
         for _ in 0..10 {
             h.step();
         }
+        let advanced_before_release = !frames_or_timeout.swap(true, Ordering::AcqRel);
+        if advanced_before_release {
+            let _ = frames_done.send(());
+        }
         Self {
             reached,
-            advanced_before_release: !released.load(Ordering::Acquire),
+            advanced_before_release,
             finish: Some(finish),
             releaser: Some(releaser),
         }
