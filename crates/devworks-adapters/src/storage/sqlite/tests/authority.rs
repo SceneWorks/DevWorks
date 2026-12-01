@@ -898,11 +898,9 @@ fn unsupported_profiles_and_principals_are_denied() {
         ),
         Err(AdminError::Invalid(_))
     ));
-    // Packages, MCP clients and schedules need a host grant for commands; a package can never
-    // write configuration.
+    // Packages and schedules need a host grant for commands.
     for who in [
         ("pkg-a", PrincipalKind::Package),
-        ("mcp-a", PrincipalKind::McpClient),
         ("sched-a", PrincipalKind::Schedule),
     ] {
         let ctx = fx.ctx(who.0, who.1);
@@ -921,6 +919,24 @@ fn unsupported_profiles_and_principals_are_denied() {
             .is_ok()
         );
     }
+    // An MCP principal binding alone grants neither command nor query access. The native
+    // listener must first authenticate the caller and attach a live ingress proof.
+    let mcp = fx.ctx("mcp-a", PrincipalKind::McpClient);
+    assert_eq!(
+        reason(decide(&fx, &mcp, "process.execute", Mode::Command, EXECUTE)),
+        Some(DenialReason::UnboundPrincipal)
+    );
+    assert_eq!(
+        reason(decide(
+            &fx,
+            &mcp,
+            "settings.read_effective",
+            Mode::Query,
+            READ_SETTINGS
+        )),
+        Some(DenialReason::UnboundPrincipal)
+    );
+    // A package cannot write configuration.
     let save = fx.save_frame(
         json!({"kind": "Workspace"}),
         1,

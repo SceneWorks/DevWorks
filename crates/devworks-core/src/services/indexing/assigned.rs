@@ -167,6 +167,7 @@ fn queue_current(
                 observed: Some(&observed),
             },
             revision,
+            &auth,
         ) {
             Ok(decision) => Ok(Ok(decision)),
             Err(Failure::Refused(refusal)) => Ok(Err(refusal)),

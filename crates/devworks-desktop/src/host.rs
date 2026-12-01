@@ -299,6 +299,7 @@ pub struct Host {
     restart: Mutex<Option<Restart>>,
     updates: Arc<UpdateService>,
     pdf_worker: Option<Arc<devworks_engine::documents::pdf::PdfWorker>>,
+    incoming_mcp: crate::mcp_inbound_server::IncomingMcp,
 }
 enum Restart {
     Restore(Id),
@@ -833,6 +834,25 @@ async fn compose(
         }
     }
     runtime.notification_wakeup();
+    let protected: Arc<dyn SecretStore> = match &config.secrets {
+        #[cfg(any(test, feature = "test-support"))]
+        Some(test_secrets) => test_secrets.clone(),
+        _ => devworks_adapters::secrets::native().into(),
+    };
+    let credentials = Arc::new(
+        devworks_core::services::mcp_inbound::Credentials::with_secrets(
+            runtime.store().clone(),
+            protected,
+            Arc::new(devworks_adapters::OsEntropy),
+        ),
+    );
+    let incoming_mcp = crate::mcp_inbound_server::IncomingMcp::start(
+        runtime.clone(),
+        authority.clone(),
+        credentials,
+        ids.clone(),
+        &config.data_root,
+    );
     Ok(Host {
         runtime,
         navigation,
@@ -858,6 +878,7 @@ async fn compose(
         restart: Mutex::new(None),
         updates,
         pdf_worker,
+        incoming_mcp,
     })
 }
 
@@ -1009,6 +1030,7 @@ impl Engine {
                     });
                     let _ = booted_tx.send(Ok(host.clone()));
                     let _ = stop_rx.await;
+                    host.incoming_mcp.close();
                     let processes = host.runtime.shutdown().await;
                     forward.abort();
                     let restart = host.restart.locked().take();
@@ -1095,6 +1117,7 @@ impl Engine {
             let _ = ticker.send(());
         }
         // Web requests in flight stop at their next bounded wait; new ones are refused.
+        self.host.incoming_mcp.close();
         self.host.web.shutdown();
         self.host.updates.stop_polls();
         if let Some(stop) = self.stop.take() {
@@ -1521,7 +1544,7 @@ impl Backend for DesktopBackend {
     }
 
     fn query(&self, operation: &str, frame: &[u8]) -> QueryOutcome {
-        self.host.runtime.query(&self.host.ctx, operation, frame)
+        self.query_cancellable(operation, frame, &Default::default())
     }
     fn query_in_project(&self, project: &ProjectId, operation: &str, frame: &[u8]) -> QueryOutcome {
         let ctx = self
@@ -1566,9 +1589,18 @@ impl Backend for DesktopBackend {
         frame: &[u8],
         options: &devworks_core::ports::storage::ReadOptions,
     ) -> QueryOutcome {
-        self.host
+        let mut outcome = self
+            .host
             .runtime
-            .query_with(&self.host.ctx, operation, frame, options)
+            .query_with(&self.host.ctx, operation, frame, options);
+        if let Ok(devworks_core::protocol::results::DomainQueryReply::Result {
+            result: devworks_core::protocol::results::OperationResult::McpServerStatus { value },
+            ..
+        }) = &mut outcome
+        {
+            self.host.incoming_mcp.report(value);
+        }
+        outcome
     }
     fn command(&self, operation: &str, frame: &[u8]) -> CommandOutcome {
         self.host.runtime.command(&self.host.ctx, operation, frame)
@@ -1966,6 +1998,32 @@ impl Backend for DesktopBackend {
             .stage_api_key(self.host.ctx.principal(), key)
             .map_err(|e| e.to_string())
     }
+    fn incoming_mcp_stdio_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        Some((std::env::current_exe().ok()?, self.host.data_root.clone()))
+    }
+
+    fn provision_inbound_mcp_credential(
+        &self,
+        client: &Id,
+        revision: &devworks_core::protocol::Revision,
+    ) -> Result<Secret, String> {
+        use devworks_core::services::mcp_inbound::CredentialError as E;
+        self.host
+            .incoming_mcp
+            .credentials
+            .provision(&self.host.ctx, client, revision)
+            .map_err(|error| {
+                match error {
+                    E::Expired => "This pairing credential has expired. Rotate it before copying.",
+                    E::Denied => "Reload the enabled client before copying its pairing credential.",
+                    E::Closed => "DevWorks is closing.",
+                    E::Unavailable => "The protected credential store is unavailable.",
+                    E::Storage(_) => "DevWorks could not confirm the current client access.",
+                }
+                .to_owned()
+            })
+    }
+
     fn stage_mcp_api_key(&self, key: Secret) -> Result<Id, String> {
         self.host
             .connections

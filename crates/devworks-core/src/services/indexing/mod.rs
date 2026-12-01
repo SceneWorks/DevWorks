@@ -362,6 +362,17 @@ fn history_event(
     Ok(id)
 }
 
+fn run_queue_payload(
+    authorization: &crate::ports::Authorization,
+    mut payload: Value,
+) -> Result<Value, StorageError> {
+    if crate::services::mcp_inbound::access::command_fence(authorization).is_some() {
+        payload["externalAuthority"] = serde_json::to_value(authorization.fences())
+            .map_err(|_| StorageError::InvalidRecord("index run authority".into()))?;
+    }
+    Ok(payload)
+}
+
 /// A new queued run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_run(
@@ -509,10 +520,16 @@ impl IndexCoordinator {
         read: &dyn ReadSnapshot,
         ctx: &InvocationContext,
         i: &iops::RunsInput,
+        authorization: &crate::ports::Authorization,
     ) -> Result<(OperationResult, i64), Failure> {
         let project = request_scope(read.projects(), ctx, &i.scope, false)?;
         let scope_revision = project.as_ref().map_or(1, |p| p.scope_revision);
         let mut filter = IndexRunFilter::default();
+        if ctx.principal_kind() == crate::context::PrincipalKind::McpClient {
+            filter.requested_project = ctx.project_id().cloned();
+            filter.overlay_ids =
+                Some(crate::services::mcp_inbound::access::allowed_index_overlays(authorization));
+        }
         if let Some(r) = &i.repository_id {
             let repo = visible_repository(read.projects(), ctx, r)?;
             if let Some(p) = &project
@@ -606,6 +623,7 @@ impl IndexCoordinator {
         expected: i64,
         views: &ViewSelection,
         rebuild: bool,
+        authorization: &crate::ports::Authorization,
     ) -> Result<DomainDecision, Failure> {
         let project = request_scope(tx.projects(), ctx, scope, true)?;
         if repository_ids.len() > MAX_REQUEST_REPOSITORIES {
@@ -674,6 +692,16 @@ impl IndexCoordinator {
             }
             match tx.indexing().active_run(&r.id, None)? {
                 Some(mut existing) => {
+                    // An external client has authority to record its own work. Coalesce only
+                    // when the existing run is visible in the same exact project and owned by
+                    // the same client. An upgrade would change the already recorded authority.
+                    if ctx.principal_kind() == crate::context::PrincipalKind::McpClient
+                        && (existing.project_id.as_ref() != ctx.project_id()
+                            || &existing.requested_by != ctx.principal()
+                            || rebuild && existing.kind == RUN_INDEX)
+                    {
+                        return Err(refuse(DomainErrorCode::Conflict, "index_run", None));
+                    }
                     if rebuild && existing.kind == RUN_INDEX && existing.state == RUN_QUEUED {
                         let expected = existing.revision;
                         existing.kind = RUN_REINDEX.into();
@@ -702,17 +730,21 @@ impl IndexCoordinator {
                         batch = Some(run.id.clone());
                     }
                     tx.indexing().insert_run(&run)?;
+                    let payload = run_queue_payload(
+                        authorization,
+                        json!({
+                            "kind": kind, "repositoryId": r.id.as_str(),
+                            "configRevision": current.revision, "configDigest": effective.digest,
+                            "principalKind": ctx.principal_kind().as_str(),
+                        }),
+                    )?;
                     history(
                         tx,
                         ctx.principal(),
                         project.as_ref().map(|p| &p.id),
                         (RUN_AGGREGATE, &run.id, run.revision),
                         "IndexRunQueued",
-                        json!({
-                            "kind": kind, "repositoryId": r.id.as_str(),
-                            "configRevision": current.revision, "configDigest": effective.digest,
-                            "principalKind": ctx.principal_kind().as_str().to_string(),
-                        }),
+                        payload,
                     )?;
                     changed = true;
                     runs.push(run);
@@ -1115,7 +1147,9 @@ impl QueryHandler for IndexCoordinator {
         let revision = query.schema_revision().0;
         let answered = match query.input() {
             OperationInput::Indexing(iops::Input::Discover(i)) => self.discover(snapshot, ctx, i),
-            OperationInput::Indexing(iops::Input::Runs(i)) => self.runs(snapshot, ctx, i),
+            OperationInput::Indexing(iops::Input::Runs(i)) => {
+                self.runs(snapshot, ctx, i, query.authorization())
+            }
             OperationInput::Indexing(iops::Input::Status(i)) => {
                 let status = if assigned::applies(ctx) {
                     assigned::status_target(
@@ -1243,6 +1277,7 @@ impl CommandHandler for IndexCoordinator {
                 i.expected_source_revision.get(),
                 &i.views,
                 false,
+                command.authorization(),
             ),
             OperationInput::Indexing(iops::Input::Reindex(i)) => self.index(
                 tx,
@@ -1252,6 +1287,7 @@ impl CommandHandler for IndexCoordinator {
                 i.expected_source_revision.get(),
                 &i.views,
                 true,
+                command.authorization(),
             ),
             OperationInput::Indexing(iops::Input::ConfigureSources(i)) => {
                 self.configure(tx, ctx, i)
@@ -1314,6 +1350,7 @@ impl CommandHandler for IndexCoordinator {
                             repository_id,
                             requested,
                             expected_source_revision.get(),
+                            command.authorization(),
                         ),
                         None => Err(refuse(DomainErrorCode::InvalidArgument, "command", None)),
                     }

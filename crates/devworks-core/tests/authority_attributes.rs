@@ -214,7 +214,14 @@ fn descriptor_attributes_reproduce_the_former_name_lists() {
             d.human_only,
             OLD_HUMAN_ONLY.contains(&op)
                 || op == HUMAN_DATABASE_POLICY
-                || F12_HUMAN_ONLY.contains(&op),
+                || F12_HUMAN_ONLY.contains(&op)
+                || matches!(
+                    op,
+                    "mcp_server.status"
+                        | "mcp_server.configure"
+                        | "mcp_server.clients"
+                        | "mcp_server.set_client_access"
+                ),
             "{op} human only"
         );
         let scope = d.assignment_scope;
