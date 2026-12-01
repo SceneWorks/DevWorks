@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub const EFFECT_CONSUMER: &str = "release.effect";
+pub const EFFECT_CONSUMER: &str = "release_effects";
 const AGGREGATE: &str = "release";
 
 pub struct DeliveryService {
