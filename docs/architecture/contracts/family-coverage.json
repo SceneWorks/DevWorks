@@ -16,7 +16,17 @@
       "operationsWithAgentTools": 355,
       "selectedAgentModes": 359,
       "inboundMcpOperationsQualifiedSeparately": 4
-    }
+    },
+    "analysisToolAliases": [
+      "file_hotspot",
+      "find_archival_candidates",
+      "get_cluster_detail",
+      "get_fleet_health",
+      "get_repository_health",
+      "get_service_clusters",
+      "graph_cluster",
+      "repository_report"
+    ]
   },
   "families": [
     {
@@ -1892,7 +1902,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/actions.rs"
               ]
             },
@@ -1965,7 +1974,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/actions.rs"
               ]
             },
@@ -3429,7 +3437,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/workflow.rs",
                 "crates/devworks-desktop/src/work_ops.rs"
               ]
@@ -3569,7 +3576,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/workflow.rs",
                 "crates/devworks-desktop/src/work_ops.rs"
               ]
@@ -4401,7 +4407,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/actions.rs",
                 "crates/devworks-desktop/src/shell/work/requests.rs",
                 "crates/devworks-desktop/src/work_ops.rs"
@@ -4469,7 +4474,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/actions.rs",
                 "crates/devworks-desktop/src/work_ops.rs"
               ]
@@ -4536,7 +4540,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/requests.rs",
                 "crates/devworks-desktop/src/work_ops.rs"
               ]
@@ -4599,7 +4602,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/work/actions.rs",
                 "crates/devworks-desktop/src/shell/work/requests.rs",
                 "crates/devworks-desktop/src/work_ops.rs"
@@ -4939,7 +4941,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/chat.rs"
               ]
             },
@@ -5020,7 +5021,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/chat.rs"
               ]
             },
@@ -5388,7 +5388,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/chat.rs"
               ]
             },
@@ -8010,7 +8009,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/indexing.rs"
               ]
             },
@@ -18859,7 +18857,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -19002,7 +18999,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/projects.rs"
               ]
             },
@@ -19274,8 +19270,7 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/artifacts_screen.rs",
-                "crates/devworks-desktop/src/frame_golden.rs"
+                "crates/devworks-desktop/src/artifacts_screen.rs"
               ]
             },
             "agentTools": {
@@ -19565,8 +19560,7 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/artifacts_screen.rs",
-                "crates/devworks-desktop/src/frame_golden.rs"
+                "crates/devworks-desktop/src/artifacts_screen.rs"
               ]
             },
             "agentTools": {
@@ -19646,8 +19640,7 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/artifacts_screen.rs",
-                "crates/devworks-desktop/src/frame_golden.rs"
+                "crates/devworks-desktop/src/artifacts_screen.rs"
               ]
             },
             "agentTools": {
@@ -19740,8 +19733,7 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/artifacts_screen.rs",
-                "crates/devworks-desktop/src/frame_golden.rs"
+                "crates/devworks-desktop/src/artifacts_screen.rs"
               ]
             },
             "agentTools": {
@@ -21081,7 +21073,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -21154,7 +21145,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -21827,7 +21817,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/jobs.rs"
               ]
             },
@@ -22220,7 +22209,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/jobs.rs"
               ]
             },
@@ -22607,7 +22595,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/projects.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
@@ -22850,7 +22837,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/chat.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
@@ -22932,7 +22918,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -23005,7 +22990,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/chat.rs"
               ]
             },
@@ -23078,7 +23062,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/chat.rs"
               ]
             },
@@ -23159,7 +23142,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/chat.rs"
               ]
             },
@@ -23797,7 +23779,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -23877,7 +23858,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -24413,7 +24393,9 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs"
+                "crates/devworks-desktop/src/mcp_panel.rs",
+                "crates/devworks-desktop/src/shell/settings.rs",
+                "crates/devworks-desktop/src/ops.rs"
               ]
             },
             "agentTools": {
@@ -24485,7 +24467,9 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs"
+                "crates/devworks-desktop/src/mcp_panel.rs",
+                "crates/devworks-desktop/src/shell/settings.rs",
+                "crates/devworks-desktop/src/ops.rs"
               ]
             },
             "agentTools": {
@@ -24557,7 +24541,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -26396,7 +26379,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/shell/settings.rs"
               ]
             },
@@ -29094,7 +29076,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/watch_ops.rs",
                 "crates/devworks-desktop/src/watchers_screen.rs"
               ]
@@ -29256,7 +29237,6 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/frame_golden.rs",
                 "crates/devworks-desktop/src/watch_ops.rs",
                 "crates/devworks-desktop/src/watchers_screen.rs"
               ]
