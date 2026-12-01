@@ -373,6 +373,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     let boot = || {
         let mut config = config(&root.0);
         config.secrets = Some(secrets.clone());
+        config.connection_tick = None;
         Engine::start(config).unwrap()
     };
     let app = boot();
