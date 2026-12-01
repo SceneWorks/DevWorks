@@ -185,7 +185,8 @@ jobs:
     needs: test_scope
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A cold desktop build and the full Linux test partition can take more than 45 minutes.
+    timeout-minutes: 60
     steps:
       # The desktop partition's debug build outgrew the hosted runner's free disk (DW-427).
       - name: Free runner disk space
