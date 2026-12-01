@@ -835,6 +835,20 @@ async fn check_repository_documentation(
         assert!(output.status.success(), "{:?}", output.stderr);
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
+    // A CRLF edit must not count as an exact checkout when Git treats those bytes as content.
+    let attributes = path.join(".gitattributes");
+    let original_attributes = std::fs::read(&attributes).unwrap();
+    std::fs::write(&attributes, "CODEGRAPH.md -text\n").unwrap();
+    let collision = submit(
+        app,
+        &bound,
+        "repository_docs.generate",
+        "doc-wrong-checkout",
+        input.clone(),
+    );
+    assert!(rejected(collision, DomainErrorCode::SourceChanged));
+    std::fs::write(&attributes, original_attributes).unwrap();
+
     git(&["update-index", "--assume-unchanged", "--", "CODEGRAPH.md"]);
     std::fs::write(
         path.join("CODEGRAPH.md"),

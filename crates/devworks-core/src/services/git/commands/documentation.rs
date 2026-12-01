@@ -290,10 +290,20 @@ impl GitService {
                     else {
                         return false;
                     };
-                    owned_doc(name)
-                        && source
-                            .read_file(path, name, MAX_DOC_BYTES as u64)
-                            .is_ok_and(|bytes| crate::fingerprint::sha256_hex(&bytes) == digest)
+                    if !owned_doc(name) || !matches!(source.executable(path, name), Ok(false)) {
+                        return false;
+                    }
+                    git.index_regular_blob(path, name, MAX_DOC_BYTES)
+                        .is_ok_and(|blob| {
+                            blob.is_some_and(|blob| {
+                                crate::fingerprint::sha256_hex(&blob) == digest
+                                    && source
+                                        .read_file(path, name, (2 * blob.len()) as u64)
+                                        .is_ok_and(|working| {
+                                            matches_checkout(&git, path, name, &working, &blob)
+                                        })
+                            })
+                        })
                 })
             {
                 return Err(StorageError::ScopeDenied.into());
@@ -596,7 +606,7 @@ fn prepare_patch(
         };
         if current
             .as_deref()
-            .is_some_and(|bytes| matches_checkout(bytes, rendered.as_bytes()))
+            .is_some_and(|bytes| matches_checkout(git, path, name, bytes, rendered.as_bytes()))
             && git.index_has_exact_blob(path, name, rendered.as_bytes())?
         {
             continue;
@@ -606,7 +616,7 @@ fn prepare_patch(
                 let bytes = git.file_at(path, &tree.head.hex, name, MAX_DOC_BYTES)?;
                 if !current
                     .as_deref()
-                    .is_some_and(|working| matches_checkout(working, &bytes))
+                    .is_some_and(|working| matches_checkout(git, path, name, working, &bytes))
                     || !git.index_has_exact_blob(path, name, &bytes)?
                 {
                     return Err(GitFault::SourceChanged);
@@ -655,10 +665,15 @@ fn append_patch(patch: &mut String, path: &str, before: Option<&str>, after: &st
 
 /// Git can check out an LF blob with CRLF endings. All other bytes and the final
 /// newline must match, and callers still verify the canonical blob in the index.
-fn matches_checkout(mut working: &[u8], blob: &[u8]) -> bool {
-    if working == blob {
-        return true;
-    }
+fn matches_checkout(git: &Git<'_>, path: &Path, name: &str, working: &[u8], blob: &[u8]) -> bool {
+    working == blob
+        || (is_crlf_checkout(working, blob)
+            && git
+                .index_checkout_matches(path, name, working)
+                .unwrap_or(false))
+}
+
+fn is_crlf_checkout(mut working: &[u8], blob: &[u8]) -> bool {
     for line in blob.split_inclusive(|byte| *byte == b'\n') {
         let Some(content) = line.strip_suffix(b"\n") else {
             return working == line;
@@ -748,7 +763,9 @@ pub(super) fn observed(
                 && matches!(source.executable(path, name), Ok(false))
                 && source
                     .read_file(path, name, (2 * rendered.len()) as u64)
-                    .is_ok_and(|bytes| matches_checkout(&bytes, rendered.as_bytes()))
+                    .is_ok_and(|bytes| {
+                        matches_checkout(git, path, name, &bytes, rendered.as_bytes())
+                    })
                 && git
                     .index_has_exact_blob(path, name, rendered.as_bytes())
                     .is_ok_and(|ok| ok)
