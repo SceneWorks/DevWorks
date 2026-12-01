@@ -1,6 +1,9 @@
 //! Manually scoped backup and restore through the real native gateway and SQLite owners.
 mod common;
 use common::*;
+use devworks_core::ports::secrets::{
+    Secret, SecretKey, SecretRef, SecretResolver, SecretStore, SecretUnavailable, SessionSecrets,
+};
 use devworks_core::ports::storage::{
     ArchiveAction, ArchivePhase, Cancellation, StoredWorkspaceArchive, WorkspaceArchive,
 };
@@ -14,6 +17,7 @@ use eframe::egui::accesskit::Role;
 use rusqlite::Connection;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn storage_title(root: &Root) -> String {
@@ -25,6 +29,28 @@ fn storage_title(root: &Root) -> String {
             |row| row.get(0),
         )
         .unwrap()
+}
+
+fn save_fixture_credential(backend: &dyn Backend) -> SecretRef {
+    use devworks_core::settings::catalog::{WEB_SEARCH_CREDENTIAL_KEY, descriptor};
+
+    let key = WEB_SEARCH_CREDENTIAL_KEY;
+    let reference = backend
+        .stage_setting_secret(Secret::new("archive-test-setting"))
+        .unwrap();
+    let (revision, _) = ops::settings_entries(
+        backend.query("settings.read_effective", &ops::settings_read(backend)),
+    )
+    .unwrap();
+    let body = json!({"scope":{"kind":"Workspace"},"expectedRevision":revision.to_string(),
+        "entries":[{"key":key,"value":{"schema":descriptor(key).unwrap().schema_ref(),
+            "value":{"secretRef":reference}}}]});
+    ops::settings_saved(backend.command(
+        "settings.save_revision",
+        &fixture::command(backend, "settings.save_revision", body),
+    ))
+    .unwrap();
+    SecretRef::parse(&reference).unwrap()
 }
 
 fn active_checkpoint(app: &Engine) -> i64 {
@@ -168,9 +194,39 @@ fn refresh_manifest(bundle: &Path, archive: &mut WorkspaceArchive) {
 fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_bytes() {
     let _case = native_runtime_case();
     let root = Root::new("workspace-archive-roundtrip");
-    let app = start(&root);
+    let secrets = Arc::new(SessionSecrets::new());
+    let boot = || {
+        let mut config = config(&root.0);
+        config.secrets = Some(secrets.clone());
+        Engine::start(config).unwrap()
+    };
+    let app = boot();
     let backend = app.backend();
     let b = backend.as_ref();
+    let origin = app.host().runtime().store().info();
+    assert_eq!(origin.secret_namespace(), origin.store_id.0.as_str());
+    let old_setting = save_fixture_credential(b);
+    assert!(
+        app.host()
+            .runtime()
+            .connections()
+            .unwrap()
+            .resolve(&old_setting)
+            .is_ok()
+    );
+    let old_mcp = b
+        .stage_mcp_api_key(Secret::new("archive-test-mcp"))
+        .unwrap();
+    let old_schema = b
+        .stage_database_password(Secret::new("archive-test-database"))
+        .unwrap();
+    let old_mcp_key = SecretKey::new(origin.secret_namespace(), old_mcp.clone());
+    let old_schema_key = SecretKey::new(
+        format!("{}:schema-sources", origin.secret_namespace()),
+        old_schema.clone(),
+    );
+    assert!(secrets.get(&old_mcp_key).unwrap().is_some());
+    assert!(secrets.get(&old_schema_key).unwrap().is_some());
     let connection = Connection::open(root.0.join("workspace.sqlite")).unwrap();
     connection.busy_timeout(Duration::from_secs(5)).unwrap();
     connection
@@ -361,7 +417,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         root.0.join("restore-pending.json").exists(),
         "successful close arms restore"
     );
-    let reopened = start(&root);
+    let reopened = boot();
     let backend = reopened.backend();
     let status = backend.workspace_archive_status().unwrap();
     assert!(matches!(
@@ -392,6 +448,54 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         .restored
         .expect("verify restored workspace in Settings");
     assert_eq!(restored.epoch, proposal.epoch + 1);
+    let restored_store = reopened.host().runtime().store().info();
+    assert_eq!(restored_store.store_id, origin.store_id);
+    assert_ne!(restored_store.secret_namespace(), origin.secret_namespace());
+    let connections = reopened.host().runtime().connections().unwrap();
+    assert!(matches!(
+        connections.resolve(&old_setting),
+        Err(SecretUnavailable::NotFound)
+    ));
+    let new_setting = save_fixture_credential(backend.as_ref());
+    assert!(connections.resolve(&new_setting).is_ok());
+    assert!(secrets.get(&old_mcp_key).unwrap().is_some());
+    assert!(secrets.get(&old_schema_key).unwrap().is_some());
+    assert!(
+        secrets
+            .get(&SecretKey::new(restored_store.secret_namespace(), old_mcp))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        secrets
+            .get(&SecretKey::new(
+                format!("{}:schema-sources", restored_store.secret_namespace()),
+                old_schema
+            ))
+            .unwrap()
+            .is_none()
+    );
+    let new_mcp = backend
+        .stage_mcp_api_key(Secret::new("restored-test-mcp"))
+        .unwrap();
+    let new_schema = backend
+        .stage_database_password(Secret::new("restored-test-database"))
+        .unwrap();
+    assert!(
+        secrets
+            .get(&SecretKey::new(restored_store.secret_namespace(), new_mcp))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        secrets
+            .get(&SecretKey::new(
+                format!("{}:schema-sources", restored_store.secret_namespace()),
+                new_schema
+            ))
+            .unwrap()
+            .is_some()
+    );
     let completion = restored
         .completion
         .as_ref()
@@ -427,7 +531,16 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     assert_eq!(bytes, b"These are the saved bytes.");
     drop(backend);
     drop(reopened);
-    let again = start(&root);
+    let again = boot();
+    assert!(
+        again
+            .host()
+            .runtime()
+            .connections()
+            .unwrap()
+            .resolve(&new_setting)
+            .is_ok()
+    );
     let backend = again.backend();
     let status = backend.workspace_archive_status().unwrap();
     assert!(
@@ -463,10 +576,19 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     drop(backend);
     assert!(again.shutdown().is_some());
 
-    let second_app = start(&root);
+    let second_app = boot();
     let backend = second_app.backend();
     let status = backend.workspace_archive_status().unwrap();
     assert_eq!(status.restored.unwrap().epoch, restored.epoch + 1);
+    let connections = second_app.host().runtime().connections().unwrap();
+    assert!(matches!(
+        connections.resolve(&old_setting),
+        Err(SecretUnavailable::NotFound)
+    ));
+    assert!(matches!(
+        connections.resolve(&new_setting),
+        Err(SecretUnavailable::NotFound)
+    ));
     assert!(matches!(
         backend.command("workspace.restore", &confirm),
         Ok(CommandReply::Recorded { replayed: true, .. })

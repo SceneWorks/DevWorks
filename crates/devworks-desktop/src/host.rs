@@ -623,7 +623,7 @@ async fn compose(
         secrets: secrets.clone(),
     });
     let mcp_secrets = secrets.clone();
-    let mcp_namespace = store.info().store_id.0.as_str().to_owned();
+    let mcp_namespace = store.info().secret_namespace();
     let mcp_roots = protected_roots(config);
     let mcp_clients: Arc<std::sync::OnceLock<Arc<NativeMcpClients>>> = Arc::default();
     let installed_mcp = mcp_clients.clone();

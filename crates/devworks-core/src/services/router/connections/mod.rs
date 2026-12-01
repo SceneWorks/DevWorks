@@ -629,7 +629,7 @@ impl ConnectionService {
         self.clock.now_ms().get()
     }
     fn namespace(&self) -> String {
-        self.store.info().store_id.0.as_str().to_owned()
+        self.store.info().secret_namespace()
     }
     fn restore_epoch(&self) -> i64 {
         self.store.info().restore_epoch
