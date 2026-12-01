@@ -237,11 +237,6 @@ fn native_bindings_use_the_gateway_in_both_mcp_wire_profiles() {
     );
     let expected: BTreeSet<String> = devworks_core::services::mcp_inbound::published_tools()
         .iter()
-        .filter(|tool| {
-            runtime.has_mcp_tool(tool)
-                && tool.has_target_authority()
-                && tool.operation.supports(tool.revision)
-        })
         .map(|tool| tool.name.clone())
         .collect();
     for version in [LEGACY, MODERN] {
