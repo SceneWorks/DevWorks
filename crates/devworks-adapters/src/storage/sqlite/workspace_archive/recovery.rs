@@ -1109,12 +1109,10 @@ mod tests {
             )
             .unwrap();
         }
-        if earlier_activation
-            || matches!(
-                cutover,
-                Cutover::CorruptedCandidate | Cutover::CorruptedAfterOutcome
-            )
-        {
+        if matches!(
+            cutover,
+            Cutover::CorruptedCandidate | Cutover::CorruptedAfterOutcome
+        ) {
             use std::io::Write;
             let mut damaged = std::fs::OpenOptions::new()
                 .write(true)
@@ -1125,10 +1123,12 @@ mod tests {
         }
         let reopened = SqliteStore::open(next).unwrap();
         assert_eq!(reopened.info().store_id, info.store_id);
-        if matches!(
-            cutover,
-            Cutover::CorruptedCandidate | Cutover::CorruptedAfterOutcome
-        ) {
+        if earlier_activation
+            || matches!(
+                cutover,
+                Cutover::CorruptedCandidate | Cutover::CorruptedAfterOutcome
+            )
+        {
             assert_eq!(reopened.info().restore_epoch, info.restore_epoch);
             let actual = reopened
                 .with_writer_connection(|db| {
@@ -1141,6 +1141,20 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(actual, ("Failed".into(), "Latest edit".into()));
+            if earlier_activation {
+                let reason = reopened
+                    .with_writer_connection(|db| {
+                        conn::db(db.query_row(
+                        "SELECT json_extract(record_json,'$.detail') FROM workspace_archive_runs
+                         WHERE id='restore-proposal'", [], |r| r.get::<_, String>(0),
+                    ))
+                    })
+                    .unwrap();
+                assert!(
+                    reason.contains("would activate provider connections"),
+                    "{reason}"
+                );
+            }
             assert!(!root.join(PENDING).exists());
             assert_eq!(
                 read::<Rollback>(&stage, ROLLING_BACK).unwrap().is_some(),
