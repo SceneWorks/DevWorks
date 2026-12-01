@@ -609,6 +609,19 @@ pub struct StoreInfo {
     pub access: AccessMode,
 }
 
+impl StoreInfo {
+    /// Keep credentials entered in a workspace separate from references restored from backup.
+    /// Preserve the original address until the workspace has undergone its first restore.
+    pub fn secret_namespace(&self) -> String {
+        let store = self.store_id.0.as_str();
+        if self.restore_epoch == 0 {
+            store.to_owned()
+        } else {
+            format!("{store}:restore-{}", self.restore_epoch)
+        }
+    }
+}
+
 /// An owned unit of write work executed on the write owner.
 pub trait WriteJob: Send {
     /// Runs inside the transaction. `Ok` requests commit; `Err` rolls the whole unit back.

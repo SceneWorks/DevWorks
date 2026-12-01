@@ -1,11 +1,18 @@
 //! Manually scoped backup and restore through the real native gateway and SQLite owners.
 mod common;
 use common::*;
-use devworks_core::ports::storage::{
-    ArchiveAction, ArchivePhase, Cancellation, StoredWorkspaceArchive, WorkspaceArchive,
+use devworks_core::ports::mcp::{McpEndpoint, McpRemote, McpRemoteFault};
+use devworks_core::ports::secrets::{
+    Secret, SecretError, SecretKey, SecretRef, SecretResolver, SecretStore, SecretUnavailable,
+    SessionSecrets,
 };
-use devworks_core::protocol::CommandReply;
+use devworks_core::ports::storage::{
+    ArchiveAction, ArchivePhase, Cancellation, ConfigScope, StoredWorkspaceArchive,
+    WorkspaceArchive, read_snapshot,
+};
+use devworks_core::protocol::records::{McpTransport, SchemaConnection};
 use devworks_core::protocol::results::{DomainDecision, OperationCompletion, OperationResult};
+use devworks_core::protocol::{CommandReply, Id};
 use devworks_desktop::backend::Backend;
 use devworks_desktop::frame::fixture;
 use devworks_desktop::host::Engine;
@@ -14,6 +21,7 @@ use eframe::egui::accesskit::Role;
 use rusqlite::Connection;
 use serde_json::json;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn storage_title(root: &Root) -> String {
@@ -25,6 +33,167 @@ fn storage_title(root: &Root) -> String {
             |row| row.get(0),
         )
         .unwrap()
+}
+
+fn save_fixture_credential(backend: &dyn Backend) -> SecretRef {
+    use devworks_core::settings::catalog::{WEB_SEARCH_CREDENTIAL_KEY, descriptor};
+
+    let key = WEB_SEARCH_CREDENTIAL_KEY;
+    let reference = backend
+        .stage_setting_secret(Secret::new("archive-test-setting"))
+        .unwrap();
+    let (revision, _) = ops::settings_entries(
+        backend.query("settings.read_effective", &ops::settings_read(backend)),
+    )
+    .unwrap();
+    let body = json!({"scope":{"kind":"Workspace"},"expectedRevision":revision.to_string(),
+        "entries":[{"key":key,"value":{"schema":descriptor(key).unwrap().schema_ref(),
+            "value":{"secretRef":reference}}}]});
+    ops::settings_saved(backend.command(
+        "settings.save_revision",
+        &fixture::command(backend, "settings.save_revision", body),
+    ))
+    .unwrap();
+    SecretRef::parse(&reference).unwrap()
+}
+
+/// Records native MCP and database lookups without allowing an external connection.
+#[derive(Default)]
+struct RestoreSecrets {
+    values: SessionSecrets,
+    external_lookups: Mutex<Vec<SecretKey>>,
+}
+impl SecretStore for RestoreSecrets {
+    fn name(&self) -> &'static str {
+        self.values.name()
+    }
+    fn put(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
+        self.values.put(key, secret)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        if SecretRef::parse(key.handle.as_str()).is_some() {
+            return self.values.get(key);
+        }
+        self.external_lookups.lock().unwrap().push(key.clone());
+        Err(SecretError::Denied)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<bool, SecretError> {
+        self.values.delete(key)
+    }
+    fn list(&self, namespace: &str) -> Result<Vec<Id>, SecretError> {
+        self.values.list(namespace)
+    }
+}
+
+fn save_external_credentials(backend: &dyn Backend) -> (McpEndpoint, SchemaConnection) {
+    let mcp = backend
+        .stage_mcp_api_key(Secret::new("archive-test-mcp"))
+        .unwrap();
+    let transport: McpTransport = serde_json::from_value(json!({
+        "kind":"Http","endpoint":"https://archive.invalid/mcp","credentialRef":mcp,
+    }))
+    .unwrap();
+    let save = |op, body| {
+        let wire = fixture::command(backend, op, body);
+        let revision = devworks_desktop::frame::latest_revision(op).unwrap();
+        ops::command_result(backend.command(op, &fixture::at_revision(wire, revision.into())))
+            .unwrap()
+    };
+    let OperationResult::McpConfigure { value: server } = save(
+        "mcp.configure",
+        json!({
+            "scope":{"kind":"Workspace"},"name":"Archive MCP fixture","transport":transport,
+        }),
+    ) else {
+        panic!("saved MCP configuration")
+    };
+    let password = backend
+        .stage_database_password(Secret::new("archive-test-database"))
+        .unwrap();
+    let OperationResult::SchemasConfigure { value: schema } = save(
+        "schemas.configure",
+        json!({
+            "scope":{"kind":"Workspace"},"config":{"name":"Archive database fixture",
+                "engine":"MySql","endpoint":"mysql://127.0.0.1:9/unused","credentialRef":password,
+                "catalogs":[],"schemas":[],"includePatterns":[],"excludePatterns":[],
+                "writesEnabled":false,"enabled":true,"projectAccess":[],"workspaceExposed":false,
+                "exposureMode":"SchemaOnly","authentication":"Password","username":"metadata_reader",
+                "tls":"LoopbackPlaintext"},
+        }),
+    ) else {
+        panic!("saved schema source")
+    };
+    (
+        McpEndpoint {
+            server_id: server.id,
+            transport,
+            scope: ConfigScope::Workspace,
+            sampling: false,
+        },
+        schema,
+    )
+}
+
+fn check_external_credentials(
+    root: &Root,
+    app: &Engine,
+    saved: &(McpEndpoint, SchemaConnection),
+    secrets: &RestoreSecrets,
+    available: bool,
+) {
+    let runtime = app.host().runtime();
+    let (endpoint, schema) = saved;
+    let McpTransport::Http {
+        credential_ref: Some(mcp),
+        ..
+    } = &endpoint.transport
+    else {
+        panic!("saved mcp credential")
+    };
+    let rows = read_snapshot(runtime.store().as_ref(), &Default::default(), |read| {
+        Ok((
+            devworks_core::services::mcp::credential_references(read)?,
+            read.schemas()
+                .schema_source(&schema.id)?
+                .expect("saved schema"),
+        ))
+    })
+    .unwrap();
+    assert!(rows.0.contains(mcp.as_str()));
+    let source = rows.1.connection;
+    let password = source.credential_ref.expect("saved schema credential");
+    secrets.external_lookups.lock().unwrap().clear();
+    assert_eq!(
+        app.host()
+            .mcp_clients()
+            .unwrap()
+            .connect(app.host().user(), endpoint),
+        Err(McpRemoteFault::MissingCredential)
+    );
+    let backend = app.backend();
+    let body = json!({"scope":{"kind":"Workspace"},"connectionId":source.id,
+        "expectedRevision":source.revision,"testOnly":true});
+    let op = "schemas.refresh";
+    let wire = fixture::command(backend.as_ref(), op, body);
+    let revision = devworks_desktop::frame::latest_revision(op).unwrap();
+    ops::accepted_decision(backend.command(op, &fixture::at_revision(wire, revision.into())))
+        .unwrap();
+    let actual = wait_progressing(root, "native credential lookup", || {
+        let observations = secrets.external_lookups.lock().unwrap();
+        if observations.iter().any(|key| key.handle == password) {
+            Ok(observations.clone())
+        } else {
+            Err("waiting for the schema reader's credential lookup".into())
+        }
+    });
+    let namespace = runtime.store().info().secret_namespace();
+    for key in [
+        SecretKey::new(&namespace, mcp.clone()),
+        SecretKey::new(format!("{namespace}:schema-sources"), password),
+    ] {
+        assert!(actual.iter().any(|seen| seen == &key));
+        assert_eq!(secrets.values.get(&key).unwrap().is_some(), available);
+    }
 }
 
 fn active_checkpoint(app: &Engine) -> i64 {
@@ -168,9 +337,28 @@ fn refresh_manifest(bundle: &Path, archive: &mut WorkspaceArchive) {
 fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_bytes() {
     let _case = native_runtime_case();
     let root = Root::new("workspace-archive-roundtrip");
-    let app = start(&root);
+    let secrets = Arc::new(RestoreSecrets::default());
+    let boot = || {
+        let mut config = config(&root.0);
+        config.secrets = Some(secrets.clone());
+        Engine::start(config).unwrap()
+    };
+    let app = boot();
     let backend = app.backend();
     let b = backend.as_ref();
+    let origin = app.host().runtime().store().info();
+    assert_eq!(origin.secret_namespace(), origin.store_id.0.as_str());
+    let old_setting = save_fixture_credential(b);
+    assert!(
+        app.host()
+            .runtime()
+            .connections()
+            .unwrap()
+            .resolve(&old_setting)
+            .is_ok()
+    );
+    let old_external = save_external_credentials(b);
+    check_external_credentials(&root, &app, &old_external, &secrets, true);
     let connection = Connection::open(root.0.join("workspace.sqlite")).unwrap();
     connection.busy_timeout(Duration::from_secs(5)).unwrap();
     connection
@@ -361,7 +549,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         root.0.join("restore-pending.json").exists(),
         "successful close arms restore"
     );
-    let reopened = start(&root);
+    let reopened = boot();
     let backend = reopened.backend();
     let status = backend.workspace_archive_status().unwrap();
     assert!(matches!(
@@ -392,6 +580,19 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
         .restored
         .expect("verify restored workspace in Settings");
     assert_eq!(restored.epoch, proposal.epoch + 1);
+    let restored_store = reopened.host().runtime().store().info();
+    assert_eq!(restored_store.store_id, origin.store_id);
+    assert_ne!(restored_store.secret_namespace(), origin.secret_namespace());
+    let connections = reopened.host().runtime().connections().unwrap();
+    assert!(matches!(
+        connections.resolve(&old_setting),
+        Err(SecretUnavailable::NotFound)
+    ));
+    let new_setting = save_fixture_credential(backend.as_ref());
+    assert!(connections.resolve(&new_setting).is_ok());
+    check_external_credentials(&root, &reopened, &old_external, &secrets, false);
+    let new_external = save_external_credentials(backend.as_ref());
+    check_external_credentials(&root, &reopened, &new_external, &secrets, true);
     let completion = restored
         .completion
         .as_ref()
@@ -427,7 +628,17 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     assert_eq!(bytes, b"These are the saved bytes.");
     drop(backend);
     drop(reopened);
-    let again = start(&root);
+    let again = boot();
+    check_external_credentials(&root, &again, &new_external, &secrets, true);
+    assert!(
+        again
+            .host()
+            .runtime()
+            .connections()
+            .unwrap()
+            .resolve(&new_setting)
+            .is_ok()
+    );
     let backend = again.backend();
     let status = backend.workspace_archive_status().unwrap();
     assert!(
@@ -463,10 +674,19 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     drop(backend);
     assert!(again.shutdown().is_some());
 
-    let second_app = start(&root);
+    let second_app = boot();
     let backend = second_app.backend();
     let status = backend.workspace_archive_status().unwrap();
     assert_eq!(status.restored.unwrap().epoch, restored.epoch + 1);
+    let connections = second_app.host().runtime().connections().unwrap();
+    assert!(matches!(
+        connections.resolve(&old_setting),
+        Err(SecretUnavailable::NotFound)
+    ));
+    assert!(matches!(
+        connections.resolve(&new_setting),
+        Err(SecretUnavailable::NotFound)
+    ));
     assert!(matches!(
         backend.command("workspace.restore", &confirm),
         Ok(CommandReply::Recorded { replayed: true, .. })
