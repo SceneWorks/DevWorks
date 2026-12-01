@@ -315,7 +315,8 @@ fn fence_candidate(
     carry_restore_receipts(&transaction, live, epoch)?;
     copy_effects(&transaction, live, epoch, approved, source, prior)?;
     // Historical dispatch is retained for observation. Deliveries from the imported epoch
-    // must never re-enter an effect consumer under the new host's authority.
+    // must never re-enter an effect consumer under the new host's authority. Restored provider
+    // destinations also need fresh approval, including providers that use no credential.
     conn::db(transaction.execute_batch(
         "UPDATE queue_entries SET state='Cancelled',owner_id=NULL,lease_until=NULL,
           claim_boot_id=NULL,cancel_requested=1,awaiting_eligibility=0,revision=revision+1
@@ -327,6 +328,7 @@ fn fence_candidate(
          UPDATE operations SET state='OutcomeUnknown',revision=revision+1
           WHERE state IN ('Dispatching','RetryPending','Preflighted','IntentRecorded');
          UPDATE approval_resumes SET state='Refused',revision=revision+1 WHERE state IN ('Pending','Unknown');
+         UPDATE router_connections SET enabled=0,revision=revision+1 WHERE enabled=1;
          UPDATE packages SET enabled=0,revision=revision+1 WHERE enabled=1;
          UPDATE package_registry SET revision=revision+1;
          UPDATE package_versions SET approval_json=NULL,
