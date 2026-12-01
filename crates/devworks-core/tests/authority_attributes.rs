@@ -143,7 +143,7 @@ fn command_only(d: &OperationDescriptor) -> bool {
 
 /// The recorded native-execution decisions that changed behaviour (each now needs a reviewed
 /// native grant under Project scope). DW-382 added pull-request creation to this set.
-const NEWLY_NATIVE: [&str; 9] = [
+const NEWLY_NATIVE: [&str; 11] = [
     "git.pull_request",
     "git.integrate",
     "git.cleanup",
@@ -153,6 +153,8 @@ const NEWLY_NATIVE: [&str; 9] = [
     "database.apply_migration",
     "database.direct_schema_change",
     "addons.run_workflow",
+    "releases.publish",
+    "releases.deploy",
 ];
 
 /// DW-37 gives only a human administrator control of database sensitive-column policy.

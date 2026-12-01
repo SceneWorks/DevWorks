@@ -115,6 +115,7 @@ impl NativeHttp {
                 "etag",
                 "last-modified",
                 "link",
+                "location",
                 "date",
                 "x-poll-interval",
                 "retry-after",

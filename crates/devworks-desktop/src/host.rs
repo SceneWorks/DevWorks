@@ -1204,6 +1204,26 @@ impl Backend for DesktopBackend {
             .runtime
             .confirm_project_purge_received(&self.host.ctx, frame, received)
     }
+    fn capture_release_build(
+        &self,
+        request: devworks_core::services::releases::BuildArtifactRequest,
+        received: ControlEpoch,
+    ) -> Result<devworks_core::protocol::provider::ArtifactRef, String> {
+        self.host
+            .runtime
+            .capture_release_build(&self.host.ctx, request, received)
+            .map_err(|error| error.to_string())
+    }
+    fn confirm_release(
+        &self,
+        operation: &str,
+        frame: &[u8],
+        received: ControlEpoch,
+    ) -> CommandOutcome {
+        self.host
+            .runtime
+            .confirm_release_received(&self.host.ctx, operation, frame, received)
+    }
     fn repository_deletion_supported(&self) -> bool {
         use devworks_core::authority::destructive::FilesystemResolver;
         NativeFilesystem::new().destructive_steps_supported()
