@@ -36,9 +36,9 @@ fn export(path: &Path, captured: i64, title: &str) {
             "description":"Fixture scope","goals":[],"stamp":stamp}),
         json!({"kind":"Feature","id":FEATURE,"projectId":PROJECT,"number":1,
             "title":"Historical feature","description":"","stamp":stamp}),
-        item(ITEM, title, "ready", 1),
-        item(BLOCKER, "Historical completed prerequisite", "complete", 2),
-        item(NEIGHBOR, "Excluded neighboring card", "in_progress", 3),
+        item(ITEM, title, "ready", 2),
+        item(BLOCKER, "Historical completed prerequisite", "complete", 3),
+        item(NEIGHBOR, "Excluded neighboring card", "in_progress", 1),
         json!({"kind":"Dependency","id":"legacy-dependency","projectId":PROJECT,
             "blocked":ITEM,"blocker":BLOCKER,"createdAtMs":at}),
         json!({"kind":"History","id":"legacy-comment","projectId":PROJECT,"subjectId":ITEM,
@@ -108,9 +108,22 @@ fn preview(b: &dyn Backend, cfg: &Value, revision: u32, since: Option<i64>) -> I
 }
 
 fn approve(b: &dyn Backend, cfg: &Value, revision: u32) -> MutationSummary {
+    approve_config(b, cfg, revision, None)
+}
+
+fn approve_config(
+    b: &dyn Backend,
+    cfg: &Value,
+    revision: u32,
+    current: Option<&MutationSummary>,
+) -> MutationSummary {
     let mut input = json!({"config":cfg});
     if revision > 1 {
         input["approve"] = json!(true);
+    }
+    if let Some(current) = current {
+        input["configId"] = json!(current.id);
+        input["expectedRevision"] = json!(current.revision);
     }
     let frame = wire(b, "imports.configure", revision, input, false);
     match ops::command_result(b.command("imports.configure", &frame)) {
@@ -276,6 +289,68 @@ fn native_v1_import_deduplicates_preserves_history_and_never_adopts_source_work(
     export(&path, captured - 1000, "Stale source title");
     let stale = query(b, "imports.preview", 1, json!({"config":config})).unwrap_err();
     assert!(matches!(*stale, ops::Failure::Refused(f) if f.code == DomainErrorCode::SourceChanged));
+}
+
+#[test]
+fn native_work_import_expires_a_cursor_before_an_inserted_item() {
+    let _case = native_runtime_case();
+    let root = import_root("work-import-cursor");
+    let engine = start(&root);
+    let backend = engine.backend();
+    let b = &*backend;
+    let path = root.0.join("work-imports/source.ndjson");
+    let captured = 1795300702715_i64;
+    let mut saved = None;
+    let mut import = |config: &Value, captured, title| {
+        export(&path, captured, title);
+        let plan = preview(b, config, CURRENT, None);
+        let approved = approve_config(b, config, CURRENT, saved.as_ref());
+        let apply = apply_frame(b, &approved, &plan, CURRENT);
+        let run = ops::accepted_decision(b.command("imports.apply", &apply)).unwrap();
+        completed(b, &run.0);
+        saved = Some(approved);
+    };
+    let list = |cursor: Option<String>, text: Option<&str>| {
+        let mut body = json!({"projectId":local("Project", PROJECT),"page":{"limit":1},
+            "statusIds":[],"repositoryIds":[],"detailLevel":"Summary"});
+        if let Some(cursor) = cursor {
+            body["page"]["cursor"] = json!(cursor);
+        }
+        if let Some(text) = text {
+            body["text"] = json!(text);
+        }
+        let revision = devworks_desktop::frame::latest_revision("tasks.list").unwrap();
+        query(b, "tasks.list", revision, body).map(|reply| match reply {
+            OperationResult::TasksList { value } => value,
+            other => panic!("unexpected task list {other:?}"),
+        })
+    };
+    let assert_expired = |cursor, text| {
+        let error = list(Some(cursor), text).unwrap_err();
+        assert!(
+            matches!(*error, ops::Failure::Refused(f) if f.code == DomainErrorCode::CursorExpired)
+        );
+    };
+
+    let mut config = config_body();
+    import(&config, captured, "Historical ready card");
+    let page = list(None, None).unwrap();
+    assert_eq!(page.items.0[0].id, local("Item", ITEM));
+    let cursor = page.next_cursor.expect("two selected tasks");
+
+    config["workIds"] = json!([ITEM, BLOCKER, NEIGHBOR]);
+    import(&config, captured + 60_000, "Historical ready card");
+    assert_expired(cursor.0, None);
+    assert_eq!(
+        list(None, None).unwrap().items.0[0].id,
+        local("Item", NEIGHBOR)
+    );
+
+    let filtered = list(None, Some("card")).unwrap();
+    let cursor = filtered.next_cursor.expect("two tasks match the filter");
+    import(&config, captured + 120_000, "Updated source title");
+    assert_expired(cursor.0, Some("card"));
+    assert!(list(None, Some("card")).unwrap().next_cursor.is_none());
 }
 
 #[test]
