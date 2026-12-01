@@ -41,6 +41,7 @@ pub mod prices;
 pub mod process;
 pub mod projects;
 pub mod queue;
+pub mod releases;
 pub mod resources;
 pub mod reviews;
 pub mod router;
@@ -226,6 +227,15 @@ impl UseCases {
             "git.cleanup",
         ] {
             self.register(operation, Some(service.clone()), Some(service.clone()));
+        }
+        self
+    }
+
+    /// Native preparation and effects share a single release owner.
+    pub fn with_releases(mut self, service: Arc<releases::DeliveryService>) -> Self {
+        self.register("releases.inspect", Some(service.clone()), None);
+        for operation in ["releases.prepare", "releases.publish", "releases.deploy"] {
+            self.register(operation, None, Some(service.clone()));
         }
         self
     }

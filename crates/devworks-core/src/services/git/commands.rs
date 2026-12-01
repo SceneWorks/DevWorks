@@ -2422,3 +2422,20 @@ impl JournaledEffect for GitService {
         GitService::observe(self, operation)
     }
 }
+
+pub(crate) fn release_revision_recorded(
+    history: &dyn HistoryRead,
+    root: &RootId,
+    repository: &Id,
+    sha: &GitOid,
+) -> Result<bool, StorageError> {
+    Ok(
+        delivery::read_delivery(history, root)?.is_some_and(|record| {
+            record.all_merged()
+                && record.final_operation.is_some()
+                && record
+                    .repository(repository)
+                    .is_ok_and(|entry| entry.merge_commit.as_ref() == Some(sha))
+        }),
+    )
+}

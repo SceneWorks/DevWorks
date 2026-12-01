@@ -33,6 +33,11 @@ pub enum Family {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum WorkSlot {
     KeepWorking(String),
+    ReleaseArtifacts(String, bool),
+    ReleaseCapture(String),
+    ReleasePolicy(String),
+    ReleaseCommand(String),
+    ReleaseInspect(String),
     /// Every feature of a project (all pages, read in order).
     WorkFeatures(String),
     /// The complete authoritative workflow, fenced by load generation.

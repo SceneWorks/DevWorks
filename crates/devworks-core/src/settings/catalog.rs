@@ -774,6 +774,26 @@ fn build() -> Vec<SettingDescriptor> {
             NextAdmission
         ),
         setting!(
+            "delivery.releasePublishing",
+            "Release publishing",
+            "Choose whether agents can publish a prepared release, must ask for approval, or cannot publish. This setting is independent of Auto-Merge and deployment.",
+            Delivery,
+            DELIVERY,
+            ValueKind::Choice(&["Automatic", "AskMe", "Disabled"]),
+            "AskMe",
+            NextAdmission
+        ),
+        setting!(
+            "delivery.deployment",
+            "Deployment",
+            "Choose whether agents can deploy a prepared revision, must ask for approval, or cannot deploy. This setting is independent of Auto-Merge and release publishing.",
+            Delivery,
+            DELIVERY,
+            ValueKind::Choice(&["Automatic", "AskMe", "Disabled"]),
+            "AskMe",
+            NextAdmission
+        ),
+        setting!(
             "delivery.mandatoryReview",
             "Independent local review",
             "Every feature task requires one independent review before integration.",

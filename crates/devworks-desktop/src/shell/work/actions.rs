@@ -261,6 +261,7 @@ impl WorkCtl<'_, '_> {
                         move |be| ops::git_inspect_worktree(be, &repository, Some(&tree)),
                     );
                 }
+                Action::Release(action) => self.release_action(action),
                 Action::RefreshGit(root) => self.load_git_links(&root),
                 Action::ReadinessHistory(root, more) => self.load_readiness_history(&root, more),
                 Action::LinkedHistory(root, part) => self.load_linked_history(&root, part),
