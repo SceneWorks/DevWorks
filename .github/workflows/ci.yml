@@ -409,8 +409,8 @@ jobs:
   windows_desktop_0:
     name: test (windows-desktop-0)
     runs-on: windows-latest
-    # A cold Windows build and this full test shard can exceed one hour.
-    timeout-minutes: 75
+    # The hosted build alone can take more than 70 minutes before tests start.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install toolchain from rust-toolchain.toml
@@ -430,8 +430,8 @@ jobs:
   windows_desktop_1:
     name: test (windows-desktop-1)
     runs-on: windows-latest
-    # A cold Windows build and this full test shard can exceed one hour.
-    timeout-minutes: 75
+    # Leave time for the full test shard after a cold hosted build.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install toolchain from rust-toolchain.toml
