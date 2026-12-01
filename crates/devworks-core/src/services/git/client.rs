@@ -1499,29 +1499,76 @@ impl Git<'_> {
         relative: &str,
         expected: &[u8],
     ) -> Result<bool, GitFault> {
+        Ok(self
+            .index_regular_blob(dir, relative, expected.len())?
+            .is_some_and(|bytes| bytes == expected))
+    }
+
+    pub(crate) fn index_regular_blob(
+        &self,
+        dir: &Path,
+        relative: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, GitFault> {
+        let Some(oid) = self.index_regular_oid(dir, relative)? else {
+            return Ok(None);
+        };
+        let Some(size) = self
+            .line(dir, &["cat-file", "-s", &oid])?
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&size| size <= max_bytes)
+        else {
+            return Ok(None);
+        };
+        let mut content = self.read_blobs(dir, &[oid], size, true)?;
+        Ok(content.pop())
+    }
+
+    fn index_regular_oid(&self, dir: &Path, relative: &str) -> Result<Option<String>, GitFault> {
         let stage = self.run(dir, &["ls-files", "--stage", "-z", "--", relative], 8192)?;
         let Some((entry, path)) = std::str::from_utf8(&stage)
             .ok()
             .and_then(|text| text.strip_suffix('\0'))
             .and_then(|text| text.split_once('\t'))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let fields: Vec<_> = entry.split(' ').collect();
         let ["100644", oid, "0"] = fields.as_slice() else {
-            return Ok(false);
+            return Ok(None);
         };
         if path != relative || !oid_ok(oid) {
-            return Ok(false);
+            return Ok(None);
         }
-        let size = self
-            .line(dir, &["cat-file", "-s", oid])?
-            .and_then(|value| value.parse::<usize>().ok());
-        if size != Some(expected.len()) {
+        Ok(Some((*oid).to_owned()))
+    }
+
+    /// Observe Git's checkout representation with the same child-process restriction as writes.
+    /// The caller must also verify the unfiltered blob and limit the accepted conversion.
+    pub(crate) fn index_checkout_matches(
+        &self,
+        dir: &Path,
+        relative: &str,
+        working: &[u8],
+    ) -> Result<bool, GitFault> {
+        let Some(oid) = self.index_regular_oid(dir, relative)? else {
             return Ok(false);
-        }
-        let content = self.read_blobs(dir, &[(*oid).to_owned()], expected.len(), true)?;
-        Ok(content.first().map(Vec::as_slice) == Some(expected))
+        };
+        let policy = self.reviewed_commit_policy(dir)?;
+        let path = format!("--path={relative}");
+        let args = ["--no-replace-objects", "cat-file", "--filters", &path, &oid];
+        let mut spec = self.reviewed_spec(dir, &args, None, &policy)?;
+        spec.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+        let rendered = self.runner.run(
+            self.ctx,
+            spec,
+            HelperLimits {
+                deadline: self.deadline,
+                max_stdout: working.len(),
+            },
+            self.stop,
+        )?;
+        Ok(rendered == working)
     }
 
     /// The contents of `oids`, in order (one `cat-file --batch` process).

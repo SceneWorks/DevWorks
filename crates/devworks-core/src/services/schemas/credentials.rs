@@ -42,7 +42,7 @@ impl Credentials {
     }
     fn key(&self, handle: &Id) -> SecretKey {
         SecretKey::new(
-            format!("{}:schema-sources", self.store.info().store_id.0.as_str()),
+            format!("{}:schema-sources", self.store.info().secret_namespace()),
             handle.clone(),
         )
     }

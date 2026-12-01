@@ -373,6 +373,30 @@ pub struct McpToolMaterial {
     pub capability_id: Id,
     pub wire_name: String,
 }
+
+/// The scoped server metadata revisions that qualified a provider tool window.
+#[derive(Clone)]
+pub struct McpSelectionFence(Vec<(ConfigScope, i64)>);
+
+impl McpSelectionFence {
+    /// Recheck at provider send admission. Catalog changes also advance the owning scope's
+    /// configuration revision in the same transaction.
+    pub fn check(
+        &self,
+        configuration: &dyn crate::ports::storage::ConfigurationRead,
+    ) -> Result<(), StorageError> {
+        for (scope, expected) in &self.0 {
+            let current = configuration
+                .current(scope, NAMESPACE)?
+                .map_or(1, |row| row.revision);
+            if current != *expected {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Native {
     store: Arc<dyn ApplicationStore>,
     remote: Arc<dyn McpRemote>,
@@ -419,6 +443,16 @@ impl McpClientService {
         ctx: &InvocationContext,
         snapshot: &dyn ReadSnapshot,
     ) -> Result<Vec<McpToolMaterial>, StorageError> {
+        self.selected_tool_materials_with_fence(ctx, snapshot)
+            .map(|(materials, _)| materials)
+    }
+
+    /// Return the current tool material and the authorization witness from the same read.
+    pub fn selected_tool_materials_with_fence(
+        &self,
+        ctx: &InvocationContext,
+        snapshot: &dyn ReadSnapshot,
+    ) -> Result<(Vec<McpToolMaterial>, McpSelectionFence), StorageError> {
         self.materials(ctx, snapshot, None)
     }
 
@@ -429,7 +463,7 @@ impl McpClientService {
         ctx: &InvocationContext,
         snapshot: &dyn ReadSnapshot,
         only: Option<(&ConfigScope, &Id)>,
-    ) -> Result<Vec<McpToolMaterial>, StorageError> {
+    ) -> Result<(Vec<McpToolMaterial>, McpSelectionFence), StorageError> {
         if snapshot.stamp().store_id != *ctx.store_id()
             || snapshot.stamp().restore_epoch != ctx.restore_epoch().get()
             || snapshot.actors().actor_kind(ctx.principal())? != Some(ctx.principal_kind())
@@ -445,11 +479,13 @@ impl McpClientService {
         let scopes = std::iter::once(ConfigScope::Workspace)
             .chain(ctx.project_id().cloned().map(ConfigScope::Project));
         let mut selected = Vec::new();
+        let mut revisions = Vec::new();
         for scope in scopes {
             if only.is_some_and(|(wanted, _)| *wanted != scope) {
                 continue;
             }
-            let (_, state) = current(snapshot.configuration(), &scope)?;
+            let (revision, state) = current(snapshot.configuration(), &scope)?;
+            let before_scope = selected.len();
             for mut server in state.servers {
                 if !matches!(server.public.state, ItemState::Healthy)
                     || server.public.selected_tool_ids.0.is_empty()
@@ -519,6 +555,9 @@ impl McpClientService {
                     });
                 }
             }
+            if selected.len() != before_scope {
+                revisions.push((scope, revision));
+            }
         }
         selected.sort_by(|a, b| {
             a.alias
@@ -526,7 +565,7 @@ impl McpClientService {
                 .as_str()
                 .cmp(b.alias.capability_id.as_str())
         });
-        Ok(selected)
+        Ok((selected, McpSelectionFence(revisions)))
     }
 
     /// Queue one provider-selected external tool under a stable call identity. A retry returns
@@ -1068,6 +1107,7 @@ impl McpClientService {
                 return Err(StorageError::ScopeDenied);
             }
             self.materials(&context, snapshot, Some((&scope, &server_id)))?
+                .0
                 .into_iter()
                 .find(|material| {
                     material.server_scope == scope
@@ -1143,6 +1183,7 @@ impl McpClientService {
                                 return Err(StorageError::ScopeDenied);
                             }
                             self.materials(&context, snapshot, Some((&scope, &server_id)))?
+                                .0
                                 .into_iter()
                                 .find(|candidate| {
                                     candidate.server_id == server_id

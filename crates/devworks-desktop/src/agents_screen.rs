@@ -37,6 +37,8 @@ pub struct AgentsScreen {
     runs: BTreeMap<String, RootSnapshot>,
     /// The selected assignment's messages, by assignment ID.
     messages: Option<(String, Paged<AgentMessage>)>,
+    /// An assignment opened from outside this screen may be beyond its first page.
+    linked_assignment: Option<(String, String)>,
 }
 
 impl Screen for AgentsScreen {
@@ -63,7 +65,11 @@ impl Screen for AgentsScreen {
                 let applied = self
                     .list
                     .apply_current(ops::agents_page(q).map_err(|e| e.describe()));
-                if let Applied::Continue(fetch) = applied {
+                if let Some(fetch) = match applied {
+                    Applied::Continue(fetch) => Some(fetch),
+                    Applied::Replaced | Applied::Appended => self.next_link_page(cx, &p, live),
+                    _ => None,
+                } {
                     Self::send(cx, &mut self.list, p, live, fetch);
                 } else {
                     self.inspect_roots(cx);
@@ -107,6 +113,41 @@ impl Screen for AgentsScreen {
 }
 
 impl AgentsScreen {
+    pub(crate) fn follow_assignment(&mut self, project: String, assignment: String) {
+        self.linked_assignment = Some((project, assignment));
+    }
+
+    fn next_link_page(&mut self, cx: &mut Cx, project: &str, live: bool) -> Option<Fetch> {
+        let (target_project, assignment) = self.linked_assignment.as_ref()?;
+        let still_selected = cx.route == Route::Agents
+            && live
+            && target_project == project
+            && cx
+                .routes
+                .get(&Route::Agents)
+                .and_then(|view| view.selection.as_ref())
+                == Some(assignment);
+        if !still_selected {
+            self.linked_assignment = None;
+            return None;
+        }
+        if self
+            .list
+            .items
+            .iter()
+            .any(|agent| agent.assignment_id.0.as_str() == assignment)
+        {
+            self.linked_assignment = None;
+            return None;
+        }
+        if !self.list.more() {
+            self.linked_assignment = None;
+            cx.announce("The linked agent is no longer active.");
+            return None;
+        }
+        self.list.more_page()
+    }
+
     /// The selected project's assignments for the shown tab (Active: only the live ones);
     /// another project or tab starts from its first page.
     fn load(&mut self, cx: &mut Cx) {
@@ -423,7 +464,7 @@ impl AgentsScreen {
 }
 
 /// Coordinator (no parent) or worker.
-fn kind(a: &AgentSummary) -> &'static str {
+pub(crate) fn kind(a: &AgentSummary) -> &'static str {
     if a.parent_id.is_none() {
         "Coordinator"
     } else {
@@ -443,7 +484,7 @@ fn step_label(s: &RootSnapshot) -> &'static str {
     }
 }
 
-fn state_label(s: &OperationState) -> &'static str {
+pub(crate) fn state_label(s: &OperationState) -> &'static str {
     match s {
         OperationState::IntentRecorded => "ready",
         OperationState::Dispatching => "working",

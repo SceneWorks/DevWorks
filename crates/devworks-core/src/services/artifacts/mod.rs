@@ -757,7 +757,7 @@ fn live_version(
 // ---------------------------------------------------------------------------------------------
 // Settings
 
-fn setting_i64(
+pub(crate) fn setting_i64(
     read: &dyn ConfigurationRead,
     project: Option<&ProjectId>,
     key: &str,

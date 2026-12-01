@@ -16,8 +16,8 @@
     "codegraph-capability-inventory.json": "285cab4d95f162b118fd965be7c068208dad5fc493604495fcdd8e83298f5d01",
     "capability-validation-contracts.json": "9722c1fe17c9aaed5c65fc43f1f4f412cca2813276e5108c7daf15585ae2ed81",
     "validation-workloads.json": "62c76bba3f262331403a5a38fa3d1aa1c7dc649737e36369ca4736780cfc3dcf",
-    "contracts/family-coverage.json": "0445168609d2d04e1b5b419474aa3d2940740f857c66ac8d57e8d24faa6d941f",
-    "mcp-publication-candidates.json": "77aad34acbced7dd16d7c19512e2102605ce45621ca009b3ebff710986d120fd",
+    "contracts/family-coverage.json": "a02bbf8115ff1a336a64905d63d402698890e025227d1edd4e69af75460221ca",
+    "mcp-publication-candidates.json": "90b365711407df923f17f74a651b9831e78266188901040979158dc379cacbf0",
     "codegraph-work-map.json": "b0c85f12da4d7a6210e7590424ade8466d2f3ef05ace36fc27c4418aa1f0e83e"
   },
   "counts": {

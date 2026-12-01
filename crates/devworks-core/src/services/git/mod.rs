@@ -944,3 +944,19 @@ impl GitService {
         Ok(Some(value))
     }
 }
+
+/// Exact final delivery evidence used by release admission, while the work record owns completion.
+pub(crate) use commands::release_revision_recorded;
+
+pub(crate) fn verified_release_revision(
+    snapshot: &dyn crate::ports::storage::ReadSnapshot,
+    root: &crate::protocol::RootId,
+    repository: &crate::protocol::Id,
+    sha: &crate::protocol::data::GitOid,
+) -> Result<bool, crate::ports::storage::StorageError> {
+    Ok(snapshot
+        .work()
+        .work(&root.0)?
+        .is_some_and(|work| work.completion.as_deref() == Some("Verified"))
+        && release_revision_recorded(snapshot.history(), root, repository, sha)?)
+}

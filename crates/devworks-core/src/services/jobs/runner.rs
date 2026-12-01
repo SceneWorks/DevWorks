@@ -63,8 +63,9 @@ use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::GatewayFailure;
 use crate::ports::IdKind;
 use crate::ports::storage::{
-    AttemptBinding, AttemptFence, JobScope, LedgerEntry, NewPrincipalBinding, OperationRecord,
-    RunFilter, StorageError, StoredJob, StoredJobRun, WriteTransaction, is_terminal,
+    AttemptBinding, AttemptFence, JobRead, JobScope, LedgerEntry, NewPrincipalBinding,
+    OperationRecord, RunFilter, StorageError, StoredJob, StoredJobRun, WriteTransaction,
+    is_terminal,
 };
 use crate::protocol::provider::ArtifactRef;
 use crate::protocol::records::{EffortName, JobDefinition, RouteIntent};
@@ -718,28 +719,16 @@ impl JobService {
         Ok(())
     }
 
-    /// Runs ready to start, oldest first by ID: queued and unheld, or holding with no owner (an
-    /// earlier boot's session to reattach, its hold kept); none with a cancellation requested.
+    /// Lists the next available batch in ID order without reading the entire backlog.
     pub fn runnable(
         &self,
         tx: &mut dyn WriteTransaction,
     ) -> Result<Vec<StoredJobRun>, StorageError> {
-        let mut out = Vec::new();
-        let mut after: Option<Id> = None;
-        loop {
-            let page = tx
-                .jobs()
-                .runs_where(&RunFilter::Active, after.as_ref(), PAGE)?;
-            let more = page.len() == usize::from(PAGE);
-            after = page.last().map(|r| r.id.clone());
-            out.extend(
-                page.into_iter()
-                    .filter(|r| startable(r) && !r.cancel_requested),
-            );
-            if !more {
-                return Ok(out);
-            }
+        let available = available_run_slots(tx.jobs())?;
+        if available == 0 {
+            return Ok(Vec::new());
         }
+        tx.jobs().runs_where(&RunFilter::Startable, None, available)
     }
 
     /// Runs whose cancellation is requested and not yet settled.
@@ -783,6 +772,9 @@ impl JobService {
         }
         // A holding run reattaches its interrupted session and keeps holding.
         let reattach = run.status == "Holding";
+        if !reattach && available_run_slots(tx.jobs())? == 0 {
+            return Ok(None);
+        }
         let Some(op_id) = run.operation_id.clone() else {
             return Ok(None);
         };
@@ -1177,20 +1169,18 @@ impl JobService {
         &self,
         tx: &mut dyn WriteTransaction,
     ) -> Result<Vec<StoredJobRun>, StorageError> {
-        let boot = tx.store().boot_id.clone();
+        let Some(boot) = tx.store().boot_id.clone() else {
+            return Ok(Vec::new());
+        };
+        let filter = RunFilter::StartedOfBoot(boot);
         let mut out = Vec::new();
         let mut after: Option<Id> = None;
         loop {
-            let page = tx
-                .jobs()
-                .runs_where(&RunFilter::Active, after.as_ref(), PAGE)?;
+            let page = tx.jobs().runs_where(&filter, after.as_ref(), PAGE)?;
             let more = page.len() == usize::from(PAGE);
             after = page.last().map(|r| r.id.clone());
             for r in page {
-                if matches!(r.status.as_str(), "Running" | "Holding")
-                    && r.boot_id.is_some()
-                    && r.boot_id == boot
-                    && r.inner_operation_id.is_none()
+                if r.inner_operation_id.is_none()
                     && r.session_id.is_none()
                     && !operation_of(tx, &r)?.is_some_and(|o| handed_off(&o))
                 {
@@ -1533,16 +1523,13 @@ impl JobService {
         loop {
             let page = tx
                 .jobs()
-                .runs_where(&RunFilter::Active, after.as_ref(), PAGE)?;
+                .runs_where(&RunFilter::Running, after.as_ref(), PAGE)?;
             let more = page.len() == usize::from(PAGE);
             after = page.last().map(|r| r.id.clone());
             for run in page {
                 let Some(inner) = run.inner_operation_id.clone() else {
                     continue;
                 };
-                if run.status != "Running" {
-                    continue;
-                }
                 let Some(rec) = tx.operations().operation(&inner)? else {
                     continue;
                 };
@@ -1717,14 +1704,19 @@ impl JobService {
                 },
                 run.revision,
             ),
-            InferenceOutcome::Resumed => tx.jobs().update_run(
-                &StoredJobRun {
-                    status: "Running".into(),
-                    hold: None,
-                    ..run.clone()
-                },
-                run.revision,
-            ),
+            InferenceOutcome::Resumed => {
+                if run.status == "Holding" && available_run_slots(tx.jobs())? == 0 {
+                    return Err(StorageError::Busy);
+                }
+                tx.jobs().update_run(
+                    &StoredJobRun {
+                        status: "Running".into(),
+                        hold: None,
+                        ..run.clone()
+                    },
+                    run.revision,
+                )
+            }
         }
     }
 
@@ -2263,6 +2255,14 @@ pub fn handed_off(rec: &OperationRecord) -> bool {
             .iter()
             .any(|o| o.get("handedOff") == Some(&json!(true)))
     })
+}
+
+/// The scheduler stages at most this many concurrent runs on the shared store.
+pub const MAX_CONCURRENT_RUNS: u16 = 4;
+
+fn available_run_slots(jobs: &dyn JobRead) -> Result<u16, StorageError> {
+    let running = jobs.runs_where(&RunFilter::Running, None, MAX_CONCURRENT_RUNS)?;
+    Ok(MAX_CONCURRENT_RUNS.saturating_sub(running.len() as u16))
 }
 
 /// Whether a run may be started: queued and unheld, or holding with no owner (its session to

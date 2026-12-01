@@ -5,10 +5,8 @@
 //!
 //! Bound services: `sessions.list` / `.start` / `.transcript` / `.append_message` and
 //! `artifacts.save` (workspace scope, conversation-tagged), and `router.catalog`, `.availability`
-//! and `.pin` for the route and effort selectors ([`crate::routing`]). Not bound here, and shown
-//! honestly as unavailable: the coordinator agent and inference (DW-16), Current's app-wide
-//! work status (DW-12, DW-14) and conversation dates for history grouping (the session record
-//! carries none yet).
+//! and `.pin` for the route and effort selectors ([`crate::routing`]). Current also shows
+//! an app-wide summary of approvals, active work and agents, and verified completions.
 use crate::memory::{
     DraftMemory, FailedAttachment, PendingUpload, SidebarTab, StoredAttachment,
     UnconfirmedAttachment,
@@ -29,11 +27,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Instant;
 
+pub(crate) mod current;
+
 /// The requests the conversation waits for. The names are persisted (see
 /// [`crate::backend::Slot`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ChatSlot {
     SessionsList,
+    CurrentSummary(u64),
     SessionStart,
     Transcript(String),
     WorkspaceReplyStatus(String),
@@ -298,6 +299,9 @@ pub struct Chat {
     /// The workspace chat to restore when switching from a linked conversation to the sidebar.
     pub(crate) workspace_selection: Option<String>,
     pub tab: SidebarTab,
+    pub(crate) current_summary: Option<Result<Box<current::Summary>, String>>,
+    pub(crate) current_epoch: u64,
+    pub(crate) current_refresh_due: bool,
     pub history_query: String,
     pub drafts: BTreeMap<String, Draft>,
     pub transcripts: HashMap<String, Transcript>,
@@ -359,6 +363,9 @@ impl Chat {
             linked_selected: false,
             workspace_selection: None,
             tab: SidebarTab::Current,
+            current_summary: None,
+            current_epoch: 0,
+            current_refresh_due: false,
             history_query: String::new(),
             drafts: BTreeMap::new(),
             transcripts: HashMap::new(),
@@ -574,6 +581,10 @@ impl Chat {
                 Tone::Attention,
                 "The coordinator could not finish the reply. Check model availability below before sending again.",
             )),
+            BillingLimit => Some((
+                Tone::Attention,
+                "The selected provider reported a billing or spending limit. Check its balance or select another model.",
+            )),
             Cancelled => Some((Tone::Neutral, "Coordinator reply cancelled.")),
         }
     }
@@ -781,6 +792,13 @@ pub enum ChatAction {
     Remove(u64),
     OpenInstructions,
     RetrySessions,
+    ReloadCurrent,
+    OpenCurrentApproval(String),
+    OpenCurrentWork(String),
+    OpenCurrentAgent {
+        project: String,
+        assignment: String,
+    },
     /// Read the next page of older conversations.
     MoreSessions,
     RetryTranscript,
@@ -1517,43 +1535,20 @@ pub fn sidebar(
             let session = chat.selected_session().map(|s| s.id.as_str().to_owned());
             egui::ScrollArea::vertical()
                 .id_salt("sidebar-current")
-                .show(ui, |ui| current(ui, session.as_deref(), watchers));
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Watchers").strong());
+                    match session.as_deref() {
+                        Some(session) => watchers(ui, session),
+                        None => widgets::caption(
+                            ui,
+                            "Start or select a conversation to see its watchers.",
+                        ),
+                    }
+                    ui.add_space(10.0);
+                    current::show(ui, chat.current_summary.as_ref(), online, actions);
+                });
         }
         SidebarTab::History => history(ui, chat, online, actions),
-    }
-}
-
-/// The selected conversation's watchers, then the cross-project summary.
-fn current(ui: &mut Ui, session: Option<&str>, watchers: &mut dyn FnMut(&mut Ui, &str)) {
-    ui.label(RichText::new("Watchers").strong());
-    match session {
-        Some(session) => watchers(ui, session),
-        None => widgets::caption(ui, "Start or select a conversation to see its watchers."),
-    }
-    ui.add_space(10.0);
-    widgets::caption(ui, "Across all projects");
-    for (title, what, owner) in [
-        (
-            "Needs you",
-            "decisions and approvals waiting for you",
-            "DW-14",
-        ),
-        (
-            "Working",
-            "active features, issues and agents",
-            "DW-12, DW-15",
-        ),
-        ("Recently completed", "verified completions", "DW-12, DW-14"),
-    ] {
-        ui.add_space(6.0);
-        ui.label(RichText::new(title).strong());
-        widgets::state_block(
-            ui,
-            &ViewState::Unavailable {
-                what: what.into(),
-                owner: owner.into(),
-            },
-        );
     }
 }
 

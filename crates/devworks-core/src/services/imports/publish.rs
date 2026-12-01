@@ -9,7 +9,7 @@ use crate::ports::storage::{
 use crate::protocol::provider::ArtifactRef;
 use crate::protocol::{EventId, Id, ProjectId, RootId};
 use crate::services::kernel::Failure;
-use crate::services::work::{deps, workflow};
+use crate::services::work::{deps, items, workflow};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,13 +153,18 @@ pub(super) fn publish_record(
                     return Ok(Publication::DestinationChanged);
                 }
                 let before = current.revision;
+                let search_key = search(title, description);
+                let search_changed = current.search_key != search_key;
                 current.revision = next(before)?;
                 current.title.clone_from(title);
                 current.updated_at_ms = stamp.updated_at_ms;
-                current.search_key = search(title, description);
+                current.search_key = search_key;
                 current.brief["description"] = json!(description);
                 current.brief["importedHistory"] = historical;
                 tx.work().update_work(&current, before)?;
+                if search_changed {
+                    items::bump(tx, &project, &[current.queue()]).map_err(failure)?;
+                }
                 Some(current.revision)
             } else if expected.is_some() {
                 return Ok(Publication::DestinationChanged);
@@ -199,7 +204,7 @@ pub(super) fn publish_record(
                     brief: json!({"description":description,"importedHistory":historical}),
                 };
                 tx.work().insert_work(&work)?;
-                tx.work().bump_queue(&project, &work.queue())?;
+                items::bump(tx, &project, &[work.queue()]).map_err(failure)?;
                 Some(1)
             }
         }

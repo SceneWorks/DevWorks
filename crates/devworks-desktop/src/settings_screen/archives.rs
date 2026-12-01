@@ -99,7 +99,7 @@ impl Panel {
     }
 
     fn ui(&mut self, cx: &mut Cx, ui: &mut egui::Ui, changing: bool) {
-        ui.label("A backup includes workspace records and their managed files. Reconnect external accounts after a restore if prompted.");
+        ui.label("A backup includes workspace records and their managed files. Reconnect external accounts and services after a restore.");
         if self.status.shipped_schema > 0 {
             ui.label(format!(
                 "Supported storage revision {}",

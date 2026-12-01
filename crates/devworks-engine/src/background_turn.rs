@@ -576,6 +576,9 @@ pub(crate) async fn drive(
         // released before each request; the owner reports a release only when it holds.
         if let Some(holds) = holds {
             holds.resumed().await;
+            if stopping.is_cancelled() {
+                return TurnEnd::Stopped;
+            }
         }
         sent = true;
         let progress = match engine
@@ -679,10 +682,15 @@ pub(crate) async fn recover_interruption(
 }
 
 pub(crate) fn provider_fault(result: &ProviderResult) -> &str {
-    result.faults.first().map_or(
-        "The selected route did not complete a reply.",
-        String::as_str,
-    )
+    result
+        .faults
+        .iter()
+        .find(|fault| fault.starts_with("Billing:"))
+        .or_else(|| result.faults.first())
+        .map_or(
+            "The selected route did not complete a reply.",
+            String::as_str,
+        )
 }
 
 /// Resume only the last exact request written by an earlier attempt. An admitted request

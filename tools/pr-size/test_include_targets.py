@@ -21,6 +21,8 @@ EXCLUDED = ('docs/',)
 # Generated files that Rust code may include, each with the generator that
 # writes it. Edit the generator's inputs, not the file.
 GENERATED_INCLUDES = {
+    'crates/devworks-core/src/services/artifacts/receipt_reply_schema_archive.tsv':
+        'tools/core-codegen/build_receipt_reply_schema_archive.py',
     'docs/architecture/contracts/domain-fixtures.json':
         'tools/contracts-eval/make_domain_fixtures.py',
 }

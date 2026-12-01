@@ -462,6 +462,8 @@ fn only_delivery_settings_are_repository_scoped_and_the_mandate_is_not_one_of_th
         repository_scoped,
         [
             "delivery.autoMerge",
+            "delivery.releasePublishing",
+            "delivery.deployment",
             "delivery.finalPullRequestReview",
             "delivery.maxReviewFixCycles",
             "reviews.automationWaitSeconds",

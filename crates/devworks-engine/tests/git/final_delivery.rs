@@ -1,5 +1,7 @@
 //! Native final merge with real isolated checkouts and a scripted asynchronous GitHub remote.
 use super::*;
+#[path = "final_delivery/publication.rs"]
+mod publication;
 use devworks_core::authority::destructive::FilesystemResolver;
 use devworks_core::context::InvocationContext;
 use devworks_core::ports::IdKind;
@@ -955,6 +957,7 @@ fn native_final_delivery(standalone_check: Option<&'static str>) {
         Some(VERIFIED)
     );
     mark_settled(store.as_ref(), &second, observed);
+    publication::exercise(&h, &store, &user, &project, &root, &checkouts[1].4);
     let cleanup = |store: &Arc<dyn ApplicationStore>, key: &str, repo: usize| {
         let tree = &checkouts[repo].2;
         let authority = HostAuthority {

@@ -30,11 +30,15 @@ impl Screen for Chat {
     type Slot = ChatSlot;
     const ID: ScreenId = ScreenId::Chat;
     fn load(&mut self, cx: &mut Cx, _route: Route) {
-        ChatCtl { chat: self, cx }.ensure_conversation_loaded();
+        let mut ctl = ChatCtl { chat: self, cx };
+        ctl.ensure_conversation_loaded();
+        ctl.load_current();
     }
     /// The shell refreshes the conversation on every route it is visible on
-    /// ([`Chat::refresh_conversation`]), Home included.
-    fn refresh(&mut self, _cx: &mut Cx, _route: Route) {}
+    /// ([`Chat::refresh_conversation`]), Home included. Current is only shown on Home.
+    fn refresh(&mut self, cx: &mut Cx, _route: Route) {
+        ChatCtl { chat: self, cx }.load_current();
+    }
     fn apply(&mut self, cx: &mut Cx, slot: ChatSlot, reply: Reply) {
         if let Some((slot, reply)) = (ChatCtl { chat: self, cx }).apply_chat(slot, reply) {
             cx.unhandled(&slot, reply);
@@ -170,6 +174,9 @@ impl Screen for Chat {
         Chat::unconfirmed_count(self)
     }
     fn remove_purged(&mut self, scope: &ProjectPurgeClientScope) {
+        self.current_epoch += 1;
+        self.current_summary = None;
+        self.current_refresh_due = false;
         let session = |id: &str| scope.session_ids.iter().any(|x| x.as_str() == id);
         self.text_preview = None;
         self.routing.status.retain(|id, _| !session(id));
@@ -1386,6 +1393,22 @@ impl ChatCtl<'_, '_> {
                 ChatAction::Attach(paths) => self.attach(paths),
                 ChatAction::Remove(local) => self.remove_attachment(local),
                 ChatAction::OpenInstructions => self.cx.effects.push(Effect::OpenInstructions),
+                ChatAction::ReloadCurrent => self.load_current(),
+                ChatAction::OpenCurrentApproval(id) => {
+                    self.routes.entry(Route::Approvals).or_default().tab = 0;
+                    self.cx.navigate(Route::Approvals);
+                    self.cx.effects.push(Effect::InspectApproval(id));
+                }
+                ChatAction::OpenCurrentWork(id) => self.cx.open_work(&id),
+                ChatAction::OpenCurrentAgent {
+                    project,
+                    assignment,
+                } => {
+                    self.cx.effects.push(Effect::OpenAgent {
+                        project,
+                        assignment,
+                    });
+                }
                 ChatAction::RetrySessions => self.load_sessions(),
                 ChatAction::MoreSessions => self.load_more_sessions(),
                 ChatAction::RetryTranscript => {
@@ -1536,7 +1559,24 @@ impl ChatCtl<'_, '_> {
         self.chat_actions(&ctx, actions);
     }
 
+    fn load_current(&mut self) {
+        if self.route != Route::Chat || self.chat.tab != crate::memory::SidebarTab::Current {
+            return;
+        }
+        let slot = ChatSlot::CurrentSummary(self.chat.current_epoch);
+        if self.pending(&slot) {
+            self.chat.current_refresh_due = true;
+            return;
+        }
+        self.chat.current_refresh_due = false;
+        self.cx.task(slot, "Loading current work", |backend| {
+            chat::current::load(backend)
+                .map(|summary| TaskOutput::CurrentSummary(Box::new(summary)))
+        });
+    }
+
     fn home(&mut self, ui: &mut Ui) {
+        let previous_tab = self.chat.tab;
         let online = self.online().map_err(str::to_owned);
         let online_ref = online.as_ref().map(|_| ()).map_err(String::as_str);
         let mut actions: Vec<ChatAction> = Vec::new();
@@ -1637,6 +1677,12 @@ impl ChatCtl<'_, '_> {
                 },
             );
         }
+        if self.chat.tab != previous_tab
+            || (self.chat.current_summary.is_none()
+                && !self.pending(&ChatSlot::CurrentSummary(self.chat.current_epoch)))
+        {
+            self.load_current();
+        }
         let ctx = ui.ctx().clone();
         self.chat_actions(&ctx, actions);
         if !watch_actions.is_empty() {
@@ -1725,6 +1771,17 @@ impl ChatCtl<'_, '_> {
     /// Applies a reply for one of the conversation's slots; others are handed back.
     fn apply_chat(&mut self, slot: ChatSlot, reply: Reply) -> Option<(ChatSlot, Reply)> {
         match (slot, reply) {
+            (ChatSlot::CurrentSummary(epoch), Reply::Task(result)) => {
+                if epoch == self.chat.current_epoch {
+                    self.chat.current_summary = Some(result.and_then(|output| match output {
+                        TaskOutput::CurrentSummary(summary) => Ok(summary),
+                        _ => Err("The runtime did not return current work.".into()),
+                    }));
+                    if self.chat.current_refresh_due {
+                        self.load_current();
+                    }
+                }
+            }
             (ChatSlot::SessionsList, Reply::Query(_))
                 if self.chat.sessions_list_at != self.chat.session_mutations =>
             {
@@ -2171,6 +2228,7 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::DocumentSource(_)
                         | TaskOutput::DocumentAccess(_)
                         | TaskOutput::WorkspaceReplyStatus(_)
+                        | TaskOutput::CurrentSummary(_)
                         | TaskOutput::Convention(_)
                         | TaskOutput::Instruction(_)
                         | TaskOutput::DreamingReport(_)
@@ -2189,7 +2247,8 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::ScreenContextNoticed
                         | TaskOutput::NoticeText(..)
                         | TaskOutput::PastedImage(_)
-                        | TaskOutput::IndexSources(_),
+                        | TaskOutput::IndexSources(_)
+                        | TaskOutput::ReleaseArtifact(_),
                     ) => AttachState::Failed("unexpected reply".into()),
                     Err(e) => AttachState::Failed(e),
                 };
@@ -2264,6 +2323,7 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::DocumentSource(_)
                             | TaskOutput::DocumentAccess(_)
                             | TaskOutput::WorkspaceReplyStatus(_)
+                            | TaskOutput::CurrentSummary(_)
                             | TaskOutput::Convention(_)
                             | TaskOutput::Instruction(_)
                             | TaskOutput::DreamingReport(_)
@@ -2282,7 +2342,8 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::ScreenContextNoticed
                             | TaskOutput::NoticeText(..)
                             | TaskOutput::PastedImage(_)
-                            | TaskOutput::IndexSources(_),
+                            | TaskOutput::IndexSources(_)
+                            | TaskOutput::ReleaseArtifact(_),
                         ) => {}
                         Err(e) => a.preview_note = Some(format!("No preview: {e}")),
                     }

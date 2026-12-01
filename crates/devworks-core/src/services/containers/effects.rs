@@ -456,7 +456,7 @@ impl ContainerService {
             &input.spec.environment.0,
             Some(&row.project_id),
             self.secrets.as_deref().unwrap_or(&fallback),
-            self.store.info().store_id.0.as_str(),
+            &self.store.info().secret_namespace(),
         ) {
             Ok(environment) => environment,
             Err(_) => {
@@ -705,7 +705,7 @@ impl ContainerService {
                 reference,
                 context.project_id(),
                 &**secrets,
-                self.store.info().store_id.0.as_str(),
+                &self.store.info().secret_namespace(),
             ) {
                 Ok(credential) => credential,
                 Err(_) => {
@@ -841,7 +841,7 @@ impl ContainerService {
             &input.environment.0,
             Some(&row.project_id),
             self.secrets.as_deref().unwrap_or(&fallback),
-            self.store.info().store_id.0.as_str(),
+            &self.store.info().secret_namespace(),
         ) {
             Ok(environment) => environment,
             Err(_) => {

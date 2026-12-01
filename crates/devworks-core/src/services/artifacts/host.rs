@@ -338,6 +338,16 @@ impl ArtifactService {
         staged: &StagedFile,
         publication: HostArtifactPublication<'_>,
     ) -> Result<StoredVersion, StorageError> {
+        self.commit_host_bytes_at_work(tx, staged, publication, None)
+    }
+
+    pub(crate) fn commit_host_bytes_at_work(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        staged: &StagedFile,
+        publication: HostArtifactPublication<'_>,
+        work: Option<&crate::protocol::RootId>,
+    ) -> Result<StoredVersion, StorageError> {
         let HostArtifactPublication {
             title,
             media_type,
@@ -350,14 +360,17 @@ impl ArtifactService {
         let now = tx.now_ms();
         let artifact_id = tx.new_id(IdKind::Artifact);
         let version_id = tx.new_id(IdKind::ArtifactVersion);
+        let project = scope.project().cloned();
         let mut artifact = StoredArtifact {
             id: artifact_id.clone(),
             origin_project_id: scope.project().cloned(),
-            origin_work_id: None,
+            origin_work_id: work.cloned(),
             title: title.chars().take(256).collect(),
             revision: 1,
             scope,
-            owner: Some(owner),
+            // A captured build belongs to its verified project so that project agents can
+            // propose delivery. The capture event attributes the human who imported it.
+            owner: work.is_none().then_some(owner),
             retention: ArtifactRetention::Explicit,
             scope_revision: 1,
             reference_revision: 1,
@@ -371,7 +384,7 @@ impl ArtifactService {
             }),
         };
         tx.artifacts().insert_artifact(&artifact)?;
-        let version = StoredVersion {
+        let mut version = StoredVersion {
             id: version_id.clone(),
             artifact_id: artifact_id.clone(),
             version_no: 1,
@@ -388,6 +401,11 @@ impl ArtifactService {
                 "principalKind": "Host",
             }),
         };
+        if work.is_some() {
+            version.source["repositoryId"] = json!(staged.origin.repository_id);
+            version.source["repositoryRevision"] = json!(staged.origin.repository_revision);
+            version.source["originalName"] = json!(staged.origin.original_name);
+        }
         tx.artifacts().insert_version(&version)?;
         artifact.current_version_id = Some(version_id.clone());
         tx.artifacts().update_artifact(&artifact)?;
@@ -400,8 +418,8 @@ impl ArtifactService {
         tx.history().append(NewEvent {
             id: event,
             actor: host,
-            project_id: None,
-            root_id: None,
+            project_id: work.and(project),
+            root_id: work.cloned(),
             operation_id: Some(staged.operation_id.clone()),
             aggregate_kind: HOST_ARTIFACT_AGGREGATE.into(),
             aggregate_id: artifact_id.as_str().to_owned(),

@@ -21,6 +21,7 @@ pub const MAX_NESTING: usize = 100;
 pub enum FrameError {
     TooLarge {
         bytes: usize,
+        max_bytes: usize,
     },
     InvalidUtf8,
     DuplicateMember(String),
@@ -32,8 +33,8 @@ pub enum FrameError {
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLarge { bytes } => {
-                write!(f, "frame of {bytes} bytes exceeds {MAX_FRAME_BYTES}")
+            Self::TooLarge { bytes, max_bytes } => {
+                write!(f, "frame of {bytes} bytes exceeds {max_bytes}")
             }
             Self::InvalidUtf8 => f.write_str("frame is not valid UTF-8"),
             Self::DuplicateMember(name) => write!(f, "duplicate JSON member {name:?}"),
@@ -46,8 +47,16 @@ impl fmt::Display for FrameError {
 
 /// Parses one bounded, strictly framed JSON value.
 pub fn parse(raw: &[u8]) -> Result<Value, FrameError> {
-    if raw.len() > MAX_FRAME_BYTES {
-        return Err(FrameError::TooLarge { bytes: raw.len() });
+    parse_bounded(raw, MAX_FRAME_BYTES)
+}
+
+/// Applies the same strict JSON rules to a document with its own byte budget.
+pub fn parse_bounded(raw: &[u8], max_bytes: usize) -> Result<Value, FrameError> {
+    if raw.len() > max_bytes {
+        return Err(FrameError::TooLarge {
+            bytes: raw.len(),
+            max_bytes,
+        });
     }
     std::str::from_utf8(raw).map_err(|_| FrameError::InvalidUtf8)?;
     let failure = Cell::new(None);

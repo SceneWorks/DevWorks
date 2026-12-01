@@ -122,10 +122,10 @@ fn native_bindings_use_the_gateway_in_both_mcp_wire_profiles() {
         .filter(|tool| !runtime.has_mcp_tool(tool) || !tool.operation.supports(tool.revision))
         .map(|tool| tool.operation.name)
         .collect();
-    eprintln!("Reviewed MCP bindings missing a native owner in this build: {missing:?}");
-    if std::env::var_os("DEVWORKS_REQUIRE_ALL_MCP").is_some() {
-        assert!(missing.is_empty(), "{missing:?}");
-    }
+    assert!(
+        missing.is_empty(),
+        "reviewed MCP bindings missing a native owner in this build: {missing:?}"
+    );
     let backend = engine.backend();
     let project = command(
         &*backend,

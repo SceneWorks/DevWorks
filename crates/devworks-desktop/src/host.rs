@@ -624,7 +624,7 @@ async fn compose(
         secrets: secrets.clone(),
     });
     let mcp_secrets = secrets.clone();
-    let mcp_namespace = store.info().store_id.0.as_str().to_owned();
+    let mcp_namespace = store.info().secret_namespace();
     let mcp_roots = protected_roots(config);
     let mcp_clients: Arc<std::sync::OnceLock<Arc<NativeMcpClients>>> = Arc::default();
     let installed_mcp = mcp_clients.clone();
@@ -1698,6 +1698,9 @@ impl Backend for DesktopBackend {
     fn control_epoch(&self) -> ControlEpoch {
         self.host.runtime.desktop_control_epoch()
     }
+    fn workspace_restore_epoch(&self) -> i64 {
+        self.host.ctx.restore_epoch().get()
+    }
     fn human_decision(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
         self.host
             .runtime
@@ -1707,6 +1710,26 @@ impl Backend for DesktopBackend {
         self.host
             .runtime
             .confirm_project_purge_received(&self.host.ctx, frame, received)
+    }
+    fn capture_release_build(
+        &self,
+        request: devworks_core::services::releases::BuildArtifactRequest,
+        received: ControlEpoch,
+    ) -> Result<devworks_core::protocol::provider::ArtifactRef, String> {
+        self.host
+            .runtime
+            .capture_release_build(&self.host.ctx, request, received)
+            .map_err(|error| error.to_string())
+    }
+    fn confirm_release(
+        &self,
+        operation: &str,
+        frame: &[u8],
+        received: ControlEpoch,
+    ) -> CommandOutcome {
+        self.host
+            .runtime
+            .confirm_release_received(&self.host.ctx, operation, frame, received)
     }
     fn repository_deletion_supported(&self) -> bool {
         use devworks_core::authority::destructive::FilesystemResolver;

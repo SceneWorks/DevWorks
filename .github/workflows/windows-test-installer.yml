@@ -12,10 +12,19 @@ on:
         type: choice
         options: [x64, arm64]
         default: x64
+      embed_update_key:
+        description: Embed the public release identity in the qualification binaries
+        type: boolean
+        default: false
+      managed_release:
+        description: Produce the per-user DevWorks 0.1.0 release candidate
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/windows-test-installer.yml'
       - 'packaging/windows/devworks-test.wxs'
+      - 'packaging/windows/devworks-release.wxs'
       - 'packaging/windows/devworks-test-launcher.rs'
       - 'tools/ci/windows-test-installer.ps1'
       - 'tools/ci/test-installed-devworks.ps1'
@@ -134,6 +143,38 @@ jobs:
           }
           $msi = Join-Path $env:RUNNER_TEMP 'arm64-recipe.msi'
           $null = New-TestInstaller $env:GITHUB_WORKSPACE $fixture.FullName $msi arm64
+      - name: Verify managed candidate MSI authoring and foreign-state guard
+        shell: pwsh
+        run: |
+          . ./tools/ci/windows-test-installer.ps1
+          $fixture = Join-Path $env:RUNNER_TEMP 'arm64-recipe'
+          $msi = Join-Path $env:RUNNER_TEMP 'managed-release-recipe.msi'
+          $null = New-TestInstaller $env:GITHUB_WORKSPACE $fixture $msi x64 -ManagedRelease
+          $layout = Get-TestInstallLayout -ManagedRelease
+          if (Test-Path -LiteralPath $layout.installed) { throw 'Expected a clean managed root' }
+          New-Item -ItemType Directory -Path $layout.installed -Force | Out-Null
+          $foreign = Join-Path $layout.installed 'versions'
+          New-Item -ItemType Directory -Path $foreign | Out-Null
+          try {
+            $log = Join-Path $env:RUNNER_TEMP 'managed-refusal.log'
+            Invoke-TestMsi $msi '/i' $log -ExpectedExitCode 1603
+            if (-not (Select-String -LiteralPath $log -SimpleMatch 'An existing DevWorks managed installation was found.') -or
+                -not (Test-Path -LiteralPath $foreign) -or
+                @(Get-TestProductContexts (Get-TestProductCode $msi)).Count -ne 0) {
+              throw 'The foreign managed root was changed by a rejected installer'
+            }
+          } finally {
+            Remove-Item -LiteralPath $foreign
+            Remove-Item -LiteralPath $layout.installed
+          }
+          Invoke-TestMsi $msi '/i' (Join-Path $env:RUNNER_TEMP 'managed-recipe-install.log')
+          $code = Confirm-TestInstallScope $msi $layout
+          $pointer = Join-Path $layout.installed 'current'
+          $desktopHash = Get-Sha256 (Join-Path $fixture 'devworks-desktop.exe')
+          if ([IO.File]::ReadAllText($pointer) -cne $desktopHash) { throw 'Incorrect managed recipe pointer' }
+          Invoke-TestMsi $msi '/x' (Join-Path $env:RUNNER_TEMP 'managed-recipe-uninstall.log')
+          Assert-TestInstallRemoved $layout $code
+          if (Test-Path -LiteralPath $layout.installed) { throw 'Clean managed MSI root survived uninstall' }
 
   preflight:
     name: Match the requested revision to the approved source
@@ -153,19 +194,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           ARCHITECTURE: ${{ inputs.architecture || 'x64' }}
+          MANAGED_RELEASE: ${{ inputs.managed_release }}
           ACCEPTED_DW414: 1ae1be523bd7202900904fb9d1b173d1caa07996
           ACCEPTED_DW417: b52af93099e00ff1e9131996cf78a0d3c66450d0
           APPROVED_LOCAL_TEST: 0418d15a7401fe254a4a7434325f12e79a3ec6a9
           ACCEPTED_DW62: 23751f08d9c7f2a1d8bb793ef9463b9faa4599bc
+          REVIEWED_F12_UPDATER: b7f5e1f7b23ed1b1cc0d9439e7d2edb5d3ba7b2b
+          RECONCILED_F12_TEST: 17aa26e0c978b189293ec20f426abdb2f5a45a4d
         run: |
           set -euo pipefail
+          if [[ "$MANAGED_RELEASE" == true ]]; then
+            [[ "$ARCHITECTURE" == x64 || "$ARCHITECTURE" == arm64 ]]
+            test "$SOURCE_SHA" = 17aa26e0c978b189293ec20f426abdb2f5a45a4d
+            branch=feature/dw-f12
+            schema=82
+            incoming_mcp=false
+          else
           case "$ARCHITECTURE:$SOURCE_SHA" in
             "x64:$ACCEPTED_DW414"|"x64:$ACCEPTED_DW417"|"arm64:$ACCEPTED_DW417")
               branch=feature/dw-f12; schema=76; incoming_mcp=false ;;
             "x64:$ACCEPTED_DW62") branch=codex/dw-62-composed-analysis; schema=78; incoming_mcp=true ;;
             "x64:$APPROVED_LOCAL_TEST") branch=codex/devworks-local-test-installers; schema=80; incoming_mcp=false ;;
+            "x64:$REVIEWED_F12_UPDATER"|"arm64:$REVIEWED_F12_UPDATER")
+              branch=feature/dw-f12; schema=79; incoming_mcp=false ;;
+            "x64:$RECONCILED_F12_TEST"|"arm64:$RECONCILED_F12_TEST")
+              branch=feature/dw-f12; schema=82; incoming_mcp=false ;;
             *) echo 'The requested source is not approved for this installer.' >&2; exit 1 ;;
           esac
+          fi
           published="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)"
           test "$SOURCE_SHA" = "$published"
           {
@@ -190,6 +246,7 @@ jobs:
     env:
       DEVWORKS_RELEASE_BUILD: ${{ needs.preflight.outputs.source }}
       ARCHITECTURE: ${{ needs.preflight.outputs.architecture }}
+      MANAGED_RELEASE: ${{ inputs.managed_release }}
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
@@ -217,9 +274,19 @@ jobs:
       - name: Build production executables and stage the approved inputs
         working-directory: candidate
         shell: pwsh
+        env:
+          EMBED_UPDATE_KEY: ${{ inputs.embed_update_key }}
+          DEVWORKS_RELEASE_PUBLIC_KEY: ${{ vars.DEVWORKS_RELEASE_PUBLIC_KEY }}
         run: |
           . "$env:GITHUB_WORKSPACE/trusted/tools/ci/windows-test-installer.ps1"
           if ((git rev-parse HEAD) -cne $env:DEVWORKS_RELEASE_BUILD) { throw 'Wrong source checkout' }
+          if ($env:EMBED_UPDATE_KEY -eq 'true' -or $env:MANAGED_RELEASE -eq 'true') {
+            if ($env:DEVWORKS_RELEASE_PUBLIC_KEY -cnotmatch '\A[0-9a-f]{64}\z') {
+              throw 'Configure a DevWorks release public key before building an update-capable candidate'
+            }
+            $env:DEVWORKS_RELEASE_PUBLIC_KEYS = $env:DEVWORKS_RELEASE_PUBLIC_KEY
+            $env:DEVWORKS_WINDOWS_SIGNING_PROFILE_OID = $script:profileEku
+          }
           $target = Get-TestInstallerTarget $env:ARCHITECTURE
           $runtime = [Runtime.InteropServices.RuntimeInformation]
           if ($runtime::OSArchitecture.ToString() -ine $env:ARCHITECTURE -or
@@ -231,13 +298,26 @@ jobs:
           $payload = Join-Path $env:RUNNER_TEMP 'unsigned-input'
           New-Item -ItemType Directory -Path $payload | Out-Null
           New-TestLauncher "$env:GITHUB_WORKSPACE/trusted" $payload $env:ARCHITECTURE
-          cargo build --locked --release -p devworks-desktop --bins
+          if ($env:MANAGED_RELEASE -eq 'true') {
+            cargo rustc --locked --release -p devworks-desktop --bin devworks-pdf-worker -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
+            if ($LASTEXITCODE -ne 0) { throw 'Windows release PDF worker build failed' }
+            cargo rustc --locked --release -p devworks-desktop --bin devworks-desktop -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
+          } else {
+            cargo build --locked --release -p devworks-desktop --bins
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Windows desktop build failed' }
           $targetDirectory = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
           if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
           foreach ($name in @('devworks-desktop.exe','devworks-pdf-worker.exe')) {
             Copy-Item -LiteralPath (Join-Path $targetDirectory "release\$name") -Destination $payload
             Assert-UnsignedTestPe (Join-Path $payload $name) $target.machine
+          }
+          if ($env:MANAGED_RELEASE -eq 'true') {
+            foreach ($name in @('devworks-desktop.exe','devworks-pdf-worker.exe')) {
+              if ((Get-TestPeSubsystem (Join-Path $payload $name) $target.machine) -ne 2) {
+                throw "Expected a Windows GUI release build of $name"
+              }
+            }
           }
           @'
           import runpy
@@ -285,7 +365,7 @@ jobs:
       - name: Encrypt build transfers
         shell: pwsh
         env:
-          DW421_ARCHIVE_KEY: ${{ secrets.DW421_ARCHIVE_KEY }}
+          DW421_ARCHIVE_KEY: ${{ secrets[inputs.managed_release && 'DW501_ARCHIVE_KEY' || 'DW421_ARCHIVE_KEY'] }}
         run: |
           . ./trusted/tools/ci/windows-test-installer.ps1
           $payload = Join-Path $env:RUNNER_TEMP 'unsigned.7z'
@@ -329,7 +409,8 @@ jobs:
       id-token: write
     env:
       ARCHITECTURE: ${{ needs.preflight.outputs.architecture }}
-      MSI_NAME: DevWorks-Test-windows-${{ needs.preflight.outputs.architecture }}.msi
+      MANAGED_RELEASE: ${{ inputs.managed_release }}
+      MSI_NAME: ${{ format('DevWorks-{0}-windows-{1}.msi', inputs.managed_release && '0.1.0' || 'Test', needs.preflight.outputs.architecture) }}
     outputs:
       signed_id: ${{ steps.signed.outputs.artifact-id }}
       signed_sha: ${{ steps.archive.outputs.sha256 }}
@@ -347,7 +428,7 @@ jobs:
       - name: Validate the exact build payload before using the signer
         shell: pwsh
         env:
-          DW421_ARCHIVE_KEY: ${{ secrets.DW421_ARCHIVE_KEY }}
+          DW421_ARCHIVE_KEY: ${{ secrets[inputs.managed_release && 'DW501_ARCHIVE_KEY' || 'DW421_ARCHIVE_KEY'] }}
           PAYLOAD_SHA: ${{ needs.build.outputs.payload_sha }}
           SOURCE_SHA: ${{ needs.preflight.outputs.source }}
         run: |
@@ -407,7 +488,7 @@ jobs:
           }
           $package = Join-Path $env:RUNNER_TEMP 'package'
           New-Item -ItemType Directory -Path $package | Out-Null
-          $cabinets = New-TestInstaller $env:GITHUB_WORKSPACE $payload (Join-Path $package $env:MSI_NAME) $env:ARCHITECTURE
+          $cabinets = New-TestInstaller $env:GITHUB_WORKSPACE $payload (Join-Path $package $env:MSI_NAME) $env:ARCHITECTURE -ManagedRelease:($env:MANAGED_RELEASE -eq 'true')
           Write-Host "Verified $cabinets embedded cabinet streams"
       - name: Sign MSI
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
@@ -432,7 +513,7 @@ jobs:
         id: archive
         shell: pwsh
         env:
-          DW421_ARCHIVE_KEY: ${{ secrets.DW421_ARCHIVE_KEY }}
+          DW421_ARCHIVE_KEY: ${{ secrets[inputs.managed_release && 'DW501_ARCHIVE_KEY' || 'DW421_ARCHIVE_KEY'] }}
           SOURCE_SHA: ${{ needs.preflight.outputs.source }}
         run: |
           . ./tools/ci/windows-test-installer.ps1
@@ -476,7 +557,8 @@ jobs:
       contents: read
     env:
       ARCHITECTURE: ${{ needs.preflight.outputs.architecture }}
-      MSI_NAME: DevWorks-Test-windows-${{ needs.preflight.outputs.architecture }}.msi
+      MANAGED_RELEASE: ${{ inputs.managed_release }}
+      MSI_NAME: ${{ format('DevWorks-{0}-windows-{1}.msi', inputs.managed_release && '0.1.0' || 'Test', needs.preflight.outputs.architecture) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -490,7 +572,7 @@ jobs:
       - name: Validate and decrypt the same-run MSI and test harnesses
         shell: pwsh
         env:
-          DW421_ARCHIVE_KEY: ${{ secrets.DW421_ARCHIVE_KEY }}
+          DW421_ARCHIVE_KEY: ${{ secrets[inputs.managed_release && 'DW501_ARCHIVE_KEY' || 'DW421_ARCHIVE_KEY'] }}
           SIGNED_SHA: ${{ needs.sign.outputs.signed_sha }}
           TESTS_SHA: ${{ needs.build.outputs.tests_sha }}
         run: |
@@ -513,16 +595,19 @@ jobs:
             ExpectedSchema = [int]$env:EXPECTED_SCHEMA
             Architecture = $env:ARCHITECTURE
             ProbeIncomingMcp = $env:PROBE_INCOMING_MCP -ceq 'true'
+            ManagedRelease = $env:MANAGED_RELEASE -eq 'true'
           }
           ./tools/ci/test-installed-devworks.ps1 @arguments
       - name: Encrypt the qualified installer for the owner
         shell: pwsh
         env:
-          DW421_ARCHIVE_KEY: ${{ secrets.DW421_ARCHIVE_KEY }}
+          DW421_ARCHIVE_KEY: ${{ secrets[inputs.managed_release && 'DW501_ARCHIVE_KEY' || 'DW421_ARCHIVE_KEY'] }}
         run: |
           . ./tools/ci/windows-test-installer.ps1
           $temp = $env:RUNNER_TEMP
-          Protect-TestArtifact (Join-Path $temp 'verified') (Join-Path $temp 'verified.7z') @($env:MSI_NAME,'SHA256SUMS.txt','qualification.json')
+          $files = @($env:MSI_NAME, 'SHA256SUMS.txt', 'qualification.json')
+          if ($env:MANAGED_RELEASE -eq 'true') { $files += @('managed-image.zip', 'release-evidence.json') }
+          Protect-TestArtifact (Join-Path $temp 'verified') (Join-Path $temp 'verified.7z') $files
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dw421-verified-windows-${{ env.ARCHITECTURE }}-${{ github.run_attempt }}
