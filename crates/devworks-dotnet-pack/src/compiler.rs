@@ -1,4 +1,5 @@
 use crate::source::Source;
+use devworks_core::framing::{FrameError, parse_bounded};
 use devworks_core::ports::indexing::Enrichment;
 use devworks_semantic_helper::{
     Failure,
@@ -10,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
 fn bounded(path: &Path, max: u64) -> Result<Vec<u8>, Failure> {
     let mut contents = Vec::new();
@@ -21,6 +22,20 @@ fn bounded(path: &Path, max: u64) -> Result<Vec<u8>, Failure> {
         return Err("dotnet-output-budget".into());
     }
     Ok(contents)
+}
+
+fn validate_output(result: &[u8]) -> Result<(), Failure> {
+    let mut document = parse_bounded(result, MAX_OUTPUT).map_err(|error| match error {
+        FrameError::TooLarge { .. } => "dotnet-output-budget",
+        _ => "invalid-dotnet-index",
+    })?;
+    let units = document
+        .as_object_mut()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.remove("units"))
+        .ok_or("invalid-dotnet-index")?;
+    serde_json::from_value::<Vec<Enrichment>>(units).map_err(|_| "invalid-dotnet-index")?;
+    Ok(())
 }
 
 pub(crate) fn index(
@@ -73,7 +88,7 @@ pub(crate) fn index(
         .args([&request, &output, &fault])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    limit_file_size(&mut command, MAX_OUTPUT + 1);
+    limit_file_size(&mut command, MAX_OUTPUT as u64 + 1);
     run(&mut command, deadline, cancelled, "dotnet-worker-failed")?;
     if !source.runtime.current() {
         return Err("dotnet-runtime-changed".into());
@@ -88,13 +103,45 @@ pub(crate) fn index(
         }
         .into());
     }
-    let result = bounded(&output, MAX_OUTPUT)?;
-    let document = devworks_core::framing::parse(&result).map_err(|_| "invalid-dotnet-index")?;
-    let units = document
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.get("units"))
-        .ok_or("invalid-dotnet-index")?;
-    serde_json::from_value::<Vec<Enrichment>>(units.clone()).map_err(|_| "invalid-dotnet-index")?;
+    let result = bounded(&output, MAX_OUTPUT as u64)?;
+    validate_output(&result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devworks_core::framing::{MAX_FRAME_BYTES, MAX_NESTING};
+    use serde_json::json;
+
+    #[test]
+    fn managed_result_has_a_separate_strict_artifact_bound() {
+        let units: Vec<_> = (0..1024)
+            .map(|n| json!({"unitKey":format!("{}/unit-{n}.cs", "directory/".repeat(102)), "nodes":[], "edges":[]}))
+            .collect();
+        let bytes = serde_json::to_vec(&json!({"units":units})).unwrap();
+        assert!((MAX_FRAME_BYTES + 1..=MAX_OUTPUT).contains(&bytes.len()));
+        assert!(validate_output(&bytes).is_ok());
+
+        let deep = format!(
+            "{{\"units\":{}0{}}}",
+            "[".repeat(MAX_NESTING),
+            "]".repeat(MAX_NESTING)
+        );
+        for invalid in [
+            br#"{"units":[],"units":[]}"#.as_slice(),
+            b"{\"units\":[}",
+            deep.as_bytes(),
+        ] {
+            assert_eq!(
+                validate_output(invalid).err().unwrap().code,
+                "invalid-dotnet-index"
+            );
+        }
+        let oversized = vec![b' '; MAX_OUTPUT + 1];
+        assert_eq!(
+            validate_output(&oversized).err().unwrap().code,
+            "dotnet-output-budget"
+        );
+    }
 }

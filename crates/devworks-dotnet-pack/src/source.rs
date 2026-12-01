@@ -1,5 +1,7 @@
 use devworks_core::fingerprint::sha256_hex;
+use devworks_core::framing::{FrameError, parse_bounded};
 use devworks_core::ports::packages::dotnet::{Runtime, source_path};
+use devworks_semantic_helper::MAX_SOURCE_ARTIFACT_BYTES;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
@@ -64,7 +66,11 @@ fn valid_file(file: &File) -> bool {
 impl Source {
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         let invalid = "invalid-dotnet-source";
-        let value = devworks_core::framing::parse(bytes).map_err(|_| invalid)?;
+        let value =
+            parse_bounded(bytes, MAX_SOURCE_ARTIFACT_BYTES).map_err(|error| match error {
+                FrameError::TooLarge { .. } => "source-budget",
+                _ => invalid,
+            })?;
         if value.get("captureDigest").is_none() {
             return Err(invalid);
         }
@@ -107,7 +113,20 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devworks_core::framing::{MAX_FRAME_BYTES, MAX_NESTING};
     use serde_json::json;
+
+    fn capture(file: serde_json::Value) -> serde_json::Value {
+        json!({
+            "repositoryId":"fixture", "commit":"c".repeat(40), "captureDigest":null,
+            "sourceMode":"Repository", "files":[file],
+            "runtime":{
+                "executable":{"program":"dotnet", "identity":"a".repeat(64)},
+                "sdkVersion":"10.0.202", "runtimeVersion":"10.0.6", "runtimeDirectory":"runtime",
+                "references":{}, "referenceIdentities":{}, "witnesses":[],
+            },
+        })
+    }
 
     #[test]
     fn source_capture_must_be_unique_and_bound_to_the_literal_bytes() {
@@ -115,15 +134,7 @@ mod tests {
             "unit":"src/Client.vb", "language":"visual-basic",
             "text":"Public Class Example\nEnd Class", "sha256":sha256_hex(b"Public Class Example\nEnd Class"),
         });
-        let mut capture = json!({
-            "repositoryId":"fixture", "commit":"c".repeat(40), "captureDigest":null,
-            "sourceMode":"Repository", "files":[first],
-            "runtime":{
-                "executable":{"program":"dotnet", "identity":"a".repeat(64)},
-                "sdkVersion":"10.0.202", "runtimeVersion":"10.0.6", "runtimeDirectory":"runtime",
-                "references":{}, "referenceIdentities":{}, "witnesses":[],
-            },
-        });
+        let mut capture = capture(first.clone());
         let parse = |value: &serde_json::Value| Source::parse(&serde_json::to_vec(value).unwrap());
         assert!(parse(&capture).is_ok());
         capture["files"] = json!([first, first]);
@@ -134,6 +145,33 @@ mod tests {
         capture["files"][0]["unit"] = first["unit"].clone();
         capture["files"][0]["text"] = json!("unbound content");
         assert!(parse(&capture).is_err());
+    }
+
+    #[test]
+    fn source_artifact_rejects_invalid_json_without_using_the_control_bound() {
+        let text = format!(
+            "// {}\npublic class Large {{}}",
+            "x".repeat(MAX_FRAME_BYTES)
+        );
+        let content = capture(json!({
+            "unit":"src/Large.cs", "language":"csharp",
+            "sha256":sha256_hex(text.as_bytes()), "text":text,
+        }));
+        let valid = serde_json::to_string(&content).unwrap();
+        assert!(valid.len() > MAX_FRAME_BYTES);
+        assert!(Source::parse(valid.as_bytes()).is_ok());
+
+        let duplicate = format!("{{\"captureDigest\":null,{}}}", &valid[1..valid.len() - 1]);
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(MAX_NESTING + 1),
+            "]".repeat(MAX_NESTING + 1)
+        );
+        for bytes in [duplicate.as_bytes(), deep.as_bytes(), b"{"] {
+            assert_eq!(Source::parse(bytes).err(), Some("invalid-dotnet-source"));
+        }
+        let oversized = vec![b' '; MAX_SOURCE_ARTIFACT_BYTES + 1];
+        assert_eq!(Source::parse(&oversized).err(), Some("source-budget"));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
