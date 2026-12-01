@@ -10,6 +10,7 @@ use crate::ops;
 use crate::paged::{Applied, Fetch, Page};
 use crate::route::Route;
 use crate::screen::{Cx, Screen, ScreenContext, ScreenId, controller};
+use devworks_core::protocol::results::OperationResult;
 use eframe::egui::Ui;
 
 controller!(AddonsCtl, addons: AddonsScreen);
@@ -99,6 +100,20 @@ impl AddonsCtl<'_, '_> {
                 "addons.logs",
                 move |b, cursor| a::logs_frame(b, &p, cursor),
             );
+        }
+    }
+    fn load_invocation(&mut self) {
+        if let Some(invocation) = &self.addons.invocation {
+            let operation = invocation.operation_id.clone();
+            let slot = AddonsSlot::Invocation(operation.clone());
+            if !self.cx.pending(&slot) {
+                self.cx.query(
+                    slot,
+                    "Reading package action status",
+                    "addons.invocation",
+                    move |backend| a::invocation_frame(backend, operation),
+                );
+            }
         }
     }
     fn addons_actions(&mut self, actions: Vec<AddonsAction>) {
@@ -206,6 +221,10 @@ impl AddonsCtl<'_, '_> {
                             },
                         );
                     }
+                    None
+                }
+                AddonsAction::RefreshInvocation => {
+                    self.load_invocation();
                     None
                 }
                 AddonsAction::Logs(id) => {
@@ -423,18 +442,38 @@ impl AddonsCtl<'_, '_> {
             },
             (AddonsSlot::InvokeViewAction, Reply::Command(outcome)) => {
                 self.addons.busy = is_unknown(&outcome);
-                self.addons.notice = Some(match ops::command_result(outcome) {
-                    Ok(devworks_core::protocol::results::OperationResult::AddonsInvoke {
-                        value,
-                    }) => {
-                        format!(
-                            "Package action recorded as {}",
-                            value.operation_id.0.as_str()
-                        )
+                self.addons.notice = match ops::command_result(outcome) {
+                    Ok(OperationResult::AddonsInvoke { value }) => {
+                        self.addons.invocation = Some(value);
+                        self.addons.invocation_error = None;
+                        self.load_invocation();
+                        None
                     }
-                    Ok(_) => "Unexpected package action response".into(),
-                    Err(error) => error.describe(),
-                });
+                    Ok(_) => Some("Unexpected package action response".into()),
+                    Err(error) => Some(error.describe()),
+                };
+            }
+            (AddonsSlot::Invocation(operation), Reply::Query(outcome)) => {
+                if self
+                    .addons
+                    .invocation
+                    .as_ref()
+                    .is_some_and(|current| current.operation_id == operation)
+                {
+                    match ops::query_result(outcome) {
+                        Ok((OperationResult::AddonsInvocation { value }, _))
+                            if value.operation_id == operation =>
+                        {
+                            self.addons.invocation = Some(value);
+                            self.addons.invocation_error = None;
+                        }
+                        Ok(_) => {
+                            self.addons.invocation_error =
+                                Some("Unexpected package action status".into())
+                        }
+                        Err(error) => self.addons.invocation_error = Some(error.describe()),
+                    }
+                }
             }
             (AddonsSlot::ReadContent, Reply::Command(outcome)) => {
                 self.addons.busy = is_unknown(&outcome);

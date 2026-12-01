@@ -29,6 +29,7 @@ pub enum AddonsSlot {
     },
     PrepareViewAction,
     InvokeViewAction,
+    Invocation(devworks_core::protocol::OperationId),
     ReadContent,
 }
 screen_slot!(AddonsSlot, AddOns);
