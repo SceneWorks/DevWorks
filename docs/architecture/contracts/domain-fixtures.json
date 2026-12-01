@@ -2177,6 +2177,34 @@
     "schemaValid": true
   },
   {
+    "id": "input-imports.settings-Query",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "input-imports.history-Query",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.history\",\"page\":{\"limit\":20}},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "input-imports.cancel-Command",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.cancel\",\"runId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "input-imports.sync-Command",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
     "id": "input-maintenance.prune_diagnostics-Command",
     "entry": "domain-request",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.prune_diagnostics\",\"previewOnly\":true,\"olderThanMs\":\"0\",\"maxItems\":20}}",
@@ -2201,6 +2229,27 @@
     "id": "input-maintenance.prune_sessions-Command",
     "entry": "domain-request",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.prune_sessions\",\"previewOnly\":true,\"olderThanMs\":\"0\",\"maxItems\":20}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "input-maintenance.inspect-Query",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"maintenance.inspect\",\"previewId\":\"id-a\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "input-maintenance.cancel-Command",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.cancel\",\"previewId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "input-maintenance.scheduled_prune-Command",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.scheduled_prune\",\"target\":\"Diagnostics\",\"maxItems\":20},\"schemaRevision\":34}",
     "typedValid": true,
     "schemaValid": true
   },
@@ -4508,6 +4557,34 @@
     "schemaValid": true
   },
   {
+    "id": "result-imports.settings",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "result-imports.history",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.history\",\"value\":{\"items\":[],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "result-imports.cancel",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.cancel\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "result-imports.sync",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
     "id": "result-maintenance.prune_diagnostics",
     "entry": "operation-result",
     "raw": "{\"kind\":\"maintenance.prune_diagnostics\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
@@ -4517,21 +4594,42 @@
   {
     "id": "result-maintenance.prune_index_runs",
     "entry": "operation-result",
-    "raw": "{\"kind\":\"maintenance.prune_index_runs\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
+    "raw": "{\"kind\":\"maintenance.prune_index_runs\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"IndexRuns\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
     "typedValid": true,
     "schemaValid": true
   },
   {
     "id": "result-maintenance.prune_messages",
     "entry": "operation-result",
-    "raw": "{\"kind\":\"maintenance.prune_messages\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
+    "raw": "{\"kind\":\"maintenance.prune_messages\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Messages\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
     "typedValid": true,
     "schemaValid": true
   },
   {
     "id": "result-maintenance.prune_sessions",
     "entry": "operation-result",
-    "raw": "{\"kind\":\"maintenance.prune_sessions\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
+    "raw": "{\"kind\":\"maintenance.prune_sessions\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Sessions\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "result-maintenance.inspect",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"maintenance.inspect\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "result-maintenance.cancel",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"maintenance.cancel\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "result-maintenance.scheduled_prune",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"maintenance.scheduled_prune\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
     "typedValid": true,
     "schemaValid": true
   },
@@ -6041,6 +6139,41 @@
     "schemaValid": true
   },
   {
+    "id": "reject-prune-preview-with-confirmation-id",
+    "entry": "domain-request",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.prune_messages\",\"previewOnly\":true,\"olderThanMs\":\"0\",\"maxItems\":20,\"previewId\":\"reviewed\"}}",
+    "typedValid": false,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-prune-result-for-another-kind",
+    "entry": "operation-result",
+    "raw": "{\"kind\":\"maintenance.prune_messages\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Sessions\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"}}",
+    "typedValid": false,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-diagnostics-job-with-explicit-age",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.scheduled_prune\",\"target\":\"Diagnostics\",\"maxItems\":20,\"retentionDays\":30},\"schemaRevision\":34}",
+    "typedValid": false,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-retention-inspection-as-command",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"maintenance.inspect\",\"previewId\":\"id-a\"},\"schemaRevision\":34}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "confirm-exact-operational-retention-preview",
+    "entry": "domain-request",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.prune_messages\",\"previewOnly\":false,\"olderThanMs\":\"0\",\"maxItems\":20,\"previewId\":\"reviewed\",\"expectedRevision\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
     "id": "reject-page-missing-cursor",
     "entry": "operation-result",
     "raw": "{\"kind\":\"projects.list\",\"value\":{\"items\":[],\"hasMore\":true}}",
@@ -7012,6 +7145,181 @@
     "raw": "{\"kind\":\"history.tool_usage\",\"value\":{\"items\":[],\"hasMore\":true,\"checkpoint\":\"cursor-a\"}}",
     "typedValid": false,
     "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-input-imports.preview",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.preview\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-result-imports.preview",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.preview\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-dw54-r3-input-imports.preview",
+    "entry": "domain-request.r3",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.preview\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\"},\"schemaRevision\":3}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-dw54-r3-result-imports.preview",
+    "entry": "operation-result.r3",
+    "raw": "{\"kind\":\"imports.preview\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw54-r34-input-imports.configure",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.configure\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"approve\":true},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-result-imports.configure",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.configure\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-dw54-r3-input-imports.configure",
+    "entry": "domain-request.r3",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.configure\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"approve\":true},\"schemaRevision\":3}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw54-r34-input-imports.apply",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.apply\",\"configId\":\"id-a\",\"expectedRevision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-result-imports.apply",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.apply\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-dw54-r3-result-imports.apply",
+    "entry": "operation-result.r3",
+    "raw": "{\"kind\":\"imports.apply\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw54-r34-input-imports.runs",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.runs\",\"page\":{\"limit\":20},\"sourceNamespace\":\"codegraph-source\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-result-imports.runs",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-dw54-r3-input-imports.runs",
+    "entry": "domain-request.r3",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.runs\",\"page\":{\"limit\":20},\"sourceNamespace\":\"codegraph-source\"},\"schemaRevision\":3}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-dw54-r3-result-imports.runs",
+    "entry": "operation-result.r3",
+    "raw": "{\"kind\":\"imports.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}],\"hasMore\":false}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw54-r34-input-imports.inspect",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.inspect\",\"runId\":\"id-a\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-result-imports.inspect",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.inspect\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-dw54-r3-result-imports.inspect",
+    "entry": "operation-result.r3",
+    "raw": "{\"kind\":\"imports.inspect\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw54-r34-input-imports.settings",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\",\"proposal\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-result-imports.settings",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-dw54-r3-input-imports.settings",
+    "entry": "domain-request.r3",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\",\"proposal\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}},\"schemaRevision\":3}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-dw54-r3-result-imports.settings",
+    "entry": "operation-result.r3",
+    "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "dw54-r34-input-imports.sync",
+    "entry": "domain-request.r34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":34}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "dw54-r34-result-imports.sync",
+    "entry": "operation-result.r34",
+    "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-dw54-r3-input-imports.sync",
+    "entry": "domain-request.r3",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":3}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-dw54-r3-result-imports.sync",
+    "entry": "operation-result.r3",
+    "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": false,
+    "schemaValid": false
   },
   {
     "id": "r2-input-history.work_lineage",
@@ -10094,42 +10402,42 @@
     "schemaValid": true
   },
   {
-    "id": "r3-preview-source-13-1442",
+    "id": "r3-preview-source-13-1486",
     "entry": "domain-request.r3",
     "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"knowledge.diagnostics\",\"scope\":{\"kind\":\"Workspace\"},\"sourceLabel\":\"test-run.json\"},\"schemaRevision\":3}",
     "typedValid": true,
     "schemaValid": true
   },
   {
-    "id": "r3-delete-source-13-1442",
+    "id": "r3-delete-source-13-1486",
     "entry": "domain-request.r3",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"knowledge.delete_by_source\",\"scope\":{\"kind\":\"Workspace\"},\"expectedScopeRevision\":\"1\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceLabel\":\"test-run.json\"},\"schemaRevision\":3}",
     "typedValid": true,
     "schemaValid": true
   },
   {
-    "id": "r3-preview-source-15-1444",
+    "id": "r3-preview-source-15-1488",
     "entry": "domain-request.r3",
     "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"knowledge.diagnostics\",\"scope\":{\"kind\":\"Workspace\"},\"sourceLabel\":\" r\\u00e9sum\\u00e9 source \"},\"schemaRevision\":3}",
     "typedValid": true,
     "schemaValid": true
   },
   {
-    "id": "r3-delete-source-15-1444",
+    "id": "r3-delete-source-15-1488",
     "entry": "domain-request.r3",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"knowledge.delete_by_source\",\"scope\":{\"kind\":\"Workspace\"},\"expectedScopeRevision\":\"1\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceLabel\":\" r\\u00e9sum\\u00e9 source \"},\"schemaRevision\":3}",
     "typedValid": true,
     "schemaValid": true
   },
   {
-    "id": "r3-preview-source-256-1446",
+    "id": "r3-preview-source-256-1490",
     "entry": "domain-request.r3",
     "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"knowledge.diagnostics\",\"scope\":{\"kind\":\"Workspace\"},\"sourceLabel\":\"\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\"},\"schemaRevision\":3}",
     "typedValid": true,
     "schemaValid": true
   },
   {
-    "id": "r3-delete-source-256-1446",
+    "id": "r3-delete-source-256-1490",
     "entry": "domain-request.r3",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"knowledge.delete_by_source\",\"scope\":{\"kind\":\"Workspace\"},\"expectedScopeRevision\":\"1\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceLabel\":\"\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\\u9577\"},\"schemaRevision\":3}",
     "typedValid": true,
@@ -15750,6 +16058,34 @@
     "schemaValid": false
   },
   {
+    "id": "repository-docs-Stage",
+    "entry": "domain-request.r35",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"repository_docs.generate\",\"repositoryId\":\"id-a\",\"views\":{\"kind\":\"Published\",\"repositoryIds\":[\"repo-a\"]},\"expectedRevision\":\"1\",\"outputRootId\":\"id-a\",\"topics\":[\"fixture\"],\"analysisRunId\":\"analysis-run-a\",\"delivery\":\"Stage\"},\"schemaRevision\":35}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "repository-docs-Commit",
+    "entry": "domain-request.r35",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"repository_docs.generate\",\"repositoryId\":\"id-a\",\"views\":{\"kind\":\"Published\",\"repositoryIds\":[\"repo-a\"]},\"expectedRevision\":\"1\",\"outputRootId\":\"id-a\",\"topics\":[\"fixture\"],\"analysisRunId\":\"analysis-run-a\",\"delivery\":\"Commit\"},\"schemaRevision\":35}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "repository-docs-CommitAndPush",
+    "entry": "domain-request.r35",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"repository_docs.generate\",\"repositoryId\":\"id-a\",\"views\":{\"kind\":\"Published\",\"repositoryIds\":[\"repo-a\"]},\"expectedRevision\":\"1\",\"outputRootId\":\"id-a\",\"topics\":[\"fixture\"],\"analysisRunId\":\"analysis-run-a\",\"delivery\":\"CommitAndPush\"},\"schemaRevision\":35}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "repository-docs-r35-fields-before-r35",
+    "entry": "domain-request",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"repository_docs.generate\",\"repositoryId\":\"id-a\",\"views\":{\"kind\":\"Published\",\"repositoryIds\":[\"repo-a\"]},\"expectedRevision\":\"1\",\"outputRootId\":\"id-a\",\"topics\":[\"fixture\"],\"analysisRunId\":\"analysis-run-a\",\"delivery\":\"CommitAndPush\"}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
     "id": "r30-input-knowledge.search",
     "entry": "domain-request.r30",
     "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"knowledge.search\",\"scope\":{\"kind\":\"Workspace\"},\"text\":\"fixture\",\"tags\":[],\"kinds\":[],\"page\":{\"limit\":20},\"entityLimit\":20,\"claimLimit\":20},\"schemaRevision\":30}",
@@ -16343,5 +16679,789 @@
     "raw": "{\"kind\":\"sessions.append_screen_context\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
     "typedValid": true,
     "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.run-Command",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.run\",\"scope\":{\"kind\":\"Workspace\"},\"expectedSettingsRevision\":\"1\",\"cancelRunId\":\"run-a\"},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.run",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.run\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"state\":\"ObservedComplete\",\"proposalIds\":[],\"detail\":{\"status\":\"Queued\",\"trigger\":\"Manual\",\"initiator\":\"actor-a\",\"startedAtMs\":\"0\",\"settingsRevision\":\"1\",\"inputTokens\":\"0\",\"outputTokens\":\"0\",\"costMicroUsd\":\"0\",\"usageUncertain\":false,\"canContinue\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.runs-Query",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.runs\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.runs",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"state\":\"ObservedComplete\",\"proposalIds\":[],\"detail\":{\"status\":\"Queued\",\"trigger\":\"Manual\",\"initiator\":\"actor-a\",\"startedAtMs\":\"0\",\"settingsRevision\":\"1\",\"inputTokens\":\"0\",\"outputTokens\":\"0\",\"costMicroUsd\":\"0\",\"usageUncertain\":false,\"canContinue\":false}}],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.report-Query",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.report\",\"runId\":\"id-a\"},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.report",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.report\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"state\":\"ObservedComplete\",\"proposalIds\":[],\"detail\":{\"status\":\"Queued\",\"trigger\":\"Manual\",\"initiator\":\"actor-a\",\"startedAtMs\":\"0\",\"settingsRevision\":\"1\",\"inputTokens\":\"0\",\"outputTokens\":\"0\",\"costMicroUsd\":\"0\",\"usageUncertain\":false,\"canContinue\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.settings-Query",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.settings\",\"scope\":{\"kind\":\"Workspace\"}},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.settings-Command",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.settings\",\"scope\":{\"kind\":\"Workspace\"},\"expectedRevision\":\"1\",\"config\":{\"enabled\":false,\"instructions\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"batchLimit\":20,\"modelId\":\"model-a\",\"effort\":\"High\",\"minimumIntervalMs\":\"3600000\",\"maxTurns\":\"12\",\"maxTokens\":\"128000\",\"maxElapsedMs\":\"1200000\",\"maxMicroUsd\":\"1000\"}},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.settings",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.settings\",\"value\":{\"scope\":{\"kind\":\"Workspace\"},\"revision\":\"1\",\"config\":{\"enabled\":false,\"instructions\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"batchLimit\":20,\"modelId\":\"model-a\"}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.instructions-Query",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.instructions\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.instructions-Command",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.instructions\",\"scope\":{\"kind\":\"Workspace\"},\"expectedRevision\":\"1\",\"content\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"}},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.instructions",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.instructions\",\"value\":{\"items\":[],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.propose-Command",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.propose\",\"runId\":\"id-a\",\"expectedRevision\":\"1\",\"claimIds\":[{\"id\":\"id-a\",\"revision\":\"1\"}],\"content\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"change\":{\"kind\":\"Retract\"},\"rationale\":\"conflicting evidence\",\"prevalence\":\"scope only\",\"evidence\":[{\"kind\":\"Knowledge\",\"reference\":\"fixture\",\"fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"summary\":\"Fixture content\"}]},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.propose",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.propose\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"Pending\",\"operationKind\":\"fixture\",\"targetId\":\"id-a\",\"targetRevision\":\"1\",\"summary\":\"Fixture content\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.revert-Command",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.revert\",\"runId\":\"id-a\",\"expectedRevision\":\"1\",\"expectedChangeDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"allChanges\":true},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.revert",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.revert\",\"value\":{\"runId\":\"id-a\",\"applied\":[],\"conflicts\":[],\"remaining\":\"0\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-input-dreaming.review-Command",
+    "entry": "domain-request.compat9to24",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.review\",\"proposalId\":\"id-a\",\"expectedRevision\":\"1\",\"decision\":\"Approve\",\"rationale\":\"Fixture content\"},\"schemaRevision\":9}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r9-r9-result-dreaming.review",
+    "entry": "operation-result.compat9to24",
+    "raw": "{\"kind\":\"dreaming.review\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"Pending\",\"operationKind\":\"fixture\",\"targetId\":\"id-a\",\"targetRevision\":\"1\",\"summary\":\"Fixture content\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r10-r10-input-documents.import",
+    "entry": "domain-request.compat10to25",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.import\",\"scope\":{\"kind\":\"Workspace\"},\"source\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"title\":\"fixture\"},\"schemaRevision\":10}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r13-r13-input-documents.import",
+    "entry": "domain-request.compat13to28",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.import\",\"scope\":{\"kind\":\"Workspace\"},\"source\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"title\":\"fixture\"},\"schemaRevision\":13}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r10-r10-input-documents.list",
+    "entry": "domain-request.compat10to25",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":10}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r13-r13-input-documents.list",
+    "entry": "domain-request.compat13to28",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":13}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r10-r10-input-documents.read",
+    "entry": "artifact-query-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"queryId\":\"query-artifact\",\"query\":{\"kind\":\"Read\",\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\"},\"limit\":100,\"schemaRevision\":10}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r13-r13-input-documents.read",
+    "entry": "artifact-query-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"queryId\":\"query-artifact\",\"query\":{\"kind\":\"Read\",\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\"},\"limit\":100,\"schemaRevision\":13}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r10-r10-input-documents.share",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Share\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":10}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r13-r13-input-documents.share",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Share\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":13}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r10-r10-input-documents.move",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Move\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":10}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r13-r13-input-documents.move",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Move\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":13}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r10-r10-input-documents.disable_retrieval",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"DisableRetrieval\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":10}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r13-r13-input-documents.disable_retrieval",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"DisableRetrieval\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":13}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r10-r10-input-documents.remove_index",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"RemoveIndex\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":10}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r13-r13-input-documents.remove_index",
+    "entry": "artifact-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"RemoveIndex\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":13}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r11-input-documents.resolve_citation-Query",
+    "entry": "domain-request.compat11to26",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.resolve_citation\",\"citation\":{\"source\":{\"kind\":\"Managed\",\"version\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"extractionRevision\":\"1\"},\"blockId\":\"block-a\",\"contentDigest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"locator\":{\"kind\":\"Text\",\"firstLine\":1,\"lastLine\":1}}},\"schemaRevision\":11}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r11-result-documents.resolve_citation",
+    "entry": "operation-result.compat11to26",
+    "raw": "{\"kind\":\"documents.resolve_citation\",\"value\":{\"citation\":{\"source\":{\"kind\":\"Managed\",\"version\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"extractionRevision\":\"1\"},\"blockId\":\"block-a\",\"contentDigest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"locator\":{\"kind\":\"Text\",\"firstLine\":1,\"lastLine\":1}},\"text\":\"fixture\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r12-r12-input-documents.index",
+    "entry": "domain-request.compat12to27",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.index\",\"documentId\":\"id-a\",\"versionId\":\"id-a\",\"expectedRevision\":\"1\",\"reextract\":true},\"schemaRevision\":12}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-input-imports.preview",
+    "entry": "domain-request.compat2to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.preview\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\"},\"schemaRevision\":2}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-result-imports.preview",
+    "entry": "operation-result.compat2to34",
+    "raw": "{\"kind\":\"imports.preview\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-input-imports.configure",
+    "entry": "domain-request.compat2to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.configure\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"approve\":true},\"schemaRevision\":2}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-result-imports.configure",
+    "entry": "operation-result.compat2to34",
+    "raw": "{\"kind\":\"imports.configure\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-input-imports.apply",
+    "entry": "domain-request.compat2to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.apply\",\"configId\":\"id-a\",\"expectedRevision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"schemaRevision\":2}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-result-imports.apply",
+    "entry": "operation-result.compat2to34",
+    "raw": "{\"kind\":\"imports.apply\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-input-imports.runs",
+    "entry": "domain-request.compat2to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.runs\",\"page\":{\"limit\":20},\"sourceNamespace\":\"codegraph-source\"},\"schemaRevision\":2}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-result-imports.runs",
+    "entry": "operation-result.compat2to34",
+    "raw": "{\"kind\":\"imports.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-input-imports.inspect",
+    "entry": "domain-request.compat2to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.inspect\",\"runId\":\"id-a\"},\"schemaRevision\":2}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-result-imports.inspect",
+    "entry": "operation-result.compat2to34",
+    "raw": "{\"kind\":\"imports.inspect\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-input-imports.settings-Query",
+    "entry": "domain-request.compat1to1",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-result-imports.settings",
+    "entry": "operation-result.compat1to1",
+    "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-input-imports.settings",
+    "entry": "domain-request.compat2to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\",\"proposal\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}},\"schemaRevision\":2}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-result-imports.settings",
+    "entry": "operation-result.compat2to34",
+    "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-input-imports.sync-Command",
+    "entry": "domain-request.compat1to1",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-result-imports.sync",
+    "entry": "operation-result.compat1to1",
+    "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-input-imports.sync",
+    "entry": "domain-request.compat2to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":2}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r2-dw54-r2-result-imports.sync",
+    "entry": "operation-result.compat2to34",
+    "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-input-imports.history-Query",
+    "entry": "domain-request.compat1to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.history\",\"page\":{\"limit\":20}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-result-imports.history",
+    "entry": "operation-result.compat1to34",
+    "raw": "{\"kind\":\"imports.history\",\"value\":{\"items\":[],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-input-imports.cancel-Command",
+    "entry": "domain-request.compat1to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.cancel\",\"runId\":\"id-a\",\"expectedRevision\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-result-imports.cancel",
+    "entry": "operation-result.compat1to34",
+    "raw": "{\"kind\":\"imports.cancel\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-input-maintenance.inspect-Query",
+    "entry": "domain-request.compat1to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"maintenance.inspect\",\"previewId\":\"id-a\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-result-maintenance.inspect",
+    "entry": "operation-result.compat1to34",
+    "raw": "{\"kind\":\"maintenance.inspect\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-input-maintenance.cancel-Command",
+    "entry": "domain-request.compat1to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.cancel\",\"previewId\":\"id-a\",\"expectedRevision\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-result-maintenance.cancel",
+    "entry": "operation-result.compat1to34",
+    "raw": "{\"kind\":\"maintenance.cancel\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-input-maintenance.scheduled_prune-Command",
+    "entry": "domain-request.compat1to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.scheduled_prune\",\"target\":\"Diagnostics\",\"maxItems\":20}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r1-result-maintenance.scheduled_prune",
+    "entry": "operation-result.compat1to34",
+    "raw": "{\"kind\":\"maintenance.scheduled_prune\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-0418d15a7-r14-repository-docs-CommitAndPush",
+    "entry": "domain-request.compat14to35",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"repository_docs.generate\",\"repositoryId\":\"id-a\",\"views\":{\"kind\":\"Published\",\"repositoryIds\":[\"repo-a\"]},\"expectedRevision\":\"1\",\"outputRootId\":\"id-a\",\"topics\":[\"fixture\"],\"analysisRunId\":\"analysis-run-a\",\"delivery\":\"CommitAndPush\"},\"schemaRevision\":14}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-23751f08d-r14-input-documents.transfer_propose-Command",
+    "entry": "domain-request.compat14to29",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.transfer_propose\",\"documentId\":\"id-a\",\"expectedDocumentRevision\":\"1\",\"expectedScopeRevision\":\"1\",\"destinationRootId\":\"root-a\",\"sourceNeedsDocument\":false,\"summary\":\"fixture\"},\"schemaRevision\":14}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-23751f08d-r14-result-documents.transfer_propose",
+    "entry": "operation-result.compat14to29",
+    "raw": "{\"kind\":\"documents.transfer_propose\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"state\":\"Pending\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-23751f08d-r14-input-documents.transfer_respond-Command",
+    "entry": "domain-request.compat14to29",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.transfer_respond\",\"transferId\":\"id-a\",\"expectedRevision\":\"1\",\"destinationNeedsDocument\":false},\"schemaRevision\":14}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-23751f08d-r14-result-documents.transfer_respond",
+    "entry": "operation-result.compat14to29",
+    "raw": "{\"kind\":\"documents.transfer_respond\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"state\":\"Pending\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-23751f08d-r14-input-documents.transfer_status-Query",
+    "entry": "domain-request.compat14to29",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.transfer_status\",\"transferId\":\"id-a\"},\"schemaRevision\":14}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-23751f08d-r14-result-documents.transfer_status",
+    "entry": "operation-result.compat14to29",
+    "raw": "{\"kind\":\"documents.transfer_status\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"state\":\"Pending\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-input-imports.preview",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.preview\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-result-imports.preview",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.preview\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-input-imports.configure",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.configure\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"approve\":true},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-result-imports.configure",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.configure\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-input-imports.apply",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.apply\",\"configId\":\"id-a\",\"expectedRevision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-result-imports.apply",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.apply\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-input-imports.runs",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.runs\",\"page\":{\"limit\":20},\"sourceNamespace\":\"codegraph-source\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-result-imports.runs",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-input-imports.inspect",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.inspect\",\"runId\":\"id-a\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-result-imports.inspect",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.inspect\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-input-imports.settings",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\",\"proposal\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-result-imports.settings",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-input-imports.sync-Command",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-dw54-r19-result-imports.sync",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-input-imports.history-Query",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.history\",\"page\":{\"limit\":20}},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-result-imports.history",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.history\",\"value\":{\"items\":[],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-input-imports.cancel-Command",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.cancel\",\"runId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-result-imports.cancel",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"imports.cancel\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-input-maintenance.inspect-Query",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"maintenance.inspect\",\"previewId\":\"id-a\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-result-maintenance.inspect",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"maintenance.inspect\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-input-maintenance.cancel-Command",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.cancel\",\"previewId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-result-maintenance.cancel",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"maintenance.cancel\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-input-maintenance.scheduled_prune-Command",
+    "entry": "domain-request.compat19to34",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.scheduled_prune\",\"target\":\"Diagnostics\",\"maxItems\":20},\"schemaRevision\":19}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "installer-b7f5e1f7b-r19-result-maintenance.scheduled_prune",
+    "entry": "operation-result.compat19to34",
+    "raw": "{\"kind\":\"maintenance.scheduled_prune\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r10-result-documents.import",
+    "entry": "operation-result.compat10to25",
+    "raw": "{\"kind\":\"documents.import\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r13-result-documents.import",
+    "entry": "operation-result.compat13to28",
+    "raw": "{\"kind\":\"documents.import\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r10-result-documents.list",
+    "entry": "operation-result.compat10to25",
+    "raw": "{\"kind\":\"documents.list\",\"value\":{\"items\":[],\"hasMore\":false,\"snapshotRevision\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r13-result-documents.list",
+    "entry": "operation-result.compat13to28",
+    "raw": "{\"kind\":\"documents.list\",\"value\":{\"items\":[],\"hasMore\":false,\"snapshotRevision\":\"1\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r10-result-documents.read",
+    "entry": "operation-result.compat10to25",
+    "raw": "{\"kind\":\"documents.read\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r13-result-documents.read",
+    "entry": "operation-result.compat13to28",
+    "raw": "{\"kind\":\"documents.read\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r10-result-documents.share",
+    "entry": "operation-result.compat10to25",
+    "raw": "{\"kind\":\"documents.share\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r13-result-documents.share",
+    "entry": "operation-result.compat13to28",
+    "raw": "{\"kind\":\"documents.share\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r10-result-documents.move",
+    "entry": "operation-result.compat10to25",
+    "raw": "{\"kind\":\"documents.move\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r13-result-documents.move",
+    "entry": "operation-result.compat13to28",
+    "raw": "{\"kind\":\"documents.move\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r10-result-documents.disable_retrieval",
+    "entry": "operation-result.compat10to25",
+    "raw": "{\"kind\":\"documents.disable_retrieval\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r13-result-documents.disable_retrieval",
+    "entry": "operation-result.compat13to28",
+    "raw": "{\"kind\":\"documents.disable_retrieval\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r10-result-documents.remove_index",
+    "entry": "operation-result.compat10to25",
+    "raw": "{\"kind\":\"documents.remove_index\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r13-result-documents.remove_index",
+    "entry": "operation-result.compat13to28",
+    "raw": "{\"kind\":\"documents.remove_index\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scopeRevision\":\"1\",\"referenceRevision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"title\":\"fixture\",\"retainedVersions\":[],\"retainedVersionCount\":\"0\",\"retrievalEnabled\":false,\"extractionState\":\"Enabled\",\"coverage\":{\"state\":\"Complete\",\"gaps\":[],\"moreGaps\":false}}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r12-result-documents.index",
+    "entry": "operation-result.compat12to27",
+    "raw": "{\"kind\":\"documents.index\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"repositoryIds\":[],\"stage\":\"fixture\",\"state\":\"ObservedComplete\",\"completedUnits\":\"0\",\"outputViews\":[],\"diagnostics\":[]}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "compat-r14-result-repository_docs.generate",
+    "entry": "operation-result.compat14to35",
+    "raw": "{\"kind\":\"repository_docs.generate\",\"value\":{\"operationId\":\"operation-a\",\"state\":\"ObservedComplete\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-signed-r1-import-settings-delta",
+    "entry": "domain-request.compat1to1",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\",\"proposal\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-document-reextract-r10",
+    "entry": "domain-request.compat10to25",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.index\",\"documentId\":\"id-a\",\"versionId\":\"id-a\",\"expectedRevision\":\"1\",\"reextract\":true},\"schemaRevision\":10}",
+    "typedValid": false,
+    "schemaValid": false
   }
 ]

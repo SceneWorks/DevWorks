@@ -712,6 +712,34 @@ macro_rules! job_reads {
                         &format!("SELECT {RUN_COLUMNS} FROM job_runs WHERE {active} AND id>?1 ORDER BY id LIMIT ?2"),
                         &[&after, &limit],
                     ),
+                    RunFilter::Startable => runs_query(
+                        self.conn,
+                        &format!(
+                            "SELECT {RUN_COLUMNS} FROM job_runs WHERE {active} AND state='Queued' \
+                             AND hold IS NULL AND cancel_requested=0 AND id>?1 \
+                             UNION ALL \
+                             SELECT {RUN_COLUMNS} FROM job_runs WHERE {active} AND state='Holding' \
+                             AND boot_id IS NULL AND cancel_requested=0 AND id>?1 \
+                             ORDER BY id LIMIT ?2"
+                        ),
+                        &[&after, &limit],
+                    ),
+                    RunFilter::Running => runs_query(
+                        self.conn,
+                        &format!(
+                            "SELECT {RUN_COLUMNS} FROM job_runs WHERE {active} AND state='Running' \
+                             AND id>?1 ORDER BY id LIMIT ?2"
+                        ),
+                        &[&after, &limit],
+                    ),
+                    RunFilter::StartedOfBoot(boot) => runs_query(
+                        self.conn,
+                        &format!(
+                            "SELECT {RUN_COLUMNS} FROM job_runs WHERE {active} \
+                             AND state IN ('Running','Holding') AND boot_id=?3 AND id>?1 ORDER BY id LIMIT ?2"
+                        ),
+                        &[&after, &limit, &boot.as_str()],
+                    ),
                     RunFilter::ActiveNotOfBoot(boot) => runs_query(
                         self.conn,
                         &format!(

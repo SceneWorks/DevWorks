@@ -1,6 +1,10 @@
 {
   "status": "Architecture candidates, not production or public SDK freeze",
   "types": {
+    "RepositoryDocsDelivery": {
+      "kind": "enum",
+      "values": ["Stage", "Commit", "CommitAndPush"]
+    },
     "PackageContent": {
       "kind": "record",
       "fields": {
@@ -3472,7 +3476,57 @@
         "source_snapshot": "Digest",
         "state": "OperationState",
         "imported_ids": "Items<Id>",
-        "report": "ArtifactRef"
+        "report": "ArtifactRef",
+        "preview_digest": "?Digest",
+        "source_namespace": "?Id",
+        "mode": "?ImportIntentMode",
+        "updated_since_ms": "?Counter",
+        "processed": "?Counter",
+        "total": "?Counter"
+      },
+      "since": {"preview_digest": 34, "source_namespace": 34, "mode": 34, "updated_since_ms": 34, "processed": 34, "total": 34}
+    },
+    "ImportIntentMode": {
+      "kind": "enum",
+      "values": ["Full", "Delta"]
+    },
+    "ImportSettingsView": {
+      "kind": "record",
+      "fields": {
+        "id": "?Id",
+        "revision": "?Revision",
+        "source_namespace": "Id",
+        "approved": "bool",
+        "config": "ImportConfig"
+      }
+    },
+    "ImportedWorkEvidence": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "source_namespace": "Id",
+        "source_id": "Id",
+        "kind": "Label",
+        "source_created_at_ms": "Counter",
+        "evidence": "DynamicJson",
+        "current_reference": "?ImportedCodeReference"
+      }
+    },
+    "ImportedWorkEvidencePage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<ImportedWorkEvidence>",
+        "next_cursor": "?Cursor",
+        "has_more": "bool"
+      }
+    },
+    "ImportedCodeReference": {
+      "kind": "record",
+      "fields": {
+        "repository_id": "Id",
+        "view_id": "Id",
+        "commit": "Label",
+        "path": "RelativePath"
       }
     },
     "ImportConfig": {
@@ -3482,8 +3536,11 @@
         "project_ids": "Items<ProjectId>",
         "work_ids": "Items<Id>",
         "include_history": "bool",
-        "include_git_links": "bool"
-      }
+        "include_git_links": "bool",
+        "all_projects": "?bool",
+        "allow_scheduled_delta": "?bool"
+      },
+      "since": {"all_projects": 34, "allow_scheduled_delta": 34}
     },
     "PrunePreview": {
       "kind": "record",
@@ -3494,6 +3551,64 @@
         "candidate_ids": "Rows<RevisionedRef>",
         "held_ids": "Rows<Id>",
         "expires_at_ms": "Counter"
+      }
+    },
+    "PrunePhase": {
+      "kind": "enum",
+      "values": [
+        "Previewed",
+        "Queued",
+        "Applied",
+        "Cancelled",
+        "Refused"
+      ]
+    },
+    "PruneHold": {
+      "kind": "enum",
+      "values": [
+        "AuthoredHistory",
+        "PublishedEvidence",
+        "LiveOperation",
+        "CurrentWitness",
+        "UnresolvedFailure",
+        "OpenConversation",
+        "PendingDelivery",
+        "HandoverWindow",
+        "ReplayHead",
+        "Referenced",
+        "UnclassifiedReference"
+      ]
+    },
+    "PruneHeldRecord": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "reason": "PruneHold"
+      }
+    },
+    "PruneOutcome": {
+      "kind": "record",
+      "fields": {
+        "records_removed": "Counter",
+        "owned_rows_removed": "Counter",
+        "settled_at_ms": "Counter",
+        "reason": "?Label"
+      }
+    },
+    "PruneInspection": {
+      "kind": "record",
+      "fields": {
+        "preview": "PrunePreview",
+        "requested_cutoff_ms": "Counter",
+        "effective_cutoff_ms": "Counter",
+        "captured_at_ms": "Counter",
+        "max_items": "Limit",
+        "held": "Rows<PruneHeldRecord>",
+        "more_candidates": "bool",
+        "more_held": "bool",
+        "phase": "PrunePhase",
+        "operation_id": "?OperationId",
+        "outcome": "?PruneOutcome"
       }
     },
     "TaskPlanEntry": {
@@ -12356,8 +12471,11 @@
       "operation": "imports.preview",
       "mode": "Query",
       "fields": {
-        "config": "ImportConfig"
+        "config": "ImportConfig",
+        "mode": "?ImportIntentMode",
+        "updated_since_ms": "?Counter"
       },
+      "since": {"mode": 34, "updated_since_ms": 34},
       "result": "ImportRun",
       "effect": "ExternalRead",
       "authority": "Scoped",
@@ -12369,8 +12487,10 @@
       "fields": {
         "config_id": "?Id",
         "expected_revision": "?Revision",
-        "config": "ImportConfig"
+        "config": "ImportConfig",
+        "approve": "?bool"
       },
+      "since": {"approve": 34},
       "result": "MutationSummary",
       "effect": "Local",
       "authority": "Configuration",
@@ -12394,8 +12514,10 @@
       "operation": "imports.runs",
       "mode": "Query",
       "fields": {
-        "page": "PageRequest"
+        "page": "PageRequest",
+        "source_namespace": "?Id"
       },
+      "since": {"source_namespace": 34},
       "result": "Page<ImportRun>",
       "effect": "Local",
       "authority": "Scoped",
@@ -12411,6 +12533,59 @@
       "effect": "Local",
       "authority": "Scoped",
       "rules": ""
+    },
+    "imports.settings": {
+      "operation": "imports.settings",
+      "mode": "Query",
+      "introducedRevision": 34,
+      "fields": {
+        "source_namespace": "Id",
+        "proposal": "?ImportConfig"
+      },
+      "result": "ImportSettingsView",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Return the exact saved selection and approval of this source, or the current bounded proposal."
+    },
+    "imports.history": {
+      "operation": "imports.history",
+      "mode": "Query",
+      "introducedRevision": 34,
+      "fields": {
+        "work_id": "?Id",
+        "project_id": "?ProjectId",
+        "page": "PageRequest"
+      },
+      "result": "ImportedWorkEvidencePage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Return inert imported evidence for the requested project or work and independently resolve its exact historical code location against the published native view when available."
+    },
+    "imports.cancel": {
+      "operation": "imports.cancel",
+      "mode": "Command",
+      "introducedRevision": 34,
+      "fields": {
+        "run_id": "Id",
+        "expected_revision": "Revision"
+      },
+      "result": "MutationSummary",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "The workspace owner cancels further publication for this exact run revision; earlier committed checkpoints and observations remain available."
+    },
+    "imports.sync": {
+      "operation": "imports.sync",
+      "mode": "Command",
+      "introducedRevision": 34,
+      "fields": {
+        "config_id": "Id",
+        "expected_revision": "Revision"
+      },
+      "result": "ImportRun",
+      "effect": "Journaled",
+      "authority": "Scoped",
+      "rules": "A human-authorized delta schedule uses the current approved configuration and a fresh sealed source snapshot."
     },
     "maintenance.prune_diagnostics": {
       "operation": "maintenance.prune_diagnostics",
@@ -12472,6 +12647,45 @@
       "authority": "HostMaintenance",
       "rules": "Only kind=Sessions. Mutation requires unexpired exact preview/revisions; live references/authored history/unknown effects held. Preview is durably identified. Never delete retained imported documents or authored artifacts under storage pressure."
     },
+    "maintenance.inspect": {
+      "operation": "maintenance.inspect",
+      "mode": "Query",
+      "introducedRevision": 34,
+      "fields": {
+        "preview_id": "Id"
+      },
+      "result": "PruneInspection",
+      "effect": "Local",
+      "authority": "HostMaintenance",
+      "rules": "Only the preview owner may inspect its workspace retention request."
+    },
+    "maintenance.cancel": {
+      "operation": "maintenance.cancel",
+      "mode": "Command",
+      "introducedRevision": 34,
+      "fields": {
+        "preview_id": "Id",
+        "expected_revision": "Revision"
+      },
+      "result": "PruneInspection",
+      "effect": "Local",
+      "authority": "HumanMaintenance",
+      "rules": "The exact workspace preview owner can cancel before deletion commits. Return any already committed outcome."
+    },
+    "maintenance.scheduled_prune": {
+      "operation": "maintenance.scheduled_prune",
+      "mode": "Command",
+      "introducedRevision": 34,
+      "fields": {
+        "target": "PruneKind",
+        "retention_days": "?Limit",
+        "max_items": "Limit"
+      },
+      "result": "PruneInspection",
+      "effect": "Journaled",
+      "authority": "HostMaintenance",
+      "rules": "Requires one current authorized workspace Jobs firing. An omitted age uses the diagnostics settings or the default 30 days for the other targets. Replays use the exact preview and operation of the saved firing."
+    },
     "repository_docs.generate": {
       "operation": "repository_docs.generate",
       "mode": "Command",
@@ -12480,12 +12694,15 @@
         "views": "ViewSelection",
         "expected_revision": "Revision",
         "output_root_id": "Id",
-        "topics": "NonEmpty<Label>"
+        "topics": "NonEmpty<Label>",
+        "analysis_run_id": "?Id",
+        "delivery": "?RepositoryDocsDelivery"
       },
+      "since": {"analysis_run_id": 35, "delivery": 35},
       "result": "OperationRef",
-      "effect": "Inference",
+      "effect": "Journaled",
       "authority": "Scoped",
-      "rules": "Exact source/revision and scoped destination; retained documentation modes and source provenance, ordinary router attribution, approval and completion gates."
+      "rules": "Exact source/revision and scoped destination; explicit stage, commit approval, or commit and push approval, and source provenance, ordinary router attribution, approval and completion gates."
     },
     "mcp_server.status": {
       "operation": "mcp_server.status",
@@ -12860,7 +13077,43 @@
     "code.snippet": "GraphPage",
     "code.repository_dependencies": "GraphPage"
   },
+  "schemaAliases": {
+    "dreaming.run": {"9": 24},
+    "dreaming.runs": {"9": 24},
+    "dreaming.report": {"9": 24},
+    "dreaming.settings": {"9": 24},
+    "dreaming.instructions": {"9": 24},
+    "dreaming.propose": {"9": 24},
+    "dreaming.revert": {"9": 24},
+    "dreaming.review": {"9": 24},
+    "documents.import": {"10": 25, "13": 28},
+    "documents.list": {"10": 25, "13": 28},
+    "documents.read": {"10": 25, "13": 28},
+    "documents.share": {"10": 25, "13": 28},
+    "documents.move": {"10": 25, "13": 28},
+    "documents.disable_retrieval": {"10": 25, "13": 28},
+    "documents.remove_index": {"10": 25, "13": 28},
+    "documents.resolve_citation": {"11": 26},
+    "documents.index": {"12": 27},
+    "documents.transfer_propose": {"14": 29},
+    "documents.transfer_respond": {"14": 29},
+    "documents.transfer_status": {"14": 29},
+    "imports.preview": {"2": 34, "19": 34},
+    "imports.configure": {"2": 34, "19": 34},
+    "imports.apply": {"2": 34, "19": 34},
+    "imports.runs": {"2": 34, "19": 34},
+    "imports.inspect": {"2": 34, "19": 34},
+    "imports.settings": {"1": 1, "2": 34, "19": 34},
+    "imports.sync": {"1": 1, "2": 34, "19": 34},
+    "imports.history": {"1": 34, "19": 34},
+    "imports.cancel": {"1": 34, "19": 34},
+    "maintenance.inspect": {"1": 34, "19": 34},
+    "maintenance.cancel": {"1": 34, "19": 34},
+    "maintenance.scheduled_prune": {"1": 34, "19": 34},
+    "repository_docs.generate": {"14": 35}
+  },
   "schemaRevisions": {
+    "repository_docs.generate": [1, 35],
     "documents.transfer_propose": [29],
     "documents.transfer_respond": [29],
     "documents.transfer_status": [29],
@@ -13878,6 +14131,18 @@
       1,
       5
     ],
+    "imports.preview": [1, 34],
+    "imports.configure": [1, 34],
+    "imports.apply": [1, 34],
+    "imports.runs": [1, 34],
+    "imports.inspect": [1, 34],
+    "imports.settings": [34],
+    "imports.sync": [34],
+    "imports.history": [34],
+    "imports.cancel": [34],
+    "maintenance.inspect": [34],
+    "maintenance.cancel": [34],
+    "maintenance.scheduled_prune": [34],
     "projects.prepare_purge": [
       6
     ],
@@ -14359,7 +14624,7 @@
     "workspace.restore": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "workspace.migrate": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "workspace.update_status": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "workspace.approve_install": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "workspace.approve_install": {"assignmentScope": "administration", "nativeExecution": false, "approvalRequired": true, "humanOnly": true},
     "workspace.logs": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "workspace.record_diagnostic": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "repositories.list": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
@@ -14374,16 +14639,23 @@
     "queue.retry": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "queue.consumer_status": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "queue.reconcile": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "imports.preview": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "imports.configure": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "imports.apply": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "imports.runs": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "imports.inspect": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "imports.preview": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.configure": {"assignmentScope": "administration", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.apply": {"assignmentScope": "administration", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.runs": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.inspect": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.settings": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.cancel": {"assignmentScope": "administration", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "imports.sync": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "maintenance.prune_diagnostics": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "maintenance.prune_index_runs": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "maintenance.prune_messages": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "maintenance.prune_sessions": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
-    "repository_docs.generate": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "maintenance.inspect": {"assignmentScope": "assignmentDenied", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "maintenance.cancel": {"assignmentScope": "assignmentDenied", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "maintenance.scheduled_prune": {"assignmentScope": "assignmentDenied", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "repository_docs.generate": {"assignmentScope": "project", "nativeExecution": true, "approvalRequired": false, "humanOnly": false},
     "mcp_server.status": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "mcp_server.configure": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "mcp_server.clients": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

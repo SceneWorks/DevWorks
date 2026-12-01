@@ -113,6 +113,26 @@ const POLICY_DOCUMENTS: &[PolicyDocument] = &[
         Tables,
         "schema78-extension.json"
     ),
+    policy_document!(
+        "workImportExtension",
+        Tables,
+        "schema79-work-import-extension.json"
+    ),
+    policy_document!(
+        "operationalRetentionExtension",
+        Tables,
+        "schema80-operational-retention-extension.json"
+    ),
+    policy_document!(
+        "workspaceArchiveExtension",
+        Tables,
+        "schema81-workspace-archive-extension.json"
+    ),
+    policy_document!(
+        "appUpdateExtension",
+        Tables,
+        "schema82-app-update-extension.json"
+    ),
 ];
 /// The SHA-256 of each policy document, by its digest key.
 fn document_digests() -> BTreeMap<&'static str, String> {
@@ -508,6 +528,7 @@ fn propagate_content(
             else {
                 continue;
             };
+            // A participating project's purge removes its transfers even when the artifact stays.
             if child.table.as_str() == "document_transfers"
                 && rows
                     .get(&(child.table, child.key_digest.clone()))

@@ -109,6 +109,7 @@ impl Root {
 
 pub fn config(root: &Path) -> DesktopConfig {
     let mut c = DesktopConfig::new(root);
+    c.relax_sqlite_durability_for_tests = true;
     // A fresh store applies every migration with its checks and flushed commits, seconds per
     // root on CI. An empty root instead gets a copy of one store migrated once per test binary,
     // equal to what the host would bootstrap; a root that already holds a store is left alone.
@@ -607,16 +608,12 @@ impl Backend for Gated {
     }
 }
 
-/// Frames run while a request is held: `release` frees it from another thread after [`HOLD`],
-/// counted from just before `trigger` (the action that makes the request) runs. Frames run until
-/// `held` says the request is waiting (at most [`HOLD`] / 2), then ten more.
-/// A frame that waited on the held request itself takes at least [`HOLD`], so a caller asserts
-/// that `elapsed` stays well under it.
+/// Run ten frames while the backend request is held. A watchdog releases the request
+/// if a frame blocks on it, so the test can report the failure instead of hanging.
 pub struct Held {
-    /// The request was seen waiting while frames ran.
-    pub reached: bool,
-    /// How long the frames took.
-    pub elapsed: Duration,
+    reached: bool,
+    advanced_before_release: bool,
+    finish: Option<std::sync::mpsc::Sender<()>>,
     releaser: Option<std::thread::JoinHandle<()>>,
 }
 impl Held {
@@ -626,22 +623,40 @@ impl Held {
         held: impl Fn(&Shell) -> bool,
         release: impl FnOnce() + Send + 'static,
     ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::RecvTimeoutError;
+
+        let (frames_done, wait_for_frames) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel();
+        let frames_or_timeout = Arc::new(AtomicBool::new(false));
+        let watchdog = frames_or_timeout.clone();
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(HOLD);
+            let wait_for_assertions = match wait_for_frames.recv_timeout(HOLD) {
+                Ok(()) => true,
+                Err(RecvTimeoutError::Timeout) => watchdog.swap(true, Ordering::AcqRel),
+                Err(RecvTimeoutError::Disconnected) => false,
+            };
+            if wait_for_assertions {
+                let _ = finished.recv();
+            }
             release();
         });
-        let started = std::time::Instant::now();
         trigger(h);
-        while !held(h.state()) && started.elapsed() < HOLD / 2 {
+        while !held(h.state()) && !frames_or_timeout.load(Ordering::Acquire) {
             h.step();
         }
         let reached = held(h.state());
         for _ in 0..10 {
             h.step();
         }
+        let advanced_before_release = !frames_or_timeout.swap(true, Ordering::AcqRel);
+        if advanced_before_release {
+            let _ = frames_done.send(());
+        }
         Self {
             reached,
-            elapsed: started.elapsed(),
+            advanced_before_release,
+            finish: Some(finish),
             releaser: Some(releaser),
         }
     }
@@ -649,23 +664,24 @@ impl Held {
     pub fn assert_frames_advanced(mut self, what: &str) {
         assert!(self.reached, "{what}: the request was never seen waiting");
         assert!(
-            self.elapsed < HOLD / 2,
-            "{what}: frames waited on the store ({:?})",
-            self.elapsed
+            self.advanced_before_release,
+            "{what}: frames did not advance before the request was released"
         );
+        drop(self.finish.take());
         self.releaser.take().expect("releaser").join().unwrap();
     }
 }
 impl Drop for Held {
     fn drop(&mut self) {
+        drop(self.finish.take());
         if let Some(releaser) = self.releaser.take() {
             let _ = releaser.join();
         }
     }
 }
 
-/// How long [`Held`] keeps its request held.
-pub const HOLD: Duration = Duration::from_secs(6);
+/// Maximum time a failed test can hold the request.
+const HOLD: Duration = Duration::from_secs(6);
 
 /// Whether a request labelled `label` is in flight.
 pub fn in_flight(shell: &Shell, label: &str) -> bool {

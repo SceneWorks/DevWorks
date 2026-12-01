@@ -95,8 +95,15 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// artifacts_knowledge_embedding_input on artifacts (no table, column or ownership edge); the
 /// Host KnowledgeEmbeddingInput artifacts it finds are deleted with the project's claims
 /// (ownedKnowledgeInferenceArtifacts).
+/// Migration 79 adds workspace-owned import configurations and run history, and project-owned
+/// mappings and retry rows. Purge selects both project-owned tables by their mapped project.
+/// Migration 80 adds workspace-owned retention previews, a diagnostics retention generation
+/// and lookup indexes. It adds no project ownership edge.
+/// Migration 81 adds workspace archive grants, proposals and restore history. The archived
+/// effect and receipt evidence has no foreign key to an active project.
+/// Migration 82 adds workspace-owned update discovery and approval state.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "6b3c8bc81195b1370860c456645b85de8716def92489d39894501270c7ef0635";
+    "5574026e9e4e629a602b6df9af4822600c3dcf900c89123ee49cc0db25398884";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

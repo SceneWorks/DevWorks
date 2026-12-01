@@ -313,7 +313,9 @@ fn reported(slot: &Slot) -> String {
         ScreenId::Knowledge => format!("{:?}", KnowledgeSlot::try_from(slot.clone()).unwrap()),
         ScreenId::Purge => format!("{:?}", PurgeSlot::try_from(slot.clone()).unwrap()),
         ScreenId::Dreaming => format!("{:?}", DreamingSlot::try_from(slot.clone()).unwrap()),
-        ScreenId::Placeholder => unreachable!("no slot belongs to the placeholder screens"),
+        ScreenId::Imports | ScreenId::Placeholder => {
+            unreachable!("no slot belongs to the placeholder screens")
+        }
     }
 }
 

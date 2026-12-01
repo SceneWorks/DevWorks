@@ -19,6 +19,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum RepositoryDocsDelivery {
+    Stage,
+    Commit,
+    CommitAndPush,
+}
+impl Check for RepositoryDocsDelivery {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PackageContent {
     pub package_id: Id,
@@ -9989,6 +10001,48 @@ pub struct ImportRun {
     pub state: OperationState,
     pub imported_ids: Items<Id>,
     pub report: ArtifactRef,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Digest", extend("x-since" = 34))]
+    pub preview_digest: Option<Digest>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 34))]
+    pub source_namespace: Option<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ImportIntentMode", extend("x-since" = 34))]
+    pub mode: Option<ImportIntentMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub updated_since_ms: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub processed: Option<Counter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Counter", extend("x-since" = 34))]
+    pub total: Option<Counter>,
 }
 impl Check for ImportRun {
     fn check(&self) -> Result<(), String> {
@@ -9998,8 +10052,152 @@ impl Check for ImportRun {
         self.state.check()?;
         self.imported_ids.check()?;
         self.report.check()?;
+        self.preview_digest.check()?;
+        self.source_namespace.check()?;
+        self.mode.check()?;
+        self.updated_since_ms.check()?;
+        self.processed.check()?;
+        self.total.check()?;
         crate::protocol::rules::record(
             "ImportRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for ImportRun {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 34 {
+            self.preview_digest = None;
+        }
+        if revision < 34 {
+            self.source_namespace = None;
+        }
+        if revision < 34 {
+            self.mode = None;
+        }
+        if revision < 34 {
+            self.updated_since_ms = None;
+        }
+        if revision < 34 {
+            self.processed = None;
+        }
+        if revision < 34 {
+            self.total = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum ImportIntentMode {
+    Full,
+    Delta,
+}
+impl Check for ImportIntentMode {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSettingsView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    pub source_namespace: Id,
+    pub approved: bool,
+    pub config: ImportConfig,
+}
+impl Check for ImportSettingsView {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.revision.check()?;
+        self.source_namespace.check()?;
+        self.approved.check()?;
+        self.config.check()?;
+        crate::protocol::rules::record(
+            "ImportSettingsView",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for ImportSettingsView {
+    fn retain_revision(&mut self, revision: u32) {
+        self.config.retain_revision(revision);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedWorkEvidence {
+    pub id: Id,
+    pub source_namespace: Id,
+    pub source_id: Id,
+    pub kind: Label,
+    pub source_created_at_ms: Counter,
+    pub evidence: DynamicJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_reference: Option<ImportedCodeReference>,
+}
+impl Check for ImportedWorkEvidence {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.source_namespace.check()?;
+        self.source_id.check()?;
+        self.kind.check()?;
+        self.source_created_at_ms.check()?;
+        self.evidence.check()?;
+        self.current_reference.check()?;
+        crate::protocol::rules::record(
+            "ImportedWorkEvidence",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedWorkEvidencePage {
+    pub items: Rows<ImportedWorkEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for ImportedWorkEvidencePage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "ImportedWorkEvidencePage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedCodeReference {
+    pub repository_id: Id,
+    pub view_id: Id,
+    pub commit: Label,
+    pub path: RelativePath,
+}
+impl Check for ImportedCodeReference {
+    fn check(&self) -> Result<(), String> {
+        self.repository_id.check()?;
+        self.view_id.check()?;
+        self.commit.check()?;
+        self.path.check()?;
+        crate::protocol::rules::record(
+            "ImportedCodeReference",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
@@ -10014,6 +10212,20 @@ pub struct ImportConfig {
     pub work_ids: Items<Id>,
     pub include_history: bool,
     pub include_git_links: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 34))]
+    pub all_projects: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "bool", extend("x-since" = 34))]
+    pub allow_scheduled_delta: Option<bool>,
 }
 impl Check for ImportConfig {
     fn check(&self) -> Result<(), String> {
@@ -10022,11 +10234,24 @@ impl Check for ImportConfig {
         self.work_ids.check()?;
         self.include_history.check()?;
         self.include_git_links.check()?;
+        self.all_projects.check()?;
+        self.allow_scheduled_delta.check()?;
         crate::protocol::rules::record(
             "ImportConfig",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())
+    }
+}
+
+impl Revisioned for ImportConfig {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 34 {
+            self.all_projects = None;
+        }
+        if revision < 34 {
+            self.allow_scheduled_delta = None;
+        }
     }
 }
 
@@ -10050,6 +10275,119 @@ impl Check for PrunePreview {
         self.expires_at_ms.check()?;
         crate::protocol::rules::record(
             "PrunePreview",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum PrunePhase {
+    Previewed,
+    Queued,
+    Applied,
+    Cancelled,
+    Refused,
+}
+impl Check for PrunePhase {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum PruneHold {
+    AuthoredHistory,
+    PublishedEvidence,
+    LiveOperation,
+    CurrentWitness,
+    UnresolvedFailure,
+    OpenConversation,
+    PendingDelivery,
+    HandoverWindow,
+    ReplayHead,
+    Referenced,
+    UnclassifiedReference,
+}
+impl Check for PruneHold {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneHeldRecord {
+    pub id: Id,
+    pub reason: PruneHold,
+}
+impl Check for PruneHeldRecord {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.reason.check()?;
+        crate::protocol::rules::record(
+            "PruneHeldRecord",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneOutcome {
+    pub records_removed: Counter,
+    pub owned_rows_removed: Counter,
+    pub settled_at_ms: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Label>,
+}
+impl Check for PruneOutcome {
+    fn check(&self) -> Result<(), String> {
+        self.records_removed.check()?;
+        self.owned_rows_removed.check()?;
+        self.settled_at_ms.check()?;
+        self.reason.check()?;
+        crate::protocol::rules::record(
+            "PruneOutcome",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PruneInspection {
+    pub preview: PrunePreview,
+    pub requested_cutoff_ms: Counter,
+    pub effective_cutoff_ms: Counter,
+    pub captured_at_ms: Counter,
+    pub max_items: Limit,
+    pub held: Rows<PruneHeldRecord>,
+    pub more_candidates: bool,
+    pub more_held: bool,
+    pub phase: PrunePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<PruneOutcome>,
+}
+impl Check for PruneInspection {
+    fn check(&self) -> Result<(), String> {
+        self.preview.check()?;
+        self.requested_cutoff_ms.check()?;
+        self.effective_cutoff_ms.check()?;
+        self.captured_at_ms.check()?;
+        self.max_items.check()?;
+        self.held.check()?;
+        self.more_candidates.check()?;
+        self.more_held.check()?;
+        self.phase.check()?;
+        self.operation_id.check()?;
+        self.outcome.check()?;
+        crate::protocol::rules::record(
+            "PruneInspection",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
         Ok(())

@@ -111,8 +111,8 @@ impl Drop for Secret {
     }
 }
 
-/// Where one secret is kept: the store's namespace (its store ID, so two data roots never share
-/// or reconcile each other's secrets) and the immutable handle.
+/// Where one secret is kept: a custody namespace and the immutable handle. Workspace owners
+/// use the store ID and restore epoch so backups cannot reconnect earlier credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretKey {
     pub namespace: String,

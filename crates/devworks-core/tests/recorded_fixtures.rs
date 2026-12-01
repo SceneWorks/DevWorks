@@ -53,6 +53,12 @@ fn ok<T>(_: &T) -> Result<(), String> {
 }
 /// `<schema>.rN` is schema revision N's document of `<schema>`; a plain name is revision 1.
 fn entry_revision(entry: &str) -> (&str, u32) {
+    if let Some((base, alias)) = entry.rsplit_once(".compat")
+        && let Some((wire, _)) = alias.split_once("to")
+        && let Ok(revision) = wire.parse()
+    {
+        return (base, revision);
+    }
     entry
         .rsplit_once(".r")
         .and_then(|(base, r)| Some((base, r.parse::<u32>().ok().filter(|r| *r >= 2)?)))
@@ -359,7 +365,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2335), 2335);
+    assert_eq!(run("domain-fixtures.json", 2495), 2495);
 }
 
 #[test]
@@ -480,7 +486,9 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-250 negotiates knowledge.search at revision 31 (token budget).
     // DW-456 negotiates reviews.list at revision 32 (repository review history).
     // DW-458 negotiates six operations returning SessionRecord at revision 33.
-    assert_eq!(admitted.len(), 771);
+    // DW-485 adds canonical revision 34 for imports and maintenance, revision 35 for
+    // repository documentation, and operation-specific installer compatibility bindings.
+    assert_eq!(admitted.len(), 840);
 }
 
 #[test]

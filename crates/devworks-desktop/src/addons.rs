@@ -20,8 +20,9 @@ use crate::theme;
 use crate::widgets::{self, Tone};
 use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::{
-    Diagnostic, PackageAvailability, PackageRecord, PrerequisiteState,
+    Diagnostic, PackageAvailability, PackageInvocation, PackageRecord, PrerequisiteState,
 };
+use devworks_core::protocol::{OperationId, OperationState};
 use eframe::egui::{self, RichText, Ui};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -81,6 +82,7 @@ pub enum AddonsAction {
         action: String,
         form: serde_json::Value,
     },
+    RefreshInvocation,
     ReadContent {
         package: String,
         digest: String,
@@ -110,6 +112,8 @@ pub struct AddonsScreen {
     pub logs: HashMap<String, Paged<Diagnostic>>,
     /// The outcome of the last action, shown above the detail.
     pub notice: Option<String>,
+    pub(crate) invocation: Option<PackageInvocation>,
+    pub(crate) invocation_error: Option<String>,
     /// Configuration being edited (JSON), per package.
     pub config_text: HashMap<String, String>,
     /// Project IDs the package is disabled for, being edited (comma separated), per package.
@@ -123,6 +127,20 @@ pub struct AddonsScreen {
     pub awaiting: Option<(String, String)>,
     /// The field errors of the last refused configuration, per package.
     pub config_errors: HashMap<String, String>,
+}
+
+fn invocation_state(state: OperationState) -> &'static str {
+    match state {
+        OperationState::IntentRecorded => "Queued",
+        OperationState::Preflighted => "Ready to run",
+        OperationState::Dispatching => "Running",
+        OperationState::ObservedComplete => "Completed",
+        OperationState::Failed => "Failed",
+        OperationState::OutcomeUnknown => "Outcome unknown",
+        OperationState::NeedsInput => "Needs input",
+        OperationState::RetryPending => "Waiting to retry",
+        OperationState::CancelledBeforeDispatch => "Cancelled",
+    }
 }
 
 pub fn availability_label(a: Option<&PackageAvailability>) -> (&'static str, Tone) {
@@ -210,6 +228,47 @@ impl AddonsScreen {
         }
         if let Some(n) = &self.notice {
             ui.label(RichText::new(n).color(theme::MUTED));
+        }
+        if let Some(invocation) = &self.invocation {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Package action {} · {}",
+                    invocation.operation_id.0.as_str(),
+                    invocation_state(invocation.state),
+                ));
+                if ui.button("Refresh action status").clicked() {
+                    actions.push(AddonsAction::RefreshInvocation);
+                }
+            });
+            if self.invocation_error.is_some()
+                || invocation.failure.is_some()
+                || !invocation.artifacts.0.is_empty()
+            {
+                egui::ScrollArea::vertical()
+                    .id_salt("addon-invocation-outcome")
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(error) = &self.invocation_error {
+                            ui.label(RichText::new(error).color(theme::MUTED));
+                        }
+                        if let Some(failure) = &invocation.failure {
+                            ui.label(RichText::new(&failure.0).color(theme::MUTED));
+                        }
+                        if !invocation.artifacts.0.is_empty() {
+                            ui.collapsing("Returned artifacts", |ui| {
+                                for artifact in &invocation.artifacts.0 {
+                                    ui.label(format!(
+                                        "{} · version {} · {}",
+                                        artifact.artifact_id.as_str(),
+                                        artifact.version_id.as_str(),
+                                        artifact.media_type,
+                                    ));
+                                }
+                            });
+                        }
+                    });
+            }
         }
         widgets::caption(
             ui,
@@ -881,6 +940,14 @@ pub fn invoke_view_action_frame(
         })))
     })
 }
+pub fn invocation_frame(backend: &dyn Backend, operation_id: OperationId) -> Vec<u8> {
+    frame::with(backend, Negotiate::Latest, || {
+        Some(In::Addons(addons::Input::Invocation(
+            addons::InvocationInput { operation_id },
+        )))
+    })
+}
+
 pub fn read_content_frame(
     backend: &dyn Backend,
     package: &str,

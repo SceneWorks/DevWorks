@@ -101,6 +101,7 @@ mod indexing;
 mod instructions;
 mod jobs;
 mod knowledge;
+mod maintenance;
 mod packages;
 mod projects;
 mod record_kinds;
@@ -112,6 +113,8 @@ mod sessions;
 mod usage;
 mod watchers;
 mod work;
+mod work_imports;
+mod workspace_archive;
 pub use agents::*;
 pub use analysis::*;
 pub use artifacts::*;
@@ -133,6 +136,7 @@ pub use indexing::*;
 pub use instructions::*;
 pub use jobs::*;
 pub use knowledge::*;
+pub use maintenance::*;
 pub use packages::*;
 pub use projects::*;
 pub use record_kinds::ProjectRecordKind;
@@ -144,6 +148,8 @@ pub use sessions::*;
 pub use usage::*;
 pub use watchers::*;
 pub use work::*;
+pub use work_imports::*;
+pub use workspace_archive::*;
 
 // ---------------------------------------------------------------------------------------------
 // Errors
@@ -603,6 +609,19 @@ pub struct StoreInfo {
     pub access: AccessMode,
 }
 
+impl StoreInfo {
+    /// Keep credentials entered in a workspace separate from references restored from backup.
+    /// Preserve the original address until the workspace has undergone its first restore.
+    pub fn secret_namespace(&self) -> String {
+        let store = self.store_id.0.as_str();
+        if self.restore_epoch == 0 {
+            store.to_owned()
+        } else {
+            format!("{store}:restore-{}", self.restore_epoch)
+        }
+    }
+}
+
 /// An owned unit of write work executed on the write owner.
 pub trait WriteJob: Send {
     /// Runs inside the transaction. `Ok` requests commit; `Err` rolls the whole unit back.
@@ -797,6 +816,23 @@ pub trait WriteTransaction {
     /// The artifact repository. Inside a use case (the gateway's handler view) backup pins,
     /// physical-removal claims and receipt reply records are refused.
     fn artifacts(&mut self) -> &mut dyn ArtifactRepository;
+    /// Narrow delegation from the artifact owner for transactionally admitted archive pins.
+    fn archive_pin(
+        &mut self,
+        _authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+        digest: &str,
+    ) -> Result<(), StorageError> {
+        self.artifacts().pin(holder, digest)
+    }
+    fn archive_release_pins(
+        &mut self,
+        _authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+    ) -> Result<i64, StorageError> {
+        self.artifacts().release_pins(holder)
+    }
+
     fn sessions(&mut self) -> &mut dyn SessionRepository;
     fn resources(&mut self) -> &mut dyn ResourceRepository;
     fn runs(&mut self) -> &mut dyn RunRepository;
@@ -823,6 +859,19 @@ pub trait WriteTransaction {
     fn knowledge(&mut self) -> &mut dyn KnowledgeRepository;
     fn jobs(&mut self) -> &mut dyn JobRepository;
     fn work(&mut self) -> &mut dyn WorkRepository;
+    fn retention(&mut self) -> Result<&mut dyn RetentionRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn updates(&mut self) -> Result<&mut dyn super::update::UpdateRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn workspace_archives(&mut self) -> Result<&mut dyn WorkspaceArchiveRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn work_imports(&mut self) -> Result<&mut dyn WorkImportRepository, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+
     fn usage(&mut self) -> &mut dyn UsageRepository;
 }
 
@@ -890,6 +939,19 @@ pub trait ReadSnapshot {
     fn knowledge(&self) -> &dyn KnowledgeRead;
     fn jobs(&self) -> &dyn JobRead;
     fn work(&self) -> &dyn WorkRead;
+    fn retention(&self) -> Result<&dyn RetentionRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn updates(&self) -> Result<&dyn super::update::UpdateRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn workspace_archives(&self) -> Result<&dyn WorkspaceArchiveRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+    fn work_imports(&self) -> Result<&dyn WorkImportRead, StorageError> {
+        Err(StorageError::ViewUnavailable)
+    }
+
     fn usage(&self) -> &dyn UsageRead;
 }
 

@@ -1,0 +1,760 @@
+{
+  "0418d15a7401fe254a4a7434325f12e79a3ec6a9": [
+    {
+      "operation": "dreaming.run",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.run-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.run\",\"scope\":{\"kind\":\"Workspace\"},\"expectedSettingsRevision\":\"1\",\"cancelRunId\":\"run-a\"},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.run",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.run",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.run\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"state\":\"ObservedComplete\",\"proposalIds\":[],\"detail\":{\"status\":\"Queued\",\"trigger\":\"Manual\",\"initiator\":\"actor-a\",\"startedAtMs\":\"0\",\"settingsRevision\":\"1\",\"inputTokens\":\"0\",\"outputTokens\":\"0\",\"costMicroUsd\":\"0\",\"usageUncertain\":false,\"canContinue\":false}}}"
+    },
+    {
+      "operation": "dreaming.runs",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.runs-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.runs\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.runs",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.runs",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"state\":\"ObservedComplete\",\"proposalIds\":[],\"detail\":{\"status\":\"Queued\",\"trigger\":\"Manual\",\"initiator\":\"actor-a\",\"startedAtMs\":\"0\",\"settingsRevision\":\"1\",\"inputTokens\":\"0\",\"outputTokens\":\"0\",\"costMicroUsd\":\"0\",\"usageUncertain\":false,\"canContinue\":false}}],\"hasMore\":false}}"
+    },
+    {
+      "operation": "dreaming.report",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.report-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.report\",\"runId\":\"id-a\"},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.report",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.report",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.report\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"scope\":{\"kind\":\"Workspace\"},\"state\":\"ObservedComplete\",\"proposalIds\":[],\"detail\":{\"status\":\"Queued\",\"trigger\":\"Manual\",\"initiator\":\"actor-a\",\"startedAtMs\":\"0\",\"settingsRevision\":\"1\",\"inputTokens\":\"0\",\"outputTokens\":\"0\",\"costMicroUsd\":\"0\",\"usageUncertain\":false,\"canContinue\":false}}}"
+    },
+    {
+      "operation": "dreaming.settings",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.settings-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.settings\",\"scope\":{\"kind\":\"Workspace\"}},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.settings",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.settings-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.settings\",\"scope\":{\"kind\":\"Workspace\"},\"expectedRevision\":\"1\",\"config\":{\"enabled\":false,\"instructions\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"batchLimit\":20,\"modelId\":\"model-a\",\"effort\":\"High\",\"minimumIntervalMs\":\"3600000\",\"maxTurns\":\"12\",\"maxTokens\":\"128000\",\"maxElapsedMs\":\"1200000\",\"maxMicroUsd\":\"1000\"}},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.settings",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.settings",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.settings\",\"value\":{\"scope\":{\"kind\":\"Workspace\"},\"revision\":\"1\",\"config\":{\"enabled\":false,\"instructions\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"batchLimit\":20,\"modelId\":\"model-a\"}}}"
+    },
+    {
+      "operation": "dreaming.instructions",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.instructions-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.instructions\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.instructions",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.instructions-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.instructions\",\"scope\":{\"kind\":\"Workspace\"},\"expectedRevision\":\"1\",\"content\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"}},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.instructions",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.instructions",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.instructions\",\"value\":{\"items\":[],\"hasMore\":false}}"
+    },
+    {
+      "operation": "dreaming.propose",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.propose-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.propose\",\"runId\":\"id-a\",\"expectedRevision\":\"1\",\"claimIds\":[{\"id\":\"id-a\",\"revision\":\"1\"}],\"content\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"change\":{\"kind\":\"Retract\"},\"rationale\":\"conflicting evidence\",\"prevalence\":\"scope only\",\"evidence\":[{\"kind\":\"Knowledge\",\"reference\":\"fixture\",\"fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"summary\":\"Fixture content\"}]},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.propose",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.propose",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.propose\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"Pending\",\"operationKind\":\"fixture\",\"targetId\":\"id-a\",\"targetRevision\":\"1\",\"summary\":\"Fixture content\"}}"
+    },
+    {
+      "operation": "dreaming.revert",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.revert-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.revert\",\"runId\":\"id-a\",\"expectedRevision\":\"1\",\"expectedChangeDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"allChanges\":true},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.revert",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.revert",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.revert\",\"value\":{\"runId\":\"id-a\",\"applied\":[],\"conflicts\":[],\"remaining\":\"0\"}}"
+    },
+    {
+      "operation": "dreaming.review",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-input-dreaming.review-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.review\",\"proposalId\":\"id-a\",\"expectedRevision\":\"1\",\"decision\":\"Approve\",\"rationale\":\"Fixture content\"},\"schemaRevision\":9}"
+    },
+    {
+      "operation": "dreaming.review",
+      "negotiatedRevision": 9,
+      "shapeRevision": 24,
+      "fixtureId": "r9-result-dreaming.review",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"dreaming.review\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"contentDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"Pending\",\"operationKind\":\"fixture\",\"targetId\":\"id-a\",\"targetRevision\":\"1\",\"summary\":\"Fixture content\"}}"
+    },
+    {
+      "operation": "documents.import",
+      "negotiatedRevision": 10,
+      "shapeRevision": 25,
+      "fixtureId": "r10-input-documents.import",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.import\",\"scope\":{\"kind\":\"Workspace\"},\"source\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"title\":\"fixture\"},\"schemaRevision\":10}"
+    },
+    {
+      "operation": "documents.import",
+      "negotiatedRevision": 13,
+      "shapeRevision": 28,
+      "fixtureId": "r13-input-documents.import",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.import\",\"scope\":{\"kind\":\"Workspace\"},\"source\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"title\":\"fixture\"},\"schemaRevision\":13}"
+    },
+    {
+      "operation": "documents.list",
+      "negotiatedRevision": 10,
+      "shapeRevision": 25,
+      "fixtureId": "r10-input-documents.list",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":10}"
+    },
+    {
+      "operation": "documents.list",
+      "negotiatedRevision": 13,
+      "shapeRevision": 28,
+      "fixtureId": "r13-input-documents.list",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.list\",\"scope\":{\"kind\":\"Workspace\"},\"page\":{\"limit\":20}},\"schemaRevision\":13}"
+    },
+    {
+      "operation": "documents.read",
+      "negotiatedRevision": 10,
+      "shapeRevision": 25,
+      "fixtureId": "r10-input-documents.read",
+      "entry": "artifact-query-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"queryId\":\"query-artifact\",\"query\":{\"kind\":\"Read\",\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\"},\"limit\":100,\"schemaRevision\":10}"
+    },
+    {
+      "operation": "documents.read",
+      "negotiatedRevision": 13,
+      "shapeRevision": 28,
+      "fixtureId": "r13-input-documents.read",
+      "entry": "artifact-query-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"queryId\":\"query-artifact\",\"query\":{\"kind\":\"Read\",\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\"},\"limit\":100,\"schemaRevision\":13}"
+    },
+    {
+      "operation": "documents.share",
+      "negotiatedRevision": 10,
+      "shapeRevision": 25,
+      "fixtureId": "r10-input-documents.share",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Share\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":10}"
+    },
+    {
+      "operation": "documents.share",
+      "negotiatedRevision": 13,
+      "shapeRevision": 28,
+      "fixtureId": "r13-input-documents.share",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Share\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":13}"
+    },
+    {
+      "operation": "documents.move",
+      "negotiatedRevision": 10,
+      "shapeRevision": 25,
+      "fixtureId": "r10-input-documents.move",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Move\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":10}"
+    },
+    {
+      "operation": "documents.move",
+      "negotiatedRevision": 13,
+      "shapeRevision": 28,
+      "fixtureId": "r13-input-documents.move",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"Move\",\"artifactId\":\"artifact-a\",\"targetProjectId\":\"project-b\",\"expectedScopeRevision\":\"1\"},\"schemaRevision\":13}"
+    },
+    {
+      "operation": "documents.disable_retrieval",
+      "negotiatedRevision": 10,
+      "shapeRevision": 25,
+      "fixtureId": "r10-input-documents.disable_retrieval",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"DisableRetrieval\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":10}"
+    },
+    {
+      "operation": "documents.disable_retrieval",
+      "negotiatedRevision": 13,
+      "shapeRevision": 28,
+      "fixtureId": "r13-input-documents.disable_retrieval",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"DisableRetrieval\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":13}"
+    },
+    {
+      "operation": "documents.remove_index",
+      "negotiatedRevision": 10,
+      "shapeRevision": 25,
+      "fixtureId": "r10-input-documents.remove_index",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"RemoveIndex\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":10}"
+    },
+    {
+      "operation": "documents.remove_index",
+      "negotiatedRevision": 13,
+      "shapeRevision": 28,
+      "fixtureId": "r13-input-documents.remove_index",
+      "entry": "artifact-command-request",
+      "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"artifact-command\",\"command\":{\"kind\":\"RemoveIndex\",\"artifactId\":\"artifact-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":13}"
+    },
+    {
+      "operation": "documents.resolve_citation",
+      "negotiatedRevision": 11,
+      "shapeRevision": 26,
+      "fixtureId": "input-documents.resolve_citation-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.resolve_citation\",\"citation\":{\"source\":{\"kind\":\"Managed\",\"version\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"extractionRevision\":\"1\"},\"blockId\":\"block-a\",\"contentDigest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"locator\":{\"kind\":\"Text\",\"firstLine\":1,\"lastLine\":1}}},\"schemaRevision\":11}"
+    },
+    {
+      "operation": "documents.resolve_citation",
+      "negotiatedRevision": 11,
+      "shapeRevision": 26,
+      "fixtureId": "result-documents.resolve_citation",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"documents.resolve_citation\",\"value\":{\"citation\":{\"source\":{\"kind\":\"Managed\",\"version\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"extractionRevision\":\"1\"},\"blockId\":\"block-a\",\"contentDigest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"locator\":{\"kind\":\"Text\",\"firstLine\":1,\"lastLine\":1}},\"text\":\"fixture\"}}"
+    },
+    {
+      "operation": "documents.index",
+      "negotiatedRevision": 12,
+      "shapeRevision": 27,
+      "fixtureId": "r12-input-documents.index",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.index\",\"documentId\":\"id-a\",\"versionId\":\"id-a\",\"expectedRevision\":\"1\",\"reextract\":true},\"schemaRevision\":12}"
+    },
+    {
+      "operation": "imports.preview",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-input-imports.preview",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.preview\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\"},\"schemaRevision\":2}"
+    },
+    {
+      "operation": "imports.preview",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-result-imports.preview",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.preview\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.configure",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-input-imports.configure",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.configure\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"approve\":true},\"schemaRevision\":2}"
+    },
+    {
+      "operation": "imports.configure",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-result-imports.configure",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.configure\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}"
+    },
+    {
+      "operation": "imports.apply",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-input-imports.apply",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.apply\",\"configId\":\"id-a\",\"expectedRevision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"schemaRevision\":2}"
+    },
+    {
+      "operation": "imports.apply",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-result-imports.apply",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.apply\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.runs",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-input-imports.runs",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.runs\",\"page\":{\"limit\":20},\"sourceNamespace\":\"codegraph-source\"},\"schemaRevision\":2}"
+    },
+    {
+      "operation": "imports.runs",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-result-imports.runs",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}],\"hasMore\":false}}"
+    },
+    {
+      "operation": "imports.inspect",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-input-imports.inspect",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.inspect\",\"runId\":\"id-a\"},\"schemaRevision\":2}"
+    },
+    {
+      "operation": "imports.inspect",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-result-imports.inspect",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.inspect\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.settings",
+      "negotiatedRevision": 1,
+      "shapeRevision": 1,
+      "fixtureId": "input-imports.settings-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\"}}"
+    },
+    {
+      "operation": "imports.settings",
+      "negotiatedRevision": 1,
+      "shapeRevision": 1,
+      "fixtureId": "result-imports.settings",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false}}}"
+    },
+    {
+      "operation": "imports.settings",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-input-imports.settings",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\",\"proposal\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}},\"schemaRevision\":2}"
+    },
+    {
+      "operation": "imports.settings",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-result-imports.settings",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}}}"
+    },
+    {
+      "operation": "imports.sync",
+      "negotiatedRevision": 1,
+      "shapeRevision": 1,
+      "fixtureId": "input-imports.sync-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"}}"
+    },
+    {
+      "operation": "imports.sync",
+      "negotiatedRevision": 1,
+      "shapeRevision": 1,
+      "fixtureId": "result-imports.sync",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"}}}"
+    },
+    {
+      "operation": "imports.sync",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-input-imports.sync",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":2}"
+    },
+    {
+      "operation": "imports.sync",
+      "negotiatedRevision": 2,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r2-result-imports.sync",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.history",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "input-imports.history-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.history\",\"page\":{\"limit\":20}}}"
+    },
+    {
+      "operation": "imports.history",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "result-imports.history",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.history\",\"value\":{\"items\":[],\"hasMore\":false}}"
+    },
+    {
+      "operation": "imports.cancel",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "input-imports.cancel-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.cancel\",\"runId\":\"id-a\",\"expectedRevision\":\"1\"}}"
+    },
+    {
+      "operation": "imports.cancel",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "result-imports.cancel",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.cancel\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}"
+    },
+    {
+      "operation": "maintenance.inspect",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "input-maintenance.inspect-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"maintenance.inspect\",\"previewId\":\"id-a\"}}"
+    },
+    {
+      "operation": "maintenance.inspect",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "result-maintenance.inspect",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"maintenance.inspect\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}"
+    },
+    {
+      "operation": "maintenance.cancel",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "input-maintenance.cancel-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.cancel\",\"previewId\":\"id-a\",\"expectedRevision\":\"1\"}}"
+    },
+    {
+      "operation": "maintenance.cancel",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "result-maintenance.cancel",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"maintenance.cancel\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}"
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "input-maintenance.scheduled_prune-Command",
+      "entry": "domain-request",
+      "note": "dev-host: allow-path archived wire field selecting diagnostics for pruning", "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.scheduled_prune\",\"target\":\"Diagnostics\",\"maxItems\":20}}"
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "negotiatedRevision": 1,
+      "shapeRevision": 34,
+      "fixtureId": "result-maintenance.scheduled_prune",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"maintenance.scheduled_prune\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}"
+    },
+    {
+      "operation": "repository_docs.generate",
+      "negotiatedRevision": 14,
+      "shapeRevision": 35,
+      "fixtureId": "repository-docs-CommitAndPush",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"repository_docs.generate\",\"repositoryId\":\"id-a\",\"views\":{\"kind\":\"Published\",\"repositoryIds\":[\"repo-a\"]},\"expectedRevision\":\"1\",\"outputRootId\":\"id-a\",\"topics\":[\"fixture\"],\"analysisRunId\":\"analysis-run-a\",\"delivery\":\"CommitAndPush\"},\"schemaRevision\":14}"
+    }
+  ],
+  "23751f08d9c7f2a1d8bb793ef9463b9faa4599bc": [
+    {
+      "operation": "documents.transfer_propose",
+      "negotiatedRevision": 14,
+      "shapeRevision": 29,
+      "fixtureId": "input-documents.transfer_propose-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.transfer_propose\",\"documentId\":\"id-a\",\"expectedDocumentRevision\":\"1\",\"expectedScopeRevision\":\"1\",\"destinationRootId\":\"root-a\",\"sourceNeedsDocument\":false,\"summary\":\"fixture\"},\"schemaRevision\":14}"
+    },
+    {
+      "operation": "documents.transfer_propose",
+      "negotiatedRevision": 14,
+      "shapeRevision": 29,
+      "fixtureId": "result-documents.transfer_propose",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"documents.transfer_propose\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"state\":\"Pending\"}}"
+    },
+    {
+      "operation": "documents.transfer_respond",
+      "negotiatedRevision": 14,
+      "shapeRevision": 29,
+      "fixtureId": "input-documents.transfer_respond-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"documents.transfer_respond\",\"transferId\":\"id-a\",\"expectedRevision\":\"1\",\"destinationNeedsDocument\":false},\"schemaRevision\":14}"
+    },
+    {
+      "operation": "documents.transfer_respond",
+      "negotiatedRevision": 14,
+      "shapeRevision": 29,
+      "fixtureId": "result-documents.transfer_respond",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"documents.transfer_respond\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"state\":\"Pending\"}}"
+    },
+    {
+      "operation": "documents.transfer_status",
+      "negotiatedRevision": 14,
+      "shapeRevision": 29,
+      "fixtureId": "input-documents.transfer_status-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"documents.transfer_status\",\"transferId\":\"id-a\"},\"schemaRevision\":14}"
+    },
+    {
+      "operation": "documents.transfer_status",
+      "negotiatedRevision": 14,
+      "shapeRevision": 29,
+      "fixtureId": "result-documents.transfer_status",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"documents.transfer_status\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"state\":\"Pending\"}}"
+    }
+  ],
+  "b7f5e1f7b23ed1b1cc0d9439e7d2edb5d3ba7b2b": [
+    {
+      "operation": "imports.preview",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-input-imports.preview",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.preview\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.preview",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-result-imports.preview",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.preview\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.configure",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-input-imports.configure",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.configure\",\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true},\"approve\":true},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.configure",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-result-imports.configure",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.configure\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}"
+    },
+    {
+      "operation": "imports.apply",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-input-imports.apply",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.apply\",\"configId\":\"id-a\",\"expectedRevision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.apply",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-result-imports.apply",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.apply\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.runs",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-input-imports.runs",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.runs\",\"page\":{\"limit\":20},\"sourceNamespace\":\"codegraph-source\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.runs",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-result-imports.runs",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.runs\",\"value\":{\"items\":[{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}],\"hasMore\":false}}"
+    },
+    {
+      "operation": "imports.inspect",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-input-imports.inspect",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.inspect\",\"runId\":\"id-a\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.inspect",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-result-imports.inspect",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.inspect\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.settings",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-input-imports.settings",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.settings\",\"sourceNamespace\":\"id-a\",\"proposal\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.settings",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-result-imports.settings",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.settings\",\"value\":{\"sourceNamespace\":\"id-a\",\"approved\":false,\"config\":{\"source\":{\"rootId\":\"id-a\",\"relative\":\"src/main.rs\"},\"projectIds\":[],\"workIds\":[],\"includeHistory\":false,\"includeGitLinks\":false,\"allowScheduledDelta\":true}}}"
+    },
+    {
+      "operation": "imports.sync",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "input-imports.sync-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.sync\",\"configId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.sync",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "dw54-r19-result-imports.sync",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.sync\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"sourceSnapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"ObservedComplete\",\"importedIds\":[],\"report\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"previewDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceNamespace\":\"codegraph-source\",\"mode\":\"Delta\",\"updatedSinceMs\":\"1000\",\"processed\":\"1\",\"total\":\"1\"}}"
+    },
+    {
+      "operation": "imports.history",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "input-imports.history-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"imports.history\",\"page\":{\"limit\":20}},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.history",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "result-imports.history",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.history\",\"value\":{\"items\":[],\"hasMore\":false}}"
+    },
+    {
+      "operation": "imports.cancel",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "input-imports.cancel-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"imports.cancel\",\"runId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "imports.cancel",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "result-imports.cancel",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"imports.cancel\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"changed\":false}}"
+    },
+    {
+      "operation": "maintenance.inspect",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "input-maintenance.inspect-Query",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"maintenance.inspect\",\"previewId\":\"id-a\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "maintenance.inspect",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "result-maintenance.inspect",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"maintenance.inspect\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}"
+    },
+    {
+      "operation": "maintenance.cancel",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "input-maintenance.cancel-Command",
+      "entry": "domain-request",
+      "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.cancel\",\"previewId\":\"id-a\",\"expectedRevision\":\"1\"},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "maintenance.cancel",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "result-maintenance.cancel",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"maintenance.cancel\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}"
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "input-maintenance.scheduled_prune-Command",
+      "entry": "domain-request",
+      "note": "dev-host: allow-path archived wire field selecting diagnostics for pruning", "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"maintenance.scheduled_prune\",\"target\":\"Diagnostics\",\"maxItems\":20},\"schemaRevision\":19}"
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "negotiatedRevision": 19,
+      "shapeRevision": 34,
+      "fixtureId": "result-maintenance.scheduled_prune",
+      "entry": "operation-result",
+      "raw": "{\"kind\":\"maintenance.scheduled_prune\",\"value\":{\"preview\":{\"id\":\"id-a\",\"revision\":\"1\",\"kind\":\"Diagnostics\",\"candidateIds\":[],\"heldIds\":[],\"expiresAtMs\":\"0\"},\"requestedCutoffMs\":\"0\",\"effectiveCutoffMs\":\"0\",\"capturedAtMs\":\"0\",\"maxItems\":20,\"held\":[],\"moreCandidates\":false,\"moreHeld\":false,\"phase\":\"Previewed\"}}"
+    }
+  ]
+}

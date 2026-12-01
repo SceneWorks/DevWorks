@@ -11,6 +11,7 @@ use devworks_core::ports::GrantUse;
 use devworks_core::ports::storage::AgentMessageHistoryFilter;
 use devworks_core::ports::storage::ArtifactScope;
 use devworks_core::ports::storage::AttemptFence;
+use devworks_core::ports::storage::Cancellation;
 use devworks_core::ports::storage::ConfigScope;
 use devworks_core::ports::storage::EventRecord;
 use devworks_core::ports::storage::KnowledgeScope;
@@ -39,6 +40,7 @@ use devworks_core::protocol::records::DocumentTransferState;
 use devworks_core::protocol::records::SchemaObject;
 use devworks_core::protocol::records::SchemaRelation;
 use serde_json::Value;
+use std::path::Path;
 
 impl AnalysisRead for Unmodelled {
     fn analysis_retention_page(
@@ -3286,6 +3288,46 @@ impl ResourceRepository for Unmodelled {
         unmodelled()
     }
 }
+impl RetentionRead for Unmodelled {
+    fn retention_preview(&self, _: &Id) -> Result<Option<StoredRetention>, StorageError> {
+        unmodelled()
+    }
+    fn retention_for_job_run(&self, _: &Id) -> Result<Option<StoredRetention>, StorageError> {
+        unmodelled()
+    }
+    fn retention_for_operation(
+        &self,
+        _: &OperationId,
+    ) -> Result<Option<StoredRetention>, StorageError> {
+        unmodelled()
+    }
+    fn preview_retention(&self, _: &RetentionWindow) -> Result<RetentionSelection, StorageError> {
+        unmodelled()
+    }
+    fn retention_witnesses(
+        &self,
+        _: &RetentionWindow,
+        _: &[Id],
+    ) -> Result<Vec<RetentionWitness>, StorageError> {
+        unmodelled()
+    }
+}
+impl RetentionRepository for Unmodelled {
+    fn put_retention_preview(
+        &mut self,
+        _: &StoredRetention,
+        _: Option<i64>,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn apply_retention(
+        &mut self,
+        _: &RetentionWindow,
+        _: &[RetentionWitness],
+    ) -> Result<RetentionOutcome, StorageError> {
+        unmodelled()
+    }
+}
 impl RouterRead for Unmodelled {
     fn route_model(&self, _: &Id) -> Result<Option<StoredRouteModel>, StorageError> {
         unmodelled()
@@ -4349,6 +4391,96 @@ impl WatcherRepository for Unmodelled {
         unmodelled()
     }
 }
+impl WorkImportRead for Unmodelled {
+    fn import_config(&self, _: &Id) -> Result<Option<WorkImportConfig>, StorageError> {
+        unmodelled()
+    }
+    fn import_settings(
+        &self,
+        _: &ActorId,
+        _: &Id,
+    ) -> Result<Option<WorkImportConfig>, StorageError> {
+        unmodelled()
+    }
+    fn import_run(&self, _: &Id) -> Result<Option<WorkImportRun>, StorageError> {
+        unmodelled()
+    }
+    fn import_preview(&self, _: &ActorId, _: &str) -> Result<Option<WorkImportRun>, StorageError> {
+        unmodelled()
+    }
+    fn matching_preview(
+        &self,
+        _: &ActorId,
+        _: &Id,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<WorkImportRun>, StorageError> {
+        unmodelled()
+    }
+    fn import_runs(
+        &self,
+        _: &ActorId,
+        _: Option<&Id>,
+        _: Option<i64>,
+        _: u32,
+    ) -> Result<Vec<(i64, WorkImportRun)>, StorageError> {
+        unmodelled()
+    }
+    fn active_import(&self, _: &Id) -> Result<Option<WorkImportRun>, StorageError> {
+        unmodelled()
+    }
+    fn latest_import(
+        &self,
+        _: &ActorId,
+        _: &Id,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<Option<WorkImportRun>, StorageError> {
+        unmodelled()
+    }
+    fn import_retry_keys(
+        &self,
+        _: &ActorId,
+        _: &Id,
+        _: &str,
+        _: i64,
+    ) -> Result<Vec<(String, Id)>, StorageError> {
+        unmodelled()
+    }
+    fn import_mapping(
+        &self,
+        _: &Id,
+        _: &str,
+        _: &Id,
+    ) -> Result<Option<WorkImportMapping>, StorageError> {
+        unmodelled()
+    }
+}
+impl WorkImportRepository for Unmodelled {
+    fn put_import_config(
+        &mut self,
+        _: &WorkImportConfig,
+        _: Option<i64>,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn put_import_run(&mut self, _: &WorkImportRun, _: Option<i64>) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn put_import_mapping(&mut self, _: &WorkImportMapping) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn put_import_retry(
+        &mut self,
+        _: &WorkImportRun,
+        _: &ProjectId,
+        _: &str,
+        _: &Id,
+        _: Option<&str>,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+}
 impl WorkRead for Unmodelled {
     fn allocation_replay(&self, _: &str) -> Result<Option<StoredAllocationReplay>, StorageError> {
         unmodelled()
@@ -4483,6 +4615,141 @@ impl WorkRepository for Unmodelled {
         unmodelled()
     }
     fn put_readiness(&mut self, _: &StoredReadiness, _: Option<i64>) -> Result<(), StorageError> {
+        unmodelled()
+    }
+}
+impl WorkspaceArchiveRead for Unmodelled {
+    fn backup_folder(&self, _: &Id) -> Result<Option<StoredBackupFolder>, StorageError> {
+        unmodelled()
+    }
+    fn workspace_archive(&self, _: &Id) -> Result<Option<StoredWorkspaceArchive>, StorageError> {
+        unmodelled()
+    }
+    fn workspace_archive_for_operation(
+        &self,
+        _: &OperationId,
+    ) -> Result<Option<StoredWorkspaceArchive>, StorageError> {
+        unmodelled()
+    }
+    fn workspace_migration_plan(
+        &self,
+        _: &Id,
+    ) -> Result<Option<StoredWorkspaceArchive>, StorageError> {
+        unmodelled()
+    }
+    fn latest_workspace_archive(
+        &self,
+        _: &ActorId,
+        _: i64,
+    ) -> Result<Option<StoredWorkspaceArchive>, StorageError> {
+        unmodelled()
+    }
+    fn latest_workspace_restore(&self, _: i64) -> Result<Option<RestoredWorkspace>, StorageError> {
+        unmodelled()
+    }
+    fn archived_restore_receipt(
+        &self,
+        _: &ArchivedRestoreKey<'_>,
+    ) -> Result<
+        Option<devworks_core::protocol::Receipt<devworks_core::protocol::results::DomainDecision>>,
+        StorageError,
+    > {
+        unmodelled()
+    }
+    fn unresolved_restore_effects(
+        &self,
+        _: i64,
+        _: i64,
+        _: u16,
+    ) -> Result<Vec<(i64, RestoredEffect)>, StorageError> {
+        unmodelled()
+    }
+    fn restore_effect(&self, _: i64, _: i64) -> Result<Option<RestoredEffect>, StorageError> {
+        unmodelled()
+    }
+    fn restore_effect_held(
+        &self,
+        _: Option<&devworks_core::protocol::RootId>,
+        _: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        unmodelled()
+    }
+    fn restore_awaiting_restart(&self) -> Result<Option<StoredWorkspaceArchive>, StorageError> {
+        unmodelled()
+    }
+}
+impl WorkspaceArchiveRepository for Unmodelled {
+    fn record_restored_completion(
+        &mut self,
+        _: i64,
+        _: &OperationId,
+        _: &devworks_core::protocol::results::OperationCompletion,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn record_restored_observation(
+        &mut self,
+        _: &RestoredEffect,
+        _: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn register_backup_folder(&mut self, _: &StoredBackupFolder) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn redeem_backup_folder(&mut self, _: &Id, _: &OperationId) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn put_workspace_archive(
+        &mut self,
+        _: &StoredWorkspaceArchive,
+        _: Option<i64>,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+}
+impl WorkspaceArchiveStorage for Unmodelled {
+    fn capture_checkpoint(
+        &self,
+        _: i64,
+        _: &Path,
+        _: &Cancellation,
+    ) -> Result<Option<WorkspaceCheckpoint>, StorageError> {
+        unmodelled()
+    }
+    fn inspect_checkpoint(&self, _: &Path, _: i64) -> Result<WorkspaceCheckpoint, StorageError> {
+        unmodelled()
+    }
+    fn migrate_checkpoint(
+        &self,
+        _: &Path,
+        _: &WorkspaceArchive,
+        _: &Path,
+        _: &str,
+        _: &Cancellation,
+    ) -> Result<WorkspaceCheckpoint, StorageError> {
+        unmodelled()
+    }
+    fn active_checkpoint(&self) -> Result<WorkspaceCheckpoint, StorageError> {
+        unmodelled()
+    }
+    fn archived_backup_intent(
+        &self,
+        _: &Path,
+        _: &WorkspaceArchive,
+        _: &RestoredEffect,
+    ) -> Result<StoredWorkspaceArchive, StorageError> {
+        unmodelled()
+    }
+    fn archived_effect_operation(
+        &self,
+        _: &Path,
+        _: &WorkspaceArchive,
+        _: &RestoredEffect,
+    ) -> Result<devworks_core::ports::storage::OperationRecord, StorageError> {
+        unmodelled()
+    }
+    fn shipped_migrations(&self) -> Result<Vec<MigrationWitness>, StorageError> {
         unmodelled()
     }
 }

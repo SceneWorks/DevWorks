@@ -221,12 +221,13 @@ pub fn decode(selection: Selection<'_>, raw: &[u8]) -> Result<DecodedRequest, Re
         ))));
     };
 
+    let shape = descriptor.shape_revision(revision);
     let decoded = match descriptor.envelope {
         Envelope::Domain => {
             let body = domain_body(value, selection.mode).map_err(refuse)?;
-            (binding.decode)(body, revision)
+            (binding.decode)(body, shape)
         }
-        Envelope::Specialized { .. } => (binding.decode)(value, revision),
+        Envelope::Specialized { .. } => (binding.decode)(value, shape),
     }
     .map_err(refuse)?;
     // Defense in depth: the generated decoder must have produced the selected binding.

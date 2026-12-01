@@ -191,12 +191,15 @@ def main():
         'repositories':'repositories', 'indexing':'indexing', 'work':'workflow',
         'notifications':'approvals', 'help':'help', 'usage':'usage',
         'prices':'usage', 'graph':'code-exploration', 'repository_analysis':'code-exploration',
+        'repository_documentation':'code-exploration',
         'instructions':'settings-Instructions',
         'watchers':'watchers', 'agents':'agents', 'conventions':'conventions',
         'schemas':'databases', 'database':'databases', 'embedding_spaces':'routing-context', 'mcp':'mcp-servers',
         'process_tools':'process-tools', 'containers':'containers', 'desktop':'desktop-control',
         'document_library':'documents-retrieval', 'dreaming':'dreaming',
-        'systemone':'settings-connections', 'github':'settings-GitHub', 'reviews':'features'
+        'systemone':'settings-connections', 'work_imports':'work-imports',
+        'maintenance':'settings-Storage', 'workspace_archives':'storage-lifecycle', 'updates':'app-updates',
+        'github':'settings-GitHub', 'reviews':'features'
     }
     for owner in re.findall(r'pub fn with_(\w+)\(', services):
         if owner not in owners or owners[owner] not in ids:

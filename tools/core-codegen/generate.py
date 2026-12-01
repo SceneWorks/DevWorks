@@ -27,6 +27,7 @@ REGISTER = json.loads((ROOT / 'docs/architecture/contracts/family-coverage.json'
 sys.path.insert(0, str(ROOT / 'tools/contracts-eval'))
 sys.path.insert(0, str(ROOT / 'tools/core-codegen'))
 import stubs
+from domain_spec import ALIASES, all_revisions, alias_entry
 from input_alternatives import alternatives
 from versioned_result import generate as gen_versioned
 from variant_revision import containing as variant_types, enum_variants, enum_projection, extend as variant_extend
@@ -425,18 +426,28 @@ def check_revisions(o):
     n = o['operation']
     revs = o.get('schemaRevisions') or fail('register lists no schema revisions for ' + n)
     numbers = [r['revision'] for r in revs]
-    if numbers != REVISIONS.get(n, [1]):
+    if numbers != all_revisions(n, REVISIONS):
         fail(f'register revisions {numbers} differ from domain-spec for {n}')
+    canonical = REVISIONS.get(n, [1])
     introduced = DOMAIN_OPS.get(n, {}).get('introducedRevision', 1)
-    if numbers[0] != introduced or numbers != sorted(set(numbers)):
+    if canonical[0] != introduced or numbers != sorted(set(numbers)):
         fail(f'schema revisions must start at operation introduction {introduced} and increase for ' + n)
-    if numbers[0] == 1 and (revs[0]['inputSchema'] != o['inputSchema'] or revs[0]['resultSchema'] != o['resultSchema']):
+    if canonical[0] == 1 and (revs[0]['inputSchema'] != o['inputSchema'] or revs[0]['resultSchema'] != o['resultSchema']):
         fail('revision 1 must bind the operation\'s base schemas for ' + n)
     base = o['inputSchema'].removesuffix('.schema.json')
     for r in revs:
-        if not (revision_doc(base, r['inputSchema'], r['revision'])
-                and revision_doc('operation-result', r['resultSchema'], r['revision'])):
-            fail(f'revision {r["revision"]} of {n} binds foreign schema documents')
+        wire = r['revision']
+        shape = ALIASES.get(n, {}).get(wire)
+        if shape is not None:
+            expected_input = alias_entry(base, wire, shape) + '.schema.json'
+            expected_output = alias_entry('operation-result', wire, shape) + '.schema.json'
+            if (r.get('shapeRevision') != shape or r['resultSchema'] != expected_output
+                or (base == 'domain-request' and r['inputSchema'] != expected_input)
+                or (base != 'domain-request' and not revision_doc(base, r['inputSchema'], wire))):
+                fail(f'compatibility revision {wire} of {n} binds foreign schema documents')
+        elif not (revision_doc(base, r['inputSchema'], wire)
+                  and revision_doc('operation-result', r['resultSchema'], wire)):
+            fail(f'revision {wire} of {n} binds foreign schema documents')
     # A member introduced at N in this operation's input or result is reachable only when the
     # operation registers N or later; otherwise it would always be refused or projected away.
     carried = introduced_in(o)
@@ -676,13 +687,16 @@ def gen_results(ops):
             '    }', '}',
             '/// Projects a result onto a negotiated schema revision: members introduced after it are removed.',
             'impl Revisioned for OperationResult {', '    fn retain_revision(&mut self, revision: u32) {',
+            '        let revision = crate::registry::aliased_schema_revision(self.operation(), revision).unwrap_or(revision);',
             '        match self {',
             *[f'            Self::{pascal(n)} {{ value }} => value.retain_revision(revision),' for n in projected],
             *(['            _ => {}'] if len(projected) < len(results) else []),
             '        }', '    }',
             '    fn check_revision(&self, revision: u32) -> Result<(), String> {',
+            '        let alias = crate::registry::aliased_schema_revision(self.operation(), revision);',
+            '        let revision = alias.unwrap_or(revision);',
             '        match self {',
-            *[f'            Self::{pascal(n)} {{ .. }} if revision < {DOMAIN_OPS[n]["introducedRevision"]} => Err("operation result predates its introduction".into()),' for n, _ in results if DOMAIN_OPS.get(n, {}).get('introducedRevision', 1) > 1],
+            *[f'            Self::{pascal(n)} {{ .. }} if revision < {DOMAIN_OPS[n]["introducedRevision"]} && alias.is_none() => Err("operation result predates its introduction".into()),' for n, _ in results if DOMAIN_OPS.get(n, {}).get('introducedRevision', 1) > 1],
             *[f'            Self::{pascal(n)} {{ value }} => value.check_revision(revision),' for n, t in results if TYPES.get(t, {}).get('kind') == 'versioned' or t == 'GraphPage' or tokens(t) & variant_types(TYPES)],
             '            _ => Ok(()),', '        }', '    }', '}', '',
             '/// Generic recorded decision. Outcome variants cannot mint human authority or turn an external',
@@ -780,7 +794,7 @@ def gen_catalog(ops):
             p = policies[mode]
             if p['authority'] not in AUTHORITY or p['effect'] not in EFFECT:
                 fail('unmapped mode policy for ' + n)
-            modes.append(f'ModeBinding {{ mode: Mode::{mode}, authority: AuthorityClass::{AUTHORITY[p["authority"]]}, '
+            modes.append(f'ModeBinding {{ operation: "{n}", mode: Mode::{mode}, authority: AuthorityClass::{AUTHORITY[p["authority"]]}, '
                          f'effect: EffectClass::{EFFECT[p["effect"]]}, input_type: "{ty_path.replace("crate::protocol::", "").replace("ops::", "")}", '
                          f'decode: {fn}, input_schema: schema_of::<{ty_path}> }}')
         sel = o['selectionConstraint']
@@ -791,12 +805,16 @@ def gen_catalog(ops):
                    f'envelope: {envelope}, selector: {selector}, modes: &[{", ".join(modes)}], '
                    f'result_type: "{o["resultValueType"]}", result_schema: schema_of::<{rust(o["resultValueType"])}>, '
                    f'completion: {"true" if o.get("completionSchema") else "false"}, '
-                   f'revisions: &[{", ".join(f"SchemaRevision({r})" for r in REVISIONS.get(n, [1]))}], '
+                   f'revisions: &[{", ".join(f"SchemaRevision({r})" for r in all_revisions(n, REVISIONS))}], '
                    + ''.join(f'{field}: {"true" if OPERATION_AUTHORITY[n][key] else "false"}, '
                              for key, field in AUTHORITY_FLAGS.items())
                    + f'assignment_scope: AssignmentScope::{ASSIGNMENT_SCOPES[OPERATION_AUTHORITY[n]["assignmentScope"]]} }},')
         index.append(f'        "{n}" => Some({i}),')
-    out += ['];', '', 'pub(super) fn index_of(name: &str) -> Option<usize> {', '    match name {', *index,
+    out += ['];', '', "pub(super) fn schema_aliases(operation: &str) -> &'static [(u32, u32)] {",
+            '    match operation {',
+            *[f'        "{name}" => &{list(pairs.items())},' for name, pairs in ALIASES.items()],
+            '        _ => &[],', '    }', '}', '',
+            'pub(super) fn index_of(name: &str) -> Option<usize> {', '    match name {', *index,
             '        _ => None,', '    }', '}', '', *fns]
     return '\n'.join(out) + '\n'
 

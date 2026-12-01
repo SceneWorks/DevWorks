@@ -53,7 +53,8 @@ impl Harness {
     /// Opens the store. An empty root is first seeded with a migrated copy carrying the identity,
     /// ledger time and build a fresh bootstrap would have written (see `seed`).
     pub(super) fn store(&self) -> SqliteStore {
-        let config = self.config();
+        let mut config = self.config();
+        config.relax_durability_for_tests();
         if !config.data_root.join(DATABASE_FILE).exists() {
             seed_migrated_store(
                 &config.data_root,
@@ -107,6 +108,7 @@ mod indexing;
 mod instructions;
 mod jobs;
 mod knowledge;
+mod maintenance;
 mod mcp;
 mod operations;
 mod packages;
@@ -225,7 +227,7 @@ fn seeded_store_matches_a_fresh_bootstrap() {
 #[test]
 fn effective_durability_settings_are_verified() {
     let h = Harness::new();
-    let s = h.store();
+    let s = h.bootstrapped_store();
     let w = s.writer_settings().unwrap();
     assert_eq!(w.journal_mode.to_ascii_lowercase(), "wal");
     assert!(w.foreign_keys);
@@ -233,6 +235,7 @@ fn effective_durability_settings_are_verified() {
     assert!(!w.query_only);
     if cfg!(target_os = "macos") {
         assert!(w.fullfsync, "macOS full-fsync requested and honoured");
+        assert!(w.checkpoint_fullfsync);
     }
     let r = s.reader_settings().unwrap();
     assert!(r.foreign_keys && r.query_only);
@@ -240,6 +243,19 @@ fn effective_durability_settings_are_verified() {
     let lease = s.lease(None).unwrap();
     let conn = lease.conn.as_ref().unwrap();
     assert!(conn.execute("DELETE FROM actors", []).is_err());
+}
+
+#[test]
+fn shared_test_store_uses_relaxed_durability() {
+    let h = Harness::new();
+    let s = h.store();
+    let w = s.writer_settings().unwrap();
+    assert_eq!(w.journal_mode.to_ascii_lowercase(), "wal");
+    assert!(w.foreign_keys && !w.query_only);
+    assert_eq!(w.synchronous, 1, "synchronous=NORMAL on the test writer");
+    assert!(!w.fullfsync && !w.checkpoint_fullfsync);
+    let r = s.reader_settings().unwrap();
+    assert!(r.foreign_keys && r.query_only);
 }
 
 #[test]
@@ -1330,7 +1346,7 @@ fn version_and_ledger(h: &Harness, table: &str) -> (i64, i64, i64) {
 
 /// The DW-F8 feature migrations, canonically 71–77, as a published DW-F8 ledger numbered them:
 /// the five document migrations after 63 (base 63), or all seven after main's 66 (base 66).
-fn feature_document_migrations(base: i64, count: usize) -> Vec<Migration> {
+pub(super) fn feature_document_migrations(base: i64, count: usize) -> Vec<Migration> {
     let mut migrations = through(base);
     migrations.extend(
         MIGRATIONS[70..70 + count]
@@ -1517,12 +1533,9 @@ fn feature_document_prefix_converges(
     }
 }
 
-/// F8 builds recorded F8 operations at revisions 9–14, which main now owns. Reconciliation moves
-/// only the F8 operations' stored revisions; main's operations at the same numbers keep theirs.
-/// Published reply schema references are covered with a real reply in
-/// `artifacts::renumbered_f8_receipt_replies_stay_purgeable`.
+/// The registrar admits historical operations at their original negotiated revision.
 #[test]
-fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
+fn feature_ledger_reconciliation_retains_operation_receipt_event_and_job_revisions() {
     for base in [63, 66] {
         let h = Harness::new();
         drop(SqliteStore::open_with(h.config(), &feature_document_migrations(base, 2)).unwrap());
@@ -1570,14 +1583,11 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
             ],
         )
         .unwrap();
-        // The nightly Dreaming job an F8 build installed names its old argument schema revision.
-        let current = devworks_core::services::jobs::argument_schema(
+        let schema = devworks_core::services::jobs::argument_schema(
             "dreaming.run",
-            devworks_core::registry::SchemaRevision(24),
+            devworks_core::registry::SchemaRevision(9),
         )
         .unwrap();
-        let mut schema = serde_json::to_value(&current).unwrap();
-        schema["revision"] = json!("9");
         let saved = json!({"kind": "Native", "capabilityId": "dreaming-run",
             "arguments": {"schema": schema, "value": {"scope": {"kind": "Workspace"}}}});
         conn.execute(
@@ -1598,7 +1608,7 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(purged, 24, "{base}");
+        assert_eq!(purged, 9, "{base}");
         let job: String = conn
             .query_row(
                 "SELECT definition_json FROM schedules WHERE id='nightly'",
@@ -1609,9 +1619,9 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
         let job: serde_json::Value = serde_json::from_str(&job).unwrap();
         assert_eq!(
             job["arguments"]["schema"],
-            serde_json::to_value(&current).unwrap()
+            serde_json::to_value(&schema).unwrap()
         );
-        for (id, expected) in [("op-dream", 24), ("op-document", 28), ("op-database", 9)] {
+        for (id, expected) in [("op-dream", 9), ("op-document", 13), ("op-database", 9)] {
             let stored: (Option<i64>, Option<i64>, Option<i64>) = conn
                 .query_row(
                     "SELECT (SELECT schema_version FROM operations WHERE id=?1),\
@@ -1629,6 +1639,112 @@ fn feature_ledger_reconciliation_renumbers_only_f8_operation_revisions() {
                 "{base} {id}"
             );
         }
+    }
+}
+
+#[test]
+fn original_f8_dream_command_replays_after_migration_with_the_same_request_key() {
+    use devworks_core::services::{UseCases, dreaming::DreamingService};
+    let h = Harness::new();
+    let original = SqliteStore::open_with(h.config(), &feature_document_migrations(66, 6)).unwrap();
+    seed(&original);
+    let authority = Granting(Mutex::new(Authorization::direct()));
+    let cases = UseCases::new().with_dreaming(Arc::new(DreamingService::new(h.ids.clone())));
+    let submit = |store: &SqliteStore, revision: u32, key: &str| {
+        let gateway = Gateway {
+            authority: &authority,
+            store,
+            ids: h.ids.as_ref(),
+        };
+        let frame = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":revision,
+            "requestKey":key,"body":{"kind":"dreaming.run",
+            "scope":{"kind":"Workspace"},"expectedSettingsRevision":"1"}});
+        cases
+            .command_with(
+                &gateway,
+                &ctx(store),
+                "dreaming.run",
+                frame.to_string().as_bytes(),
+                WriteOptions::fixture(),
+            )
+            .unwrap()
+    };
+    let CommandReply::Recorded {
+        receipt,
+        replayed: false,
+        ..
+    } = submit(&original, 9, "original-f8-run")
+    else {
+        panic!("the original installer command was not recorded")
+    };
+    assert!(
+        !matches!(receipt.decision, DomainDecision::Refused { .. }),
+        "{receipt:?}"
+    );
+    drop(original);
+    let upgraded = h.store();
+    let replay = submit(&upgraded, 9, "original-f8-run");
+    assert!(
+        matches!(replay, CommandReply::Recorded { receipt: saved, replayed:true, .. } if serde_json::to_value(&saved).unwrap() == serde_json::to_value(&receipt).unwrap())
+    );
+    assert!(matches!(
+        submit(&upgraded, 24, "original-f8-run"),
+        CommandReply::Rejected {
+            code: Rejection::IdempotencyConflict,
+            ..
+        }
+    ));
+
+    // Older main binaries already rewrote this metadata on F8 upgrade. Its original
+    // fingerprint still proves which wire envelope committed the receipt.
+    h.raw().execute("UPDATE command_receipts SET result_json=json_set(result_json,'$.schemaRevision',24) WHERE idempotency_key='original-f8-run'", []).unwrap();
+    assert!(matches!(
+        submit(&upgraded, 9, "original-f8-run"),
+        CommandReply::Recorded { replayed: true, .. }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 24, "original-f8-run"),
+        CommandReply::Rejected {
+            code: Rejection::IdempotencyConflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 24, "original-main-run"),
+        CommandReply::Recorded {
+            replayed: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 9, "original-main-run"),
+        CommandReply::Rejected {
+            code: Rejection::IdempotencyConflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        submit(&upgraded, 24, "original-main-run"),
+        CommandReply::Recorded { replayed: true, .. }
+    ));
+}
+
+#[test]
+fn both_f8_ledgers_refuse_a_missing_declared_document_index_without_writes() {
+    for base in [63, 66] {
+        let h = Harness::new();
+        drop(SqliteStore::open_with(h.config(), &feature_document_migrations(base, 5)).unwrap());
+        h.raw()
+            .execute_batch(
+                "DROP INDEX document_embedding_preparation_source;
+            INSERT INTO actors VALUES('f8-witness','human','Original owner')",
+            )
+            .unwrap();
+        let before = file_digest(&h);
+        assert!(
+            matches!(SqliteStore::open(h.config()), Err(StorageError::IncompatibleSchema(message)) if message.contains("shipped schema"))
+        );
+        assert_eq!(file_digest(&h), before);
     }
 }
 
@@ -1730,6 +1846,561 @@ fn feature_document_reconciliation_rolls_back_if_the_missing_suffix_fails() {
             MIGRATIONS.last().unwrap().version,
         );
     }
+}
+
+fn application_entries() -> impl Iterator<Item = &'static Migration> {
+    MIGRATIONS[78..82].iter().chain(&MIGRATIONS[70..76])
+}
+
+fn historical_application(
+    prefix: usize,
+    suffix: impl Iterator<Item = &'static Migration>,
+) -> Vec<Migration> {
+    let mut migrations = MIGRATIONS[..prefix].to_vec();
+    migrations.extend(suffix.enumerate().map(|(index, migration)| {
+        let version = (prefix + index + 1) as i64;
+        Migration {
+            version,
+            minimum_reader: match migration.version {
+                69 | 70 => version,
+                79 => 66,
+                _ => 68,
+            },
+            minimum_writer: version,
+            ..*migration
+        }
+    }));
+    migrations
+}
+
+pub(super) fn application_test_migrations(count: usize) -> Vec<Migration> {
+    historical_application(66, application_entries().take(count))
+}
+
+pub(super) fn f12_test_migrations() -> Vec<Migration> {
+    historical_application(68, application_entries().chain([&MIGRATIONS[76]]))
+}
+
+/// The combined local test installers shipped watcher SQL at 79 and 80.
+pub(super) fn combined_test_migrations() -> Vec<Migration> {
+    let source = historical_application(68, application_entries().chain(&MIGRATIONS[68..70]));
+    let checksums = source[68..78]
+        .iter()
+        .map(Migration::checksum)
+        .collect::<Vec<_>>();
+    assert_eq!(checksums, DW62_SUFFIX_SHA256[..10]);
+    assert_eq!(
+        source[78..]
+            .iter()
+            .map(Migration::checksum)
+            .collect::<Vec<_>>(),
+        [
+            "b4655417647e74fda9a997fa35e0fb814a8f9ec2b1aa5e83a8ad391a66b494b5",
+            "7e3c3df3cf96d962469169ba453d7437afb505b060ecb89cb00d6021fd0d0db3",
+        ],
+    );
+    source
+}
+
+#[test]
+fn app_operations_prefix_preserves_rows_and_exact_migration_evidence() {
+    let fresh = Harness::new();
+    drop(fresh.store());
+    let fresh_schema = super::workspace_archive::schema_digest(&fresh.raw()).unwrap();
+    let old = Harness::new();
+    let legacy = application_test_migrations(4);
+    drop(SqliteStore::open_with(old.config(), &legacy).unwrap());
+    let conn = old.raw();
+    conn.execute_batch(
+        r#"INSERT INTO work_import_configs
+               SELECT 'import',id,'fixture',1,'{"retained":"import"}' FROM actors LIMIT 1;
+           INSERT INTO operational_retention_previews
+               SELECT 'retention',id,'Diagnostics',1,99,NULL,NULL,
+                   '{"retained":"retention"}' FROM actors LIMIT 1;
+           INSERT INTO workspace_archive_runs
+               SELECT 'archive',id,NULL,1,'Prepared','{"retained":"archive"}' FROM actors LIMIT 1;
+           INSERT INTO app_update_state VALUES(1,'{"retained":"update"}');"#,
+    )
+    .unwrap();
+    let before = migrations::ledger(&conn).unwrap();
+    drop(conn);
+    let combined = old.store();
+    let after = combined.compatibility().unwrap().migrations;
+    assert_eq!(&after[..66], &before[..66]);
+    assert_eq!(after.len(), MIGRATIONS.len());
+    for (now, then) in after[78..82].iter().zip(&before[66..70]) {
+        assert_eq!(now.version, then.version + 12);
+        assert_eq!(now.checksum, then.checksum);
+        assert_eq!(now.app_build, then.app_build);
+        assert_eq!(now.applied_at_ms, then.applied_at_ms);
+    }
+    let conn = old.raw();
+    assert_eq!(
+        super::workspace_archive::schema_digest(&conn).unwrap(),
+        fresh_schema
+    );
+    for (table, value) in [
+        ("work_import_configs", "import"),
+        ("operational_retention_previews", "retention"),
+        ("workspace_archive_runs", "archive"),
+        ("app_update_state", "update"),
+    ] {
+        let retained: String = conn
+            .query_row(
+                &format!("SELECT json_extract(record_json, '$.retained') FROM {table}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, value);
+    }
+    drop(conn);
+    drop(combined);
+    assert_eq!(old.store().compatibility().unwrap().migrations, after);
+}
+
+#[test]
+fn colliding_lineages_reject_inconsistent_witnesses_before_writes() {
+    for (history, corrupt) in [
+        (application_test_migrations(4), "PRAGMA user_version=69"),
+        (
+            application_test_migrations(4),
+            "UPDATE store_meta SET minimum_reader=66",
+        ),
+        (
+            feature_document_migrations(66, 6),
+            "DELETE FROM schema_migrations WHERE version=68",
+        ),
+        (
+            feature_document_migrations(66, 6),
+            "UPDATE schema_migrations SET checksum=(SELECT checksum FROM schema_migrations WHERE version=70) WHERE version=69",
+        ),
+    ] {
+        let h = Harness::new();
+        drop(SqliteStore::open_with(h.config(), &history).unwrap());
+        let conn = h.raw();
+        conn.execute_batch(corrupt).unwrap();
+        drop(conn);
+        let unchanged = file_digest(&h);
+        assert!(matches!(
+            SqliteStore::open(h.config()),
+            Err(StorageError::IncompatibleSchema(_))
+        ));
+        assert_eq!(file_digest(&h), unchanged);
+    }
+}
+
+#[test]
+fn reconciled_documents_roll_back_app_operations_on_a_late_collision() {
+    let h = Harness::new();
+    drop(SqliteStore::open_with(h.config(), &feature_document_migrations(66, 6)).unwrap());
+    let conn = h.raw();
+    conn.execute_batch("CREATE TABLE app_update_state (fixture_fault INTEGER)")
+        .unwrap();
+    let before = migrations::ledger(&conn).unwrap();
+    drop(conn);
+    assert!(SqliteStore::open(h.config()).is_err());
+    assert_eq!(version_and_ledger(&h, "work_import_configs"), (0, 72, 72));
+    let conn = h.raw();
+    assert_eq!(migrations::ledger(&conn).unwrap(), before);
+    conn.execute_batch("DROP TABLE app_update_state").unwrap();
+    drop(conn);
+    let combined = h.store();
+    assert_eq!(
+        combined.compatibility().unwrap().store_schema_version,
+        MIGRATIONS.last().unwrap().version
+    );
+}
+
+/// The ledger checksums the signed DW-62 build (23751f08d) records at versions 67–78.
+const DW62_SUFFIX_SHA256: [&str; 12] = [
+    "dab03fc587c9d7b3fb8cfc1a3ad9f9caedff1ba7bd0f52739e02552982267ce6",
+    "9cf44f5dc2de0ab5b235807f1abedca2866b83b2b1724729bd120bebe0c6548a",
+    "ebf85fad80712a1b22f554570f1fa668c15a807fe69095cd6891e302a5eefcde",
+    "d1ebef486a64086c5867aee1e1e62bdda234bfc91a5306b0565e01cb9401a945",
+    "86858d73dcabddcf74b3962cd4640748ff124cdbd878c82c6d5e08bd27e6515f",
+    "468f2f78d01262bff6935776e3cfd34f0e04a6d94c360219c048aa40eaaf38f6",
+    "62eb7aba9b1a09afb4e34d4a29051da30a82d88f0d8139bad07be6aff763e269",
+    "e8f23f6b6cd58789dbbc05676dbb8ea9f22d0de36145101a5960094997941c1c",
+    "0c06990075b6703f1be0dd23e6720a3dedd6f2ea84e90a77307b70bce42781c3",
+    "8e2fe487746aaa58fc4c80bd692a181fd17934f934ccee4c808fb9e921d7e72c",
+    "7e4772630d9f1125814cb53ffa641fcf371afea8c7801d2c6065c590b61b95d4",
+    "a604659ef41800df6389f9094fd42f27c15e4d7623d8718a9efae1c533d1ae01",
+];
+
+/// The signed DW-62 catalogue appends document transfers and repository analysis.
+pub(super) fn dw62_test_migrations() -> Vec<Migration> {
+    let migrations = historical_application(
+        66,
+        application_entries().chain([&MIGRATIONS[76], &MIGRATIONS[66]]),
+    );
+    let checksums = migrations[66..]
+        .iter()
+        .map(Migration::checksum)
+        .collect::<Vec<_>>();
+    assert_eq!(checksums, DW62_SUFFIX_SHA256);
+    migrations
+}
+
+fn dw62_profile(h: &Harness) {
+    authored_transfer_profile(h, &dw62_test_migrations(), "dw-62");
+    author_analysis_run(h);
+}
+
+fn author_analysis_run(h: &Harness) {
+    h.raw()
+        .execute_batch(
+            r#"INSERT INTO analysis_runs VALUES('dw62-analysis','dw62-analysis-op','workspace',
+                   replace(hex(zeroblob(32)),'0','c'),replace(hex(zeroblob(32)),'0','d'),
+                   0,1,'{"retained":"analysis"}');"#,
+        )
+        .unwrap();
+}
+
+fn authored_transfer_profile(h: &Harness, catalogue: &[Migration], app_build: &str) {
+    let mut config = h.config();
+    config.app_build = app_build.into();
+    let legacy = SqliteStore::open_with(config, catalogue).unwrap();
+    let id = |name| Id::new(name).unwrap();
+    write(&legacy, move |tx| {
+        tx.actors().register(
+            &ActorId(id("incoming-client")),
+            devworks_core::context::PrincipalKind::McpClient,
+            "Incoming client",
+        )?;
+        let digest = "a".repeat(64);
+        let generation = "dw62-blob".to_owned();
+        let owner = tx.store().host_actor.clone();
+        tx.artifacts()
+            .put_blob(&digest, 4, &generation, "blobs/dw62")?;
+        tx.artifacts().insert_artifact(&StoredArtifact {
+            id: id("dw62-document"),
+            origin_project_id: None,
+            origin_work_id: None,
+            title: "Transferred document".into(),
+            revision: 1,
+            scope: ArtifactScope::Workspace,
+            owner: Some(owner),
+            retention: ArtifactRetention::Explicit,
+            scope_revision: 1,
+            reference_revision: 1,
+            current_version_id: None,
+            state: ArtifactState::Live,
+            created_at_ms: T0,
+            provenance: json!({}),
+        })
+    })
+    .unwrap();
+    drop(legacy);
+    h.raw()
+        .execute_batch(
+            r#"INSERT INTO projects(id,title,lifecycle,revision,scope_revision,created_at)
+                   VALUES('dw62-source','Source','Active',1,1,0),
+                         ('dw62-destination','Destination','Active',1,1,0);
+               INSERT INTO document_transfers VALUES('dw62-transfer','dw62-document',
+                   'dw62-source','dw62-destination','{"retained":"transfer"}',1,'Pending');
+               INSERT INTO app_update_state VALUES(1,'{"retained":"update"}');"#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn interrupted_dw62_upgrade_preserves_the_exact_transfer_prefix_before_analysis() {
+    let h = Harness::new();
+    let source = dw62_test_migrations();
+    authored_transfer_profile(&h, &source[..77], "dw-62");
+    let before = migrations::ledger(&h.raw()).unwrap();
+    assert_eq!(version_and_ledger(&h, "analysis_runs"), (0, 77, 77));
+
+    let upgraded = h.store();
+    let after = upgraded.compatibility().unwrap().migrations;
+    assert_rekeyed_rows(
+        &before[66..],
+        &after,
+        &[79, 80, 81, 82, 71, 72, 73, 74, 75, 76, 77],
+    );
+    assert_eq!(version_and_ledger(&h, "analysis_runs"), (1, 82, 82));
+    let retained: String = h.raw().query_row(
+        "SELECT json_extract(proposal_json,'$.retained') FROM document_transfers WHERE id='dw62-transfer'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(retained, "transfer");
+    drop(upgraded);
+    assert_eq!(h.store().compatibility().unwrap().migrations, after);
+}
+
+#[test]
+fn the_published_dw62_profile_upgrades_atomically_and_keeps_its_rows_and_evidence() {
+    let fresh = Harness::new();
+    drop(fresh.store());
+    let fresh_schema = super::workspace_archive::schema_digest(&fresh.raw()).unwrap();
+    let h = Harness::new();
+    dw62_profile(&h);
+    let conn = h.raw();
+    let store_id: String = conn
+        .query_row("SELECT store_id FROM store_meta", [], |r| r.get(0))
+        .unwrap();
+    let before = migrations::ledger(&conn).unwrap();
+    drop(conn);
+
+    let upgraded = h.store();
+    let report = upgraded.compatibility().unwrap();
+    let after = report.migrations;
+    assert_eq!(
+        report.store_schema_version,
+        MIGRATIONS.last().unwrap().version
+    );
+    assert_eq!(after.len(), MIGRATIONS.len());
+    for (saved, migration) in after.iter().zip(MIGRATIONS) {
+        assert_eq!(
+            (saved.version, &saved.checksum),
+            (migration.version, &migration.checksum())
+        );
+    }
+    assert_eq!(&after[..66], &before[..66]);
+    // Every retained DW-62 row keeps its recorded checksum, build and time.
+    assert_rekeyed_rows(
+        &before[66..],
+        &after,
+        &[79, 80, 81, 82, 71, 72, 73, 74, 75, 76, 77, 67],
+    );
+    assert_eq!(after[67].version, 68);
+    assert_ne!(after[67].app_build, "dw-62");
+    let conn = h.raw();
+    assert_eq!(
+        super::workspace_archive::schema_digest(&conn).unwrap(),
+        fresh_schema
+    );
+    let (kept_id, user_version): (String, i64) = conn
+        .query_row(
+            "SELECT store_id,(SELECT user_version FROM pragma_user_version) FROM store_meta",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (kept_id, user_version),
+        (store_id, MIGRATIONS.last().unwrap().version)
+    );
+    for (query, value) in [
+        (
+            "SELECT json_extract(proposal_json,'$.retained') FROM document_transfers",
+            "transfer",
+        ),
+        (
+            "SELECT json_extract(payload_json,'$.retained') FROM analysis_runs",
+            "analysis",
+        ),
+        (
+            "SELECT json_extract(record_json,'$.retained') FROM app_update_state",
+            "update",
+        ),
+        (
+            "SELECT kind FROM actors WHERE id='incoming-client'",
+            "mcp_client",
+        ),
+    ] {
+        let retained: String = conn.query_row(query, [], |r| r.get(0)).unwrap();
+        assert_eq!(retained, value);
+    }
+    drop(conn);
+    drop(upgraded);
+    assert_eq!(h.store().compatibility().unwrap().migrations, after);
+}
+
+fn assert_rekeyed_rows(before: &[AppliedMigration], after: &[AppliedMigration], targets: &[usize]) {
+    assert_eq!(before.len(), targets.len());
+    for (old, &target) in before.iter().zip(targets) {
+        let expected = AppliedMigration {
+            version: target as i64,
+            ..old.clone()
+        };
+        assert_eq!(after[target - 1], expected);
+    }
+}
+
+#[test]
+fn the_f12_profile_preserves_transfers_and_application_provenance() {
+    let h = Harness::new();
+    authored_transfer_profile(&h, &f12_test_migrations(), "f12");
+    author_analysis_run(&h);
+    let before = migrations::ledger(&h.raw()).unwrap();
+    let upgraded = h.store();
+    let after = upgraded.compatibility().unwrap().migrations;
+    assert_eq!(&after[..68], &before[..68]);
+    assert_rekeyed_rows(
+        &before[68..],
+        &after,
+        &[79, 80, 81, 82, 71, 72, 73, 74, 75, 76, 77],
+    );
+    let conn = h.raw();
+    assert_eq!(
+        conn.query_row(
+            "SELECT json_extract(proposal_json,'$.retained') FROM document_transfers",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "transfer",
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT json_extract(record_json,'$.retained') FROM app_update_state",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "update",
+    );
+    assert!(upgraded.integrity_check().unwrap().problems.is_empty());
+}
+
+#[test]
+fn installer_ledger_with_a_missing_unique_restore_index_keeps_its_source_profile() {
+    for source in [
+        combined_test_migrations(),
+        dw62_test_migrations(),
+        f12_test_migrations(),
+    ] {
+        let h = Harness::new();
+        drop(SqliteStore::open_with(h.config(), &source).unwrap());
+        let conn = h.raw();
+        conn.execute_batch(
+            "INSERT INTO app_update_state VALUES(1,'{\"owner\":\"original\"}');
+            DROP INDEX workspace_archive_one_awaiting_restore",
+        )
+        .unwrap();
+        let before = migrations::ledger(&conn).unwrap();
+        let meta = migrations::read_meta(&conn).unwrap().unwrap();
+        let physical = schema_definitions(&conn);
+        drop(conn);
+        let unchanged = file_digest(&h);
+        assert!(
+            matches!(SqliteStore::open(h.config()), Err(StorageError::IncompatibleSchema(message)) if message.contains("shipped schema"))
+        );
+        assert_eq!(file_digest(&h), unchanged);
+        let conn = h.raw();
+        assert_eq!(migrations::ledger(&conn).unwrap(), before);
+        assert_eq!(schema_definitions(&conn), physical);
+        let retained = migrations::read_meta(&conn).unwrap().unwrap();
+        assert_eq!(
+            (
+                retained.store_id,
+                retained.schema_version,
+                retained.minimum_reader,
+                retained.minimum_writer
+            ),
+            (
+                meta.store_id,
+                meta.schema_version,
+                meta.minimum_reader,
+                meta.minimum_writer
+            )
+        );
+        let owner: String = conn
+            .query_row(
+                "SELECT json_extract(record_json,'$.owner') FROM app_update_state",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "original");
+    }
+}
+
+#[test]
+fn combined_installer_reconciliation_rolls_back_after_schema_and_ledger_writes() {
+    let h = Harness::new();
+    drop(SqliteStore::open_with(h.config(), &combined_test_migrations()).unwrap());
+    let conn = h.raw();
+    conn.execute_batch(
+        "INSERT INTO app_update_state VALUES(1,'{\"retained\":true}');
+         CREATE TABLE knowledge_claim_vectors(fixture_fault INTEGER)",
+    )
+    .unwrap();
+    let before = migrations::ledger(&conn).unwrap();
+    let before_schema = schema_definitions(&conn);
+    drop(conn);
+
+    // Migration 77 would create document_transfers after the ledger rows were rekeyed.
+    // The later real claim-vector migration fails when it tries to create its own table.
+    let Err(error) = SqliteStore::open(h.config()) else {
+        panic!("claim-vector migration should fail on the existing table");
+    };
+    assert!(
+        error.to_string().contains("knowledge_claim_vectors"),
+        "{error}"
+    );
+    let conn = h.raw();
+    assert_eq!(migrations::ledger(&conn).unwrap(), before);
+    assert_eq!(schema_definitions(&conn), before_schema);
+    assert_eq!(version_and_ledger(&h, "document_transfers"), (0, 80, 80));
+    let meta = migrations::read_meta(&conn).unwrap().unwrap();
+    assert_eq!((meta.minimum_reader, meta.minimum_writer), (80, 80));
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        80,
+    );
+    conn.execute("DROP TABLE knowledge_claim_vectors", [])
+        .unwrap();
+    drop(conn);
+    let upgraded = h.store();
+    assert!(upgraded.integrity_check().unwrap().problems.is_empty());
+    assert_eq!(upgraded.compatibility().unwrap().store_schema_version, 82);
+}
+
+#[test]
+fn fabricated_dw62_witnesses_are_refused_without_writes() {
+    for corrupt in [
+        "PRAGMA user_version=77",
+        "UPDATE store_meta SET minimum_reader=66",
+        "UPDATE store_meta SET minimum_writer=77",
+        "DELETE FROM schema_migrations WHERE version=77",
+        "UPDATE schema_migrations SET checksum=(SELECT checksum FROM schema_migrations WHERE version=78) WHERE version=77",
+        "UPDATE schema_migrations SET checksum='a702716325ba7e39d34906db691762fdb215b7321b67e2ea2bd5fa637901ab69' WHERE version=67",
+        "INSERT INTO schema_migrations VALUES(79,'unknown',0,'other-branch')",
+    ] {
+        let h = Harness::new();
+        dw62_profile(&h);
+        h.raw().execute_batch(corrupt).unwrap();
+        let unchanged = file_digest(&h);
+        assert!(
+            matches!(
+                SqliteStore::open(h.config()),
+                Err(StorageError::IncompatibleSchema(_))
+            ),
+            "{corrupt}"
+        );
+        assert_eq!(file_digest(&h), unchanged, "{corrupt}");
+    }
+}
+
+#[test]
+fn dw62_reconciliation_rolls_back_when_the_missing_policy_fails() {
+    let h = Harness::new();
+    dw62_profile(&h);
+    let conn = h.raw();
+    conn.execute_batch("CREATE TABLE database_sensitive_policies (fixture_fault INTEGER)")
+        .unwrap();
+    let before = migrations::ledger(&conn).unwrap();
+    drop(conn);
+    assert!(SqliteStore::open(h.config()).is_err());
+    let conn = h.raw();
+    assert_eq!(migrations::ledger(&conn).unwrap(), before);
+    assert_eq!(version_and_ledger(&h, "document_transfers"), (1, 78, 78));
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        78,
+    );
+    conn.execute_batch("DROP TABLE database_sensitive_policies")
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        h.store().compatibility().unwrap().store_schema_version,
+        MIGRATIONS.last().unwrap().version
+    );
 }
 
 #[test]

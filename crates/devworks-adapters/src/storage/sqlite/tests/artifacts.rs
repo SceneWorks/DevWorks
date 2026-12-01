@@ -125,6 +125,11 @@ struct Fx {
 impl Fx {
     fn new() -> Self {
         let h = Harness::new();
+        let store = h.store();
+        Self::on_store(h, store)
+    }
+
+    fn on_store(h: Harness, store: SqliteStore) -> Self {
         let src = h.root.path().with_extension("sources");
         let _ = std::fs::remove_dir_all(&src);
         std::fs::create_dir_all(&src).unwrap();
@@ -136,7 +141,7 @@ impl Fx {
             handles: Mutex::new(HashMap::new()),
             on_resolve: Mutex::new(HashMap::new()),
         });
-        let fx = Self::open(h, sources, Arc::new(AtomicU64::new(0)));
+        let fx = Self::open(h, store, sources, Arc::new(AtomicU64::new(0)));
         {
             use devworks_test_support::seed::{ProjectSeed, WorkSeed};
             devworks_test_support::seed::rows(
@@ -193,8 +198,8 @@ impl Fx {
 
     /// Opens (or reopens, after a simulated crash) the store and the service over the same data
     /// root and source handles.
-    fn open(h: Harness, sources: Arc<Sources>, n: Arc<AtomicU64>) -> Self {
-        let store = Arc::new(h.store());
+    fn open(h: Harness, store: SqliteStore, sources: Arc<Sources>, n: Arc<AtomicU64>) -> Self {
+        let store = Arc::new(store);
         let files = Arc::new(NativeArtifactFiles::new(
             h.root.path().to_path_buf(),
             h.root.path().with_extension("cache"),
@@ -242,7 +247,8 @@ impl Fx {
             n,
         } = self;
         drop((cases, svc, files, store));
-        Self::open(h, sources, n)
+        let store = h.store();
+        Self::open(h, store, sources, n)
     }
 
     fn authority(&self) -> HostAuthority<'_> {
@@ -5234,11 +5240,89 @@ fn a_use_case_cannot_pin_collect_or_write_receipt_reply_records() {
     assert_eq!(versions, vec![receipt_version]);
 }
 
-/// An F8 build published an F8 command's reply under the old revision's reply schema. The
-/// reconciliation's revision remap moves both the receipt and that schema reference, so project
-/// purge can still prove and remove the published reply.
 #[test]
-fn renumbered_f8_receipt_replies_stay_purgeable() {
+fn signed_dw62_published_reply_survives_migration_and_is_purgeable_only_with_its_schema() {
+    use devworks_core::services::artifacts::replies::{
+        REPLY_CONSUMER, ReceiptReplies, ReplyOutcome,
+    };
+    // Native artifacts.save r2 reply digest from 23751f08; protected main bound different bytes.
+    const DW62_REPLY: &str = "896afbbf0afa8233b4d491f88777e40858829745e68f1ed2b63c9faecda26a31";
+    const ANOTHER_DW62_REPLY: &str =
+        "a10fb6bde840c31317bb92692b51478f77f8e0aa2671245d2fb5698cee93e745";
+    let h = Harness::new();
+    let store = SqliteStore::open_with(h.config(), &super::dw62_test_migrations()).unwrap();
+    let fx = Fx::on_store(h, store);
+    let bytes = b"signed profile attachment";
+    fx.source(
+        "signed-upload",
+        "signed.txt",
+        bytes,
+        SourceOrigin::default(),
+    );
+    let mut frame = fx.save_frame(
+        "signed-save",
+        "project-a",
+        "Signed attachment",
+        "text/plain",
+        json!({"kind":"Upload","ticketId":"signed-upload"}),
+        bytes,
+    );
+    frame["schemaRevision"] = json!(2);
+    saved(fx.command(&fx.user(), "artifacts.save", frame.clone()));
+    let claims = fx.write(|tx| {
+        tx.queue().claim_ready(&ClaimRequest {
+            consumer: REPLY_CONSUMER.into(),
+            owner: id("signed-reply-publisher"),
+            lease_ms: 60_000,
+            limit: 10,
+        })
+    });
+    let publisher = ReceiptReplies::new(fx.svc.clone());
+    assert_eq!(claims.len(), 1);
+    assert!(matches!(
+        publisher.publish(fx.store.as_ref(), &claims[0]),
+        ReplyOutcome::Published(_)
+    ));
+    drop(publisher);
+    let set_digest = |fx: &Fx, digest: &str| {
+        assert_eq!(fx.h.raw().execute("UPDATE receipt_replies SET schema_json=json_set(schema_json,'$.sha256',?1) WHERE idempotency_key='signed-save' AND json_extract(schema_json,'$.revision')='2'", [digest]).unwrap(),1);
+    };
+    set_digest(&fx, DW62_REPLY);
+    let fx = fx.restart();
+    assert_eq!(fx.store.compatibility().unwrap().store_schema_version, 82);
+    let plan = || {
+        read_snapshot(fx.store.as_ref(), &ReadOptions::default(), |r| {
+            r.projects().purge_planning(&project("project-a"))
+        })
+        .unwrap()
+        .unwrap()
+    };
+    let original = plan();
+    assert!(original.is_resolved(), "{:?}", original.unresolved);
+    assert!(
+        original
+            .rows
+            .iter()
+            .any(|r| r.table == "receipt_replies" && r.action == ProjectPurgeRowAction::Delete)
+    );
+    assert!(matches!(
+        fx.command(&fx.user(), "artifacts.save", frame),
+        CommandReply::Recorded { replayed: true, .. }
+    ));
+    for bad in [ANOTHER_DW62_REPLY, &"a".repeat(64)] {
+        set_digest(&fx, bad);
+        assert!(
+            plan()
+                .unresolved
+                .iter()
+                .any(|r| r.table == "receipt_replies")
+        );
+    }
+}
+
+/// Purge resolves the original installer revision and schema digest of a published reply.
+#[test]
+fn published_f8_receipt_replies_stay_purgeable() {
     use devworks_core::registry::SchemaRevision;
     use devworks_core::services::artifacts::replies::{
         REPLY_CONSUMER, ReceiptReplies, ReplyOutcome, reply_schema,
@@ -5259,7 +5343,7 @@ fn renumbered_f8_receipt_replies_stay_purgeable() {
         store: &*fx.store,
         ids: &*fx.h.ids,
     };
-    let frame = json!({"protocol": "1.0-draft.1", "mode": "Command", "schemaRevision": 25,
+    let frame = json!({"protocol": "1.0-draft.1", "mode": "Command", "schemaRevision": 10,
         "requestKey": "f8-import", "body": {"kind": "documents.import",
             "scope": {"kind": "Project", "projectId": "project-a"},
             "source": source.artifact, "title": "Notes"}});
@@ -5298,69 +5382,17 @@ fn renumbered_f8_receipt_replies_stay_purgeable() {
     };
     assert!(assess().is_resolved(), "{:?}", assess().unresolved);
     let descriptor = devworks_core::registry::find("documents.import").unwrap();
-    let current = serde_json::to_value(reply_schema(descriptor, SchemaRevision(25))).unwrap();
-    // What the F8 build stored: the receipt and its reply schema reference at revision 10.
-    let mut published = current.clone();
-    published["revision"] = json!("10");
-    published["sha256"] = json!("a".repeat(64));
-    let conn = fx.h.raw();
-    let reply_of_import = "EXISTS(SELECT 1 FROM command_receipts r WHERE \
-        r.actor_id=receipt_replies.actor_id AND r.scope_key=receipt_replies.scope_key AND \
-        r.idempotency_key=receipt_replies.idempotency_key AND r.command_kind='documents.import')";
-    assert_eq!(
-        conn.execute(
-            &format!("UPDATE receipt_replies SET schema_json=?1 WHERE {reply_of_import}"),
-            [published.to_string()],
-        )
-        .unwrap(),
-        1
-    );
-    conn.execute(
-        "UPDATE command_receipts SET result_json=json_set(result_json,'$.schemaRevision',10) \
-         WHERE command_kind='documents.import'",
-        [],
-    )
-    .unwrap();
-    // A purged receipt of an F8 operation records its revision the same way.
-    let purged = json!({"contract": "fixture", "schemaRevision": 10, "purged": {}}).to_string();
-    conn.execute(
-        "INSERT INTO command_receipts(actor_id,scope_key,idempotency_key,command_kind,\
-            payload_digest,result_json,created_at) \
-            SELECT actor_id,scope_key,'f8-purged',command_kind,payload_digest,?1,created_at \
-            FROM command_receipts WHERE command_kind='documents.import'",
-        [&purged],
-    )
-    .unwrap();
-    // Before the remap the old reference no longer matches the reply schema purge rebuilds.
-    assert!(
-        assess()
-            .unresolved
-            .iter()
-            .any(|r| r.table == "receipt_replies"),
-        "the F8 reply reference blocks purge before the remap"
-    );
-    super::super::migrations::remap_feature_revisions(&conn).unwrap();
-    let (schema, revision, purged_revision): (String, i64, i64) = conn
-        .query_row(
-            &format!(
-                "SELECT (SELECT schema_json FROM receipt_replies WHERE {reply_of_import}),\
-                    (SELECT json_extract(result_json,'$.schemaRevision') FROM command_receipts \
-                        WHERE command_kind='documents.import' AND idempotency_key<>'f8-purged'),\
-                    (SELECT json_extract(result_json,'$.schemaRevision') FROM command_receipts \
-                        WHERE idempotency_key='f8-purged')"
-            ),
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&schema).unwrap(), current);
-    assert_eq!((revision, purged_revision), (25, 25));
-    conn.execute(
-        "DELETE FROM command_receipts WHERE idempotency_key='f8-purged'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
+    let expected = serde_json::to_value(reply_schema(descriptor, SchemaRevision(10))).unwrap();
+    let schema: String =
+        fx.h.raw()
+            .query_row(
+                "SELECT rr.schema_json FROM receipt_replies rr JOIN command_receipts r
+         USING(actor_id,scope_key,idempotency_key) WHERE r.command_kind='documents.import'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&schema).unwrap(), expected);
     let plan = assess();
     assert!(plan.is_resolved(), "{:?}", plan.unresolved);
     assert!(

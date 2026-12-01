@@ -11,6 +11,8 @@ use devworks_core::fingerprint::sha256_hex;
 use devworks_core::ports::storage::{AccessMode, AppliedMigration, StorageError};
 use rusqlite::{Connection, OptionalExtension, params};
 
+mod installer;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Migration {
     pub version: i64,
@@ -856,6 +858,38 @@ pub const MIGRATIONS: &[Migration] = &[
         expected_sha256: "74ed5afacd1d0e2ad09016af8c9621b0b164d68c42cf458c3506f324693c33c6",
         rebuilds_tables: false,
     },
+    Migration {
+        version: 79,
+        minimum_reader: 70,
+        minimum_writer: 79,
+        sql: include_str!("migrations/0079_selected_work_import.sql"),
+        expected_sha256: "dab03fc587c9d7b3fb8cfc1a3ad9f9caedff1ba7bd0f52739e02552982267ce6",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 80,
+        minimum_reader: 70,
+        minimum_writer: 80,
+        sql: include_str!("migrations/0080_operational_retention.sql"),
+        expected_sha256: "9cf44f5dc2de0ab5b235807f1abedca2866b83b2b1724729bd120bebe0c6548a",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 81,
+        minimum_reader: 70,
+        minimum_writer: 81,
+        sql: include_str!("migrations/0081_workspace_archive.sql"),
+        expected_sha256: "ebf85fad80712a1b22f554570f1fa668c15a807fe69095cd6891e302a5eefcde",
+        rebuilds_tables: false,
+    },
+    Migration {
+        version: 82,
+        minimum_reader: 70,
+        minimum_writer: 82,
+        sql: include_str!("migrations/0082_app_updates.sql"),
+        expected_sha256: "d1ebef486a64086c5867aee1e1e62bdda234bfc91a5306b0565e01cb9401a945",
+        rebuilds_tables: false,
+    },
 ];
 /// Recorded checksum of migration 17; a test fails if the shipped text changes.
 pub const MIGRATION_0017_SHA256: &str =
@@ -976,7 +1010,7 @@ fn user_tables(conn: &Connection) -> Result<i64, StorageError> {
     ))
 }
 
-fn verify_after(conn: &Connection) -> Result<(), StorageError> {
+pub(super) fn verify_after(conn: &Connection) -> Result<(), StorageError> {
     let fk: i64 = db(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)
@@ -1395,6 +1429,7 @@ fn document_lineage(
     migrations: &[Migration],
     meta: &Meta,
     applied: &[AppliedMigration],
+    sqlite_version: i64,
 ) -> Option<(usize, usize)> {
     let (base, published) = match meta.minimum_reader {
         57 => (COMMON_DOCUMENT_BASE, 5),
@@ -1403,7 +1438,8 @@ fn document_lineage(
     };
     let version = usize::try_from(meta.schema_version).ok()?;
     let count = version.checked_sub(base)?;
-    if !(1..=published).contains(&count)
+    if sqlite_version != meta.schema_version
+        || !(1..=published).contains(&count)
         || meta.minimum_writer != meta.schema_version
         || applied.len() != version
     {
@@ -1458,7 +1494,7 @@ fn document_lineage(
 }
 
 /// Move only the feature ledger keys, retaining their original checksums and provenance. The
-/// missing router, watcher and feature migrations commit with the ledger move. Main's watcher
+/// missing router, watcher, document and application migrations commit with the ledger move. Main's watcher
 /// migrations rebuild tables, so foreign keys are off for the whole reconciliation.
 fn reconcile_documents(
     conn: &Connection,
@@ -1474,7 +1510,9 @@ fn reconcile_documents(
             rusqlite::TransactionBehavior::Immediate,
         ))?;
         let current = read_meta(&tx)?.ok_or_else(document_lineage_changed)?;
-        if document_lineage(migrations, &current, &ledger(&tx)?) != Some((base, count)) {
+        if document_lineage(migrations, &current, &ledger(&tx)?, user_version(&tx)?)
+            != Some((base, count))
+        {
             return Err(document_lineage_changed());
         }
         // Move high keys first because the old and new feature ranges can overlap.
@@ -1492,8 +1530,12 @@ fn reconcile_documents(
             }
         }
         let missing_main = &migrations[base..MAIN_WATCHER_VERSION];
-        let missing_feature =
-            &migrations[MAIN_WATCHER_VERSION + count..RECONCILED_DOCUMENT_VERSION];
+        let target = if migrations.len() >= installer::TRANSITION_TARGET {
+            installer::TRANSITION_TARGET
+        } else {
+            RECONCILED_DOCUMENT_VERSION
+        };
+        let missing_feature = &migrations[MAIN_WATCHER_VERSION + count..target];
         for migration in missing_main.iter().chain(missing_feature) {
             db(tx.execute_batch(migration.sql))?;
             db(tx.execute(
@@ -1501,14 +1543,13 @@ fn reconcile_documents(
                 params![migration.version, migration.checksum(), now_ms, app_build],
             ))?;
         }
-        remap_feature_revisions(&tx)?;
-        let latest = &migrations[RECONCILED_DOCUMENT_VERSION - 1];
+        let latest = &migrations[target - 1];
         db(tx.execute(
             "UPDATE store_meta SET schema_version=?1,minimum_reader=?2,minimum_writer=?3 WHERE singleton=1",
             params![latest.version, latest.minimum_reader, latest.minimum_writer],
         ))?;
         db(tx.pragma_update(None, "user_version", latest.version))?;
-        verify_after(&tx)?;
+        verify_reconciled_schema(&tx, &migrations[..target])?;
         db(tx.commit())?;
         Ok(latest.version)
     })();
@@ -1516,133 +1557,19 @@ fn reconcile_documents(
     outcome
 }
 
-/// F8 operations and the schema revisions their published builds recorded. Those numbers now
-/// belong to main, so each F8 revision moved above main's: old revision N is N + 15.
-const FEATURE_OPERATION_REVISIONS: &[(&str, &[i64])] = &[
-    ("dreaming.instructions", &[9]),
-    ("dreaming.run", &[9]),
-    ("dreaming.runs", &[9]),
-    ("dreaming.report", &[9]),
-    ("dreaming.settings", &[9]),
-    ("dreaming.propose", &[9]),
-    ("dreaming.revert", &[9]),
-    ("dreaming.review", &[9]),
-    ("documents.import", &[10, 13]),
-    ("documents.list", &[10, 13]),
-    ("documents.read", &[10, 13]),
-    ("documents.share", &[10, 13]),
-    ("documents.move", &[10, 13]),
-    ("documents.disable_retrieval", &[10, 13]),
-    ("documents.remove_index", &[10, 13]),
-    ("documents.resolve_citation", &[11]),
-    ("documents.index", &[12]),
-    ("documents.transfer_propose", &[14]),
-    ("documents.transfer_respond", &[14]),
-    ("documents.transfer_status", &[14]),
-];
-const FEATURE_REVISION_SHIFT: i64 = 15;
-
-/// Renumbers the schema revision an F8 build stored with an F8 operation: the operation journal,
-/// command receipts (purged receipts included), their published reply schema references and
-/// decision events, and saved native job definitions. Rows are selected by operation name, so
-/// main's operations at the same numbers keep theirs.
-///
-/// Published reply bytes stay as written: a reply carries no revision, and the F8 members' gates
-/// moved by the same 15, so the reply projected at the new revision is the same bytes. Only the
-/// reply's schema reference, whose revision and digest name the revision, is rewritten.
-///
-/// Known limits. A receipt's request digest was computed under the old revision and is not
-/// recomputed, so a client that retries across the upgrade with the old request key receives
-/// `IdempotencyConflict`. A queued or running job run keeps the definition snapshot it started
-/// with, is refused once at the old revision, and later runs use the remapped schedule. No F8
-/// operation has a saved-operation owner, so none is approvable and no approval resume can name
-/// one; an F8 operation that becomes approvable must also renumber `approval_resumes`, whose
-/// resume preparation checks the request fingerprint.
-pub(super) fn remap_feature_revisions(conn: &Connection) -> Result<(), StorageError> {
-    use devworks_core::registry::SchemaRevision;
-    let invalid = || StorageError::InvalidRecord("F8 reply schema does not form".into());
-    for (operation, revisions) in FEATURE_OPERATION_REVISIONS {
-        let descriptor = devworks_core::registry::find(operation).ok_or_else(invalid)?;
-        for &old in *revisions {
-            let new = old + FEATURE_REVISION_SHIFT;
-            let schema = devworks_core::services::artifacts::replies::reply_schema(
-                descriptor,
-                SchemaRevision(u32::try_from(new).map_err(|_| invalid())?),
-            )
-            .ok_or_else(invalid)?;
-            let schema = serde_json::to_string(&schema).map_err(|_| invalid())?;
-            db(conn.execute(
-                "UPDATE operations SET schema_version=?1 WHERE capability=?2 AND schema_version=?3",
-                params![new, operation, old],
-            ))?;
-            // Rewrite the published reply's schema reference while its receipt still names `old`.
-            db(conn.execute(
-                "UPDATE receipt_replies SET schema_json=?1 WHERE EXISTS(SELECT 1 FROM command_receipts r \
-                 WHERE r.actor_id=receipt_replies.actor_id AND r.scope_key=receipt_replies.scope_key \
-                 AND r.idempotency_key=receipt_replies.idempotency_key AND r.command_kind=?2 \
-                 AND json_extract(r.result_json,'$.schemaRevision')=?3)",
-                params![schema, operation, old],
-            ))?;
-            db(conn.execute(
-                "UPDATE command_receipts SET result_json=json_set(result_json,'$.schemaRevision',?1) \
-                 WHERE command_kind=?2 AND json_extract(result_json,'$.schemaRevision')=?3",
-                params![new, operation, old],
-            ))?;
-            db(conn.execute(
-                "UPDATE events SET payload_json=json_set(payload_json,'$.schemaRevision',?1) \
-                 WHERE kind='CommandDecided' AND json_extract(payload_json,'$.operation')=?2 \
-                 AND json_extract(payload_json,'$.schemaRevision')=?3",
-                params![new, operation, old],
-            ))?;
-        }
-    }
-    remap_feature_job_definitions(conn)
-}
-
-/// Rebinds a saved native job of an F8 operation from its old argument schema revision to the
-/// renumbered one, with that revision's argument schema digest.
-fn remap_feature_job_definitions(conn: &Connection) -> Result<(), StorageError> {
-    use devworks_core::protocol::records::JobDefinition;
-    use devworks_core::registry::SchemaRevision;
-    let mut statement = db(conn.prepare("SELECT id,definition_json FROM schedules"))?;
-    let rows = db(statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    }))?
-    .collect::<Result<Vec<_>, _>>();
-    let invalid = || StorageError::InvalidRecord("saved job definition does not decode".into());
-    for (id, definition) in db(rows)? {
-        let Ok(JobDefinition::Native {
-            capability_id,
-            mut arguments,
-        }) = serde_json::from_str::<JobDefinition>(&definition)
-        else {
-            continue;
-        };
-        let old = arguments.schema.revision.get();
-        let Some((operation, _)) =
-            FEATURE_OPERATION_REVISIONS
-                .iter()
-                .find(|(operation, revisions)| {
-                    devworks_core::services::jobs::capability_id(operation) == capability_id
-                        && revisions.contains(&old)
-                })
-        else {
-            continue;
-        };
-        let new = u32::try_from(old + FEATURE_REVISION_SHIFT).map_err(|_| invalid())?;
-        arguments.schema =
-            devworks_core::services::jobs::argument_schema(operation, SchemaRevision(new))
-                .ok_or_else(invalid)?;
-        let value = serde_json::to_value(JobDefinition::Native {
-            capability_id,
-            arguments,
-        })
-        .map_err(|_| invalid())?;
-        let canonical = devworks_core::jcs::canonicalize(&value).map_err(|_| invalid())?;
-        db(conn.execute(
-            "UPDATE schedules SET definition_json=?1 WHERE id=?2",
-            params![canonical, id],
-        ))?;
+/// The ledger only establishes which migrations ran. Verify the resulting tables,
+/// indexes and triggers before committing a recognized historical profile.
+fn verify_reconciled_schema(
+    conn: &Connection,
+    migrations: &[Migration],
+) -> Result<(), StorageError> {
+    verify_after(conn)?;
+    if super::workspace_archive::schema_digest(conn)?
+        != super::workspace_archive::expected_digest(migrations)?
+    {
+        return Err(StorageError::IncompatibleSchema(
+            "reconciled store differs from the shipped schema".into(),
+        ));
     }
     Ok(())
 }
@@ -1651,6 +1578,124 @@ fn document_lineage_changed() -> StorageError {
     StorageError::IncompatibleSchema(
         "document migration lineage changed before reconciliation".into(),
     )
+}
+
+fn user_version(conn: &Connection) -> Result<i64, StorageError> {
+    db(conn.pragma_query_value(None, "user_version", |row| row.get(0)))
+}
+
+fn matches_catalogue(applied: &[AppliedMigration], migrations: &[Migration]) -> bool {
+    applied.len() == migrations.len()
+        && applied.iter().zip(migrations).all(|(saved, expected)| {
+            saved.version == expected.version && saved.checksum == expected.checksum()
+        })
+}
+
+fn exact_catalogue<'a>(
+    migrations: &'a [Migration],
+    meta: &Meta,
+    applied: &[AppliedMigration],
+    sqlite_version: i64,
+) -> Option<&'a [Migration]> {
+    let known = migrations.get(..usize::try_from(meta.schema_version).ok()?)?;
+    let last = known.last()?;
+    (sqlite_version == last.version
+        && meta.schema_version == last.version
+        && meta.minimum_reader == last.minimum_reader
+        && meta.minimum_writer == last.minimum_writer
+        && matches_catalogue(applied, known))
+    .then_some(known)
+}
+
+/// Reconstruct a recognized source catalogue for archive attestation, without modifying it.
+pub(super) fn checkpoint_catalogue(
+    conn: &Connection,
+    migrations: &[Migration],
+) -> Result<(Meta, Vec<Migration>), StorageError> {
+    let meta = read_meta(conn)?.ok_or_else(|| {
+        StorageError::IncompatibleSchema("the checkpoint has no workspace store metadata".into())
+    })?;
+    let applied = ledger(conn)?;
+    let sqlite_version = user_version(conn)?;
+    let catalogue = if let Some(known) =
+        exact_catalogue(migrations, &meta, &applied, sqlite_version)
+    {
+        known.to_vec()
+    } else if let Some(lineage) = installer::identify(migrations, &meta, &applied, sqlite_version) {
+        lineage.catalogue()
+    } else if let Some((base, count)) =
+        document_lineage(migrations, &meta, &applied, sqlite_version)
+    {
+        let mut source = migrations[..base].to_vec();
+        source.extend(
+            migrations[MAIN_WATCHER_VERSION..MAIN_WATCHER_VERSION + count]
+                .iter()
+                .enumerate()
+                .map(|(index, migration)| {
+                    let version = (base + index + 1) as i64;
+                    Migration {
+                        version,
+                        minimum_reader: meta.minimum_reader,
+                        minimum_writer: version,
+                        ..*migration
+                    }
+                }),
+        );
+        source
+    } else if sqlite_version == meta.schema_version
+        && let Some(suffix) = intelligence_branch(migrations, &meta, &applied)
+    {
+        let mut source = migrations[..63].to_vec();
+        source.extend(
+            suffix[3..]
+                .iter()
+                .enumerate()
+                .map(|(index, migration)| Migration {
+                    version: migration.version - 3,
+                    minimum_reader: 57,
+                    minimum_writer: if index == 0 { 63 } else { 65 },
+                    ..*migration
+                }),
+        );
+        source
+    } else if watcher_branch(conn, migrations, &meta, &applied)? {
+        let mut source = migrations[..66].to_vec();
+        source.push(Migration {
+            version: 67,
+            minimum_reader: 67,
+            minimum_writer: 67,
+            ..migrations[68]
+        });
+        source
+    } else if sqlite_version == meta.schema_version
+        && let Some((prefix, assignment)) = legacy_watcher_branch(migrations, &meta, &applied)
+    {
+        let mut source = migrations[..prefix].to_vec();
+        source.push(Migration {
+            version: (prefix + 1) as i64,
+            minimum_reader: (prefix + 1) as i64,
+            minimum_writer: (prefix + 1) as i64,
+            sql: include_str!("migrations/0067_external_process_watchers.sql"),
+            expected_sha256: "a23ddfe3134f16970b55a18a91f6582fd3e3fe9f087a3ed5224e04288211b8e2",
+            rebuilds_tables: true,
+        });
+        if assignment {
+            source.push(Migration {
+                version: 68,
+                minimum_reader: 68,
+                minimum_writer: 68,
+                sql: include_str!("migrations/0068_assignment_watchers.sql"),
+                expected_sha256: "b2432a633eec00d44bc5f9bcd7cb23161e4f6dd303755fad5d27e245afdc50b1",
+                rebuilds_tables: true,
+            });
+        }
+        source
+    } else {
+        return Err(StorageError::IncompatibleSchema(
+            "checkpoint ledger differs from the shipped migration catalogue".into(),
+        ));
+    };
+    Ok((meta, catalogue))
 }
 
 /// Checks store identity, minimum reader/writer versions and the migration ledger without
@@ -1684,35 +1729,48 @@ pub(crate) fn check(
             last.version, meta.schema_version
         )));
     }
-    if document_lineage(migrations, &meta, &applied).is_some() {
+    let sqlite_version = user_version(conn)?;
+    if document_lineage(migrations, &meta, &applied, sqlite_version).is_some()
+        || installer::identify(migrations, &meta, &applied, sqlite_version).is_some()
+    {
         return Ok(Some((meta, AccessMode::ReadWrite)));
     }
     let intelligence = intelligence_branch(migrations, &meta, &applied);
     let watcher_history = watcher_branch(conn, migrations, &meta, &applied)?;
-    let legacy_watchers = legacy_watcher_branch(migrations, &meta, &applied);
-    for m in migrations
-        .iter()
-        .filter(|m| m.version <= meta.schema_version)
-    {
-        match applied.iter().find(|a| a.version == m.version) {
-            Some(a) if a.checksum == m.checksum() => {}
-            Some(a) if split_migration(migrations, &meta, a).is_some() => {}
-            Some(_) if matches!(m.version, 64 | 65) && intelligence.is_some() => {}
-            Some(_) if m.version == 67 && watcher_history => {}
-            Some(_) if legacy_watchers.is_some_and(|(prefix, _)| m.version > prefix as i64) => {}
-            Some(a) => {
-                return Err(StorageError::IncompatibleSchema(format!(
-                    "migration {} checksum {} does not match this build ({})",
-                    m.version,
-                    a.checksum,
-                    m.checksum()
-                )));
+    let legacy_watchers = (sqlite_version == meta.schema_version)
+        .then(|| legacy_watcher_branch(migrations, &meta, &applied))
+        .flatten();
+    if !watcher_history && legacy_watchers.is_none() {
+        if (67..=build).contains(&meta.schema_version) {
+            if exact_catalogue(migrations, &meta, &applied, sqlite_version).is_none() {
+                return Err(StorageError::IncompatibleSchema(
+                    "store version witnesses differ from the known migration catalogue".into(),
+                ));
             }
-            None => {
-                return Err(StorageError::IncompatibleSchema(format!(
-                    "migration {} missing from the ledger",
-                    m.version
-                )));
+        } else {
+            for m in migrations
+                .iter()
+                .filter(|m| m.version <= meta.schema_version)
+            {
+                match applied.iter().find(|a| a.version == m.version) {
+                    Some(a) if a.checksum == m.checksum() => {}
+                    Some(a) if split_migration(migrations, &meta, a).is_some() => {}
+                    Some(_) if matches!(m.version, 64 | 65) && intelligence.is_some() => {}
+                    Some(a) => {
+                        return Err(StorageError::IncompatibleSchema(format!(
+                            "migration {} checksum {} does not match this build ({})",
+                            m.version,
+                            a.checksum,
+                            m.checksum()
+                        )));
+                    }
+                    None => {
+                        return Err(StorageError::IncompatibleSchema(format!(
+                            "migration {} missing from the ledger",
+                            m.version
+                        )));
+                    }
+                }
             }
         }
     }
@@ -1755,9 +1813,13 @@ pub(crate) fn prepare(
         return Ok((meta, access));
     }
     let mut version = meta.schema_version;
-    if let Some(lineage) = document_lineage(migrations, &meta, &ledger(conn)?) {
+    let applied = ledger(conn)?;
+    let sqlite_version = user_version(conn)?;
+    if let Some(lineage) = installer::identify(migrations, &meta, &applied, sqlite_version) {
+        version = installer::reconcile(conn, migrations, lineage, now_ms, app_build)?;
+    } else if let Some(lineage) = document_lineage(migrations, &meta, &applied, sqlite_version) {
         version = reconcile_documents(conn, migrations, lineage, now_ms, app_build)?;
-    } else if legacy_watcher_branch(migrations, &meta, &ledger(conn)?).is_some() {
+    } else if legacy_watcher_branch(migrations, &meta, &applied).is_some() {
         version = reconcile_legacy_watchers(conn, migrations, now_ms, app_build)?;
     }
     if matches!(version, 64 | 65) {

@@ -71,6 +71,48 @@ fn wait_for_access(h: &mut Harness<'_, Shell>) {
     h.step();
 }
 
+fn view_original(h: &mut Harness<'_, Shell>, expected: &str) {
+    let deadline = std::time::Instant::now() + SETTLE_BOUND;
+    loop {
+        wait_for_access(h);
+        let docs = &h.state().knowledge.documents;
+        if !docs.validating_access {
+            let generation = docs.visibility_generation;
+            h.get_by_role_and_label(Role::Button, "View original text")
+                .click_accesskit();
+            h.step();
+            if h.state().knowledge.documents.visibility_generation != generation {
+                break;
+            }
+        }
+        // A refresh can hide the control between observing it and dispatching the action.
+        assert!(
+            h.state().knowledge.documents.validating_access && std::time::Instant::now() < deadline,
+            "the original text control did not admit the native action"
+        );
+    }
+    let deadline = std::time::Instant::now() + SETTLE_BOUND;
+    loop {
+        let docs = &h.state().knowledge.documents;
+        if !docs.validating_access
+            && docs
+                .original
+                .as_deref()
+                .is_some_and(|value| value.contains(expected))
+            && has_text(h, expected)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the original text never appeared: {:?}",
+            docs.message.as_ref().map(|(_, message)| message)
+        );
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 fn resolve(b: &dyn devworks_desktop::backend::Backend, citation: Citation) -> String {
     let request = frame::build(
         b,
@@ -119,8 +161,7 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
         .clone()
         .expect("exact imported version");
     assert_eq!(h.state().knowledge.documents.list.items.len(), 1);
-    click(&mut h, Role::Button, "View original text");
-    assert!(has_text(&h, "The original botanical register."));
+    view_original(&mut h, "The original botanical register.");
     click(&mut h, Role::Button, "Index document");
     wait_for_index(&mut h);
     let activity = h
@@ -136,6 +177,26 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
     assert!(activity.indexed_at_ms.is_some());
     assert_eq!(activity.chunk_count.as_ref().unwrap().get(), 1);
     assert!(activity.attempts.0.is_empty());
+
+    // The two distributed installers used 10 and 13 for these document shapes.
+    // Read the same indexed version through both wire histories.
+    for (revision, has_activity) in [(10, false), (25, false), (13, true), (28, true)] {
+        let request = frame::fixture::at_revision(
+            documents_ops::read(&*backend, original.clone(), None),
+            revision,
+        );
+        let (
+            OperationResult::DocumentsRead {
+                value: DocumentResult::Current(detail),
+            },
+            _,
+        ) = ops::query_result(backend.query("documents.read", &request)).unwrap()
+        else {
+            panic!("expected exact document detail at revision {revision}");
+        };
+        assert_eq!(detail.index_activity.is_some(), has_activity);
+        assert_eq!(detail.inspection.is_some(), has_activity);
+    }
 
     type_search(&mut h, "botanical");
     let result = h.state().knowledge.documents.results.as_ref().unwrap();
@@ -348,7 +409,7 @@ fn refresh_discards_cached_content_moved_out_of_general() {
     let exact = docs.selected.clone().unwrap();
     type_search(&mut h, "forest");
     click(&mut h, Role::Button, "Open citation · Line 1");
-    click(&mut h, Role::Button, "View original text");
+    view_original(&mut h, "Workspace-retained forest evidence.");
     assert!(h.state().knowledge.documents.citation.is_some());
     assert!(h.state().knowledge.documents.original.is_some());
 

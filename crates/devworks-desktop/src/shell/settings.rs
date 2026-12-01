@@ -52,6 +52,14 @@ impl Screen for SettingsScreen {
         }
     }
     fn apply(&mut self, cx: &mut Cx, slot: SettingsSlot, reply: Reply) {
+        if crate::settings_screen::retention::is_slot(&slot) {
+            self.retention.apply(cx, slot, reply);
+            return;
+        }
+        if crate::settings_screen::archives::is_slot(&slot) {
+            self.archives.apply(cx, slot, reply);
+            return;
+        }
         if let Some((slot, reply)) =
             (SettingsCtl { settings: self, cx }).apply_settings(slot, reply)
         {
@@ -114,9 +122,12 @@ impl Screen for SettingsScreen {
         let ctx = ui.ctx().clone();
         ctl.poll_connections(&ctx);
         ctl.poll_mcp(&ctx);
+        self.retention.window(cx, &ctx);
+        self.archives.window(cx, &ctx);
     }
     fn restore_in_flight(&mut self, slot: &SettingsSlot, u: &Unresolved) {
         match slot {
+            SettingsSlot::RetentionApply(id) => self.retention.restore(id),
             SettingsSlot::Configure(n) => {
                 let p = &mut self.connections;
                 p.sequence = p.sequence.max(*n);
@@ -392,6 +403,10 @@ impl SettingsCtl<'_, '_> {
                 SettingsAction::OpenNotifications => {
                     self.effects.push(Effect::OpenNotifications);
                 }
+                SettingsAction::OpenImports => self.effects.push(Effect::OpenImports),
+                SettingsAction::OpenUpdates => self.effects.push(Effect::OpenUpdates),
+                SettingsAction::OpenRetention => self.settings.retention.open(),
+                SettingsAction::OpenWorkspaceArchives => self.settings.archives.open(),
                 SettingsAction::OpenConnections => self.load_connections(),
                 SettingsAction::OpenHelp(topic) => self.effects.push(Effect::OpenHelp(topic)),
                 SettingsAction::Connection(a) => self.connection_action(a),

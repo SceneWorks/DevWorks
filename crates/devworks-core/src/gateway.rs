@@ -108,6 +108,10 @@ impl AdmittedQuery {
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
     }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
+    }
 }
 
 /// A new command that passed admission, authority and the in-transaction receipt lookup.
@@ -146,6 +150,20 @@ impl AdmittedCommand {
     /// The schema revision the command negotiated; its receipt is recorded under it.
     pub fn schema_revision(&self) -> SchemaRevision {
         self.revision
+    }
+    /// The canonical schema shape for this operation at the negotiated wire revision.
+    pub fn shape_revision(&self) -> SchemaRevision {
+        self.descriptor.shape_revision(self.revision)
+    }
+    /// Previous main builds moved F8's stored wire revision up by 15 while retaining the
+    /// original revision-bound fingerprint. A matching original request can recover that
+    /// receipt. A genuine request at the newer revision always has a different fingerprint.
+    fn matches_receipt(&self, stored_revision: SchemaRevision, fingerprint: &Fingerprint) -> bool {
+        self.fingerprint == *fingerprint
+            && (self.revision == stored_revision
+                || ((9..=14).contains(&self.revision.0)
+                    && stored_revision.0 == self.revision.0 + 15
+                    && self.shape_revision() == stored_revision))
     }
     /// Effective effect class (action-dependent bindings already classified).
     pub fn effect(&self) -> EffectClass {
@@ -265,14 +283,19 @@ impl Gateway<'_> {
             || !(graph_request::is_graph_read(input)
                 || matches!(
                     operation,
-                    "indexing.status" | "indexing.refresh_overlay" | "git.cleanup"
+                    "indexing.status"
+                        | "indexing.refresh_overlay"
+                        | "git.cleanup"
+                        | "analysis.reanalyze"
+                        | "analysis.synthesize"
+                        | "repository_docs.generate"
                 ))
         {
             return Ok(None);
         }
         read_snapshot(self.store, options, |read| {
             use crate::kernel::checkout::AssignmentCheckout;
-            use crate::operations::{git, indexing, repositories};
+            use crate::operations::{analysis, git, indexing, repositories, repository_docs};
             use crate::protocol::data::{GitCommand, IndexCommand, ViewSelection};
             let (repository, worktree) = match input {
                 OperationInput::Indexing(indexing::Input::RefreshOverlay(request)) => {
@@ -305,6 +328,27 @@ impl Gateway<'_> {
                     };
                     (None, Some(worktree_id.clone()))
                 }
+                OperationInput::RepositoryDocs(repository_docs::Input::Generate(request)) => {
+                    (Some(request.repository_id.clone()), None)
+                }
+                OperationInput::Analysis(
+                    analysis::Input::Reanalyze(analysis::ReanalyzeInput { views, .. })
+                    | analysis::Input::Synthesize(analysis::SynthesizeInput { views, .. }),
+                ) => match views {
+                    ViewSelection::Published { repository_ids } if repository_ids.len() == 1 => {
+                        (repository_ids.first().cloned(), None)
+                    }
+                    ViewSelection::Exact { view_ids } if view_ids.len() == 1 => {
+                        let Some(view) = read.indexing().view(&view_ids[0])? else {
+                            return Ok(None);
+                        };
+                        let id = view.worktree_id.or_else(|| {
+                            serde_json::from_value::<Id>(view.coverage["worktreeId"].clone()).ok()
+                        });
+                        (Some(view.repository_id), id)
+                    }
+                    _ => return Ok(None),
+                },
                 operation => {
                     let (view, repository, cursor) =
                         if let Some(request) = graph_request::graph_input(operation) {
@@ -1197,8 +1241,7 @@ fn unit_of_work(
     // operation is a different intent. The stored contract and schema revision are checked before
     // the fingerprint because the fingerprint embeds the schema revision: a receipt under a
     // revision the operation no longer registers would otherwise be misreported as a changed
-    // intent instead of an incompatible record. A receipt under another *registered* revision is
-    // a different intent of the same key (its fingerprint differs), never a replay.
+    // intent instead of an incompatible record. The fingerprint always binds the original wire revision.
     match tx.receipts().lookup(&command.identity)? {
         Some(LedgerEntry::Purged(stored)) => {
             if stored.operation != command.descriptor.name {
@@ -1208,9 +1251,7 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             return Ok(if command.revision.0 >= 6 {
@@ -1227,15 +1268,13 @@ fn unit_of_work(
                 hold_incompatible(tx, ctx, command, &stored.contract, stored.schema_revision)?;
                 return Ok(Unit::IncompatibleRecord);
             }
-            if stored.schema_revision != command.revision
-                || stored.fingerprint != command.fingerprint
-            {
+            if !command.matches_receipt(stored.schema_revision, &stored.fingerprint) {
                 return Ok(Unit::IdempotencyConflict);
             }
             // Replayed under the projection of the revision it was recorded under (the
             // negotiated one): an older receipt is never widened, a newer one never narrowed.
             let mut receipt = stored.receipt;
-            if let Err(error) = project_decision(&mut receipt.decision, stored.schema_revision) {
+            if let Err(error) = project_decision(&mut receipt.decision, command.revision) {
                 return Ok(Unit::Contract(error));
             }
             return Ok(Unit::Replayed(receipt));
@@ -1262,10 +1301,21 @@ fn unit_of_work(
     // savepoint it leaves open is discarded when this outer savepoint is unwound.
     let savepoint = tx.savepoint()?;
     let mut handler_tx = HandlerTx::new(tx, ingress);
-    let refusal = check
-        .map(|check| check(&mut handler_tx, ctx, command.input()))
-        .transpose()?
-        .flatten();
+    let refusal = if crate::kernel::workspace_archive::restore_effect_held(
+        &mut handler_tx,
+        None,
+        Some(command.descriptor.name),
+    )? {
+        Some(
+            UseCaseRefusal::new(DomainErrorCode::Conflict, "workspace-restore-effect", None)
+                .retry(RetryAdvice::AfterBlockerClears),
+        )
+    } else {
+        check
+            .map(|check| check(&mut handler_tx, ctx, command.input()))
+            .transpose()?
+            .flatten()
+    };
     let outcome = match refusal {
         Some(refusal) => Ok(Decided {
             decision: DomainDecision::Refused {
@@ -2194,6 +2244,42 @@ impl WriteTransaction for HandlerTx<'_> {
     }
     fn watchers(&mut self) -> &mut dyn crate::ports::storage::WatcherRepository {
         self.inner.get_mut().watchers()
+    }
+    fn retention(
+        &mut self,
+    ) -> Result<&mut dyn crate::ports::storage::RetentionRepository, StorageError> {
+        self.inner.get_mut().retention()
+    }
+    fn archive_pin(
+        &mut self,
+        authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+        digest: &str,
+    ) -> Result<(), StorageError> {
+        self.inner.get_mut().archive_pin(authority, holder, digest)
+    }
+
+    fn archive_release_pins(
+        &mut self,
+        authority: &crate::kernel::workspace_archive::ArchivePinAuthority,
+        holder: &Id,
+    ) -> Result<i64, StorageError> {
+        self.inner.get_mut().archive_release_pins(authority, holder)
+    }
+
+    fn updates(&mut self) -> Result<&mut dyn crate::ports::update::UpdateRepository, StorageError> {
+        self.inner.get_mut().updates()
+    }
+
+    fn workspace_archives(
+        &mut self,
+    ) -> Result<&mut dyn crate::ports::storage::WorkspaceArchiveRepository, StorageError> {
+        self.inner.get_mut().workspace_archives()
+    }
+    fn work_imports(
+        &mut self,
+    ) -> Result<&mut dyn crate::ports::storage::WorkImportRepository, StorageError> {
+        self.inner.get_mut().work_imports()
     }
     fn conventions(&mut self) -> &mut dyn crate::ports::storage::ConventionRepository {
         self.inner.get_mut().conventions()

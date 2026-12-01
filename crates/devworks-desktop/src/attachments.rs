@@ -407,35 +407,7 @@ mod tests {
                 assert_eq!(size, [3, 2]);
                 assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
             }
-            TaskOutput::Stored { .. }
-            | TaskOutput::Prepared { .. }
-            | TaskOutput::SettingSecret { .. }
-            | TaskOutput::PackagePrepared { .. }
-            | TaskOutput::PackageViews { .. }
-            | TaskOutput::PackageViewData(_)
-            | TaskOutput::Refreshed
-            | TaskOutput::ArtifactPreview(_)
-            | TaskOutput::ArtifactExported(_)
-            | TaskOutput::TextPreview(_)
-            | TaskOutput::DocumentSource(_)
-            | TaskOutput::DocumentAccess(_)
-            | TaskOutput::DreamingReport(_)
-            | TaskOutput::WorkspaceReplyStatus(_)
-            | TaskOutput::CurrentSummary(_)
-            | TaskOutput::Convention(_)
-            | TaskOutput::Instruction(_)
-            | TaskOutput::McpContent(_)
-            | TaskOutput::SystemOneCompletion(_)
-            | TaskOutput::AnalysisEvidence(_)
-            | TaskOutput::RepositoryDeletionPreview(_)
-            | TaskOutput::RepositoryDeleted(_)
-            | TaskOutput::ScreenContextNoticed
-            | TaskOutput::NoticeText(..)
-            | TaskOutput::PastedImage(_)
-            | TaskOutput::IndexSources(_)
-            | TaskOutput::ReleaseArtifact(_) => {
-                panic!("expected a preview")
-            }
+            _ => panic!("expected a preview"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

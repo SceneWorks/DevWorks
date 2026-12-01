@@ -11,25 +11,25 @@
   ],
   "sourceSha256": {
     "implementation-slices.json": "25c016b75a9c713127c3b9aeec0971bff221aca5509a0d69320bc76d8c31dce2",
-    "devworks-capability-catalog.json": "2b6a03642a1ae4a5040f3f779a5cb7fea261736c3cb71a28c9e5d0e0697127cd",
+    "devworks-capability-catalog.json": "5961f5dcf366c1bfd169585c8e420cc34dc517ed0509aa35001be13bab59479d",
     "devworks-requirements-traceability.json": "85ab62c6e3282f2ba9eaf813aa80a8cd81dc96d614a924c17fae9943e3db232d",
     "codegraph-capability-inventory.json": "285cab4d95f162b118fd965be7c068208dad5fc493604495fcdd8e83298f5d01",
     "capability-validation-contracts.json": "9722c1fe17c9aaed5c65fc43f1f4f412cca2813276e5108c7daf15585ae2ed81",
     "validation-workloads.json": "62c76bba3f262331403a5a38fa3d1aa1c7dc649737e36369ca4736780cfc3dcf",
-    "contracts/family-coverage.json": "ecc389527a7247446a47340f83834b9a1f571f1945598e171842f285387f76af",
+    "contracts/family-coverage.json": "a02bbf8115ff1a336a64905d63d402698890e025227d1edd4e69af75460221ca",
     "mcp-publication-candidates.json": "39f3f3495d050deaf46d1a5e5be94d95a371b4b3ab15941f2b4c3e5c09456901",
     "codegraph-work-map.json": "b0c85f12da4d7a6210e7590424ade8466d2f3ef05ace36fc27c4418aa1f0e83e"
   },
   "counts": {
     "slices": 81,
     "operationFamilies": 50,
-    "operations": 391,
+    "operations": 398,
     "requirements": 392,
     "requirementsByStatus": {
       "Confirmed": 243,
       "Proposed": 149
     },
-    "inputSchemaCandidates": 391,
+    "inputSchemaCandidates": 398,
     "inputSchemasPending": 0,
     "sourceEntries": 558,
     "retainedSourceEntries": 494,
@@ -4298,7 +4298,11 @@
         "imports.configure",
         "imports.apply",
         "imports.runs",
-        "imports.inspect"
+        "imports.inspect",
+        "imports.settings",
+        "imports.history",
+        "imports.cancel",
+        "imports.sync"
       ],
       "primaryRequirements": [
         "IMPORT-01",
@@ -4348,7 +4352,10 @@
         "maintenance.prune_diagnostics",
         "maintenance.prune_index_runs",
         "maintenance.prune_messages",
-        "maintenance.prune_sessions"
+        "maintenance.prune_sessions",
+        "maintenance.inspect",
+        "maintenance.scheduled_prune",
+        "maintenance.cancel"
       ],
       "primaryRequirements": [
         "OPS-01",
@@ -18168,6 +18175,62 @@
       "acceptanceStatus": "Planned; no production operation acceptance claimed"
     },
     {
+      "operation": "imports.settings",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ImportSettingsView",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "imports.history",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ImportedWorkEvidencePage",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "imports.cancel",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "MutationSummary",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "imports.sync",
+      "family": "imports",
+      "serviceOwner": "ImportService",
+      "primarySlice": "imports",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "ImportRun",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
       "operation": "maintenance.prune_diagnostics",
       "family": "maintenance",
       "serviceOwner": "MaintenanceService",
@@ -18218,6 +18281,48 @@
       "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
       "resultSchema": "operation-result.schema.json",
       "resultValueType": "PrunePreview",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "maintenance.inspect",
+      "family": "maintenance",
+      "serviceOwner": "MaintenanceService",
+      "primarySlice": "maintenance",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "PruneInspection",
+      "requestModes": [
+        "Query"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "maintenance.scheduled_prune",
+      "family": "maintenance",
+      "serviceOwner": "MaintenanceService",
+      "primarySlice": "maintenance",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "PruneInspection",
+      "requestModes": [
+        "Command"
+      ],
+      "acceptanceStatus": "Planned; no production operation acceptance claimed"
+    },
+    {
+      "operation": "maintenance.cancel",
+      "family": "maintenance",
+      "serviceOwner": "MaintenanceService",
+      "primarySlice": "maintenance",
+      "inputSchema": "domain-request.schema.json",
+      "schemaStatus": "Concrete input/result candidate; actual service/authority behavior not implemented",
+      "resultSchema": "operation-result.schema.json",
+      "resultValueType": "PruneInspection",
       "requestModes": [
         "Command"
       ],

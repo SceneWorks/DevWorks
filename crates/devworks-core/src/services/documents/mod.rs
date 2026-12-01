@@ -117,7 +117,7 @@ impl DocumentLibrary {
         let OperationInput::Documents(input) = command.input() else {
             return Err(invalid());
         };
-        let details = command.schema_revision().0 >= DETAILS_REVISION;
+        let details = command.shape_revision().0 >= DETAILS_REVISION;
         let result = match input {
             ops::Input::TransferPropose(input) => {
                 let value = transfer::propose(tx, ctx, input)?;
@@ -273,7 +273,7 @@ impl DocumentLibrary {
         let OperationInput::Documents(input) = query.input() else {
             return Err(invalid());
         };
-        let details = query.schema_revision().0 >= DETAILS_REVISION;
+        let details = query.shape_revision().0 >= DETAILS_REVISION;
         let (result, scope_revision) = match input {
             ops::Input::TransferStatus(input) => {
                 let value = transfer::status(snapshot, ctx, &input.transfer_id)?;
@@ -411,7 +411,7 @@ impl DocumentLibrary {
                         after,
                         request.limit,
                     )?;
-                    if query.schema_revision().0 >= ACTIVITY_REVISION && selected.live() {
+                    if query.shape_revision().0 >= ACTIVITY_REVISION && selected.live() {
                         detail.index_activity = activity::read(snapshot, ctx, &selected.id)?;
                         detail.inspection = Some(activity::inspect(
                             snapshot,
@@ -521,7 +521,7 @@ impl QueryHandler for DocumentLibrary {
         )
         .then_some(retrieval::check_publication as QueryPublicationCheck)
         .or_else(|| {
-            (query.schema_revision().0 >= DETAILS_REVISION
+            (query.shape_revision().0 >= DETAILS_REVISION
                 && matches!(
                     query.input(),
                     OperationInput::Documents(ops::Input::Read(_))

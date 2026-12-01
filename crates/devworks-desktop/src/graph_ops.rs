@@ -32,6 +32,7 @@ pub enum GraphSlot {
     AnalysisCommand(String),
     /// An authorized report artifact preview.
     AnalysisEvidence(u64),
+    RepositoryDocumentation(u64),
     /// A repository's review history (read sequence).
     ReviewsRead(u64),
 }

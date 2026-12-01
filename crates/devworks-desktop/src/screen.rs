@@ -26,6 +26,7 @@ pub enum ScreenId {
     Usage,
     Graph,
     Databases,
+    Imports,
     Instructions,
     Conventions,
     Artifacts,
@@ -62,6 +63,7 @@ impl ScreenId {
             Self::Usage => "usage",
             Self::Graph => "graph",
             Self::Databases => "databases",
+            Self::Imports => "work-imports",
             Self::Instructions => "instructions",
             Self::Conventions => "conventions",
             Self::Artifacts => "artifacts",
@@ -161,6 +163,8 @@ pub enum Effect {
     OpenPrices(String),
     /// Opens the notification center.
     OpenNotifications,
+    OpenImports,
+    OpenImportedHistory(String, bool),
     /// The navigation's project list reply, read.
     ProjectList(Result<Page<ProjectRecord>, String>),
     /// The repository list reply, read.
@@ -169,6 +173,8 @@ pub enum Effect {
     ProjectMembers(String, Result<Page<RepositoryRecord>, String>),
     /// Publishes the client state the purge reviews, then submits the confirmed purge.
     ConfirmPurge,
+    CloseForWorkspaceRestore,
+    OpenUpdates,
 }
 
 /// What the coordinator is told about the visible screen.

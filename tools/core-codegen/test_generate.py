@@ -123,7 +123,13 @@ class SchemaRevisionRules(unittest.TestCase):
             # DW-175: the host's screen-context notice, introduced at revision 23.
             'sessions.append_screen_context',
             # DW-423: coordinator document transfers, introduced at revision 29.
-            'documents.transfer_propose', 'documents.transfer_respond', 'documents.transfer_status'})
+            'documents.transfer_propose', 'documents.transfer_respond', 'documents.transfer_status',
+            'imports.preview', 'imports.configure', 'imports.apply', 'imports.runs', 'imports.inspect',
+            'imports.settings', 'imports.sync', 'imports.history', 'imports.cancel',
+            'maintenance.inspect', 'maintenance.cancel', 'maintenance.scheduled_prune',
+            'repository_docs.generate'})
+        self.assertEqual(carried['repository_docs.generate'], {35})
+
         for name in MCP:
             self.assertEqual(carried[name], {8})
         for name in ('addons.read_content', 'addons.run_workflow'):

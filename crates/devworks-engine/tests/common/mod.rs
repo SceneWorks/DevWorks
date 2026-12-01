@@ -154,6 +154,7 @@ impl Harness {
             self.ids.clone(),
             ActorId(Id::new("host").unwrap()),
         );
+        config.relax_durability_for_tests();
         // An empty root gets a migrated copy with the identity, ledger time and build a fresh
         // bootstrap would write, instead of re-running every migration in every test.
         if !self.root.join(DATABASE_FILE).exists() {

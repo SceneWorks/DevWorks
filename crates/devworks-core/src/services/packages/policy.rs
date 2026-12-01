@@ -229,6 +229,12 @@ impl Registry<'_> {
                 "The package is not installed".into(),
             );
         };
+        if v.approval.is_none() {
+            return (
+                PackageAvailability::Disabled,
+                "Review the verified package bundle before enabling this installation".into(),
+            );
+        }
         if !p.enabled {
             return (
                 PackageAvailability::Disabled,
@@ -635,7 +641,7 @@ mod closure_tests {
             provenance: json!({}),
             phase: VersionPhase::Installed,
             waits: vec![],
-            approval: None,
+            approval: Some(json!({"kind": "Person", "by": "tester", "atMs": 0, "proposalId": "p"})),
             created_at_ms: 0,
             updated_at_ms: 0,
         };

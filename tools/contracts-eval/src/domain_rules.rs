@@ -15,61 +15,198 @@ fn require(ok: bool, msg: &str) -> Result<(), String> {
 }
 /// `a <= b` for two decimal-string counters, when both are present.
 fn ordered(v: &Value, a: &str, b: &str) -> bool {
-    let n = |k: &str| v.get(k).and_then(Value::as_str).and_then(|s| s.parse::<u128>().ok());
+    let n = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u128>().ok())
+    };
     match (n(a), n(b)) {
         (Some(x), Some(y)) => x <= y,
         _ => true,
     }
 }
 
-fn code_record(name:&str,v:&Value)->Result<(),String>{
-    let number=|key:&str|v[key].as_str().and_then(|n|n.parse::<u64>().ok());
-    if name=="CodeSearchSelection" && v["mode"]!="Unified" {require(v["text"].as_str().is_some_and(|s|!s.trim().is_empty()),"node search requires a name pattern")?;}
-    if name=="CodeProperty" {
-        let (Some(offset),Some(total),Some(text))=(number("offset"),number("totalBytes"),v["jsonText"].as_str()) else{return Err("invalid property fragment".into())};
-        let end=offset.checked_add(text.len() as u64).ok_or("property offset overflow")?;
-        require(end<=total,"property fragment exceeds its value")?;
-        let next=v["nextOffset"].as_str().and_then(|n|n.parse::<u64>().ok());
-        require(if end<total{!text.is_empty()&&next==Some(end)}else{next.is_none()},"property continuation mismatch")?;
-        if offset==0 && end==total {serde_json::from_str::<Value>(text).map_err(|_|"invalid complete property JSON")?;}
+fn code_record(name: &str, v: &Value) -> Result<(), String> {
+    let number = |key: &str| v[key].as_str().and_then(|n| n.parse::<u64>().ok());
+    if name == "CodeSearchSelection" && v["mode"] != "Unified" {
+        require(
+            v["text"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "node search requires a name pattern",
+        )?;
     }
-    if name=="CodeSourceText" {
-        let (Some(start),Some(end),Some(total),Some(text))=(number("startByte"),number("endByte"),number("totalBytes"),v["text"].as_str()) else{return Err("invalid source fragment".into())};
-        require(start<=end&&end<=total&&end-start==text.len() as u64,"source byte range mismatch")?;
-        require(if total==0{number("firstLine")==Some(0)&&number("lastLine")==Some(0)}else{number("firstLine").is_some_and(|n|n>0)&&ordered(v,"firstLine","lastLine")},"invalid source lines")?;
-        require(present(v,"nodeStartLine")==present(v,"nodeEndLine")&&ordered(v,"nodeStartLine","nodeEndLine"),"invalid highlighted node range")?;
+    if name == "CodeProperty" {
+        let (Some(offset), Some(total), Some(text)) = (
+            number("offset"),
+            number("totalBytes"),
+            v["jsonText"].as_str(),
+        ) else {
+            return Err("invalid property fragment".into());
+        };
+        let end = offset
+            .checked_add(text.len() as u64)
+            .ok_or("property offset overflow")?;
+        require(end <= total, "property fragment exceeds its value")?;
+        let next = v["nextOffset"].as_str().and_then(|n| n.parse::<u64>().ok());
+        require(
+            if end < total {
+                !text.is_empty() && next == Some(end)
+            } else {
+                next.is_none()
+            },
+            "property continuation mismatch",
+        )?;
+        if offset == 0 && end == total {
+            serde_json::from_str::<Value>(text).map_err(|_| "invalid complete property JSON")?;
+        }
     }
-    if name=="CodeSourceLocation" {require(ordered(v,"startLine","endLine")&&present(v,"startByte")==present(v,"endByte")&&ordered(v,"startByte","endByte"),"invalid code location")?;}
-    if name=="CodeImpactSummary" {
-        let total=["criticalCount","highCount","mediumCount","lowCount"].iter().try_fold(0u64,|sum,key|number(key).and_then(|n|sum.checked_add(n)));
-        require(total==number("totalAffected"),"impact risk counts disagree")?;
+    if name == "CodeSourceText" {
+        let (Some(start), Some(end), Some(total), Some(text)) = (
+            number("startByte"),
+            number("endByte"),
+            number("totalBytes"),
+            v["text"].as_str(),
+        ) else {
+            return Err("invalid source fragment".into());
+        };
+        require(
+            start <= end && end <= total && end - start == text.len() as u64,
+            "source byte range mismatch",
+        )?;
+        require(
+            if total == 0 {
+                number("firstLine") == Some(0) && number("lastLine") == Some(0)
+            } else {
+                number("firstLine").is_some_and(|n| n > 0) && ordered(v, "firstLine", "lastLine")
+            },
+            "invalid source lines",
+        )?;
+        require(
+            present(v, "nodeStartLine") == present(v, "nodeEndLine")
+                && ordered(v, "nodeStartLine", "nodeEndLine"),
+            "invalid highlighted node range",
+        )?;
     }
-    if name=="CodeNode" {require(unique(v,"properties"),"duplicate property fragment")?;}
-    if matches!(name,"CodeSearchResult"|"CodeNodesResult") && let Some(total)=number("total") {
-        let rows=if name=="CodeSearchResult"{"items"}else{"nodes"};require(v[rows].as_array().is_some_and(|a|a.len() as u64<=total),"graph page exceeds total")?;
+    if name == "CodeSourceLocation" {
+        require(
+            ordered(v, "startLine", "endLine")
+                && present(v, "startByte") == present(v, "endByte")
+                && ordered(v, "startByte", "endByte"),
+            "invalid code location",
+        )?;
     }
-    if matches!(name,"CodeNode"|"CodeSourceLocation"|"CodeEdge") {
-        for key in ["unitKey","sourceUnitKey","targetUnitKey","producingUnit"] {if let Some(unit)=v[key].as_str(){require(!unit.contains('\\'),"graph unit keys use canonical separators")?;}}
+    if name == "CodeImpactSummary" {
+        let total = ["criticalCount", "highCount", "mediumCount", "lowCount"]
+            .iter()
+            .try_fold(0u64, |sum, key| {
+                number(key).and_then(|n| sum.checked_add(n))
+            });
+        require(
+            total == number("totalAffected"),
+            "impact risk counts disagree",
+        )?;
+    }
+    if name == "CodeNode" {
+        require(unique(v, "properties"), "duplicate property fragment")?;
+    }
+    if matches!(name, "CodeSearchResult" | "CodeNodesResult")
+        && let Some(total) = number("total")
+    {
+        let rows = if name == "CodeSearchResult" {
+            "items"
+        } else {
+            "nodes"
+        };
+        require(
+            v[rows].as_array().is_some_and(|a| a.len() as u64 <= total),
+            "graph page exceeds total",
+        )?;
+    }
+    if matches!(name, "CodeNode" | "CodeSourceLocation" | "CodeEdge") {
+        for key in ["unitKey", "sourceUnitKey", "targetUnitKey", "producingUnit"] {
+            if let Some(unit) = v[key].as_str() {
+                require(
+                    !unit.contains('\\'),
+                    "graph unit keys use canonical separators",
+                )?;
+            }
+        }
     }
 
-    if name=="CodeReadCoverage" {
-        let missing=v["unavailableRepositories"].as_array().ok_or("missing repository coverage rows")?;
-        let gaps=v["coverage"]["gaps"].as_array().ok_or("missing graph coverage gaps")?;
-        let mut ids=std::collections::HashSet::new();require(missing.iter().all(|r|ids.insert(r["repositoryId"].as_str())),"duplicate unavailable repository")?;
-        if v["coverage"]["state"]=="Complete"{require(missing.is_empty()&&gaps.is_empty()&&v["coverage"]["moreGaps"]==false,"complete graph scope cannot hide missing repositories")?;}
-        if v["coverage"]["state"]=="Partial"{require(!missing.is_empty()||!gaps.is_empty()||v["coverage"]["moreGaps"]==true,"partial graph scope needs explicit omissions")?;}
+    if name == "CodeReadCoverage" {
+        let missing = v["unavailableRepositories"]
+            .as_array()
+            .ok_or("missing repository coverage rows")?;
+        let gaps = v["coverage"]["gaps"]
+            .as_array()
+            .ok_or("missing graph coverage gaps")?;
+        let mut ids = std::collections::HashSet::new();
+        require(
+            missing
+                .iter()
+                .all(|r| ids.insert(r["repositoryId"].as_str())),
+            "duplicate unavailable repository",
+        )?;
+        if v["coverage"]["state"] == "Complete" {
+            require(
+                missing.is_empty() && gaps.is_empty() && v["coverage"]["moreGaps"] == false,
+                "complete graph scope cannot hide missing repositories",
+            )?;
+        }
+        if v["coverage"]["state"] == "Partial" {
+            require(
+                !missing.is_empty() || !gaps.is_empty() || v["coverage"]["moreGaps"] == true,
+                "partial graph scope needs explicit omissions",
+            )?;
+        }
     }
-    if name=="CodeModuleIdentity"{require(v["moduleName"].as_str().is_some_and(|s|!s.trim().is_empty()),"module identity requires its actual name")?;}
-    if name=="CodeModuleDrilldown"{
-        require(v["hasMore"]==present(v,"nextCursor"),"module drilldown continuation mismatch")?;
-        if let Some(total)=number("count"){require(v["nodes"].as_array().is_some_and(|rows|rows.len()as u64<=total),"module rows exceed observed count")?;}
+    if name == "CodeModuleIdentity" {
+        require(
+            v["moduleName"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "module identity requires its actual name",
+        )?;
     }
-    if name=="CodeModuleAnalysis"{
-        require((v["state"]=="Recorded")==present(v,"recorded"),"only an actual recorded module analysis supplies summary or semantic results")?;
-        if v["state"]!="Recorded"{require(present(v,"reason"),"unrecorded module analysis needs its actual reason")?;}
-        if v["observedCoverage"]["state"]=="Unavailable"{
-            require(v["observedNodeCounts"].as_array().is_some_and(|r|r.is_empty()),"unavailable observed module counts are unknown")?;
-            for key in ["endpoints","services","tables"]{require(!present(&v[key],"count")&&v[key]["nodes"].as_array().is_some_and(|r|r.is_empty())&&v[key]["hasMore"]==false,"unavailable module drilldown cannot invent zero totals or node references")?;}
+    if name == "CodeModuleDrilldown" {
+        require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "module drilldown continuation mismatch",
+        )?;
+        if let Some(total) = number("count") {
+            require(
+                v["nodes"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() as u64 <= total),
+                "module rows exceed observed count",
+            )?;
+        }
+    }
+    if name == "CodeModuleAnalysis" {
+        require(
+            (v["state"] == "Recorded") == present(v, "recorded"),
+            "only an actual recorded module analysis supplies summary or semantic results",
+        )?;
+        if v["state"] != "Recorded" {
+            require(
+                present(v, "reason"),
+                "unrecorded module analysis needs its actual reason",
+            )?;
+        }
+        if v["observedCoverage"]["state"] == "Unavailable" {
+            require(
+                v["observedNodeCounts"]
+                    .as_array()
+                    .is_some_and(|r| r.is_empty()),
+                "unavailable observed module counts are unknown",
+            )?;
+            for key in ["endpoints", "services", "tables"] {
+                require(
+                    !present(&v[key], "count")
+                        && v[key]["nodes"].as_array().is_some_and(|r| r.is_empty())
+                        && v[key]["hasMore"] == false,
+                    "unavailable module drilldown cannot invent zero totals or node references",
+                )?;
+            }
         }
     }
     Ok(())
@@ -83,9 +220,9 @@ fn convention_record(name: &str, v: &Value) -> Result<(), String> {
     if name == "ConventionRecord" {
         require(
             [("title", 500), ("slug", 200)].iter().all(|(key, max)| {
-                v[*key]
-                    .as_str()
-                    .is_some_and(|s| (*key=="slug" || !s.trim().is_empty()) && s.chars().count() <= *max)
+                v[*key].as_str().is_some_and(|s| {
+                    (*key == "slug" || !s.trim().is_empty()) && s.chars().count() <= *max
+                })
             }),
             "invalid convention title or slug",
         )?;
@@ -108,23 +245,52 @@ fn convention_record(name: &str, v: &Value) -> Result<(), String> {
         )?;
     }
     if name == "ConventionHeadingSpan" {
-        require(v["level"].as_str().and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| (1..=3).contains(&n)), "retained headings are levels 1..3")?;
+        require(
+            v["level"]
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|n| (1..=3).contains(&n)),
+            "retained headings are levels 1..3",
+        )?;
     }
     if name == "ConventionPathSource" {
         let spans = v["headings"].as_array().ok_or("heading spans are absent")?;
-        require(spans.len() <= 3, "path has at most three captured ancestor headings")?;
-        let limit = v["artifact"]["byteLength"].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or("source length absent")?;
+        require(
+            spans.len() <= 3,
+            "path has at most three captured ancestor headings",
+        )?;
+        let limit = v["artifact"]["byteLength"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("source length absent")?;
         let mut previous_level = 0;
         for span in spans {
-            let level = span["level"].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or("heading level absent")?;
-            let start = span["firstByte"].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or("heading start absent")?;
-            let count = span["byteLength"].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or("heading length absent")?;
-            require(level > previous_level && start.checked_add(count).is_some_and(|end| end <= limit), "heading ancestors/ranges disagree with exact source")?;
+            let level = span["level"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("heading level absent")?;
+            let start = span["firstByte"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("heading start absent")?;
+            let count = span["byteLength"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("heading length absent")?;
+            require(
+                level > previous_level && start.checked_add(count).is_some_and(|end| end <= limit),
+                "heading ancestors/ranges disagree with exact source",
+            )?;
             previous_level = level;
         }
     }
     if name == "ConventionResourceRecord" {
-        require(v["mediaType"].as_str().is_some_and(|s| s.chars().count() <= 200 && !s.contains('\0')), "invalid retained resource media type")?;
+        require(
+            v["mediaType"]
+                .as_str()
+                .is_some_and(|s| s.chars().count() <= 200 && !s.contains('\0')),
+            "invalid retained resource media type",
+        )?;
         require(text("name", 255), "invalid convention resource name")?;
         require(
             (v["lifecycle"] == "Deleted") == present(v, "deletedAtMs"),
@@ -132,40 +298,61 @@ fn convention_record(name: &str, v: &Value) -> Result<(), String> {
         )?;
     }
     if name == "ConventionIndexStatus" && (v["status"] == "Ready" || v["status"] == "LexicalOnly") {
-            for key in [
-                "generationId",
-                "sourceRevision",
-                "sourceDigest",
-                "indexedChunks",
-            ] {
-                require(
-                    present(v, key),
-                    "published index needs observed source and counts",
-                )?;
-            }
+        for key in [
+            "generationId",
+            "sourceRevision",
+            "sourceDigest",
+            "indexedChunks",
+        ] {
             require(
-                (v["status"] == "Ready") == present(v, "embeddingSpace"),
-                "index status must describe actual vector coverage",
+                present(v, key),
+                "published index needs observed source and counts",
             )?;
+        }
+        require(
+            (v["status"] == "Ready") == present(v, "embeddingSpace"),
+            "index status must describe actual vector coverage",
+        )?;
     }
     if name == "ConventionResourcesSelection" && v["kind"] == "Document" && present(v, "maxChars") {
-        require(v["maxChars"].as_str().and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| (1..=65536).contains(&n)), "document passage limit is 1..65536")?;
+        require(
+            v["maxChars"]
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|n| (1..=65536).contains(&n)),
+            "document passage limit is 1..65536",
+        )?;
     }
     if name == "ConventionPassage" {
-        require(v["text"].as_str().is_some_and(|text| text.len() <= 65_536), "convention passage exceeds its UTF-8 byte ceiling")?;
+        require(
+            v["text"].as_str().is_some_and(|text| text.len() <= 65_536),
+            "convention passage exceeds its UTF-8 byte ceiling",
+        )?;
     }
     if matches!(
         name,
-        "ConventionPassage" | "ConventionBinaryPassage" | "ConventionPage" | "ConventionResourcePage" | "ConventionSearchPage"
+        "ConventionPassage"
+            | "ConventionBinaryPassage"
+            | "ConventionPage"
+            | "ConventionResourcePage"
+            | "ConventionSearchPage"
     ) {
         require(
             v["hasMore"] == present(v, "nextCursor"),
             "convention continuation mismatch",
         )?;
     }
-    if name == "ConventionBinaryPassage" {require(v["hasMore"] == present(v, "nextCursor"), "resource continuation mismatch")?;}
+    if name == "ConventionBinaryPassage" {
+        require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "resource continuation mismatch",
+        )?;
+    }
     if name == "ConventionReadView" {
-        require(v["format"] != "Resource", "resource bytes use their dedicated byte-page outcome")?;
+        require(
+            v["format"] != "Resource",
+            "resource bytes use their dedicated byte-page outcome",
+        )?;
         require(
             (v["availability"] == "Available") == present(v, "passage"),
             "available convention read needs an actual passage",
@@ -176,7 +363,10 @@ fn convention_record(name: &str, v: &Value) -> Result<(), String> {
         )?;
     }
     if name == "ConventionRetrieval" {
-        require(present(v,"embeddingRequestId")==present(v,"embeddingOperation"),"embedding custody needs its actual request and preparation operation")?;
+        require(
+            present(v, "embeddingRequestId") == present(v, "embeddingOperation"),
+            "embedding custody needs its actual request and preparation operation",
+        )?;
         require(
             (v["mode"] == "Hybrid") == present(v, "embeddingSpace"),
             "hybrid retrieval needs an actual compatible embedding space",
@@ -192,7 +382,11 @@ fn convention_record(name: &str, v: &Value) -> Result<(), String> {
 fn convention_input(op: &str, v: &Value) -> Result<(), String> {
     if op == "conventions.read" {
         require(
-            ["conventionId", "slug", "operationId", "path"].iter().filter(|key| present(v, key)).count() == 1,
+            ["conventionId", "slug", "operationId", "path"]
+                .iter()
+                .filter(|key| present(v, key))
+                .count()
+                == 1,
             "read requires one convention, scoped slug, exact path or actual operation",
         )?;
         require(
@@ -203,7 +397,9 @@ fn convention_input(op: &str, v: &Value) -> Result<(), String> {
             require(
                 v["path"].as_array().is_some_and(|parts| {
                     (1..=4).contains(&parts.len())
-                        && parts.iter().all(|part| part.as_str().is_some_and(|s| s.chars().count() <= 200))
+                        && parts
+                            .iter()
+                            .all(|part| part.as_str().is_some_and(|s| s.chars().count() <= 200))
                 }),
                 "exact convention path needs 1..4 literal components of at most 200 characters",
             )?;
@@ -223,20 +419,62 @@ fn convention_input(op: &str, v: &Value) -> Result<(), String> {
         }
     }
     if op == "conventions.read" && present(v, "operationId") {
-        require(["revision", "format", "cursor", "maxChars", "sectionPath", "resourceId", "maxBytes"].iter().all(|key| !present(v, key)), "operation status cannot select document bytes")?;
+        require(
+            [
+                "revision",
+                "format",
+                "cursor",
+                "maxChars",
+                "sectionPath",
+                "resourceId",
+                "maxBytes",
+            ]
+            .iter()
+            .all(|key| !present(v, key)),
+            "operation status cannot select document bytes",
+        )?;
     }
     if op == "conventions.retire" {
-        require(present(v, "conventionId") != present(v, "operationId"), "retire requires one convention or actual operation")?;
-        require(!present(v, "operationId") || !present(v, "resourceId"), "operation cancellation cannot select a resource")?;
+        require(
+            present(v, "conventionId") != present(v, "operationId"),
+            "retire requires one convention or actual operation",
+        )?;
+        require(
+            !present(v, "operationId") || !present(v, "resourceId"),
+            "operation cancellation cannot select a resource",
+        )?;
     }
     if op == "conventions.search" && present(v, "topK") {
-        require(v["topK"].as_str().and_then(|s| s.parse::<i32>().ok()).is_some(), "topK must fit the retained signed integer")?;
+        require(
+            v["topK"]
+                .as_str()
+                .and_then(|s| s.parse::<i32>().ok())
+                .is_some(),
+            "topK must fit the retained signed integer",
+        )?;
     }
     if op == "conventions.read" {
-        require((v["format"] == "Resource") == present(v, "resourceId"), "resource read requires its exact owning resource")?;
-        require(!present(v, "maxBytes") || v["format"] == "Resource", "byte limit applies only to resource bytes")?;
-        require(v["format"] != "Resource" || !present(v, "maxChars"), "resource byte pages cannot select character limits")?;
-        if present(v, "maxBytes") {require(v["maxBytes"].as_str().and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| (1..=49152).contains(&n)), "resource page is 1..49152 bytes")?;}
+        require(
+            (v["format"] == "Resource") == present(v, "resourceId"),
+            "resource read requires its exact owning resource",
+        )?;
+        require(
+            !present(v, "maxBytes") || v["format"] == "Resource",
+            "byte limit applies only to resource bytes",
+        )?;
+        require(
+            v["format"] != "Resource" || !present(v, "maxChars"),
+            "resource byte pages cannot select character limits",
+        )?;
+        if present(v, "maxBytes") {
+            require(
+                v["maxBytes"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some_and(|n| (1..=49152).contains(&n)),
+                "resource page is 1..49152 bytes",
+            )?;
+        }
     }
     if op == "conventions.index" {
         require(
@@ -255,10 +493,12 @@ fn convention_input(op: &str, v: &Value) -> Result<(), String> {
         )?;
     }
     for key in ["title", "slug"] {
-        if op == "conventions.edit" && let Some(s) = v[key].as_str() {
+        if op == "conventions.edit"
+            && let Some(s) = v[key].as_str()
+        {
             let max = if key == "title" { 500 } else { 200 };
             require(
-                (key=="slug" || !s.trim().is_empty()) && s.chars().count() <= max,
+                (key == "slug" || !s.trim().is_empty()) && s.chars().count() <= max,
                 "invalid convention metadata",
             )?;
         }
@@ -284,7 +524,12 @@ fn convention_input(op: &str, v: &Value) -> Result<(), String> {
                     "invalid resource name",
                 )?;
             }
-            if let Some(media)=row["mediaType"].as_str(){require(media.chars().count()<=200&&!media.contains('\0'),"invalid original resource media type")?;}
+            if let Some(media) = row["mediaType"].as_str() {
+                require(
+                    media.chars().count() <= 200 && !media.contains('\0'),
+                    "invalid original resource media type",
+                )?;
+            }
             require(
                 row["lifecycle"] != "Deleted",
                 "resource deletion requires its dedicated operation",
@@ -296,7 +541,10 @@ fn convention_input(op: &str, v: &Value) -> Result<(), String> {
 
 pub fn record(name: &str, v: &Value) -> Result<(), String> {
     if name == "WatchAttachedProcess" {
-        require(v["pid"].as_u64().is_some_and(|pid| pid > 0), "a process PID must be positive")?;
+        require(
+            v["pid"].as_u64().is_some_and(|pid| pid > 0),
+            "a process PID must be positive",
+        )?;
     }
     if name == "WatchGithubTarget" {
         require(
@@ -320,7 +568,9 @@ pub fn record(name: &str, v: &Value) -> Result<(), String> {
     }
     if name == "WatchMatch" {
         require(
-            v["pattern"].as_str().is_some_and(|p| !p.is_empty() && p.len() <= 1024),
+            v["pattern"]
+                .as_str()
+                .is_some_and(|p| !p.is_empty() && p.len() <= 1024),
             "a match pattern is 1 to 1024 bytes",
         )?;
         require(
@@ -342,102 +592,261 @@ pub fn record(name: &str, v: &Value) -> Result<(), String> {
         )?;
     }
     if name == "EmbeddingSpaceRecord" {
-        require(v["dimensions"].as_str().and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| (1..=65536).contains(&n)), "embedding dimensions are 1..65536")?;
-        if v["status"] == "Qualified" {require(["qualificationOperation", "qualificationRequestId", "qualificationAttemptId", "resultArtifact"].iter().all(|key| present(v, key)), "qualification requires actual native evidence")?;}
+        require(
+            v["dimensions"]
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|n| (1..=65536).contains(&n)),
+            "embedding dimensions are 1..65536",
+        )?;
+        if v["status"] == "Qualified" {
+            require(
+                [
+                    "qualificationOperation",
+                    "qualificationRequestId",
+                    "qualificationAttemptId",
+                    "resultArtifact",
+                ]
+                .iter()
+                .all(|key| present(v, key)),
+                "qualification requires actual native evidence",
+            )?;
+        }
     }
     if name == "EmbeddingSpacePage" {
-        require(v["qualificationAvailable"] == true || present(v, "availabilityReason"), "qualification unavailability needs its actual reason")?;
-        require(v["hasMore"] == present(v, "nextCursor") && present(v, "selectedSpaceId") == present(v, "selectedCandidateId"), "embedding page continuation/selection mismatch")?;
+        require(
+            v["qualificationAvailable"] == true || present(v, "availabilityReason"),
+            "qualification unavailability needs its actual reason",
+        )?;
+        require(
+            v["hasMore"] == present(v, "nextCursor")
+                && present(v, "selectedSpaceId") == present(v, "selectedCandidateId"),
+            "embedding page continuation/selection mismatch",
+        )?;
     }
 
     convention_record(name, v)?;
-    if name.starts_with("Code") { code_record(name,v)?; }
+    if name.starts_with("Code") {
+        code_record(name, v)?;
+    }
 
     if name == "WorkRecord" {
-        require(v["kind"] == "Feature" || !present(v, "budget"), "only features have spending limits")?;
+        require(
+            v["kind"] == "Feature" || !present(v, "budget"),
+            "only features have spending limits",
+        )?;
     }
-    if matches!(name, "UsageAttemptPage" | "UsageAggregatePage" | "UsageFilterOptions" | "PriceCatalogView") {
-        require(v["hasMore"] == present(v, "nextCursor"), "usage or price page continuation mismatch")?;
+    if matches!(
+        name,
+        "UsageAttemptPage" | "UsageAggregatePage" | "UsageFilterOptions" | "PriceCatalogView"
+    ) {
+        require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "usage or price page continuation mismatch",
+        )?;
     }
     if name == "UsageAttemptPage" {
-        require(v["context"]["reportKind"] == "Attempts", "attempt page requires Attempts selection")?;
+        require(
+            v["context"]["reportKind"] == "Attempts",
+            "attempt page requires Attempts selection",
+        )?;
     }
     if name == "UsageFilterOptions" {
-        require(v["context"]["reportKind"] == "Filters", "filter page requires Filters selection")?;
+        require(
+            v["context"]["reportKind"] == "Filters",
+            "filter page requires Filters selection",
+        )?;
     }
     if name == "UsageAggregatePage" {
-        require(!matches!(v["context"]["reportKind"].as_str(), Some("Attempts" | "Filters")), "aggregate page requires a report selection")?;
+        require(
+            !matches!(
+                v["context"]["reportKind"].as_str(),
+                Some("Attempts" | "Filters")
+            ),
+            "aggregate page requires a report selection",
+        )?;
     }
     if name == "UsageAttemptRecord"
         && let Some(quantities) = v["unitQuantities"].as_array()
     {
-        require(quantities.len() <= 128, "measured usage quantities exceed host bound")?;
+        require(
+            quantities.len() <= 128,
+            "measured usage quantities exceed host bound",
+        )?;
         let mut dimensions = std::collections::HashSet::new();
-        require(quantities.iter().all(|q| dimensions.insert((q["modality"].as_str(), q["chargeKind"].as_str(), q["unit"].as_str(), q["cacheWriteTtlMs"].as_str()))), "duplicate measured usage dimension/TTL")?;
-        }
+        require(
+            quantities.iter().all(|q| {
+                dimensions.insert((
+                    q["modality"].as_str(),
+                    q["chargeKind"].as_str(),
+                    q["unit"].as_str(),
+                    q["cacheWriteTtlMs"].as_str(),
+                ))
+            }),
+            "duplicate measured usage dimension/TTL",
+        )?;
+    }
     if name == "UsageReportRange" {
         let start = v["startMs"].as_str().and_then(|n| n.parse::<i128>().ok());
         let end = v["endMs"].as_str().and_then(|n| n.parse::<i128>().ok());
-        require(matches!((start, end), (Some(a), Some(b)) if a < b), "usage range requires start before exclusive end")?;
+        require(
+            matches!((start, end), (Some(a), Some(b)) if a < b),
+            "usage range requires start before exclusive end",
+        )?;
     }
     if name == "UsageQueryContext" {
-        require(matches!(v["interval"].as_str(), Some("day" | "week" | "month")), "usage output interval is normalized")?;
+        require(
+            matches!(v["interval"].as_str(), Some("day" | "week" | "month")),
+            "usage output interval is normalized",
+        )?;
     }
-    if name == "PriceTariff" && present(v, "contextLowerExclusive") && present(v, "contextUpperInclusive") {
-        let lower = v["contextLowerExclusive"].as_str().and_then(|n| n.parse::<u128>().ok());
-        let upper = v["contextUpperInclusive"].as_str().and_then(|n| n.parse::<u128>().ok());
-        require(matches!((lower, upper), (Some(a), Some(b)) if a < b), "tariff context tier is empty")?;
+    if name == "PriceTariff"
+        && present(v, "contextLowerExclusive")
+        && present(v, "contextUpperInclusive")
+    {
+        let lower = v["contextLowerExclusive"]
+            .as_str()
+            .and_then(|n| n.parse::<u128>().ok());
+        let upper = v["contextUpperInclusive"]
+            .as_str()
+            .and_then(|n| n.parse::<u128>().ok());
+        require(
+            matches!((lower, upper), (Some(a), Some(b)) if a < b),
+            "tariff context tier is empty",
+        )?;
     }
     if name == "UsageCostSnapshot" {
-        require(v["monetaryComplete"] != true || present(v, "amountMicroUsd"), "complete monetary coverage requires a known amount")?;
-        require(v["monetaryComplete"] == true || present(v, "untrackedReason"), "partial monetary coverage requires its reason")?;
+        require(
+            v["monetaryComplete"] != true || present(v, "amountMicroUsd"),
+            "complete monetary coverage requires a known amount",
+        )?;
+        require(
+            v["monetaryComplete"] == true || present(v, "untrackedReason"),
+            "partial monetary coverage requires its reason",
+        )?;
         if matches!(v["priceKind"].as_str(), Some("Unknown" | "Untracked")) {
-            require(v["monetaryComplete"] == false, "unknown or untracked cost cannot claim complete coverage")?;
+            require(
+                v["monetaryComplete"] == false,
+                "unknown or untracked cost cannot claim complete coverage",
+            )?;
         }
         if v["priceKind"] == "Free" {
-            require(v["amountMicroUsd"] == "0" && v["priceOrigin"] == "LocalFree", "free cost needs deliberate local zero classification")?;
+            require(
+                v["amountMicroUsd"] == "0" && v["priceOrigin"] == "LocalFree",
+                "free cost needs deliberate local zero classification",
+            )?;
         }
     }
     if name == "UsageTotals" {
-        let n = |key: &str| v[key].as_str().and_then(|n| n.parse::<u128>().ok()).unwrap_or(0);
-        require(n("trackedMicroUsd") == n("reportedMicroUsd") + n("estimatedMicroUsd"), "tracked totals sum reported and estimated cost only")?;
-        for key in ["localFreeAttempts", "untrackedAttempts", "unknownTailAttempts", "incompleteAttempts", "monetaryIncompleteAttempts"] {
-            require(n(key) <= n("attempts"), "usage coverage exceeds selected attempts")?;
+        let n = |key: &str| {
+            v[key]
+                .as_str()
+                .and_then(|n| n.parse::<u128>().ok())
+                .unwrap_or(0)
+        };
+        require(
+            n("trackedMicroUsd") == n("reportedMicroUsd") + n("estimatedMicroUsd"),
+            "tracked totals sum reported and estimated cost only",
+        )?;
+        for key in [
+            "localFreeAttempts",
+            "untrackedAttempts",
+            "unknownTailAttempts",
+            "incompleteAttempts",
+            "monetaryIncompleteAttempts",
+        ] {
+            require(
+                n(key) <= n("attempts"),
+                "usage coverage exceeds selected attempts",
+            )?;
         }
     }
 
-    if matches!(name, "WorkRecord" | "TaskPatch" | "IssuePatch" | "TaskPlanEntry" | "FeaturePatch" | "FeaturePlanDraft") { work_metadata(v)?; }
-    if name == "WorkRecord" { require(v["kind"] != "Feature" || !present(v, "taskType"), "feature cannot have a card type")?; }
+    if matches!(
+        name,
+        "WorkRecord"
+            | "TaskPatch"
+            | "IssuePatch"
+            | "TaskPlanEntry"
+            | "FeaturePatch"
+            | "FeaturePlanDraft"
+    ) {
+        work_metadata(v)?;
+    }
+    if name == "WorkRecord" {
+        require(
+            v["kind"] != "Feature" || !present(v, "taskType"),
+            "feature cannot have a card type",
+        )?;
+    }
     if name == "KnowledgeReviewItem" {
-        require(v["informational"] == true, "Knowledge review candidates are informational")?;
-        require(v["challenges"].as_array().is_none_or(|items| items.len() <= 3), "review shows at most three open challenges")?;
+        require(
+            v["informational"] == true,
+            "Knowledge review candidates are informational",
+        )?;
+        require(
+            v["challenges"]
+                .as_array()
+                .is_none_or(|items| items.len() <= 3),
+            "review shows at most three open challenges",
+        )?;
     }
     if name == "KnowledgeReviewPage" {
-        require(v["hasMore"] == present(v, "nextCursor"), "review page continuation mismatch")?;
-        require(v["items"].as_array().is_none_or(|items| items.len() <= 50), "review page limit is fifty")?;
+        require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "review page continuation mismatch",
+        )?;
+        require(
+            v["items"].as_array().is_none_or(|items| items.len() <= 50),
+            "review page limit is fifty",
+        )?;
     }
     if name == "ApprovalViewRecord" && v["payload"]["kind"] == "SavedOperation" {
         let v = &v["payload"];
-        require(v["schemaRevision"].as_str().and_then(|n| n.parse::<u16>().ok()).is_some(), "saved operation schema revision exceeds supported range")?;
-        require(v["input"].is_object() && v["input"].get("kind").is_none(), "saved operation input is the closed argument object without operation kind")?;
+        require(
+            v["schemaRevision"]
+                .as_str()
+                .and_then(|n| n.parse::<u16>().ok())
+                .is_some(),
+            "saved operation schema revision exceeds supported range",
+        )?;
+        require(
+            v["input"].is_object() && v["input"].get("kind").is_none(),
+            "saved operation input is the closed argument object without operation kind",
+        )?;
     }
     if name == "HelpSnapshot" {
-        require(v["canGenerate"] == !present(v, "cannotGenerateReason"), "Help generation permission needs an exact refusal reason")?;
+        require(
+            v["canGenerate"] == !present(v, "cannotGenerateReason"),
+            "Help generation permission needs an exact refusal reason",
+        )?;
     }
     if name == "HelpCapabilityMetadata" {
-        require(v["available"] == !present(v, "unavailableReason"), "Help capability availability needs an exact reason")?;
+        require(
+            v["available"] == !present(v, "unavailableReason"),
+            "Help capability availability needs an exact reason",
+        )?;
     }
     if matches!(name, "HelpPassage" | "HelpTopicPage") {
-        require(v["hasMore"] == present(v, "nextCursor"), "Help continuation mismatch")?;
+        require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "Help continuation mismatch",
+        )?;
     }
     if matches!(name, "HelpTopicSummary" | "HelpTopicPage") && v["availability"] != "Available" {
         require(present(v, "reason"), "unavailable Help needs a reason")?;
     }
     if name == "HelpReadView" {
         match v["kind"].as_str() {
-            Some("Available") => require(v["topic"]["availability"] == "Available", "available Help read needs an available topic")?,
-            Some("Unavailable") => require(v["availability"] != "Available", "unavailable Help cannot claim availability")?,
-            _ => {},
+            Some("Available") => require(
+                v["topic"]["availability"] == "Available",
+                "available Help read needs an available topic",
+            )?,
+            Some("Unavailable") => require(
+                v["availability"] != "Available",
+                "unavailable Help cannot claim availability",
+            )?,
+            _ => {}
         }
     }
     eval_record(name, v)?;
@@ -452,51 +861,92 @@ pub fn record(name: &str, v: &Value) -> Result<(), String> {
                 .any(|k| v[k].as_array().is_some_and(|a| !a.is_empty())),
             "empty knowledge batch",
         )?,
-        "DependencyEdge" => require(v["predecessor"] != v["successor"], "task cannot block itself")?,
+        "DependencyEdge" => require(
+            v["predecessor"] != v["successor"],
+            "task cannot block itself",
+        )?,
         "DependencyReplacement" => require(unique(v, "edges"), "duplicate blocking link")?,
         "PendingFeaturePlan" => {
             if present(v, "approval") {
-                require(v["approval"]["state"] != "Approved", "approved draft must be promoted, not remain pending")?;
-                require(v["approval"]["planRevision"] == v["revision"], "pending approval must match the current draft")?;
+                require(
+                    v["approval"]["state"] != "Approved",
+                    "approved draft must be promoted, not remain pending",
+                )?;
+                require(
+                    v["approval"]["planRevision"] == v["revision"],
+                    "pending approval must match the current draft",
+                )?;
             }
         }
         "WorkRecord" => {
-            require(v["kind"] != "Feature" || !present(v, "parentId"), "feature cannot have feature membership")?;
-            require(!present(v, "pendingPlan") || v["kind"] == "Feature", "pending feature plan belongs to a feature")?;
+            require(
+                v["kind"] != "Feature" || !present(v, "parentId"),
+                "feature cannot have feature membership",
+            )?;
+            require(
+                !present(v, "pendingPlan") || v["kind"] == "Feature",
+                "pending feature plan belongs to a feature",
+            )?;
             if v["kind"] == "Feature" && present(v, "approval") {
-                require(present(v, "plan") && v["approval"]["state"] == "Approved", "active feature approval needs its approved plan")?;
+                require(
+                    present(v, "plan") && v["approval"]["state"] == "Approved",
+                    "active feature approval needs its approved plan",
+                )?;
             }
         }
         "ReviewSourceEvidence" if v["state"] == "Completed" => {
-            require(present(v, "completedAt") && v["findingsCoverage"]["state"] == "Complete"
-                && v["findingsCoverage"]["moreGaps"] == false
-                && v["findingsCoverage"]["gaps"].as_array().is_some_and(|a| a.is_empty()),
-                "review completion needs terminal time and complete findings coverage")?;
-            require(v["findingCount"] != "0" || v["zeroFindingsConfirmed"] == true,
-                "zero findings need explicit completion evidence")?;
-            require(v["findingCount"] == "0" || v["zeroFindingsConfirmed"] == false,
-                "nonzero findings cannot claim zero-findings completion")?;
+            require(
+                present(v, "completedAt")
+                    && v["findingsCoverage"]["state"] == "Complete"
+                    && v["findingsCoverage"]["moreGaps"] == false
+                    && v["findingsCoverage"]["gaps"]
+                        .as_array()
+                        .is_some_and(|a| a.is_empty()),
+                "review completion needs terminal time and complete findings coverage",
+            )?;
+            require(
+                v["findingCount"] != "0" || v["zeroFindingsConfirmed"] == true,
+                "zero findings need explicit completion evidence",
+            )?;
+            require(
+                v["findingCount"] == "0" || v["zeroFindingsConfirmed"] == false,
+                "nonzero findings cannot claim zero-findings completion",
+            )?;
         }
         "LocalReviewTarget" => {
-            let diffs = v["diffs"].as_array().ok_or("local review requires exact diffs")?;
+            let diffs = v["diffs"]
+                .as_array()
+                .ok_or("local review requires exact diffs")?;
             let mut repositories = std::collections::HashSet::new();
-            require(diffs.iter().any(|diff| diff["base"] != diff["head"]) && diffs.iter().all(|diff| {
-                diff["repositoryId"].as_str().is_some_and(|id| repositories.insert(id))
-                    && diff["base"]["format"] == diff["head"]["format"]
-            }), "local review needs one exact base/head per repository and at least one changed repository")?;
+            require(
+                diffs.iter().any(|diff| diff["base"] != diff["head"])
+                    && diffs.iter().all(|diff| {
+                        diff["repositoryId"]
+                            .as_str()
+                            .is_some_and(|id| repositories.insert(id))
+                            && diff["base"]["format"] == diff["head"]["format"]
+                    }),
+                "local review needs one exact base/head per repository and at least one changed repository",
+            )?;
         }
         "LocalReviewEvidence" if v["state"] == "Completed" => {
-            require(present(v, "reviewerActorId") && present(v, "reviewerSessionId")
-                && present(v, "completedAt") && present(v, "report"),
-                "local review completion needs the independent session and its report")?;
+            require(
+                present(v, "reviewerActorId")
+                    && present(v, "reviewerSessionId")
+                    && present(v, "completedAt")
+                    && present(v, "report"),
+                "local review completion needs the independent session and its report",
+            )?;
         }
         "ReviewRecord" if v["state"] == "Ready" => {
             require(
-                v["localReview"]["state"] == "Completed" || v["sources"].as_array().is_some_and(|sources| {
-                    sources.iter().any(|source| {
-                        source["state"] == "Completed" && source["headDigest"] == v["headDigest"]
-                    })
-                }),
+                v["localReview"]["state"] == "Completed"
+                    || v["sources"].as_array().is_some_and(|sources| {
+                        sources.iter().any(|source| {
+                            source["state"] == "Completed"
+                                && source["headDigest"] == v["headDigest"]
+                        })
+                    }),
                 "ready review needs completed source evidence for the exact diff or head",
             )?;
         }
@@ -509,29 +959,79 @@ pub fn record(name: &str, v: &Value) -> Result<(), String> {
             "environment needs value or credential reference",
         )?,
         "PurgedReceiptOutcome" => {
-            require(v["originalDecision"] != "Accepted" || present(v,"operationId"), "accepted purged receipt needs its original operation")?;
-            require(v["originalDecision"] == "Refused" || !present(v,"originalFaultCode"), "only an originally refused receipt carries a fault code")?;
+            require(
+                v["originalDecision"] != "Accepted" || present(v, "operationId"),
+                "accepted purged receipt needs its original operation",
+            )?;
+            require(
+                v["originalDecision"] == "Refused" || !present(v, "originalFaultCode"),
+                "only an originally refused receipt carries a fault code",
+            )?;
         }
-        "ProjectPurgeEntryPage" => require(v["hasMore"] == present(v,"nextCursor"),"purge page continuation mismatch")?,
+        "ProjectPurgeEntryPage" => require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "purge page continuation mismatch",
+        )?,
         "ProjectPurgeManifest" => {
-            require(v["phase"] != "Complete" || v["pendingEffects"] == "0", "complete purge has no pending effects")?;
-            require(v["phase"] != "Complete" || !present(v,"errorCode"), "complete purge has no unresolved failure")?;
-            require(v["phase"] != "Held" || present(v,"errorCode"), "held purge needs its actual failure code")?;
-            require(!matches!(v["phase"].as_str(),Some("RemovingBytes"|"Held"|"Complete")) || present(v,"operationId"), "committed purge needs durable operation identity")?;
+            require(
+                v["phase"] != "Complete" || v["pendingEffects"] == "0",
+                "complete purge has no pending effects",
+            )?;
+            require(
+                v["phase"] != "Complete" || !present(v, "errorCode"),
+                "complete purge has no unresolved failure",
+            )?;
+            require(
+                v["phase"] != "Held" || present(v, "errorCode"),
+                "held purge needs its actual failure code",
+            )?;
+            require(
+                !matches!(
+                    v["phase"].as_str(),
+                    Some("RemovingBytes" | "Held" | "Complete")
+                ) || present(v, "operationId"),
+                "committed purge needs durable operation identity",
+            )?;
         }
         "ReceiptObservation" => {
             let recorded = v["state"] == "Recorded";
-            let purged = present(v,"purged");
-            require(!purged || recorded,"only an originally committed receipt can be purged")?;
-            require(!recorded || ["commandId","committedSequence"].iter().all(|k|present(v,k)),"recorded receipt needs its committed identity")?;
-            require(!recorded || purged || ["replyArtifact","replySchema"].iter().all(|k|present(v,k)),"recorded receipt needs durable typed reply or explicit purged outcome")?;
-            require(recorded && !purged || !present(v,"replyArtifact") && !present(v,"replySchema"),"unrecorded/purged receipt cannot claim reply content")?;
+            let purged = present(v, "purged");
+            require(
+                !purged || recorded,
+                "only an originally committed receipt can be purged",
+            )?;
+            require(
+                !recorded
+                    || ["commandId", "committedSequence"]
+                        .iter()
+                        .all(|k| present(v, k)),
+                "recorded receipt needs its committed identity",
+            )?;
+            require(
+                !recorded
+                    || purged
+                    || ["replyArtifact", "replySchema"]
+                        .iter()
+                        .all(|k| present(v, k)),
+                "recorded receipt needs durable typed reply or explicit purged outcome",
+            )?;
+            require(
+                recorded && !purged || !present(v, "replyArtifact") && !present(v, "replySchema"),
+                "unrecorded/purged receipt cannot claim reply content",
+            )?;
             if purged {
-                for key in ["commandId","committedSequence","operationId"] {
-                    require(v.get(key)==v["purged"].get(key),"purged receipt identity mismatch")?;
+                for key in ["commandId", "committedSequence", "operationId"] {
+                    require(
+                        v.get(key) == v["purged"].get(key),
+                        "purged receipt identity mismatch",
+                    )?;
                 }
             }
         }
+        "ImportedWorkEvidencePage" => require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "imported evidence page continuation mismatch",
+        )?,
         "DiagnosticPage" | "KnowledgeSearchPage" => require(
             v["hasMore"] == present(v, "nextCursor"),
             "page continuation mismatch",
@@ -601,11 +1101,14 @@ pub fn record(name: &str, v: &Value) -> Result<(), String> {
         )?,
         // A recorded redirect is a 3xx answer; a fetched document's final answer is 2xx.
         "WebRedirect" => require(
-            v["status"].as_i64().is_some_and(|s| (300..=399).contains(&s)),
+            v["status"]
+                .as_i64()
+                .is_some_and(|s| (300..=399).contains(&s)),
             "a redirect hop is a 3xx answer",
         )?,
         "WebDocument" => require(
-            v.get("status").is_none_or(|s| s.as_i64().is_some_and(|s| (200..=299).contains(&s))),
+            v.get("status")
+                .is_none_or(|s| s.as_i64().is_some_and(|s| (200..=299).contains(&s))),
             "a fetched document is a 2xx answer",
         )?,
         "DecisionQuestion" => {}
@@ -628,56 +1131,119 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
         )?;
     }
 
-    if op == "projects.purge" { require(v["confirm"] == true,"permanent purge needs explicit confirmation")?; }
+    if op == "projects.purge" {
+        require(
+            v["confirm"] == true,
+            "permanent purge needs explicit confirmation",
+        )?;
+    }
 
     if op == "router.configure" && v["action"]["kind"] == "CreateEmbeddingSpace" {
-        require(v["action"]["dimensions"].as_str().and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| (1..=65536).contains(&n)), "embedding dimensions are 1..65536")?;
+        require(
+            v["action"]["dimensions"]
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|n| (1..=65536).contains(&n)),
+            "embedding dimensions are 1..65536",
+        )?;
     }
 
-    if op.starts_with("conventions.") { convention_input(op, v)?; }
-    if op=="repositories.nodes" {require(present(v,"views")!=present(v,"current")&&v.get("current").is_none_or(|v|v==true),"repository nodes requires explicit or current views")?;}
+    if op.starts_with("conventions.") {
+        convention_input(op, v)?;
+    }
+    if op == "repositories.nodes" {
+        require(
+            present(v, "views") != present(v, "current")
+                && v.get("current").is_none_or(|v| v == true),
+            "repository nodes requires explicit or current views",
+        )?;
+    }
 
     if op == "help.read" && present(v, "maxChars") {
-        require(v["maxChars"].as_str().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| (1..=65536).contains(&n)), "Help passage limit is 1..65536 characters")?;
+        require(
+            v["maxChars"]
+                .as_str()
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| (1..=65536).contains(&n)),
+            "Help passage limit is 1..65536 characters",
+        )?;
     }
     if op == "help.topic_for_screen" {
-        require(present(v, "capabilityRevision") != present(v, "current"), "Help screen query needs exactly one revision selector")?;
+        require(
+            present(v, "capabilityRevision") != present(v, "current"),
+            "Help screen query needs exactly one revision selector",
+        )?;
     }
     if op == "help.topic_for_screen" && present(v, "current") {
         require(v["current"] == true, "Help current selector must be true")?;
     }
 
-
     if op == "features.edit_plan" && present(v, "clearBudgetProposal") {
-        require(v["clearBudgetProposal"] == true && !present(v, "budget"), "clearBudgetProposal must be true and excludes budget")?;
+        require(
+            v["clearBudgetProposal"] == true && !present(v, "budget"),
+            "clearBudgetProposal must be true and excludes budget",
+        )?;
     }
     if op == "router.price_override" {
-        require(present(v, "price") != present(v, "change"), "override requires exactly one legacy price or explicit change")?;
+        require(
+            present(v, "price") != present(v, "change"),
+            "override requires exactly one legacy price or explicit change",
+        )?;
     }
     if op == "router.usage" {
         if let Some(interval) = v["interval"].as_str() {
-            require(matches!(interval.trim().to_ascii_lowercase().as_str(), "" | "auto" | "day" | "week" | "month"), "usage interval must be auto/day/week/month")?;
+            require(
+                matches!(
+                    interval.trim().to_ascii_lowercase().as_str(),
+                    "" | "auto" | "day" | "week" | "month"
+                ),
+                "usage interval must be auto/day/week/month",
+            )?;
         }
         for key in ["user", "provider", "model", "tool"] {
-            require(v[key].as_str().is_none_or(|s| s.trim().chars().count() <= 65536), "usage filter exceeds its output bound")?;
+            require(
+                v[key]
+                    .as_str()
+                    .is_none_or(|s| s.trim().chars().count() <= 65536),
+                "usage filter exceeds its output bound",
+            )?;
         }
         if present(v, "startMs") && present(v, "endMs") {
             let start = v["startMs"].as_str().and_then(|n| n.parse::<i128>().ok());
             let end = v["endMs"].as_str().and_then(|n| n.parse::<i128>().ok());
-            require(matches!((start, end), (Some(a), Some(b)) if a < b), "usage start must precede exclusive end")?;
+            require(
+                matches!((start, end), (Some(a), Some(b)) if a < b),
+                "usage start must precede exclusive end",
+            )?;
         }
     }
 
     if op == "approvals.propose" && v["payload"]["kind"] == "SavedOperation" {
         let saved = &v["payload"];
-        require(saved["schemaRevision"].as_str().and_then(|n| n.parse::<u16>().ok()).is_some(), "saved operation schema revision exceeds supported range")?;
-        require(saved["input"].is_object() && saved["input"].get("kind").is_none(), "saved operation input is the closed argument object without operation kind")?;
+        require(
+            saved["schemaRevision"]
+                .as_str()
+                .and_then(|n| n.parse::<u16>().ok())
+                .is_some(),
+            "saved operation schema revision exceeds supported range",
+        )?;
+        require(
+            saved["input"].is_object() && saved["input"].get("kind").is_none(),
+            "saved operation input is the closed argument object without operation kind",
+        )?;
     }
     if op == "approvals.review_queue" {
-        require(v["page"]["limit"].as_u64().is_none_or(|limit| limit <= 50), "review queue limit is fifty")?;
+        require(
+            v["page"]["limit"].as_u64().is_none_or(|limit| limit <= 50),
+            "review queue limit is fifty",
+        )?;
     }
-    if matches!(op, "tasks.create" | "issues.create") { work_metadata(v)?; }
-    if op == "features.create" && v["creation"]["kind"] == "Single" { work_metadata(&v["creation"])?; }
+    if matches!(op, "tasks.create" | "issues.create") {
+        work_metadata(v)?;
+    }
+    if op == "features.create" && v["creation"]["kind"] == "Single" {
+        work_metadata(&v["creation"])?;
+    }
     for k in [
         "repositoryIds",
         "orderedWorkIds",
@@ -690,12 +1256,16 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
         require(unique(v, k), "duplicate identity in set")?
     }
     if op == "knowledge.delete_by_source" {
-        require(present(v, "sourceId") != present(v, "sourceLabel"),
-            "cleanup names exactly one source selector")?;
+        require(
+            present(v, "sourceId") != present(v, "sourceLabel"),
+            "cleanup names exactly one source selector",
+        )?;
     }
     if op == "knowledge.diagnostics" {
-        require(!(present(v, "sourceId") && present(v, "sourceLabel")),
-            "cleanup names at most one source selector")?;
+        require(
+            !(present(v, "sourceId") && present(v, "sourceLabel")),
+            "cleanup names at most one source selector",
+        )?;
     }
     if op == "history.tool_usage" {
         // Exactly one scope: a root, or (revision 2) a project or the workspace spelled `true`.
@@ -709,13 +1279,26 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
         )?
     }
     if op == "watch.create" {
-        let sources = ["process", "probe", "timer", "file", "github", "attachedProcess", "assignmentId"]
-            .iter()
-            .filter(|k| present(v, k))
-            .count();
+        let sources = [
+            "process",
+            "probe",
+            "timer",
+            "file",
+            "github",
+            "attachedProcess",
+            "assignmentId",
+        ]
+        .iter()
+        .filter(|k| present(v, k))
+        .count();
         require(sources == 1, "a watcher names exactly one source")?;
         require(
-            !present(v, "maxLifetimeMs") || present(v, "probe") || present(v, "file") || present(v, "attachedProcess") || present(v, "github") || present(v, "assignmentId"),
+            !present(v, "maxLifetimeMs")
+                || present(v, "probe")
+                || present(v, "file")
+                || present(v, "attachedProcess")
+                || present(v, "github")
+                || present(v, "assignmentId"),
             "only a polling watcher takes a maximum lifetime",
         )?;
         require(
@@ -728,7 +1311,10 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
         )?;
         require(
             !present(v, "tailBytes")
-                || (!present(v, "timer") && !present(v, "attachedProcess") && !present(v, "assignmentId") && !present(v, "github")),
+                || (!present(v, "timer")
+                    && !present(v, "attachedProcess")
+                    && !present(v, "assignmentId")
+                    && !present(v, "github")),
             "timer, attached process assignment and GitHub watchers have no output tail",
         )?;
     }
@@ -784,7 +1370,10 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
         )?,
         "tasks.dependency_links" => {
             if let Some(edges) = v["replacement"]["edges"].as_array() {
-                require(edges.iter().all(|edge| edge["successor"] == v["taskId"]), "replacement may only change target task prerequisites")?;
+                require(
+                    edges.iter().all(|edge| edge["successor"] == v["taskId"]),
+                    "replacement may only change target task prerequisites",
+                )?;
             }
         }
         "tasks.assign" => require(
@@ -851,9 +1440,11 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
         "dreaming.settings" if v.get("config").is_some() => {
             let config = &v["config"];
             let in_range = |key: &str, min: u64, max: u64| {
-                !present(config, key) || config[key].as_str()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .is_some_and(|value| (min..=max).contains(&value))
+                !present(config, key)
+                    || config[key]
+                        .as_str()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .is_some_and(|value| (min..=max).contains(&value))
             };
             require(
                 in_range("minimumIntervalMs", 0, 31_536_000_000)
@@ -864,7 +1455,8 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
             )?;
         }
         "dreaming.propose" => require(
-            ["evidence", "rationale", "prevalence"].into_iter()
+            ["evidence", "rationale", "prevalence"]
+                .into_iter()
                 .all(|field| present(v, "change") == present(v, field)),
             "a typed proposal requires its evidence, and vice versa",
         )?,
@@ -925,44 +1517,75 @@ pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
         if let Some(entries) = v["entries"].as_array() {
             for entry in entries {
                 let key = entry["key"].as_str().unwrap_or("");
-                if key == "github.issueTriageIntervalSeconds" || key == "reviews.automationWaitSeconds" {
-                    require(entry["value"]["value"].as_u64().is_some_and(|n| n > 0 && n <= i64::MAX as u64),
-                        "interval must be a positive signed-64 integer")?;
+                if key == "github.issueTriageIntervalSeconds"
+                    || key == "reviews.automationWaitSeconds"
+                {
+                    require(
+                        entry["value"]["value"]
+                            .as_u64()
+                            .is_some_and(|n| n > 0 && n <= i64::MAX as u64),
+                        "interval must be a positive signed-64 integer",
+                    )?;
                     if key == "github.issueTriageIntervalSeconds" {
-                        require(v["scope"]["kind"] == "Workspace", "triage interval is app-wide only")?;
+                        require(
+                            v["scope"]["kind"] == "Workspace",
+                            "triage interval is app-wide only",
+                        )?;
                     }
                 }
             }
         }
     }
-    if op.starts_with("maintenance.") && v["previewOnly"] == false {
+    if op.starts_with("maintenance.prune_") {
+        let preview = v["previewOnly"] == true;
         require(
-            present(v, "previewId") && present(v, "expectedRevision"),
-            "prune needs exact preview and revision",
-        )?
+            present(v, "previewId") != preview && present(v, "expectedRevision") != preview,
+            "prune confirmation requires exactly a preview and revision",
+        )?;
+    }
+    if op == "maintenance.scheduled_prune" && v["target"] == "Diagnostics" {
+        require(
+            !present(v, "retentionDays"),
+            "diagnostics use the current retention setting",
+        )?;
     }
     Ok(())
 }
 
 pub fn result(op: &str, v: &Value) -> Result<(), String> {
     let value = &v["value"];
+    let retention_kind = match op {
+        "maintenance.prune_diagnostics" => Some("Diagnostics"),
+        "maintenance.prune_index_runs" => Some("IndexRuns"),
+        "maintenance.prune_messages" => Some("Messages"),
+        "maintenance.prune_sessions" => Some("Sessions"),
+        _ => None,
+    };
+    if let Some(kind) = retention_kind {
+        require(
+            value["kind"] == kind,
+            "retention result must match its selected operation",
+        )?;
+    }
     if op.starts_with("code.") && op != "code.set_trust" || op == "repositories.nodes" {
         let kind = value["result"]["kind"].as_str().unwrap_or("");
         let allowed = match op {
-            "code.source"|"code.snippet"=>matches!(kind,"Source"|"SourceText"),
-            "code.graph_schema"=>matches!(kind,"Schema"|"SchemaDetails"),
-            "code.graph_scope_status"=>matches!(kind,"ScopeStatus"|"ScopeDetails"),
-            "code.search"=>matches!(kind,"Nodes"|"Graph"|"CodeSearch"),
-            "code.architecture"=>matches!(kind,"Nodes"|"Graph"|"Architecture"),
-            "code.overview"=>matches!(kind,"Nodes"|"Graph"|"RepositoryOverview"),
-            "code.nodes_by_file"|"repositories.nodes"=>matches!(kind,"Nodes"|"Graph"|"CodeNodes"),
-            "code.node_detail"=>matches!(kind,"Nodes"|"Graph"|"NodeDetail"),
-            "code.impact"|"code.file_impact"=>matches!(kind,"Nodes"|"Graph"|"Impact"),
-            "code.call_path"=>matches!(kind,"Nodes"|"Graph"|"CallTrace"),
-            "code.data_lineage"=>matches!(kind,"Nodes"|"Graph"|"Lineage"),
-            "code.consumers"|"code.publishers"=>matches!(kind,"Nodes"|"Graph"|"Related"),
-            "code.repository_dependencies"=>matches!(kind,"Nodes"|"Graph"|"Dependencies"),
-            _=>matches!(kind,"Nodes"|"Graph"|"CodeGraph"),
+            "code.source" | "code.snippet" => matches!(kind, "Source" | "SourceText"),
+            "code.graph_schema" => matches!(kind, "Schema" | "SchemaDetails"),
+            "code.graph_scope_status" => matches!(kind, "ScopeStatus" | "ScopeDetails"),
+            "code.search" => matches!(kind, "Nodes" | "Graph" | "CodeSearch"),
+            "code.architecture" => matches!(kind, "Nodes" | "Graph" | "Architecture"),
+            "code.overview" => matches!(kind, "Nodes" | "Graph" | "RepositoryOverview"),
+            "code.nodes_by_file" | "repositories.nodes" => {
+                matches!(kind, "Nodes" | "Graph" | "CodeNodes")
+            }
+            "code.node_detail" => matches!(kind, "Nodes" | "Graph" | "NodeDetail"),
+            "code.impact" | "code.file_impact" => matches!(kind, "Nodes" | "Graph" | "Impact"),
+            "code.call_path" => matches!(kind, "Nodes" | "Graph" | "CallTrace"),
+            "code.data_lineage" => matches!(kind, "Nodes" | "Graph" | "Lineage"),
+            "code.consumers" | "code.publishers" => matches!(kind, "Nodes" | "Graph" | "Related"),
+            "code.repository_dependencies" => matches!(kind, "Nodes" | "Graph" | "Dependencies"),
+            _ => matches!(kind, "Nodes" | "Graph" | "CodeGraph"),
         };
         require(
             allowed,
@@ -978,12 +1601,20 @@ pub fn result(op: &str, v: &Value) -> Result<(), String> {
     };
     if let Some(expected) = expected {
         if let Some(kind) = value.get("kind") {
-            require(kind == expected || expected == "TaskOrIssue" && (kind == "Task" || kind == "Issue"), "work kind does not match operation")?
+            require(
+                kind == expected
+                    || expected == "TaskOrIssue" && (kind == "Task" || kind == "Issue"),
+                "work kind does not match operation",
+            )?
         }
         if let Some(items) = value["items"].as_array() {
             for x in items {
                 if let Some(kind) = x.get("kind") {
-                    require(kind == expected || expected == "TaskOrIssue" && (kind == "Task" || kind == "Issue"), "work list kind does not match operation")?
+                    require(
+                        kind == expected
+                            || expected == "TaskOrIssue" && (kind == "Task" || kind == "Issue"),
+                        "work list kind does not match operation",
+                    )?
                 }
             }
         }
@@ -1056,11 +1687,16 @@ fn eval_record(name: &str, v: &Value) -> Result<(), String> {
         )?;
     }
     if name == "EvalReportPage" {
-        require(v["hasMore"] == present(v, "nextCursor"), "eval page continuation mismatch")?;
+        require(
+            v["hasMore"] == present(v, "nextCursor"),
+            "eval page continuation mismatch",
+        )?;
     }
     if name == "EvalSuiteSnapshot" {
-        require(serde_json::to_vec(v).map_err(|e| e.to_string())?.len() <= 64 * 1024,
-            "eval suite snapshot exceeds 64 KiB")?;
+        require(
+            serde_json::to_vec(v).map_err(|e| e.to_string())?.len() <= 64 * 1024,
+            "eval suite snapshot exceeds 64 KiB",
+        )?;
         let checks = v["checks"].as_array().ok_or("missing eval checks")?;
         let mut seen = std::collections::HashSet::new();
         require(
@@ -1072,10 +1708,18 @@ fn eval_record(name: &str, v: &Value) -> Result<(), String> {
 }
 
 fn work_metadata(v: &Value) -> Result<(), String> {
-    require(!(present(v, "taskType") && v["clearTaskType"] == true), "task type cannot be set and cleared together")?;
+    require(
+        !(present(v, "taskType") && v["clearTaskType"] == true),
+        "task type cannot be set and cleared together",
+    )?;
     if let Some(labels) = v["labels"].as_array() {
         require(unique(v, "labels"), "duplicate work label")?;
-        require(labels.iter().all(|s| s.as_str().is_some_and(|s| !s.trim().is_empty())), "empty work label")?;
+        require(
+            labels
+                .iter()
+                .all(|s| s.as_str().is_some_and(|s| !s.trim().is_empty())),
+            "empty work label",
+        )?;
     }
     Ok(())
 }

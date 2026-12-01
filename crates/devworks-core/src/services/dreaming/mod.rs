@@ -156,10 +156,10 @@ impl DreamingService {
         }
         let result = match input {
             ops::Input::SettingsCommand(input) => {
-                self.save_settings(tx, ctx, command.schema_revision().0, input)
+                self.save_settings(tx, ctx, command.shape_revision().0, input)
             }
             ops::Input::InstructionsCommand(input) => self.save_instructions(tx, ctx, input),
-            ops::Input::Revert(input) => self.revert(tx, ctx, command.schema_revision().0, input),
+            ops::Input::Revert(input) => self.revert(tx, ctx, command.shape_revision().0, input),
             ops::Input::Propose(input) => self.propose(tx, ctx, input),
             ops::Input::Review(input) => self.review(tx, ctx, input),
             _ => Err(Refusal::new(DomainErrorCode::UnsupportedCapability, "dreaming", None).into()),

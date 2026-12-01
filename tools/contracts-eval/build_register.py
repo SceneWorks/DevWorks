@@ -4,7 +4,7 @@ import datetime
 import hashlib
 import json
 from pathlib import Path
-from domain_spec import OPS, LEGACY_RESULTS, FAMILY_RULES, REVISIONS
+from domain_spec import OPS, LEGACY_RESULTS, FAMILY_RULES, ALIASES, all_revisions, alias_entry
 ROOT=Path(__file__).resolve().parents[2]
 p=argparse.ArgumentParser();p.add_argument('--date',default=datetime.date.today().isoformat(),help='Report date (default: the run date)');DATE=p.parse_args().date
 D=ROOT/'docs/architecture'
@@ -62,11 +62,26 @@ def revision_doc(base,revision):
         if (D/'contracts'/f'{base}.r{k}.schema.json').exists(): return f'{base}.r{k}.schema.json'
     return base+'.schema.json'
 def revisions(name,schema,modes):
-    return [{'revision':r,'inputSchema':revision_doc(schema,r),'resultSchema':revision_doc('operation-result',r),
-             'queryReplySchema':revision_doc('domain-query-reply',r) if 'Query' in modes else None,
-             'commandReplySchema':revision_doc('domain-command-reply',r) if 'Command' in modes else None,
-             'completionSchema':revision_doc('operation-completion',r) if 'Command' in modes else None}
-            for r in REVISIONS.get(name,[1])]
+    def documents(wire):
+        shape = ALIASES.get(name, {}).get(wire)
+        def binding(base):
+            if shape is not None and (base == 'domain-request' or base in {
+                'operation-result', 'domain-query-reply', 'domain-command-reply', 'operation-completion',
+            }):
+                file = alias_entry(base, wire, shape) + '.schema.json'
+                assert (D/'contracts'/file).exists(), file
+                return file
+            return revision_doc(base, wire)
+        return {
+            'revision': wire,
+            **({'shapeRevision': shape} if shape is not None else {}),
+            'inputSchema': binding(schema),
+            'resultSchema': binding('operation-result'),
+            'queryReplySchema': binding('domain-query-reply') if 'Query' in modes else None,
+            'commandReplySchema': binding('domain-command-reply') if 'Command' in modes else None,
+            'completionSchema': binding('operation-completion') if 'Command' in modes else None,
+        }
+    return [documents(wire) for wire in all_revisions(name)]
 entries=[]
 for f in CATALOG['families']:
     ops=[]
@@ -91,7 +106,33 @@ for f in CATALOG['families']:
     entries.append({'family':f['family'],'owner':f['owner'],'effectAndAuthority':f['effectAndAuthority'],'operations':ops})
 all_names=[o['operation'] for f in entries for o in f['operations']]
 assert len(all_names)==len(set(all_names));assert set(BINDINGS)<=set(all_names)
-(D/'contracts/family-coverage.json').write_text(json.dumps({'status':'All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage','date':DATE,'catalogSha256':hashlib.sha256((D/'devworks-capability-catalog.json').read_bytes()).hexdigest(),'familyCount':len(entries),'operationCount':len(all_names),'concreteInputCandidates':len(BINDINGS),'domainInputsPending':len(all_names)-len(BINDINGS),'families':entries},indent=2)+'\n')
+surface_file = D / 'validation' / 'native-surfaces.json'
+surface_register = json.loads(surface_file.read_text())
+surfaced_operations = surface_register['operations']
+assert set(surfaced_operations) == set(all_names), 'Native surface evidence must cover the catalog'
+registered = [record for record in surfaced_operations.values() if record['registered']]
+surface_counts = {
+    'catalogOperations': len(surfaced_operations),
+    'registeredOperations': len(registered),
+    'operationsWithAgentTools': sum(bool(record.get('agentTools')) for record in registered),
+    'selectedAgentModes': sum(len(record.get('agentTools', {})) for record in registered),
+    'inboundMcpOperationsQualifiedSeparately': sum(
+        name.startswith('mcp_server.') and not record['registered']
+        for name, record in surfaced_operations.items()
+    ),
+}
+assert surface_counts == surface_register['counts'], 'Native surface evidence counts changed'
+for family in entries:
+    for operation in family['operations']:
+        operation['nativeSurface'] = surfaced_operations[operation['operation']]
+surface_evidence = {
+    'file': '../validation/native-surfaces.json',
+    'compositionCommit': surface_register['compositionCommit'],
+    'surfaceSourceCommit': surface_register['surfaceSourceCommit'],
+    'counts': surface_counts,
+    'analysisToolAliases': surface_register['analysisToolAliases'],
+}
+(D/'contracts/family-coverage.json').write_text(json.dumps({'status':'All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage','date':DATE,'catalogSha256':hashlib.sha256((D/'devworks-capability-catalog.json').read_bytes()).hexdigest(),'familyCount':len(entries),'operationCount':len(all_names),'concreteInputCandidates':len(BINDINGS),'domainInputsPending':len(all_names)-len(BINDINGS),'nativeSurfaceEvidence':surface_evidence,'families':entries},indent=2)+'\n')
 files=[{'file':p.name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted((D/'contracts').glob('*.schema.json'))]
 (D/'contracts/manifest.json').write_text(json.dumps({'contract':'1.0-draft.1','date':DATE,'status':'Adopted architecture candidate; not public SDK v1, production service or platform proof','schemaSource':'../../../tools/contracts-eval/src/lib.rs','schemaSources':['../../../tools/contracts-eval/src/lib.rs','../../../tools/contracts-eval/src/provider.rs','../../../tools/contracts-eval/src/package.rs','../../../tools/contracts-eval/src/data_delivery.rs','../../../tools/contracts-eval/src/domain_generated.rs','../../../tools/contracts-eval/src/domain_support.rs','../../../tools/contracts-eval/src/domain_rules.rs','../../../tools/contracts-eval/domain_spec.py','../../../tools/contracts-eval/domain-spec.json','../../../tools/contracts-eval/versioned_result.py','../../../tools/contracts-eval/variant_revision.py','../../../tools/contracts-eval/input_alternatives.py'],'schemas':files,'fixtures':'fixtures.json','fixtureSets':['fixtures.json','provider-package-fixtures.json','data-delivery-fixtures.json','domain-fixtures.json'],'scenarioSets':['provider-package-scenarios.json'],'operationCoverage':'family-coverage.json','notes':['Schema checks structural constraints; typed decoding checks signed-64 range and cross-field consistency.','Authority, relationships, current eligibility and receipt/dispatch transitions remain application service obligations.','All registered operations now have concrete input/result candidates and explicit mode, authority, effect and recovery metadata. New query/command/completion envelopes coexist with earlier specialized candidate replies; no published SDK compatibility or production behavior claimed. Selection constraints must be applied before dispatch and before result publication.','Each operation lists the schema revisions it negotiates (schemaRevisions). A request names one with the optional envelope member schemaRevision (absent means 1); <name>.rN.schema.json documents the shape at revision N and later and base documents are revision 1. Members introduced at N carry x-since N.']},indent=2)+'\n')
 print(json.dumps({'families':len(entries),'catalogOperations':len(all_names),'concreteInputs':len(BINDINGS),'pendingDomainInputs':len(all_names)-len(BINDINGS),'schemas':len(files)}))

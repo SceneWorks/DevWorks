@@ -33,6 +33,24 @@
     ]
   },
   {
+    "id": "work-imports",
+    "title": "Import selected CodeGraph work and history",
+    "file": "topics/work-imports.md",
+    "screenIds": [],
+    "settingsSections": [],
+    "relatedCapabilityIds": [
+      "imports.preview",
+      "imports.configure",
+      "imports.apply",
+      "imports.runs",
+      "imports.inspect",
+      "imports.settings",
+      "imports.history",
+      "imports.cancel",
+      "imports.sync"
+    ]
+  },
+  {
     "id": "projects",
     "title": "Projects, archives, and deletion",
     "file": "topics/projects.md",
@@ -242,6 +260,7 @@
     ],
     "settingsSections": [],
     "relatedCapabilityIds": [
+      "maintenance.scheduled_prune",
       "jobs.list",
       "jobs.create",
       "jobs.edit",
@@ -439,7 +458,22 @@
     "file": "topics/storage-lifecycle.md",
     "screenIds": [],
     "settingsSections": [],
-    "relatedCapabilityIds": []
+    "relatedCapabilityIds": [
+      "workspace.backup",
+      "workspace.restore",
+      "workspace.migrate"
+    ]
+  },
+  {
+    "id": "app-updates",
+    "title": "App updates and restart",
+    "file": "topics/app-updates.md",
+    "screenIds": [],
+    "settingsSections": [],
+    "relatedCapabilityIds": [
+      "workspace.update_status",
+      "workspace.approve_install"
+    ]
   },
   {
     "id": "diagnostics",
@@ -664,6 +698,12 @@
       "settings-Storage"
     ],
     "relatedCapabilityIds": [
+      "maintenance.inspect",
+      "maintenance.prune_diagnostics",
+      "maintenance.prune_index_runs",
+      "maintenance.prune_messages",
+      "maintenance.prune_sessions",
+      "maintenance.cancel",
       "settings.read_effective",
       "settings.validate",
       "settings.save_revision",

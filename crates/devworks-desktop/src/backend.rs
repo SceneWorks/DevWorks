@@ -122,6 +122,90 @@ pub trait Backend: Send + Sync {
     > {
         Ok(None)
     }
+    fn update_status(&self) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn poll_updates(&self, _manual: bool) -> Result<(), String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn cancel_update_download(&self) {}
+    fn set_update_channel(
+        &self,
+        _channel: devworks_core::protocol::records::UpdateChannel,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn approve_app_update(
+        &self,
+        _frame: &[u8],
+        _proposal: &Id,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn workspace_archive_command(
+        &self,
+        operation: &str,
+        frame: &[u8],
+        _received: ControlEpoch,
+    ) -> CommandOutcome {
+        self.command(operation, frame)
+    }
+    fn workspace_backup_folder(
+        &self,
+        _path: &Path,
+        _received: ControlEpoch,
+    ) -> Result<(Id, i64), String> {
+        Err("Workspace backup is unavailable.".into())
+    }
+    fn workspace_restore_plan(
+        &self,
+        _path: &Path,
+        _received: ControlEpoch,
+        _cancel: &devworks_core::ports::storage::Cancellation,
+    ) -> Result<devworks_core::ports::storage::StoredWorkspaceArchive, String> {
+        Err("Workspace restore is unavailable.".into())
+    }
+    fn workspace_migration_plan(
+        &self,
+        _received: ControlEpoch,
+    ) -> Result<devworks_core::ports::storage::StoredWorkspaceArchive, String> {
+        Err("Workspace migration check is unavailable.".into())
+    }
+    fn cancel_workspace_archive(
+        &self,
+        _id: &Id,
+        _revision: i64,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Workspace archive cancellation is unavailable.".into())
+    }
+    fn observe_archived_workspace_git(
+        &self,
+        _id: i64,
+        _received: ControlEpoch,
+    ) -> Result<bool, String> {
+        Err("Archived Git observation is unavailable.".into())
+    }
+    fn observe_archived_workspace_export(
+        &self,
+        _id: i64,
+        _path: &Path,
+        _received: ControlEpoch,
+    ) -> Result<bool, String> {
+        Err("Archived export observation is unavailable.".into())
+    }
+    fn workspace_archive_status(&self) -> Result<crate::settings_screen::archives::Status, String> {
+        Err("Workspace archive status is unavailable.".into())
+    }
+    fn request_workspace_restore_shutdown(
+        &self,
+        _proposal: &Id,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Workspace restore is unavailable.".into())
+    }
     /// Scoped completion of a journaled desktop input; injection alone is not a test assertion.
     fn desktop_completion(
         &self,
@@ -137,6 +221,10 @@ pub trait Backend: Send + Sync {
     /// could have produced the click. Unknown here: treated as held.
     fn control_epoch(&self) -> ControlEpoch {
         ControlEpoch::UNKNOWN
+    }
+    /// The database restore epoch that owns this workspace's pending desktop requests.
+    fn workspace_restore_epoch(&self) -> i64 {
+        0
     }
     fn systemone_completion(
         &self,
@@ -327,6 +415,16 @@ pub trait Backend: Send + Sync {
     ) -> Result<devworks_core::protocol::provider::ArtifactRef, String> {
         Err("package view actions are not available here".into())
     }
+    fn generate_repository_documentation(
+        &self,
+        _run: &Id,
+        _project: &devworks_core::protocol::ProjectId,
+        _binding: &devworks_core::protocol::records::AnalysisViewBinding,
+        _revision: &devworks_core::protocol::Revision,
+        _delivery: devworks_core::protocol::records::RepositoryDocsDelivery,
+    ) -> Result<String, String> {
+        Err("Repository documentation generation is unavailable".into())
+    }
     /// The index source configuration of the workspace (or a project) section, read for the
     /// form that edits it through `indexing.configure_sources` (none without indexing).
     fn index_sources(
@@ -408,6 +506,7 @@ pub enum Slot {
     Usage(crate::usage_ops::UsageSlot),
     Graph(crate::graph_ops::GraphSlot),
     Databases(crate::databases_ops::DatabasesSlot),
+    Imports(crate::shell::work_imports::WorkImportsSlot),
     Instructions(crate::instructions_ops::InstructionsSlot),
     Conventions(crate::conventions_ops::ConventionsSlot),
     Artifacts(crate::artifacts_screen::ArtifactsSlot),
@@ -422,6 +521,7 @@ pub enum Slot {
     Decisions(crate::decision_ops::DecisionsSlot),
     Work(crate::work_ops::WorkSlot),
     Settings(crate::settings_ops::SettingsSlot),
+    Updates(crate::shell::updates::UpdateSlot),
     AddOns(crate::addons_ops::AddonsSlot),
     Knowledge(crate::knowledge_ops::KnowledgeSlot),
     Dreaming(crate::dreaming_screen::DreamingSlot),
@@ -436,6 +536,7 @@ impl Slot {
             Self::Usage(_) => ScreenId::Usage,
             Self::Graph(_) => ScreenId::Graph,
             Self::Databases(_) => ScreenId::Databases,
+            Self::Imports(_) => ScreenId::Imports,
             Self::Instructions(_) => ScreenId::Instructions,
             Self::Conventions(_) => ScreenId::Conventions,
             Self::Artifacts(_) => ScreenId::Artifacts,
@@ -449,7 +550,7 @@ impl Slot {
             Self::Jobs(_) => ScreenId::Jobs,
             Self::Decisions(_) => ScreenId::Decisions,
             Self::Work(_) => ScreenId::Work,
-            Self::Settings(_) => ScreenId::Settings,
+            Self::Settings(_) | Self::Updates(_) => ScreenId::Settings,
             Self::AddOns(_) => ScreenId::AddOns,
             Self::Knowledge(_) => ScreenId::Knowledge,
             Self::Dreaming(_) => ScreenId::Dreaming,
@@ -498,6 +599,10 @@ pub enum TaskOutput {
         key: String,
         value: serde_json::Value,
     },
+    WorkspaceArchive(Box<crate::settings_screen::archives::Status>),
+    AppUpdateStatus(Box<devworks_core::services::update::UpdateStatus>),
+    WorkspaceBackupFolder(Id, i64),
+    WorkspaceEffectObserved(bool),
     /// A prepared command frame (attachment, provider or package), not admitted yet.
     Prepared {
         frame: Vec<u8>,
@@ -545,7 +650,9 @@ pub enum TaskOutput {
     PackageViewData(devworks_engine::package_host::native_ui::ViewData),
     /// The text of an MCP resource or prompt a person opened in Settings.
     McpContent(String),
+    WorkImportReport(String),
     AnalysisEvidence(String),
+    RepositoryDocumentation(String),
     SystemOneCompletion(Box<Option<devworks_core::protocol::results::OperationCompletion>>),
     /// What deleting a repository's folder would remove, for the person to review.
     RepositoryDeletionPreview(Box<devworks_core::authority::deletion::DeletionPreview>),
@@ -612,6 +719,9 @@ fn resolve_dispatched(
         CommandDispatch::Project(project) => backend.command_in_project(project, operation, frame),
         CommandDispatch::HumanDecision => backend.human_decision(frame, received),
         CommandDispatch::ProjectPurge => backend.confirm_project_purge(frame, received),
+        CommandDispatch::WorkspaceArchive => {
+            backend.workspace_archive_command(operation, frame, received)
+        }
         CommandDispatch::Release => backend.confirm_release(operation, frame, received),
     })
 }
@@ -705,6 +815,7 @@ pub enum CommandDispatch {
     Project(ProjectId),
     HumanDecision,
     ProjectPurge,
+    WorkspaceArchive,
     Release,
 }
 
@@ -796,7 +907,9 @@ impl Unresolved {
         // another explicit review; a dispatch flag is never consent.
         let dispatch = if matches!(
             dispatch,
-            CommandDispatch::ProjectPurge | CommandDispatch::Release
+            CommandDispatch::ProjectPurge
+                | CommandDispatch::WorkspaceArchive
+                | CommandDispatch::Release
         ) {
             CommandDispatch::Generic
         } else {
@@ -1146,6 +1259,22 @@ impl Client {
         )
     }
 
+    pub fn workspace_archive(
+        &mut self,
+        slot: Slot,
+        label: &str,
+        operation: &'static str,
+        frame: Vec<u8>,
+    ) -> bool {
+        self.dispatched_command(
+            slot,
+            label,
+            operation,
+            frame,
+            CommandDispatch::WorkspaceArchive,
+        )
+    }
+
     pub fn confirm_release(&mut self, slot: Slot, operation: &'static str, frame: Vec<u8>) -> bool {
         self.dispatched_command(
             slot,
@@ -1263,6 +1392,10 @@ impl Client {
     /// its click ([`Backend::control_epoch`]).
     pub fn control_epoch(&self) -> ControlEpoch {
         self.backend.control_epoch()
+    }
+
+    pub(crate) fn workspace_restore_epoch(&self) -> i64 {
+        self.backend.workspace_restore_epoch()
     }
 
     /// Runs a multi-step task (for example: mint a ticket, hash the file, save the artifact).

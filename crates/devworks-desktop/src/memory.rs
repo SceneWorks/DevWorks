@@ -133,6 +133,8 @@ pub struct WorkPendingMemory {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingMemory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_epoch: Option<i64>,
     #[serde(default)]
     pub conventions: Value,
     #[serde(default)]
@@ -189,6 +191,9 @@ pub struct SettingsMemory {
     pub query: String,
     /// Unsaved drafts by setting key; re-applied (and re-validated) once settings load.
     pub drafts: BTreeMap<String, Value>,
+    /// Most recently reviewed retention preview, including an accepted operation after restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_preview: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

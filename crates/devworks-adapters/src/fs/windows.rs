@@ -99,6 +99,98 @@ pub(super) fn open_held(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Move a verified directory into a held parent's namespace without replacing an entry.
+pub(super) fn publish_directory(
+    parent: &File,
+    held: File,
+    path: &Path,
+    name: &str,
+) -> io::Result<()> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0, FileRenameInformation,
+        NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_WRITE_THROUGH};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    #[repr(C)]
+    struct RenameInformation {
+        replace: FILE_RENAME_INFORMATION_0,
+        parent: HANDLE,
+        name_bytes: u32,
+        name: [u16; 255],
+    }
+    const {
+        assert!(
+            std::mem::offset_of!(RenameInformation, name)
+                == std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName)
+        );
+    }
+
+    let expected = handle_information(&held)?.identity();
+    let check_identity = |file: &File| {
+        let actual = handle_information(file)?;
+        if actual.identity() != expected || actual.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "archive directory identity changed before publication",
+            ));
+        }
+        Ok(())
+    };
+    let open = |access, sharing, flags| {
+        OpenOptions::new()
+            .access_mode(access)
+            .share_mode(sharing)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | flags)
+            .open(path)
+    };
+    let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    // Keep the exact file ID live while exchanging the read hold for a DELETE-capable hold.
+    // Only the latter can rename, and it again denies any other delete/rename.
+    let pin = open(FILE_READ_ATTRIBUTES, sharing | FILE_SHARE_DELETE, 0)?;
+    check_identity(&pin)?;
+    drop(held);
+    let source = open(
+        DELETE | FILE_READ_ATTRIBUTES,
+        sharing,
+        FILE_FLAG_WRITE_THROUGH,
+    )?;
+    check_identity(&source)?;
+    drop(pin);
+
+    // The archive caller already validated the name as one bounded native component.
+    let mut info = RenameInformation {
+        replace: FILE_RENAME_INFORMATION_0 { Flags: 0 },
+        parent: parent.as_raw_handle(),
+        name_bytes: (name.len() * size_of::<u16>()) as u32,
+        name: [0; 255],
+    };
+    for (unit, byte) in info.name.iter_mut().zip(name.bytes()) {
+        *unit = u16::from(byte);
+    }
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: both synchronous handles are live, and the aligned Windows rename record
+    // contains the checked UTF-16 component within the supplied buffer.
+    let result = unsafe {
+        NtSetInformationFile(
+            source.as_raw_handle(),
+            &mut status,
+            (&info as *const RenameInformation).cast(),
+            size_of::<RenameInformation>() as u32,
+            FileRenameInformation,
+        )
+    };
+    if result != 0 {
+        // SAFETY: the returned NTSTATUS is a valid input to the Windows error translator.
+        return Err(io::Error::from_raw_os_error(unsafe {
+            RtlNtStatusToDosError(result) as i32
+        }));
+    }
+    Ok(())
+}
+
 fn refusal(e: &io::Error) -> ReadRefusal {
     match e.kind() {
         io::ErrorKind::NotFound => ReadRefusal::NotFound,

@@ -504,6 +504,15 @@ impl StreamingHttp for ActionWire {
 
 #[test]
 fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit() {
+    verify_consolidation_and_revert(24);
+}
+
+#[test]
+fn signed_installer_can_review_consolidation_and_revert_it_at_revision_9() {
+    verify_consolidation_and_revert(9);
+}
+
+fn verify_consolidation_and_revert(wire_revision: u32) {
     let _native_case = native_runtime_case();
     let fx = Fx::new();
     seed_local_route(&fx);
@@ -587,7 +596,7 @@ fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit(
         let approval = read(&*fx.store, |r| r.decisions().approval(&approval_id)).unwrap();
         assert!(approval.payload["reviewed"]["evidence"].as_array().unwrap().iter()
             .any(|evidence| evidence["kind"] == "Review" && evidence["reference"] == "proposal-review-witness"));
-        for revision in [1, 24] {
+        for revision in [1, wire_revision] {
             let stage = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":revision,"requestKey":fx.key(),
                 "body":{"kind":"dreaming.propose","runId":completed.id,"expectedRevision":completed.revision.to_string(),
                     "claimIds":[{"id":proposal["targetId"],"revision":proposal["targetRevision"]}],"content":proposal["artifact"]}});
@@ -597,7 +606,7 @@ fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit(
         }
         assert_eq!(proposal["state"], "Pending");
         assert_eq!(completed.report.as_ref().unwrap()["proposalIds"][0], proposal["id"]);
-        let mut review = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":24,"requestKey":fx.key(),
+        let mut review = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":wire_revision,"requestKey":fx.key(),
             "body":{"kind":"dreaming.review","proposalId":proposal["id"],"expectedRevision":proposal["revision"],
                 "decision":"Approve","rationale":"Approve the scoped fixture retraction."}});
         let unauthorized = app.command(&fx.user, "dreaming.review", review.to_string().as_bytes()).unwrap();
@@ -622,12 +631,12 @@ fn direct_consolidation_records_exact_citation_and_human_revert_keeps_the_audit(
         applied(&app.command(&fx.user, "knowledge.tag", edit.to_string().as_bytes()).unwrap());
         let edited = read(&*fx.store, |r| r.knowledge().knowledge_claim(&edited_id)).unwrap();
         assert_eq!(edited.revision, 2);
-        let report = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":24,"queryId":"read-revert-witness",
+        let report = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":wire_revision,"queryId":"read-revert-witness",
             "body":{"kind":"dreaming.report","runId":completed.id}});
         let report = serde_json::to_value(app.query(&fx.user, "dreaming.report", report.to_string().as_bytes()).unwrap()).unwrap();
         assert!(report["result"]["value"]["report"].is_object(), "{report}");
         let digest = &report["result"]["value"]["detail"]["journalDigest"];
-        let undo = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":24,"requestKey":fx.key(),
+        let undo = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":wire_revision,"requestKey":fx.key(),
             "body":{"kind":"dreaming.revert","runId":completed.id,"expectedRevision":completed.revision.to_string(),
                 "expectedChangeDigest":digest,"allChanges":true}});
         let undo = applied(&app.command(&fx.user, "dreaming.revert", undo.to_string().as_bytes()).unwrap());

@@ -406,6 +406,19 @@ impl GitService {
             Ok(o) if o.head == expected.hex && o.branch.as_deref() == Some(target) => o,
             _ => return changed("local push source changed"),
         };
+        let finish_publication = |remote_head: &str| {
+            let docs = match super::documentation::matching_commit(
+                &*self.store,
+                git,
+                path,
+                job,
+                remote_head,
+            ) {
+                Ok(value) => value,
+                Err(error) => return storage_failure(error.into_storage()),
+            };
+            self.finish_git(job, &operation.id, observation, docs)
+        };
         match network.remote_default(path, url) {
             Ok(Some(default)) if &default == target => {
                 return denied("the remote default branch is protected");
@@ -422,12 +435,11 @@ impl GitService {
         };
         if observed.as_deref() != remote_head.as_ref().map(|h| h.hex.as_str()) {
             if task_publication.is_some()
-                && observed.as_deref().is_some_and(|remote| {
-                    remote == expected.hex
-                        || git.is_ancestor(path, &expected.hex, remote) == Ok(true)
-                })
+                && let Some(remote) = observed.as_deref()
+                && (remote == expected.hex
+                    || git.is_ancestor(path, &expected.hex, remote) == Ok(true))
             {
-                return self.finish_git(job, &operation.id, observation);
+                return finish_publication(remote);
             }
             return changed("remote lease is stale");
         }
@@ -471,7 +483,7 @@ impl GitService {
                     || (task_publication.is_some()
                         && git.is_ancestor(path, &expected.hex, &head) == Ok(true)) =>
             {
-                self.finish_git(job, &operation.id, observation)
+                finish_publication(&head)
             }
             _ if sent.is_err() => {
                 EffectOutcome::Unknown("push response and remote outcome are unverified".into())
