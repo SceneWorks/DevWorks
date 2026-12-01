@@ -394,6 +394,40 @@ fn framing_rejects_hostile_frames_before_any_interpretation() {
 }
 
 #[test]
+fn artifact_byte_budget_preserves_control_and_strict_json_limits() {
+    use devworks_core::framing::{MAX_FRAME_BYTES, MAX_NESTING, parse, parse_bounded};
+
+    let document = serde_json::to_vec(&"x".repeat(MAX_FRAME_BYTES)).unwrap();
+    assert!(matches!(parse(&document), Err(FrameError::TooLarge { .. })));
+    assert!(parse_bounded(&document, document.len()).is_ok());
+    assert_eq!(
+        parse_bounded(&document, document.len() - 1),
+        Err(FrameError::TooLarge {
+            bytes: document.len(),
+            max_bytes: document.len() - 1,
+        })
+    );
+    let artifact_limit = 8 * MAX_FRAME_BYTES;
+    assert_eq!(
+        parse_bounded(br#"{"outer":{"key":0,"key":1}}"#, artifact_limit),
+        Err(FrameError::DuplicateMember("key".into()))
+    );
+    let deep = format!(
+        "{}0{}",
+        "[".repeat(MAX_NESTING + 1),
+        "]".repeat(MAX_NESTING + 1)
+    );
+    assert_eq!(
+        parse_bounded(deep.as_bytes(), artifact_limit),
+        Err(FrameError::TooDeep)
+    );
+    assert!(matches!(
+        parse_bounded(b"{} {}", artifact_limit),
+        Err(FrameError::Syntax(_))
+    ));
+}
+
+#[test]
 fn permission_denial_precedes_receipt_access() {
     let h = Harness::new();
     h.authority
