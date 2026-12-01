@@ -6137,7 +6137,10 @@
           "nativeSurface": {
             "registered": true,
             "desktop": {
-              "reason": "The tool reads the selected durable receipt. The native shell confirms its stored request using the original frame."
+              "sources": [
+                "crates/devworks-desktop/src/backend.rs"
+              ],
+              "note": "Desktop receipt recovery queries the original request after an unsupported schema response directs it to resolve the receipt."
             },
             "agentTools": {
               "Query": {
@@ -10026,7 +10029,10 @@
           "nativeSurface": {
             "registered": true,
             "desktop": {
-              "reason": "The scoped agent operation retains the exact data contract. The Databases pane uses its own typed connection, schema, and inspection controls."
+              "sources": [
+                "crates/devworks-desktop/src/databases_screen/data.rs",
+                "crates/devworks-desktop/src/shell/databases.rs"
+              ]
             },
             "agentTools": {
               "Command": {
@@ -10096,7 +10102,10 @@
           "nativeSurface": {
             "registered": true,
             "desktop": {
-              "reason": "The scoped agent operation retains the exact data contract. The Databases pane uses its own typed connection, schema, and inspection controls."
+              "sources": [
+                "crates/devworks-desktop/src/databases_screen/data.rs",
+                "crates/devworks-desktop/src/shell/databases.rs"
+              ]
             },
             "agentTools": {
               "Command": {
@@ -10166,7 +10175,10 @@
           "nativeSurface": {
             "registered": true,
             "desktop": {
-              "reason": "The scoped agent operation retains the exact data contract. The Databases pane uses its own typed connection, schema, and inspection controls."
+              "sources": [
+                "crates/devworks-desktop/src/databases_screen/data.rs",
+                "crates/devworks-desktop/src/shell/databases.rs"
+              ]
             },
             "agentTools": {
               "Command": {
@@ -26450,10 +26462,7 @@
           "nativeSurface": {
             "registered": true,
             "desktop": {
-              "sources": [
-                "crates/devworks-desktop/src/host.rs"
-              ],
-              "note": "The native host publishes diagnostics. The diagnostics screen reads their retained records."
+              "reason": "The native host publishes internal diagnostics directly through its recorder. Agent tools use the exact diagnostic command."
             },
             "agentTools": {
               "Command": {
@@ -28408,10 +28417,10 @@
             "registered": true,
             "desktop": {
               "sources": [
-                "crates/devworks-desktop/src/settings_screen/retention.rs",
+                "crates/devworks-desktop/src/jobs_screen.rs",
                 "crates/devworks-desktop/src/shell/jobs.rs"
               ],
-              "note": "Settings and Scheduled Jobs configure the native job. Its handler runs in the host under that schedule."
+              "note": "Scheduled Jobs configures the native job. The host executes this operation under that schedule."
             },
             "restrictedModes": [
               {
@@ -28572,7 +28581,11 @@
           "nativeSurface": {
             "registered": true,
             "desktop": {
-              "reason": "The agent operation creates a revision-bound documentation artifact. The native help and artifact views present published content."
+              "sources": [
+                "crates/devworks-desktop/src/analysis_screen.rs",
+                "crates/devworks-desktop/src/shell/graph.rs",
+                "crates/devworks-desktop/src/host.rs"
+              ]
             },
             "agentTools": {
               "Command": {

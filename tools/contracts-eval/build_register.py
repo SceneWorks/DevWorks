@@ -109,17 +109,27 @@ assert len(all_names)==len(set(all_names));assert set(BINDINGS)<=set(all_names)
 surface_file = D / 'validation' / 'native-surfaces.json'
 surface_register = json.loads(surface_file.read_text())
 surfaced_operations = surface_register['operations']
-assert set(surfaced_operations) <= set(all_names)
+assert set(surfaced_operations) == set(all_names), 'Native surface evidence must cover the catalog'
+registered = [record for record in surfaced_operations.values() if record['registered']]
+surface_counts = {
+    'catalogOperations': len(surfaced_operations),
+    'registeredOperations': len(registered),
+    'operationsWithAgentTools': sum(bool(record.get('agentTools')) for record in registered),
+    'selectedAgentModes': sum(len(record.get('agentTools', {})) for record in registered),
+    'inboundMcpOperationsQualifiedSeparately': sum(
+        name.startswith('mcp_server.') and not record['registered']
+        for name, record in surfaced_operations.items()
+    ),
+}
+assert surface_counts == surface_register['counts'], 'Native surface evidence counts changed'
 for family in entries:
     for operation in family['operations']:
-        name = operation['operation']
-        if name in surfaced_operations:
-            operation['nativeSurface'] = surfaced_operations[name]
+        operation['nativeSurface'] = surfaced_operations[operation['operation']]
 surface_evidence = {
     'file': '../validation/native-surfaces.json',
     'compositionCommit': surface_register['compositionCommit'],
     'surfaceSourceCommit': surface_register['surfaceSourceCommit'],
-    'counts': surface_register['counts'],
+    'counts': surface_counts,
     'analysisToolAliases': surface_register['analysisToolAliases'],
 }
 (D/'contracts/family-coverage.json').write_text(json.dumps({'status':'All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage','date':DATE,'catalogSha256':hashlib.sha256((D/'devworks-capability-catalog.json').read_bytes()).hexdigest(),'familyCount':len(entries),'operationCount':len(all_names),'concreteInputCandidates':len(BINDINGS),'domainInputsPending':len(all_names)-len(BINDINGS),'nativeSurfaceEvidence':surface_evidence,'families':entries},indent=2)+'\n')
