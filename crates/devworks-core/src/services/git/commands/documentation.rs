@@ -589,12 +589,14 @@ fn prepare_patch(
         if !owned_doc(name) || rendered.len() > MAX_DOC_BYTES {
             return Err(GitFault::SourceChanged);
         }
-        let current = match source.read_file(path, name, MAX_DOC_BYTES as u64) {
+        let current = match source.read_file(path, name, (2 * MAX_DOC_BYTES) as u64) {
             Ok(bytes) if matches!(source.executable(path, name), Ok(false)) => Some(bytes),
             Err(SourceFault::Missing) => None,
             _ => return Err(GitFault::SourceChanged),
         };
-        if current.as_deref() == Some(rendered.as_bytes())
+        if current
+            .as_deref()
+            .is_some_and(|bytes| matches_checkout(bytes, rendered.as_bytes()))
             && git.index_has_exact_blob(path, name, rendered.as_bytes())?
         {
             continue;
@@ -602,7 +604,9 @@ fn prepare_patch(
         let old = match tracked.iter().find(|entry| &entry.path == name) {
             Some(entry) if entry.mode == "100644" => {
                 let bytes = git.file_at(path, &tree.head.hex, name, MAX_DOC_BYTES)?;
-                if current.as_deref() != Some(bytes.as_slice())
+                if !current
+                    .as_deref()
+                    .is_some_and(|working| matches_checkout(working, &bytes))
                     || !git.index_has_exact_blob(path, name, &bytes)?
                 {
                     return Err(GitFault::SourceChanged);
@@ -647,6 +651,30 @@ fn append_patch(patch: &mut String, path: &str, before: Option<&str>, after: &st
             }
         }
     }
+}
+
+/// Git can check out an LF blob with CRLF endings. All other bytes and the final
+/// newline must match, and callers still verify the canonical blob in the index.
+fn matches_checkout(mut working: &[u8], blob: &[u8]) -> bool {
+    if working == blob {
+        return true;
+    }
+    for line in blob.split_inclusive(|byte| *byte == b'\n') {
+        let Some(content) = line.strip_suffix(b"\n") else {
+            return working == line;
+        };
+        if content.ends_with(b"\r") {
+            return false;
+        }
+        let Some(rest) = working
+            .strip_prefix(content)
+            .and_then(|rest| rest.strip_prefix(b"\r\n"))
+        else {
+            return false;
+        };
+        working = rest;
+    }
+    working.is_empty()
 }
 
 /// The complete generated files still exist byte-for-byte in the Git commit observed remotely.
@@ -719,8 +747,8 @@ pub(super) fn observed(
             owned_doc(name)
                 && matches!(source.executable(path, name), Ok(false))
                 && source
-                    .read_file(path, name, rendered.len() as u64)
-                    .is_ok_and(|bytes| bytes == rendered.as_bytes())
+                    .read_file(path, name, (2 * rendered.len()) as u64)
+                    .is_ok_and(|bytes| matches_checkout(&bytes, rendered.as_bytes()))
                 && git
                     .index_has_exact_blob(path, name, rendered.as_bytes())
                     .is_ok_and(|ok| ok)
