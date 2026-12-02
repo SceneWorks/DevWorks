@@ -2,6 +2,7 @@
 pub mod app_updates;
 pub mod browser;
 pub mod build_trial;
+pub mod claude_code;
 pub mod containers;
 pub mod database;
 pub mod desktop;

@@ -44,6 +44,18 @@ With the owner’s explicit authorization, the operator sent one prompt from ano
 
 The operator submitted one prompt, saw no retry event and made no changes to the account or usage-credit settings.
 
+## Rust adapter qualification
+
+The DevWorks adapter launches a child through `ProcessSupervisor` and uses its owned stdin, stdout, stderr and cancellation paths. It requests host permission decisions over private stdio, binds allow replies to the original tool arguments, and correlates terminal results to the submitted message UUID. A native host must supply the confined launch, authorize funding for the lifetime of each turn and verify settlement beyond the owned process group. The transport refuses inherited environments, alternate provider variables and ambiguous first-party account metadata.
+
+A macOS arm64 test staged the published 2.1.317 binary and used the owner's native paid login with direct network access denied. Through the real supervisor, the child acknowledged initialization and an idle interrupt. The diagnostic host refused funding and the adapter stopped before writing a user prompt. The host could not verify descendants beyond the reaped group, so the caller received an explicit unresolved stop. The live Haiku turn above ran through the manual probe. This Rust test ran no inference.
+
+Run the manual native control test with the signed binary installed and the owner's existing native login available.
+
+```sh
+DEVWORKS_TEST_CLAUDE_BINARY="$(command -v claude)" cargo test -p devworks-adapters --test claude_code -- --ignored
+```
+
 ## Outstanding acceptance
 
 **AC1.** The owner’s clarification settled the scope of this personal-use qualification. Anthropic permits plan sign-in to the unmodified binary and separately publishes conditions for offering Claude Code in a product. The live turn established native plan sign-in, a successful response and a provider report of no overage for that request. Enabled usage credits can incur charges on other requests, and an expired login can fall back to a saved credential. Dispatch after expiry or revocation with a competing credential remains unverified. The account ledger was outside this test. [Anthropic conditions](https://code.claude.com/docs/en/legal-and-compliance#can-customers-offer-claude-code-in-their-products) · [Credential precedence and expiry](https://code.claude.com/docs/en/authentication#after-the-login-expires) · [Plan funding](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) · [Usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)
