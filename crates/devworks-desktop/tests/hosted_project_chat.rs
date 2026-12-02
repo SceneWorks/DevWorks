@@ -14,7 +14,7 @@ use devworks_desktop::ops;
 use devworks_desktop::routing::ROUTE_LABEL;
 use devworks_desktop::shell::Shell;
 use devworks_engine::hosted_agent::{
-    HostedAgentConnector, HostedEvent, HostedTurn, HostedTurnEnd, HostedTurnFuture,
+    HostedAgentConnector, HostedEvent, HostedSteering, HostedTurn, HostedTurnEnd, HostedTurnFuture,
 };
 use eframe::egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -401,10 +401,19 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
     engine.shutdown();
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct AntigravityChat {
     project: Mutex<Option<ProjectId>>,
     received: Arc<Mutex<Vec<(HostedAgentSelection, String, Vec<u8>)>>>,
+    active: Arc<Mutex<Option<(ProjectId, Id, Id)>>>,
+    steer: Arc<Mutex<Option<HostedSteering>>>,
+    steer_ready: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for AntigravityChat {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AntigravityChat")
+    }
 }
 
 impl HostedAgentCatalog for AntigravityChat {
@@ -429,14 +438,40 @@ impl HostedAgentCatalog for AntigravityChat {
 }
 
 impl HostedAgentConnector for AntigravityChat {
+    fn can_steer_chat(&self, project: &ProjectId, session: &Id, turn: &Id) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(p, s, t)| p == project && s == session && t == turn)
+    }
+
+    fn steer_chat(
+        &self,
+        project: &ProjectId,
+        session: &Id,
+        turn: &Id,
+        message: HostedSteering,
+    ) -> Result<(), devworks_core::ports::storage::StorageError> {
+        if !self.can_steer_chat(project, session, turn) {
+            return Err(devworks_core::ports::storage::StorageError::ScopeDenied);
+        }
+        self.steer.lock().unwrap().replace(message);
+        self.steer_ready.notify_one();
+        Ok(())
+    }
+
     fn run(
         &self,
         ctx: devworks_core::context::InvocationContext,
         turn: HostedTurn,
-        _stop: tokio::sync::watch::Receiver<bool>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> HostedTurnFuture {
         assert_eq!(self.project.lock().unwrap().as_ref(), ctx.project_id());
         let received = self.received.clone();
+        let active = self.active.clone();
+        let input = self.steer.clone();
+        let steer_ready = self.steer_ready.clone();
         Box::pin(async move {
             let [attachment] = turn.attachments.as_slice() else {
                 panic!("the exact project attachment did not reach the hosted runtime");
@@ -459,6 +494,21 @@ impl HostedAgentConnector for AntigravityChat {
                 })))
                 .await
                 .unwrap();
+            *active.lock().unwrap() = Some((
+                ctx.project_id().unwrap().clone(),
+                ctx.session_id().unwrap().clone(),
+                turn.id.clone(),
+            ));
+            tokio::select! {
+                () = steer_ready.notified() => {},
+                _ = stop.wait_for(|stopped| *stopped) => {
+                    active.lock().unwrap().take();
+                    return HostedTurnEnd::Interrupted("Stopped".into());
+                }
+            }
+            active.lock().unwrap().take();
+            let instruction = input.lock().unwrap().take().unwrap();
+            turn.events.append_steering(instruction).await.unwrap();
             HostedTurnEnd::Completed("Saved Antigravity reply".into())
         })
     }
@@ -558,9 +608,34 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
             .is_some_and(|draft| draft.stored().len() == 1)
     });
     send(&mut h, "Check this attachment");
-    wait_for(&mut h, "the persisted reply and tool activity", |h| {
-        has_text(h, "Saved Antigravity reply") && has_text(h, "Project agent activity")
+    wait_for(&mut h, "steering the same active reply", |h| {
+        has_text(h, "Steer reply")
+            && !h
+                .get_by_role_and_label(Role::TextInput, HOSTED_COMPOSER_LABEL)
+                .accesskit_node()
+                .is_disabled()
     });
+    h.get_by_role_and_label(Role::TextInput, HOSTED_COMPOSER_LABEL)
+        .focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, HOSTED_COMPOSER_LABEL)
+        .type_text("Follow the original scope");
+    h.step();
+    h.get_by_role_and_label(Role::Button, "Steer reply")
+        .click_accesskit();
+    wait_for(
+        &mut h,
+        "the persisted reply, steering, and tool activity",
+        |h| {
+            has_text(h, "Saved Antigravity reply")
+                && has_text(h, "Project agent activity")
+                && has_text(h, "Follow the original scope")
+                && h.state()
+                    .chat
+                    .draft()
+                    .is_some_and(|draft| draft.text.is_empty())
+        },
+    );
     let received = connector.received.lock().unwrap();
     let [(selection, prompt, bytes)] = received.as_slice() else {
         panic!("the connector must receive exactly one user prompt");
