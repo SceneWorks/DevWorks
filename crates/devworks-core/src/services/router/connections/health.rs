@@ -165,6 +165,30 @@ pub fn discovered_model_id(profile: &str, connection: &Id, upstream: &str) -> Id
     Id::new(format!("drmodel_{}", &digest[..40])).expect("bounded digest identifier")
 }
 
+/// Discovery reserves a positive suffix when the canonical ID is occupied.
+/// Callers also check storage provenance before editing or deleting the row.
+pub(super) fn discovery_identity(model: &StoredRouteModel, connection: &StoredConnection) -> bool {
+    if model.endpoint_profile != connection.profile {
+        return false;
+    }
+    let canonical = discovered_model_id(
+        &connection.profile,
+        &connection.id,
+        &model.upstream_model_id,
+    );
+    model.id == canonical
+        || model
+            .id
+            .as_str()
+            .strip_prefix(canonical.as_str())
+            .and_then(|rest| rest.strip_prefix('_'))
+            .is_some_and(|suffix| {
+                suffix
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == suffix)
+            })
+}
+
 /// Applies provider-reported facts to the catalog models a connection serves: an unknown
 /// context window from the model list; for OpenRouter, the reported tools and image support
 /// and, when none is declared, the supported efforts (reference `UpdateOpenRouterModelsAsync`).
@@ -175,6 +199,17 @@ pub(super) fn apply_discovery(
 ) -> Result<(), StorageError> {
     let listed: BTreeSet<String> = d.models.iter().map(|m| m.id.clone()).collect();
     let mut models = all_models(tx.router())?;
+    let codex_discovery: BTreeSet<String> =
+        if c.profile == "CodexSubscriptionResponses" && !d.reported.is_empty() {
+            tx.router()
+                .connection_model_bindings(&c.id)?
+                .into_iter()
+                .filter(|(model, discovered)| *discovered && discovery_identity(model, c))
+                .map(|(model, _)| model.id.as_str().to_owned())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
     // Discovery adds exact models to the same catalog. A configured global or bound row,
     // including a user-disabled row, already owns that identity and must never be bypassed.
     if !matches!(c.profile.as_str(), "SystemOne" | "Embedding") {
@@ -255,7 +290,11 @@ pub(super) fn apply_discovery(
         if next.context_tokens.is_none() {
             next.context_tokens = found.and_then(|x| x.context_tokens);
         }
-        if let Some((_, r)) = d.reported.iter().find(|(id, _)| id == &m.upstream_model_id) {
+        // Codex tool metadata fills provider-owned rows. A preconfigured or edited
+        // model keeps the tool capability its owner set.
+        if (c.profile != "CodexSubscriptionResponses" || codex_discovery.contains(m.id.as_str()))
+            && let Some((_, r)) = d.reported.iter().find(|(id, _)| id == &m.upstream_model_id)
+        {
             if let Some(t) = r.tools {
                 next.tools = t;
             }
