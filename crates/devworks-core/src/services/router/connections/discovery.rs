@@ -26,7 +26,7 @@ pub enum Auth<'a> {
     ClaudeSubscription(&'a Secret),
 }
 
-/// Extra per-model facts some providers report (OpenRouter), applied to catalog models.
+/// Extra per-model facts reported by the provider, applied to catalog models.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reported {
     pub tools: Option<bool>,
@@ -169,6 +169,16 @@ fn generates_text(model: &Value) -> Result<bool, ListFailure> {
     )
 }
 
+fn codex_reports_tools(model: &Value) -> bool {
+    // Known tool modes describe how Codex exposes tools. A lack of parallel calls
+    // does not rule out a single call, and absent facts do not replace stored ones.
+    match &model["tool_mode"] {
+        Value::String(mode) => matches!(mode.as_str(), "direct" | "code_mode" | "code_mode_only"),
+        Value::Null => model["supports_parallel_tool_calls"] == Value::Bool(true),
+        _ => false,
+    }
+}
+
 fn object_or_absent(value: &Value) -> Result<(), ListFailure> {
     if !value.is_null() && !value.is_object() {
         Err(ListFailure::Malformed("model capabilities"))
@@ -256,19 +266,24 @@ fn list_inner(
                 .as_array()
                 .ok_or(ListFailure::Malformed("model list"))?;
             unpaged(&body)?;
-            Ok(Discovery {
-                models: models
-                    .iter()
-                    .map(|m| {
-                        Ok(DiscoveredModel {
-                            id: model_id(m, "slug")?.to_owned(),
-                            context_tokens: context(m, "context_window")?,
-                        })
-                    })
-                    .collect::<Result<_, ListFailure>>()?,
-                reported: Vec::new(),
-                conversational: BTreeSet::new(),
-            })
+            let mut out = Discovery::default();
+            for model in models {
+                let id = model_id(model, "slug")?.to_owned();
+                if codex_reports_tools(model) {
+                    out.reported.push((
+                        id.clone(),
+                        Reported {
+                            tools: Some(true),
+                            ..Reported::default()
+                        },
+                    ));
+                }
+                out.models.push(DiscoveredModel {
+                    id,
+                    context_tokens: context(model, "context_window")?,
+                });
+            }
+            Ok(out)
         }
         "ClaudeSubscriptionMessages" | "AnthropicMessages" => {
             let mut models = Vec::new();
@@ -453,6 +468,37 @@ mod tests {
                 body: body.to_string().into_bytes(),
             })
         }
+    }
+
+    #[test]
+    fn codex_model_list_uses_verified_tool_modes_and_legacy_parallel_support() {
+        let body = json!({"models": [
+            {"slug":"gpt-6.2-sol","tool_mode":"code_mode_only","supports_parallel_tool_calls":false},
+            {"slug":"direct","tool_mode":"direct"},
+            {"slug":"code-mode","tool_mode":"code_mode"},
+            {"slug":"legacy","supports_parallel_tool_calls":true},
+            {"slug":"unknown","tool_mode":"future","supports_parallel_tool_calls":true},
+            {"slug":"single-or-unknown","supports_parallel_tool_calls":false},
+            {"slug":"search","supports_search_tool":true}
+        ]});
+        let listing = Fixture::new(vec![(200, body)])
+            .list("CodexSubscriptionResponses")
+            .unwrap();
+        assert_eq!(listing.models.len(), 7);
+        let tools: Vec<_> = listing
+            .reported
+            .iter()
+            .map(|(id, reported)| (id.as_str(), reported.tools))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("gpt-6.2-sol", Some(true)),
+                ("direct", Some(true)),
+                ("code-mode", Some(true)),
+                ("legacy", Some(true))
+            ]
+        );
     }
 
     #[test]

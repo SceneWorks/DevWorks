@@ -134,7 +134,7 @@ pub fn parse(upstream: &str) -> Option<ParsedVersion> {
     })
 }
 
-/// One concrete target and the exact connection scope in which it is the numeric maximum.
+/// One concrete version in an exact connection scope.
 #[derive(Clone, Debug)]
 pub struct ScopedTarget {
     pub model_id: crate::protocol::Id,
@@ -149,15 +149,40 @@ pub fn scoped_targets(
     models: &std::collections::BTreeMap<String, crate::ports::storage::StoredRouteModel>,
     connections: &[crate::ports::router::ConnectionStatus],
 ) -> Vec<ScopedTarget> {
+    scoped_versions(family, models, connections)
+        .into_iter()
+        .filter_map(|versions| versions.into_iter().next())
+        .collect()
+}
+
+/// Listed versions in each permitted connection scope, newest first. Different
+/// snapshots are distinct candidates. Duplicate rows for the same upstream use
+/// the canonical row, including when it is disabled.
+pub(super) fn scoped_versions(
+    family: &str,
+    models: &std::collections::BTreeMap<String, crate::ports::storage::StoredRouteModel>,
+    connections: &[crate::ports::router::ConnectionStatus],
+) -> Vec<Vec<ScopedTarget>> {
+    use std::cmp::Reverse;
     use std::collections::BTreeMap;
-    let mut best: BTreeMap<
-        (String, String),
-        (
-            ParsedVersion,
-            &crate::ports::storage::StoredRouteModel,
-            crate::protocol::Id,
-        ),
-    > = BTreeMap::new();
+    struct Candidate<'a> {
+        model: &'a crate::ports::storage::StoredRouteModel,
+        connection_id: &'a crate::protocol::Id,
+        version: Vec<u32>,
+        undated: bool,
+    }
+    impl Candidate<'_> {
+        fn rank(&self) -> (&[u32], bool, bool, Reverse<&str>) {
+            (
+                &self.version,
+                self.undated,
+                self.model.connection_id.is_some(),
+                Reverse(self.model.id.as_str()),
+            )
+        }
+    }
+
+    let mut scopes: BTreeMap<_, BTreeMap<&str, Candidate<'_>>> = BTreeMap::new();
     for model in models.values() {
         let Some(parsed) = parse(&model.upstream_model_id).filter(|p| p.family == family) else {
             continue;
@@ -173,32 +198,37 @@ pub fn scoped_targets(
                 })
             })
         {
-            let key = (
-                model.endpoint_profile.clone(),
-                connection.id.as_str().to_owned(),
-            );
-            let replace = best.get(&key).is_none_or(|(old, previous, _)| {
-                parsed.version > old.version
-                    || parsed.version == old.version
-                        && (
-                            // Equal numeric versions do not rank by snapshot date. Prefer a declared
-                            // undated identity, then a connection-bound row, then a stable catalog ID.
-                            (parsed.snapshot.is_none(), model.connection_id.is_some())
-                                > (old.snapshot.is_none(), previous.connection_id.is_some())
-                                || (parsed.snapshot.is_none(), model.connection_id.is_some())
-                                    == (old.snapshot.is_none(), previous.connection_id.is_some())
-                                    && model.id.as_str() < previous.id.as_str()
-                        )
-            });
-            if replace {
-                best.insert(key, (parsed.clone(), model, connection.id.clone()));
+            let versions = scopes
+                .entry((connection.profile.as_str(), connection.id.as_str()))
+                .or_default();
+            let upstream = model.upstream_model_id.as_str();
+            let candidate = Candidate {
+                model,
+                connection_id: &connection.id,
+                version: parsed.version.clone(),
+                undated: parsed.snapshot.is_none(),
+            };
+            if versions
+                .get(upstream)
+                .is_none_or(|previous| candidate.rank() > previous.rank())
+            {
+                versions.insert(upstream, candidate);
             }
         }
     }
-    best.into_values()
-        .map(|(_, m, connection_id)| ScopedTarget {
-            model_id: m.id.clone(),
-            connection_id,
+    scopes
+        .into_values()
+        .map(|versions| {
+            let mut ranked: Vec<_> = versions.into_values().collect();
+            // Equal versions prefer an undated identity, then a bound row, then a stable ID.
+            ranked.sort_unstable_by(|left, right| right.rank().cmp(&left.rank()));
+            ranked
+                .into_iter()
+                .map(|candidate| ScopedTarget {
+                    model_id: candidate.model.id.clone(),
+                    connection_id: candidate.connection_id.clone(),
+                })
+                .collect()
         })
         .collect()
 }

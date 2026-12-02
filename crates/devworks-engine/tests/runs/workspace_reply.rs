@@ -37,7 +37,11 @@ pub(super) fn workspace_ports(f: &Fx, wire: Arc<dyn StreamingHttp>) -> Compositi
 }
 
 pub(super) fn open_home(f: &Fx, app: &devworks_engine::Runtime) -> Id {
-    let open = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":1,"requestKey":"native-home",
+    open_home_with_key(f, app, "native-home")
+}
+
+fn open_home_with_key(f: &Fx, app: &devworks_engine::Runtime, key: &str) -> Id {
+    let open = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":1,"requestKey":key,
         "body":{"kind":"sessions.start","scope":{"kind":"Workspace"},"title":"Home"}});
     let session = applied(
         &app.command(&f.user, "sessions.start", open.to_string().as_bytes())
@@ -80,6 +84,218 @@ fn the_native_workspace_coordinator_replies_to_a_saved_home_message() {
             && entry.body["visibleText"] == "done"), "{entries:?}");
         assert!(replayed(&app.command(&f.user, "sessions.append_message", command.as_bytes()).unwrap()));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_selection() {
+    use devworks_core::ports::http::{HttpError, HttpResponse, HttpTransport};
+    use devworks_core::ports::secrets::{Secret, SecretKey, SecretStore, SessionSecrets};
+    use devworks_core::providers::profiles::account_digest;
+    use devworks_core::services::router::connections::{
+        auth::{Credential, Tokens},
+        discovered_model_id,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    const PROFILE: &str = "CodexSubscriptionResponses";
+    const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex";
+    const NEWEST: &str = "gpt-6.2-sol";
+    const OLDER: &str = "gpt-6.1-sol";
+    const TOOL: &str = "issues_get_query";
+    const CALL: &str = "codex-issue-read";
+
+    #[derive(Default)]
+    struct Codex {
+        reports_tools: AtomicBool,
+        models_sent: Mutex<Vec<String>>,
+    }
+    impl HttpTransport for Codex {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            assert!(request.url.starts_with(&format!("{ENDPOINT}/models?")));
+            let mut newest = json!({"slug":NEWEST,"context_window":128000});
+            if self.reports_tools.load(Ordering::SeqCst) {
+                newest["tool_mode"] = json!("code_mode_only");
+            }
+            Ok(HttpResponse {
+                status: 200,
+                body: json!({"models":[newest,{"slug":OLDER,"context_window":128000}]})
+                    .to_string()
+                    .into_bytes(),
+            })
+        }
+    }
+    impl StreamingHttp for Codex {
+        fn open(
+            &self,
+            request: &HttpRequest,
+            _: &StreamLimits,
+            _: &Cancellation,
+        ) -> Result<Box<dyn HttpStream>, TransportError> {
+            assert_eq!(request.url, format!("{ENDPOINT}/responses"));
+            let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+            let model = payload["model"].as_str().unwrap();
+            self.models_sent.lock().unwrap().push(model.to_owned());
+            let input = payload["input"].as_array().unwrap();
+            let tool_output = input
+                .iter()
+                .find(|item| item["type"] == "function_call_output" && item["call_id"] == CALL);
+            let item = if let Some(output) = tool_output {
+                assert!(output["output"].as_str().unwrap().contains("root-i"));
+                json!({"type":"message","id":"codex-answer","role":"assistant",
+                    "content":[{"type":"output_text","text":"Codex tool round trip complete"}]})
+            } else {
+                assert!(payload["tools"].as_array().unwrap().iter().any(|tool| {
+                    tool["name"] == TOOL
+                        && tool["type"] == "function"
+                        && tool["parameters"].is_object()
+                }));
+                json!({"type":"function_call","id":"codex-call-item","call_id":CALL,"name":TOOL,
+                    "arguments":"{\"workId\":\"root-i\",\"detailLevel\":\"Summary\"}",
+                    "status":"completed"})
+            };
+            let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+            let completed = json!({"type":"response.completed","response":{"model":model,
+                "status":"completed","output":[item],"usage":{"input_tokens":1,"output_tokens":1}}});
+            Ok(Box::new(AgentStream {
+                head: ResponseHead {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                },
+                body: Some(format!("data: {done}\n\ndata: {completed}\n\n").into_bytes()),
+            }))
+        }
+    }
+
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    let secrets = Arc::new(SessionSecrets::new());
+    let key = id("codex-fixture-secret");
+    let expiry = i64::MAX / 2;
+    secrets
+        .put(
+            &SecretKey::new(f.store.info().store_id.0.as_str(), key.clone()),
+            &Credential::OAuth(Tokens {
+                access: Secret::new("fixture-access"),
+                refresh: Secret::new("fixture-refresh"),
+                expires_at_ms: expiry,
+                account: Some("fixture-account".into()),
+            })
+            .to_secret(),
+        )
+        .unwrap();
+    let connection = id("codex-fixture");
+    let connection_id = connection.clone();
+    f.tx(move |_, tx| {
+        let now = tx.now_ms();
+        let restore_epoch = tx.store().restore_epoch;
+        tx.router().put_connection(
+            &StoredConnection {
+                id: connection_id,
+                name: "Fixture Codex".into(),
+                profile: PROFILE.into(),
+                endpoint: ENDPOINT.into(),
+                enabled: true,
+                local_free: false,
+                open_router: None,
+                credential_ref: Some(key),
+                credential_revision: 1,
+                credential_epoch: Some(restore_epoch),
+                lifecycle: "Connected".into(),
+                state_reason: None,
+                account_revision: 1,
+                refresh_operation_id: None,
+                account_digest: Some(account_digest("fixture-account")),
+                access_expires_at_ms: Some(expiry),
+                risk: None,
+                discovered: None,
+                discovered_at_ms: None,
+                healthy: Some(true),
+                checked_at_ms: Some(now),
+                revision: 1,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            None,
+        )?;
+        Ok(())
+    });
+
+    let wire = Arc::new(Codex::default());
+    let mut ports = workspace_ports(&f, wire.clone());
+    let connections = ports.application.connections.as_mut().unwrap();
+    connections.http = wire.clone();
+    connections.secrets = secrets;
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let refresh = |key| {
+            let frame = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":2,
+                "requestKey":key,"body":{"kind":"router.configure","action":{
+                    "kind":"SignIn","connectionId":connection,"action":"Inspect"}}});
+            applied(
+                &app.command(&f.user, "router.configure", frame.to_string().as_bytes())
+                    .unwrap(),
+            );
+        };
+        refresh("codex-inventory-old");
+        let discovered = discovered_model_id(PROFILE, &connection, NEWEST);
+        let tools = || {
+            read(&*f.store, |r| r.router().route_model(&discovered))
+                .unwrap()
+                .tools
+        };
+        assert!(!tools());
+
+        let send = |key: &str, intent: Option<Value>| {
+            let session = open_home_with_key(&f, &app, &format!("open-{key}"));
+            let mut frame = json!({"protocol":PROTOCOL,"schemaRevision":3,"requestKey":key,
+                "sessionId":session,"expectedSessionRevision":"1",
+                "content":[{"kind":"Text","text":"Read the fixture issue."}]});
+            if let Some(intent) = intent {
+                frame["replyRoute"] = json!({"intent":intent,"effort":"Default"});
+            }
+            applied(
+                &app.command(
+                    &f.user,
+                    "sessions.append_message",
+                    frame.to_string().as_bytes(),
+                )
+                .unwrap(),
+            );
+            session
+        };
+        let fallback = send("codex-default-fallback", None);
+        wait_for_replies(&f, 1).await;
+        assert_eq!(*wire.models_sent.lock().unwrap(), [OLDER, OLDER]);
+
+        wire.reports_tools.store(true, Ordering::SeqCst);
+        refresh("codex-inventory-with-tools");
+        assert!(tools(), "refresh must repair the existing row");
+        let mut sessions = vec![fallback];
+        for (index, (key, intent)) in [
+            ("codex-default", json!({"kind":"Tier","tier":"High"})),
+            (
+                "codex-latest",
+                json!({"kind":"Model","modelId":"sol-latest"}),
+            ),
+            ("codex-exact", json!({"kind":"Model","modelId":discovered})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sessions.push(send(key, Some(intent)));
+            wait_for_replies(&f, index + 2).await;
+        }
+        assert_eq!(
+            *wire.models_sent.lock().unwrap(),
+            [OLDER, OLDER, NEWEST, NEWEST, NEWEST, NEWEST, NEWEST, NEWEST]
+        );
+        for session in sessions {
+            let entries = read(&*f.store, |r| r.sessions().entries(&session, 0, 30));
+            assert!(entries.iter().any(|entry| entry.kind == "AssistantAttempt"
+                && entry.body["visibleText"] == "Codex tool round trip complete"));
+        }
         app.shutdown().await;
     });
 }

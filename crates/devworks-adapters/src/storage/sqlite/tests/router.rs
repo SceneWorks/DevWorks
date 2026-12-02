@@ -1772,6 +1772,92 @@ fn tier_family_slots_promote_while_custom_and_named_selections_stay_exact() {
 }
 
 #[test]
+fn a_tier_uses_the_newest_eligible_version_and_keeps_existing_pins() {
+    let fx = Fx::new();
+    fx.dir.clear();
+    fx.dir.set(
+        CODEX,
+        "conn-codex",
+        ConnectionState::Connected,
+        Some(&["gpt-6.2-sol", "gpt-6.1-sol"]),
+    );
+    let mut newest = versioned("sol-new", "gpt-6.2-sol", CODEX, "conn-codex");
+    newest.tools = false;
+    fx.add_model(newest);
+    let tools = &["tools"];
+    assert!(
+        !fx.availability(named("sol-new"), "Default", tools, None)
+            .available
+    );
+    assert!(
+        !fx.availability(named("sol-latest"), "Default", tools, None)
+            .available
+    );
+    assert_eq!(
+        model_of(fx.route("s1", tier("High"), "Default", tools)),
+        "sol"
+    );
+    assert_eq!(fx.cursor("High"), 1);
+
+    fx.write(|tx| {
+        let mut saved = tx.router().route_model(&id("sol-new"))?.unwrap();
+        saved.tools = true;
+        tx.router().put_route_model(&saved, Some(saved.revision))
+    });
+    assert_eq!(
+        model_of(fx.route("s2", tier("High"), "Default", tools)),
+        "sol-new"
+    );
+    assert_eq!(
+        model_of(fx.route("s1", tier("High"), "Default", tools)),
+        "sol"
+    );
+    assert_eq!(fx.cursor("High"), 2);
+    assert_eq!(
+        model_of(fx.route("s3", named("sol-latest"), "Default", tools)),
+        "sol-new"
+    );
+    assert_eq!(
+        model_of(fx.route("s4", named("sol-new"), "Default", tools)),
+        "sol-new"
+    );
+    assert_eq!(fx.cursor("High"), 2);
+}
+
+#[test]
+fn tier_fallback_considers_distinct_eligible_snapshots_of_the_same_version() {
+    let fx = Fx::new();
+    fx.dir.clear();
+    fx.dir.set(
+        CLAUDE,
+        "conn-claude",
+        ConnectionState::Connected,
+        Some(&["claude-opus-5-5", "claude-opus-5-5-20261105"]),
+    );
+    fx.write(|tx| {
+        let mut model = tx.router().route_model(&id("opus"))?.unwrap();
+        model.tools = false;
+        tx.router().put_route_model(&model, Some(model.revision))
+    });
+    let mut snapshot = versioned(
+        "opus-dated",
+        "claude-opus-5-5-20261105",
+        CLAUDE,
+        "conn-claude",
+    );
+    snapshot.tools = true;
+    fx.add_model(snapshot);
+    assert!(
+        !fx.availability(named("opus-latest"), "Default", &["tools"], None)
+            .available
+    );
+    assert_eq!(
+        model_of(fx.route("s1", tier("High"), "Default", &["tools"])),
+        "opus-dated"
+    );
+}
+
+#[test]
 fn concrete_pins_never_survive_on_a_different_snapshot_identity() {
     let fx = Fx::new();
     let undated = "claude-opus-5-5";
@@ -2359,7 +2445,7 @@ fn a_pin_never_silently_changes_connection_to_escape_latest_scope_constraints() 
 
 #[test]
 fn a_cooling_retained_pin_remains_recoverable_after_latest_loses_its_effort() {
-    for intent in [named("sol-latest"), tier("High")] {
+    for (intent, is_tier) in [(named("sol-latest"), false), (tier("High"), true)] {
         let fx = Fx::new();
         fx.set_members("High", &["sol-latest"]);
         fx.add_model(versioned("sol-old", "gpt-6.9-sol", CODEX, "conn-codex"));
@@ -2394,20 +2480,33 @@ fn a_cooling_retained_pin_remains_recoverable_after_latest_loses_its_effort() {
         );
         assert_eq!(codes(&availability), ["Cooling", "EffortUnsupported"]);
         assert_eq!(fx.pin_row("s1").unwrap().pin_id, original.pin_id);
-        // This recovery belongs only to the retained pin. A fresh allocation cannot call
-        // an older capable release latest, and changing the request cannot drop its effort.
-        let fresh = refused(fx.route("s2", intent.clone(), "High", &[]));
-        assert_eq!(fresh.code, DomainErrorCode::UnsupportedCapability);
-        assert_eq!(fresh.retry, RetryAdvice::Never);
+        // A fresh tier allocation can wait for the older capable model. An explicit
+        // Latest holds to the newest version, which cannot serve the required effort.
+        let fresh_fault = refused(fx.route("s2", intent.clone(), "High", &[]));
         let fresh = fx.availability(intent.clone(), "High", &[], None);
-        assert_eq!(fresh.retry_at_ms, None);
-        assert_eq!(codes(&fresh), ["EffortUnsupported"]);
+        if is_tier {
+            assert_eq!(fresh_fault.code, DomainErrorCode::CapacityWait);
+            assert_eq!(fresh_fault.retry, RetryAdvice::AfterBlockerClears);
+            assert_eq!(fresh.retry_at_ms.as_ref().map(Counter::get), Some(until));
+            assert_eq!(codes(&fresh), ["Cooling", "EffortUnsupported"]);
+        } else {
+            assert_eq!(fresh_fault.code, DomainErrorCode::UnsupportedCapability);
+            assert_eq!(fresh_fault.retry, RetryAdvice::Never);
+            assert_eq!(fresh.retry_at_ms, None);
+            assert_eq!(codes(&fresh), ["EffortUnsupported"]);
+        }
         let unsupported = refused(fx.route("s1", intent.clone(), "Max", &[]));
         assert_eq!(unsupported.code, DomainErrorCode::UnsupportedCapability);
         assert_eq!(unsupported.retry, RetryAdvice::Never);
         let unsupported = fx.availability(intent.clone(), "Max", &[], Some("s1"));
         assert_eq!(unsupported.retry_at_ms, None);
-        assert_eq!(codes(&unsupported), ["EffortUnsupported"]);
+        // The tier can report the older candidate's cooldown, but waiting cannot
+        // satisfy Max effort and the router must not offer a retry time.
+        if is_tier {
+            assert_eq!(codes(&unsupported), ["Cooling", "EffortUnsupported"]);
+        } else {
+            assert_eq!(codes(&unsupported), ["EffortUnsupported"]);
+        }
         let explicit = refused(fx.pin("s1", original.pin_revision.get(), named("sol-new"), "High"));
         assert_eq!(explicit.code, DomainErrorCode::UnsupportedCapability);
         assert_eq!(explicit.retry, RetryAdvice::Never);

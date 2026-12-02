@@ -1387,6 +1387,62 @@ fn codex_device_sign_in_polls_at_its_interval_and_discovers_the_account_models()
 }
 
 #[test]
+fn codex_refresh_backfills_discovered_tools_without_overwriting_manual_models() {
+    use devworks_core::services::router::connections::discovered_model_id;
+
+    let cx = Cx::new();
+    cx.add("codex", "CodexSubscriptionResponses", CODEX_API, None);
+    codex_device_approved(&cx);
+    let list = format!("{CODEX_API}/models");
+    cx.http.reset(
+        Method::Get,
+        &list,
+        200,
+        json!({"models":[{"slug":"gpt-6.2-sol"},{"slug":"gpt-6.2-astra"}]}),
+    );
+    cx.advance(5_000);
+    cx.svc.tick();
+
+    let discovered =
+        |upstream| discovered_model_id("CodexSubscriptionResponses", &id("codex"), upstream);
+    let sol = discovered("gpt-6.2-sol");
+    let astra = discovered("gpt-6.2-astra");
+    let model = |id: &Id| cx.read(|r| r.router().route_model(id)).unwrap();
+    let original = model(&sol);
+    assert!(!original.tools);
+    let revision = model(&astra).revision.to_string();
+    summary(
+        cx.configure(json!({"kind":"Model","expectedRevision":revision,"model":{
+            "id":astra,"displayName":"Custom Astra","revision":revision,
+            "endpointProfile":"CodexSubscriptionResponses","upstreamModelId":"gpt-6.2-astra",
+            "connectionId":"codex","enabled":true,"tierMemberships":[],"efforts":[],
+            "imageInput":false,"tools":false
+        }})),
+    );
+    let edited = model(&astra);
+    let refresh = |models: Value| {
+        cx.http
+            .reset(Method::Get, &list, 200, json!({"models":models}));
+        cx.advance(1);
+        summary(cx.configure(json!({"kind":"SignIn","connectionId":"codex","action":"Inspect"})));
+        assert_eq!(cx.row("codex").healthy, Some(true));
+    };
+    refresh(json!([
+        {"slug":"gpt-6.2-sol","tool_mode":"code_mode_only"},
+        {"slug":"gpt-6.2-astra","tool_mode":"direct"}
+    ]));
+    let corrected = model(&sol);
+    assert!(corrected.tools);
+    assert_eq!(corrected.connection_id, original.connection_id);
+    assert_eq!(corrected.upstream_model_id, original.upstream_model_id);
+    assert_eq!(model(&astra), edited);
+
+    refresh(json!([{"slug":"gpt-6.2-sol"},{"slug":"gpt-6.2-astra"}]));
+    assert_eq!(model(&sol), corrected);
+    assert_eq!(model(&astra), edited);
+}
+
+#[test]
 fn a_replayed_sign_in_request_starts_nothing_twice() {
     let cx = Cx::new();
     cx.add("codex", "CodexSubscriptionResponses", CODEX_API, None);
