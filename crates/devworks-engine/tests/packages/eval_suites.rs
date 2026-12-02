@@ -295,11 +295,16 @@ fn installed_signed_bundle_discloses_only_verified_owned_suites() {
     )
     .unwrap();
     #[cfg(not(unix))]
-    std::fs::hard_link(
-        directory.join("evals/quality/fixtures/expected.txt"),
-        &linked,
-    )
-    .unwrap();
+    {
+        // Both names of a hard-linked file are refused by the verified reader.
+        let target = a.h.root.join("linked-suite-target.txt");
+        std::fs::copy(
+            directory.join("evals/quality/fixtures/expected.txt"),
+            &target,
+        )
+        .unwrap();
+        std::fs::hard_link(target, &linked).unwrap();
+    }
 
     let suites = list(&a, &a.user, R);
     assert_eq!(suites.len(), 1, "{suites:?}");
