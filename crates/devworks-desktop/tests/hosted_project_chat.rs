@@ -501,6 +501,54 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
             && h.query_by_label(ATTACH_LABEL)
                 .is_some_and(|node| !node.accesskit_node().is_disabled())
     });
+    let selected = h.state().chat.selected_session().unwrap().clone();
+    let foreign_project = ops::project_changed(backend.command(
+        "projects.create",
+        &ops::project_create(backend.as_ref(), "Another project", "", &[]),
+    ))
+    .unwrap()
+    .id;
+    let secret = b"a different project's artifact";
+    let foreign_path = root.file("other-project.txt", secret);
+    let foreign_upload = backend
+        .mint_project_upload(&foreign_project, &foreign_path)
+        .unwrap();
+    let foreign = ops::saved_artifact(backend.command(
+        "artifacts.save",
+        &ops::save_project_artifact(
+            backend.as_ref(),
+            foreign_project.0.as_str(),
+            foreign_upload.as_str(),
+            "other-project.txt",
+            "text/plain",
+            &devworks_core::fingerprint::sha256_hex(secret),
+            secret.len() as u64,
+        ),
+    ))
+    .unwrap();
+    let invalid = ops::append_message(
+        backend.as_ref(),
+        selected.id.as_str(),
+        selected.revision.get(),
+        "Inspect the linked file",
+        &[foreign.artifact],
+    );
+    assert!(
+        matches!(ops::appended(backend.command("sessions.append_message", &invalid)),
+        Err(ops::Failure::Refused(fault)) if fault.code == devworks_core::protocol::DomainErrorCode::PermissionDenied)
+    );
+    let scheduled = ops::append_message(
+        backend.as_ref(),
+        selected.id.as_str(),
+        selected.revision.get(),
+        "/schedule later",
+        &[],
+    );
+    assert!(
+        matches!(ops::appended(backend.command("sessions.append_message", &scheduled)),
+        Err(ops::Failure::Refused(fault)) if fault.code == devworks_core::protocol::DomainErrorCode::UnsupportedCapability)
+    );
+    assert!(connector.received.lock().unwrap().is_empty());
     h.get_by_role_and_label(Role::Button, ATTACH_LABEL)
         .click_accesskit();
     wait_for(&mut h, "the verified project attachment", |h| {
