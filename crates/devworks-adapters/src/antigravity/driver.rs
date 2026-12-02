@@ -15,6 +15,10 @@ use tokio::time::Instant;
 
 type Reply<T> = oneshot::Sender<Result<T, RuntimeFault>>;
 
+async fn closing_requested(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stopping| *stopping).await;
+}
+
 pub(super) enum Command {
     Prompt(Vec<Value>, bool, Reply<TurnResult>),
     Configure(String, Value, Reply<()>),
@@ -90,7 +94,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
             let mut closing = tokio::select! {
                 biased;
                 () = monitor.exited() => return Err(RuntimeFault::Disconnected),
-                _ = shutdown.wait_for(|stopping| *stopping) => true,
+                () = closing_requested(&mut shutdown) => true,
                 result = tokio::time::timeout(Duration::from_secs(5), self.replay(replay)) => {
                     result.map_err(|_| RuntimeFault::EventDeliveryFailed)??;
                     false
@@ -108,7 +112,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 }
                 tokio::select! {
                     () = monitor.exited() => return Err(RuntimeFault::Disconnected),
-                    _ = shutdown.wait_for(|stopping| *stopping), if !closing => {
+                    () = closing_requested(&mut shutdown), if !closing => {
                         closing = true;
                         if self.turn.is_some() {
                             self.cancel_turn().await?;
