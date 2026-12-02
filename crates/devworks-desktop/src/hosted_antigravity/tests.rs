@@ -21,37 +21,41 @@ fn tool(kind: &str, name: &str, args: Value) -> Value {
 
 #[test]
 fn consent_covers_the_exact_sandboxed_command_only() {
-    let worktree = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let worktree = temp.path().canonicalize().unwrap();
     let mut terminal = tool("execute", "run_command", json!({"CommandLine":"pwd"}));
     let mut d = decision(terminal.clone());
-    assert_eq!(
-        approved_option(&d, worktree.path()).as_deref(),
-        Some("once")
-    );
+    assert_eq!(approved_option(&d, &worktree).as_deref(), Some("once"));
     d.params["options"][0]["kind"] = json!("allow_always");
-    assert!(approved_option(&d, worktree.path()).is_none());
+    assert!(approved_option(&d, &worktree).is_none());
     terminal["rawInput"]["CommandLine"] = json!("other command");
-    assert!(approved_option(&decision(terminal), worktree.path()).is_none());
+    assert!(approved_option(&decision(terminal), &worktree).is_none());
     for bypass in [json!(true), json!("false"), Value::Null] {
         let terminal = tool(
             "execute",
             "run_command",
             json!({"CommandLine":"pwd", "BypassSandbox":bypass}),
         );
-        assert!(approved_option(&decision(terminal), worktree.path()).is_none());
+        assert!(approved_option(&decision(terminal), &worktree).is_none());
     }
 }
 
 #[test]
 fn consent_covers_only_an_exact_project_edit_without_indirection() {
-    let root = tempfile::tempdir().unwrap();
-    let worktree = root.path().join("worktree");
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let worktree = root.join("worktree");
     std::fs::create_dir(&worktree).unwrap();
-    let outside = root.path().join("outside");
+    let outside = root.join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("protected.txt"), "outside fixture").unwrap();
     std::os::unix::fs::symlink(&outside, worktree.join("linked")).unwrap();
     std::os::unix::fs::symlink(outside.join("protected.txt"), worktree.join("linked.txt")).unwrap();
+    std::fs::hard_link(
+        outside.join("protected.txt"),
+        worktree.join("hardlinked.txt"),
+    )
+    .unwrap();
     let write = |path: &str, location: &str| {
         let mut request = tool(
             "edit",
@@ -64,6 +68,7 @@ fn consent_covers_only_an_exact_project_edit_without_indirection() {
     assert!(approved_option(&write("allowed.txt", "allowed.txt"), &worktree).is_some());
     for path in [
         "linked.txt",
+        "hardlinked.txt",
         "linked/protected.txt",
         "../outside/protected.txt",
         ".git/config",

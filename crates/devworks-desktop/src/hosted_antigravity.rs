@@ -31,6 +31,7 @@ mod tests;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -59,7 +60,7 @@ pub trait QualifiedAntigravityHost: HostedAgentCatalog {
 
 pub struct AntigravityConnector {
     store: Arc<dyn ApplicationStore>,
-    supervisor: Arc<ProcessSupervisor>,
+    supervisor: Arc<OnceLock<Arc<ProcessSupervisor>>>,
     policy: Arc<dyn QualifiedAntigravityHost>,
 }
 
@@ -67,6 +68,15 @@ impl AntigravityConnector {
     pub fn new(
         store: Arc<dyn ApplicationStore>,
         supervisor: Arc<ProcessSupervisor>,
+        policy: Arc<dyn QualifiedAntigravityHost>,
+    ) -> Self {
+        Self::from_boot(store, Arc::new(OnceLock::from(supervisor)), policy)
+    }
+
+    /// Share the one native supervisor created during runtime boot.
+    pub fn from_boot(
+        store: Arc<dyn ApplicationStore>,
+        supervisor: Arc<OnceLock<Arc<ProcessSupervisor>>>,
         policy: Arc<dyn QualifiedAntigravityHost>,
     ) -> Self {
         Self {
@@ -89,10 +99,13 @@ impl HostedAgentCatalog for AntigravityConnector {
         project: &ProjectId,
         purpose: HostedAgentPurpose,
     ) -> Vec<HostedAgentSelection> {
+        if self.supervisor.get().is_none() {
+            return Vec::new();
+        }
         self.policy
             .offers(project, purpose)
             .into_iter()
-            .filter(|offer| matches!(offer, HostedAgentSelection::Antigravity { .. }))
+            .filter(|offer| matches!(offer, HostedAgentSelection::Antigravity { model, .. } if model.as_str().starts_with("gemini-")))
             .collect()
     }
 }
@@ -108,6 +121,9 @@ impl HostedAgentConnector for AntigravityConnector {
         let supervisor = self.supervisor.clone();
         let policy = self.policy.clone();
         Box::pin(async move {
+            let Some(supervisor) = supervisor.get().cloned() else {
+                return refused(RuntimeFault::UnsupportedConfinement);
+            };
             let owner = Arc::new(Authority {
                 generation: turn.id.as_str().to_owned(),
                 stop,
@@ -219,6 +235,9 @@ impl Driver {
         let HostedAgentSelection::Antigravity { model, thinking } = &self.turn.selection else {
             return refused(RuntimeFault::UnsupportedCapability);
         };
+        if !model.as_str().starts_with("gemini-") {
+            return refused(RuntimeFault::UnsupportedCapability);
+        }
         if self.turn.retained_native_session.is_some() {
             return HostedTurnEnd::Refused(
                 "Antigravity cannot verify this saved session's account. Start a new project chat."
@@ -727,7 +746,9 @@ struct Pending {
 }
 
 fn approved_option(decision: &DecisionRequest, worktree: &Path) -> Option<String> {
-    if decision.method != "session/request_permission" {
+    if decision.method != "session/request_permission"
+        || worktree.canonicalize().ok().as_deref() != Some(worktree)
+    {
         return None;
     }
     let tool = &decision.params["toolCall"];
@@ -794,7 +815,7 @@ fn edit_path(worktree: &Path, requested: &str) -> Option<PathBuf> {
             Ok(metadata)
                 if !metadata.is_symlink()
                     && if leaf {
-                        metadata.is_file()
+                        metadata.is_file() && metadata.nlink() == 1
                     } else {
                         metadata.is_dir()
                     } => {}
