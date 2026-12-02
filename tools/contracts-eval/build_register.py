@@ -131,6 +131,8 @@ surface_evidence = {
     'surfaceSourceCommit': surface_register['surfaceSourceCommit'],
     'counts': surface_counts,
     'analysisToolAliases': surface_register['analysisToolAliases'],
+    **({'evaluationEvidence': surface_register['evaluationEvidence']}
+       if 'evaluationEvidence' in surface_register else {}),
 }
 (D/'contracts/family-coverage.json').write_text(json.dumps({'status':'All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage','date':DATE,'catalogSha256':hashlib.sha256((D/'devworks-capability-catalog.json').read_bytes()).hexdigest(),'familyCount':len(entries),'operationCount':len(all_names),'concreteInputCandidates':len(BINDINGS),'domainInputsPending':len(all_names)-len(BINDINGS),'nativeSurfaceEvidence':surface_evidence,'families':entries},indent=2)+'\n')
 files=[{'file':p.name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted((D/'contracts').glob('*.schema.json'))]

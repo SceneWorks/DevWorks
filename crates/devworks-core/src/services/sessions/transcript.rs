@@ -60,37 +60,7 @@ pub const MAX_BATCH_USAGE: usize = 16;
 /// Most context sources one batch may record.
 pub const MAX_BATCH_SOURCES: usize = 128;
 
-/// How a recorded context source entered the context (CONTEXT-02).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum SourceDisposition {
-    Included,
-    /// Included only in part (for example a window of a long file).
-    Truncated,
-    /// Considered and deliberately left out (budget, scope or authority).
-    Omitted,
-}
-impl SourceDisposition {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Included => "Included",
-            Self::Truncated => "Truncated",
-            Self::Omitted => "Omitted",
-        }
-    }
-}
-
-/// One context source the host assembled for the batch's epoch: instruction revisions, work
-/// briefs, retrieved code/knowledge and prior evidence, with omissions and truncation.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextSourceInput {
-    pub source_id: Id,
-    pub kind: String,
-    pub source_revision: i64,
-    pub artifact: Option<ArtifactRef>,
-    pub token_estimate: i64,
-    pub disposition: SourceDisposition,
-}
+pub use crate::providers::recording::{ContextSourceInput, SourceDisposition};
 
 /// The host-owned batch envelope a session writer appends. It is never decoded from caller
 /// input: a public message can only reach it through `sessions.append_message`, which builds a
@@ -851,6 +821,7 @@ fn write_batch(
     tx.sessions().update_session(&session)?;
 
     let event_id = EventId(tx.new_id(IdKind::Event));
+    let running_image = tx.running_image();
     let committed = tx.history().append(NewEvent {
         id: event_id.clone(),
         actor: actor.clone(),
@@ -863,6 +834,7 @@ fn write_batch(
         kind: BATCH_APPENDED.into(),
         payload: json!({
             "batchId": b.batch_id.as_str(),
+            "runningImageSha256": running_image,
             "firstSequence": first,
             "lastSequence": last,
             "contextEpoch": epoch,

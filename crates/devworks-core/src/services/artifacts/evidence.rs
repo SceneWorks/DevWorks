@@ -145,10 +145,91 @@ impl ArtifactService {
             scope,
             &source,
             gate,
-            bytes,
+            super::publish::Input::Bytes(bytes),
             move |tx, files, staged| Ok(commit(tx, files, &evidence, staged)?),
             then,
         )?)
+    }
+
+    /// Retain only the specific project, role and image named by the host's
+    /// executable selection. The storage owner still enforces the configured project
+    /// quota and existing ordinary uploads use their unchanged file-size policy.
+    pub fn publish_build_image(
+        &self,
+        store: &dyn ApplicationStore,
+        ctx: &InvocationContext,
+        authority: &crate::services::evals::builds::AuthorizedPair,
+        role: crate::services::evals::trial::BuildArm,
+        input: &mut dyn Read,
+    ) -> Result<ArtifactRef, EvidenceFailure> {
+        let project = authority.project();
+        let pin = authority
+            .image(role)
+            .ok_or(EvidenceFailure::Storage(StorageError::ScopeDenied))?;
+        let authorized = read_snapshot(store, &ReadOptions::default(), |s| {
+            Ok(ctx.project_id() == Some(project)
+                && ctx.root_id().is_none()
+                && ctx.principal_kind() == crate::context::PrincipalKind::Human
+                && ctx.store_id() == &s.stamp().store_id
+                && ctx.restore_epoch().get() == s.stamp().restore_epoch
+                && authority
+                    .bundled_evaluator()
+                    .is_none_or(|expected| s.running_image().as_ref() == Some(expected))
+                && s.actors().actor_kind(ctx.principal())?
+                    == Some(crate::context::PrincipalKind::Human)
+                && s.projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == crate::ports::storage::ACTIVE))
+        })?;
+        if !authorized || !(1..=1_073_741_824).contains(&pin.byte_length) {
+            return Err(EvidenceFailure::Storage(StorageError::ScopeDenied));
+        }
+        let evidence = Evidence {
+            scope: ArtifactScope::Project(project.clone()),
+            producer: ctx.principal().clone(),
+            principal_kind: "Human".into(),
+            agent_session: None,
+            root: None,
+            assignment: None,
+            title: if authority.bundled_evaluator().is_some() {
+                "DevWorks Managed Auto evaluation worker".into()
+            } else {
+                format!("DevWorks {role:?} build")
+            },
+            media_type: pin.media_type.clone(),
+            tags: vec![],
+            source: json!({"kind":"VerifiedBuildTrialImage","role":role,"sourceCommit":pin.source_commit,"selection":authority.commitment()}),
+        };
+        let source = evidence.source.clone();
+        let project_id = project.clone();
+        let selection = authority.commitment().clone();
+        let (version, ()) = self.publish_bytes(
+            store,
+            evidence.scope.clone(),
+            &source,
+            Gate::Build(ctx.clone(), project.clone()),
+            super::publish::Input::Release(input, pin),
+            move |tx, files, staged| {
+                // The released byte stream was just verified. Reuse the live project version
+                // under the writer lock so retries and concurrent clicks resolve the same arms.
+                if let Some(version) = tx.artifacts().build_trial_version(
+                    &project_id,
+                    &staged.digest,
+                    selection.as_str(),
+                )? {
+                    put_staged_blob(tx, files, staged)?;
+                    complete_operation(
+                        tx,
+                        &staged.operation_id,
+                        json!({"artifactId":version.artifact_id,"versionId":version.id}),
+                    )?;
+                    return Ok(version_ref(&version));
+                }
+                Ok(commit(tx, files, &evidence, staged)?)
+            },
+            |_, _| Ok(()),
+        )?;
+        Ok(version)
     }
 
     /// Opens the exact immutable version `reference` names, when `ctx` may see it now: the

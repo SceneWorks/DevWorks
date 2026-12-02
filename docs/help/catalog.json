@@ -812,11 +812,26 @@
     "id": "evaluations",
     "title": "Recorded evaluations and verification limits",
     "file": "topics/evaluations.md",
-    "screenIds": [],
+    "screenIds": ["evals"],
     "settingsSections": [],
     "relatedCapabilityIds": [
       "evals.grade",
-      "evals.results"
+      "evals.results",
+      "evals.suite_results",
+      "evals.suite_run_estimate",
+      "evals.start_suite_run",
+      "evals.suite_run",
+      "evals.suite_run_evidence",
+      "evals.suite_run_history",
+      "evals.grade_mcp_command",
+      "evals.mcp_results",
+      "evals.suites",
+      "evals.suite",
+      "evals.suite_history",
+      "evals.draft_suite",
+      "evals.propose_suite",
+      "evals.activate_suite",
+      "evals.accept_exception"
     ]
   },
   {

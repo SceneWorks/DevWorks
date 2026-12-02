@@ -51,6 +51,16 @@ pub(crate) fn skill_items_in(
     read: &dyn InstructionRead,
     project: Option<&ProjectId>,
 ) -> Result<Vec<(StoredInstructionItem, Standing)>, StorageError> {
+    skill_items_considering(read, project, None, None)
+}
+
+/// Determine the native precedence with a prospective activation or enablement.
+pub(crate) fn skill_items_considering(
+    read: &dyn InstructionRead,
+    project: Option<&ProjectId>,
+    enabled: Option<(&Id, bool)>,
+    activation: Option<(&Id, i64)>,
+) -> Result<Vec<(StoredInstructionItem, Standing)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     scopes.extend(project.map(|p| ConfigScope::Project(p.clone())));
     let mut all = Vec::new();
@@ -72,6 +82,20 @@ pub(crate) fn skill_items_in(
             break;
         }
     }
+    if let Some((id, enabled)) = enabled
+        && let Some(item) = all.iter_mut().find(|item| &item.id == id)
+    {
+        item.enabled = enabled;
+    }
+    if let Some((id, revision)) = activation
+        && let Some(item) = all.iter_mut().find(|item| &item.id == id)
+    {
+        item.active_revision = Some(revision);
+        // Enabling an approved managed revision materializes a newly created draft.
+        if item.origin == InstructionOrigin::Harness {
+            item.present = true;
+        }
+    }
     let usable = |i: &StoredInstructionItem| i.present && i.enabled && i.active_revision.is_some();
     // A project's skill overrides a workspace skill of the same name, which overrides a shared
     // one, so the most specific skill is the one in effect.
@@ -85,7 +109,7 @@ pub(crate) fn skill_items_in(
     for item in all.iter().filter(|i| usable(i)) {
         let r = rank(item);
         let entry = best
-            .entry(item.name.to_lowercase())
+            .entry(super::skill_name_key(&item.name))
             .or_insert((r, Vec::new()));
         if r < entry.0 {
             *entry = (r, Vec::new());
@@ -102,7 +126,7 @@ pub(crate) fn skill_items_in(
     Ok(all
         .into_iter()
         .map(|i| {
-            let standing = match best.get(&i.name.to_lowercase()) {
+            let standing = match best.get(&super::skill_name_key(&i.name)) {
                 _ if !usable(&i) => Standing::Inactive,
                 Some((_, ids)) if ids.len() > 1 && ids.contains(&i.id) => Standing::Conflict,
                 Some((_, ids)) if ids.len() == 1 && ids[0] == i.id => Standing::Effective,

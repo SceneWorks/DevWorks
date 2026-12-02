@@ -162,6 +162,7 @@ pub struct InvocationContext {
     keep_working_project: Option<(ProjectId, i64)>,
     workspace_reply: Option<WorkspaceReply>,
     reviewed_operation: Option<ReviewedOperation>,
+    eval_write_fence: Option<std::sync::Arc<crate::services::evals::monitor::EvalWriteFence>>,
     mcp_client_proof: Option<crate::kernel::mcp_inbound::access::ClientProof>,
 }
 
@@ -357,8 +358,24 @@ impl InvocationContext {
             keep_working_project: None,
             workspace_reply: None,
             reviewed_operation: None,
+            eval_write_fence: None,
             mcp_client_proof: None,
         }
+    }
+
+    /// Adds a state precondition to an already authorized native Human action.
+    pub fn with_eval_write_fence(
+        &self,
+        fence: crate::services::evals::monitor::EvalWriteFence,
+    ) -> Self {
+        let mut ctx = self.clone();
+        ctx.eval_write_fence = Some(std::sync::Arc::new(fence));
+        ctx
+    }
+    pub(crate) fn eval_write_fence(
+        &self,
+    ) -> Option<&crate::services::evals::monitor::EvalWriteFence> {
+        self.eval_write_fence.as_deref()
     }
 
     pub(crate) fn set_mcp_client_proof(

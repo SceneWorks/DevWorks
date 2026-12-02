@@ -29,7 +29,7 @@ impl ApprovalService {
                 if model::hash(&serde_json::to_value(entries).unwrap()) != i.content_digest.0 {
                     return Err(invalid("content_digest"));
                 }
-                let p = crate::settings::service::stage_proposal(
+                let p = crate::services::settings::stage_proposal(
                     tx,
                     ctx,
                     self.roles.as_ref(),
@@ -176,15 +176,34 @@ impl ApprovalService {
                 .configuration()
                 .current(&p.scope, "settings")?
                 .map_or(1, |c| c.revision);
-            let before = model::settings(&p, current, true)?;
+            let mut before = model::settings(&p, current, true)?;
             check_review(&before, i)?;
-            let changed = if approve {
-                crate::settings::service::approve_proposal(tx, ctx, id, expected)
-                    .map_err(settings_failure)?
+            let (changed, evaluation) = if approve {
+                crate::services::settings::approve_reviewed(
+                    tx,
+                    ctx,
+                    id,
+                    expected,
+                    Some(i),
+                    self.artifacts.as_deref(),
+                )
+                .map_err(settings_failure)?
             } else {
-                crate::settings::service::reject_proposal(tx, ctx, id, expected)
-                    .map_err(settings_failure)?
+                let human = tx.actors().actor_kind(&p.author)? == Some(PrincipalKind::Human);
+                let evaluation = crate::services::evals::adoption::settings::review_for(
+                    &mut crate::services::evals::adoption::Reader::Write(tx),
+                    &p,
+                    human,
+                    ctx,
+                    self.artifacts.as_deref(),
+                )?;
+                (
+                    crate::services::settings::reject_proposal(tx, ctx, id, expected)
+                        .map_err(settings_failure)?,
+                    evaluation,
+                )
             };
+            crate::services::evals::adoption::instructions::attach_view(&mut before, evaluation);
             let after = model::settings(&changed, current, true)?;
             (ApprovalSource::Settings, before, after)
         } else if let Some(p) = tx.work().proposal(id)? {
@@ -225,7 +244,18 @@ impl ApprovalService {
                 .approval(id)?
                 .filter(|p| project_visible(ctx, p.scope.project_id()))
                 .ok_or_else(|| not_found("approval", id))?;
-            let before = model::generic(&p, true, None)?;
+            let mut before = model::generic(&p, true, None)?;
+            use crate::services::evals::adoption::{self, Reader, instructions};
+            let evaluation =
+                crate::services::evals::adoption::proposal_review(&mut Reader::Write(tx), &p)?;
+            if approve
+                && evaluation
+                    .as_ref()
+                    .is_some_and(|r| !adoption::accepts(r, &i.rationale.0))
+            {
+                return Err(denied("review_exact_eval_comparison"));
+            }
+            instructions::attach_view(&mut before, evaluation.clone());
             check_review(&before, i)?;
             if p.restore_epoch != tx.store().restore_epoch {
                 return Err(conflict(id));
@@ -422,7 +452,8 @@ impl ApprovalService {
             changed.decided_at_ms = Some(tx.now_ms());
             changed.rationale = Some(i.rationale.0.clone());
             tx.decisions().put_approval(&changed, Some(p.revision))?;
-            let after = model::generic(&changed, true, None)?;
+            let mut after = model::generic(&changed, true, None)?;
+            instructions::attach_view(&mut after, evaluation);
             (ApprovalSource::Generic, before, after)
         };
         let at_ms = tx.now_ms();
@@ -547,7 +578,7 @@ fn stage_generic(
     id: Option<Id>,
 ) -> Result<StoredApproval, Failure> {
     payload["sourceContext"] = super::save_source_context(ctx);
-    let p = StoredApproval {
+    let mut p = StoredApproval {
         id: id.unwrap_or_else(|| tx.new_id(IdKind::Event)),
         scope,
         revision: 1,
@@ -571,6 +602,12 @@ fn stage_generic(
         rationale: None,
         restore_epoch: tx.store().restore_epoch,
     };
+    if let Some(evaluation) = crate::services::evals::adoption::proposal_review(
+        &mut crate::services::evals::adoption::Reader::Write(tx),
+        &p,
+    )? {
+        p.payload["evaluation"] = evaluation;
+    }
     tx.decisions().put_approval(&p, None)?;
     crate::services::notifications::notify_approval(
         tx,
@@ -596,11 +633,11 @@ fn find_finding(v: &Value, id: &Id) -> Option<Value> {
     }
 }
 
-fn settings_failure(f: crate::settings::service::Failure) -> Failure {
+fn settings_failure(f: crate::services::settings::Failure) -> Failure {
     match f {
-        crate::settings::service::Failure::Storage(e) => Failure::Storage(e),
+        crate::services::settings::Failure::Storage(e) => Failure::Storage(e),
         // The approval names its own blockers; the settings write's holds are not carried.
-        crate::settings::service::Failure::Refused(r) => {
+        crate::services::settings::Failure::Refused(r) => {
             Failure::Refused(crate::services::failure::Refusal {
                 blockers: Vec::new(),
                 ..r

@@ -536,12 +536,17 @@ pub fn parse_wait(s: &str) -> Option<PackageWaitReason> {
 }
 
 /// Whether the package was disabled for the named project.
-pub fn project_disabled(package: &StoredPackage, project: &str) -> bool {
+pub fn disabled_projects(package: &StoredPackage) -> impl Iterator<Item = &str> {
     package
         .config
         .as_ref()
-        .and_then(|config| config["disabledProjects"].as_array())
-        .is_some_and(|disabled| disabled.iter().any(|entry| entry.as_str() == Some(project)))
+        .and_then(|c| c["disabledProjects"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+}
+pub fn project_disabled(package: &StoredPackage, project: &str) -> bool {
+    disabled_projects(package).any(|p| p == project)
 }
 
 #[cfg(test)]

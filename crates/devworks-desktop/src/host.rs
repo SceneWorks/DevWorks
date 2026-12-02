@@ -53,7 +53,7 @@ use devworks_core::services::router::connections::{ConnectionService, IntakeErro
 use devworks_core::services::web::{WebService, read_policy};
 use devworks_core::settings::view::Health;
 use devworks_engine::package_host::{HostConfig, IndexPorts, LaunchPorts, RuntimePorts};
-use devworks_engine::runtime::IndexPortsFactory;
+use devworks_engine::runtime::{IndexPortsFactory, desktop_runtime};
 use devworks_engine::{
     ApplicationComposition, ArtifactComposition, BootError, BootReport, Composition,
     ConnectionPorts, DiagnosticComposition, IndexComposition, IndexingConfig, KnowledgeComposition,
@@ -118,6 +118,8 @@ pub struct DesktopConfig {
     /// Use relaxed SQLite writer durability for a disposable test store.
     #[cfg(feature = "test-support")]
     pub relax_sqlite_durability_for_tests: bool,
+    /// Exact executable measured by the native desktop entry point.
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Shared bound of the owned-process stop at shutdown (AD20 default 30 s).
     pub shutdown_bound: Duration,
     /// An explicitly configured Chromium-family browser executable (`DEVWORKS_BROWSER`), offered
@@ -158,6 +160,9 @@ pub struct DesktopConfig {
     /// The user's shared skill folder read in place (`~/.agents/skills` by default); `None`
     /// reads no shared skills. Harness skills always live under `<data_root>/skills`.
     pub shared_skills: Option<PathBuf>,
+    /// The user's shared eval suite folder read in place (`~/.agents/evals` by default); `None`
+    /// reads no shared suites. Harness suites always live under `<data_root>/evals`.
+    pub shared_evals: Option<PathBuf>,
     /// The search path the container CLIs (`docker`, `podman`, `container`) resolve against.
     /// `None` (production) is the process `PATH`. Tests pass an empty path so opening Settings
     /// never runs a host container CLI; process tools keep resolving from `PATH` either way.
@@ -174,10 +179,17 @@ impl std::fmt::Debug for DesktopConfig {
     }
 }
 impl DesktopConfig {
+    pub fn production(data_root: impl Into<PathBuf>) -> Self {
+        let mut config = Self::new(data_root);
+        config.running_image = crate::running_image::digest();
+        config
+    }
+
     pub fn new(data_root: impl Into<PathBuf>) -> Self {
         Self {
             data_root: data_root.into(),
             user_name: user_display_name(),
+            running_image: None,
             app_build: concat!("devworks-desktop/", env!("CARGO_PKG_VERSION")).to_owned(),
             app_update: None,
             startup_admission: None,
@@ -203,6 +215,9 @@ impl DesktopConfig {
             shared_skills: std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(|home| PathBuf::from(home).join(".agents").join("skills")),
+            shared_evals: std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".agents").join("evals")),
             container_search_path: None,
         }
     }
@@ -212,6 +227,8 @@ impl DesktopConfig {
 const CONTAINER_EXECUTABLES: &[&str] = &["docker", "podman", "container"];
 
 use devworks_adapters::fs::skills::PROJECT_SKILLS_DIR as PROJECT_SKILLS;
+/// The harness eval suite folder under the data root.
+const EVALS: &str = "evals";
 
 /// What every command launch is checked against: the application data folder and the skill
 /// folders, so an agent's command can never write a skill change that sync would observe.
@@ -225,9 +242,11 @@ pub(crate) fn protected_roots(config: &DesktopConfig) -> ProtectedRoots {
         [
             config.data_root.join("skills"),
             config.data_root.join(PROJECT_SKILLS),
+            config.data_root.join(EVALS),
         ]
         .into_iter()
         .chain(config.shared_skills.clone())
+        .chain(config.shared_evals.clone())
         .map(|p| p.display().to_string()),
     )
 }
@@ -274,6 +293,7 @@ impl std::fmt::Display for StartError {
 
 /// The booted host: the runtime handle and the host-bound user identity.
 pub struct Host {
+    signed_build_source: Option<Arc<crate::build_evaluation::SignedBuildSource>>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
     async_runtime: tokio::runtime::Handle,
@@ -499,6 +519,15 @@ async fn compose(
         .with_store(&*store),
     );
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
+    runtime_config.managed_worker =
+        crate::build_evaluation::bundled_managed_worker(config.running_image.clone());
+    runtime_config.managed_profiles = Some(Arc::new(
+        devworks_adapters::storage::sqlite::managed_profiles::SqliteManagedProfiles::new(
+            config.data_root.clone(),
+            clock.clone(),
+            id_source.clone(),
+        ),
+    ));
     runtime_config.startup_admission = config.startup_admission.clone();
     runtime_config.workspace_archives =
         Some(devworks_engine::runtime::WorkspaceArchiveComposition {
@@ -557,6 +586,15 @@ async fn compose(
             shared: config.shared_skills.clone(),
             harness: config.data_root.join("skills"),
         },
+        suites: Some(devworks_core::services::instructions::SuiteFolders {
+            files: Arc::new(devworks_adapters::fs::skills::NativeSkillFiles::new(
+                config.data_root.join(EVALS),
+            )),
+            roots: devworks_core::services::instructions::SkillRoots {
+                shared: config.shared_evals.clone(),
+                harness: config.data_root.join(EVALS),
+            },
+        }),
     });
     runtime_config.schemas = Some(devworks_engine::schemas::SchemaComposition {
         reader: Arc::new(devworks_adapters::database::NativeMetadataReader),
@@ -770,6 +808,7 @@ async fn compose(
     };
     // Recovery and every required consumer start here, before any request below is admitted.
     let runtime = Arc::new(boot(composition).await.map_err(StartError::Boot)?);
+    runtime.attach_suite_managed_runtime();
     let web = runtime
         .web()
         .cloned()
@@ -811,6 +850,17 @@ async fn compose(
         Counter::new(info.restore_epoch).map_err(|e| StartError::Thread(e.to_owned()))?,
         Revision::new(1).expect("positive"),
     );
+    let signed_build_source = config.running_image.clone().map(|image| {
+        Arc::new(crate::build_evaluation::SignedBuildSource::new(
+            &runtime,
+            updates.clone(),
+            ctx.clone(),
+            image,
+        ))
+    });
+    if let Some(source) = &signed_build_source {
+        runtime.install_suite_builds(source.clone());
+    }
     runtime
         .runs()
         .install_launcher(Arc::new(
@@ -854,6 +904,7 @@ async fn compose(
         &config.data_root,
     );
     Ok(Host {
+        signed_build_source,
         runtime,
         navigation,
         async_runtime: tokio::runtime::Handle::current(),
@@ -999,6 +1050,7 @@ impl Engine {
                         Arc::new(NativePackageFiles::new(config.data_root.join("packages"))),
                     ));
                     sqlite.workspace_archives = Some(archive_files.clone());
+                    sqlite.running_image = config.running_image.clone();
                     let opened = tokio::task::spawn_blocking(move || SqliteStore::open(sqlite))
                         .await
                         .map_err(|e| StartError::Thread(e.to_string()))
@@ -1256,10 +1308,211 @@ impl DesktopBackend {
 }
 
 impl Backend for DesktopBackend {
+    fn assess_eval_failure(
+        &self,
+        group: &Id,
+        index: usize,
+        fingerprint: devworks_core::protocol::provider::Digest,
+        assessment: devworks_core::services::evals::failure_review::Assessment,
+        reason: String,
+        received: ControlEpoch,
+    ) -> Result<Id, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this failure again.".into());
+        }
+        let detail = self.eval_regression(group)?;
+        let decode = |key: &str| {
+            detail
+                .get(key)
+                .cloned()
+                .ok_or_else(|| "Unknown failure sample".to_owned())
+        };
+        let project = serde_json::from_value(decode("project")?).map_err(|e| e.to_string())?;
+        let subject =
+            serde_json::from_value(detail["subjects"][0].clone()).map_err(|e| e.to_string())?;
+        let selection =
+            serde_json::from_value(detail["samples"][index].clone()).map_err(|e| e.to_string())?;
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.evals().review_failing_instance(
+                &self.host.ctx,
+                project,
+                subject,
+                selection,
+                fingerprint,
+                assessment,
+                reason,
+            ))
+            .map(|r| r.id)
+            .map_err(|e| e.to_string())
+    }
+    fn draft_eval_improvements(
+        &self,
+        drafts: devworks_engine::evals::failures::ImprovementDrafts,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review these proposals again.".into());
+        }
+        use devworks_core::protocol::{CommandReply, results::DomainDecision};
+        let outcomes = self
+            .host
+            .runtime
+            .draft_eval_improvements(&self.host.ctx, drafts)
+            .map_err(|e| e.to_string())?;
+        for result in outcomes {
+            match result {
+                Ok(CommandReply::Recorded { receipt, .. })
+                    if matches!(
+                        receipt.decision,
+                        DomainDecision::Applied { .. } | DomainDecision::NoChange { .. }
+                    ) => {}
+                other => return Err(format!("Knowledge returned {other:?}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_regression(&self, id: &Id) -> Result<serde_json::Value, String> {
+        self.host
+            .runtime
+            .eval_regression(&self.host.ctx, id)
+            .map_err(|e| e.to_string())
+    }
+    fn confirm_eval_rollback(
+        &self,
+        id: &Id,
+        reviewed: &serde_json::Value,
+        received: ControlEpoch,
+    ) -> Result<crate::backend::EvalRollbackOutcome, String> {
+        use crate::backend::EvalRollbackOutcome;
+        use devworks_core::protocol::{records::DreamRevertResult, results::OperationResult};
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this rollback again.".into());
+        }
+        use devworks_core::protocol::{CommandReply, results::DomainDecision};
+        let result = self
+            .host
+            .runtime
+            .confirm_eval_rollback(&self.host.ctx, id, reviewed)
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:?}"))?;
+        let CommandReply::Recorded { receipt, .. } = result else {
+            return Err(format!("The owning service returned {result:?}"));
+        };
+        match receipt.decision {
+            DomainDecision::Applied {
+                result:
+                    OperationResult::DreamingRevert {
+                        value: DreamRevertResult::Current(value),
+                    },
+            }
+            | DomainDecision::NoChange {
+                result:
+                    OperationResult::DreamingRevert {
+                        value: DreamRevertResult::Current(value),
+                    },
+            } => Ok(EvalRollbackOutcome::Dreaming(value)),
+            DomainDecision::Applied { .. }
+            | DomainDecision::Accepted { .. }
+            | DomainDecision::NoChange { .. } => Ok(EvalRollbackOutcome::Submitted),
+            decision => Err(format!("The owning service returned {decision:?}")),
+        }
+    }
+
+    fn evaluate_dreaming(
+        &self,
+        request: devworks_engine::trials::native::DreamingComparison,
+        received: ControlEpoch,
+    ) -> Result<devworks_engine::evals::rubric::DirectEvaluation<()>, String> {
+        let runtime = &self.host.runtime;
+        if !runtime.control_quiet_since(received) {
+            return Err("Running a proposal trial requires direct desktop input.".into());
+        }
+        let git = devworks_core::services::process::executables::PathExecutables::from_settings(
+            runtime.store().clone(),
+        )
+        .lookup("git")
+        .ok_or("Git is unavailable for isolated trials.")?;
+        let executor = runtime
+            .trial_executor(
+                git.canonical,
+                Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
+            )
+            .ok_or("Native trial execution is unavailable.")?;
+        self.host
+            .async_runtime
+            .block_on(executor.compare_dreaming(
+                runtime.clone(),
+                &self.host.ctx,
+                request,
+                Default::default(),
+            ))
+            .map_err(|e| e.to_string())
+    }
     fn update_status(&self) -> Result<UpdateStatus, String> {
         self.host
             .updates
-            .status()
+            .status(&self.host.ctx)
+            .map_err(|error| error.to_string())
+    }
+
+    fn evaluate_app_update(
+        &self,
+        proposal: &Id,
+        input: crate::backend::BuildEvaluationInput,
+        received: ControlEpoch,
+    ) -> Result<devworks_engine::evals::rubric::DirectEvaluation<UpdateStatus>, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Starting an evaluation requires direct desktop input.".into());
+        }
+        let source = self
+            .host
+            .signed_build_source
+            .as_ref()
+            .ok_or("The running executable could not be measured.")?;
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(input.project.clone()), None, None);
+        use devworks_engine::evals::rubric::DirectEvaluation;
+        match crate::build_evaluation::run(
+            &self.host.runtime,
+            &self.host.async_runtime,
+            &ctx,
+            proposal,
+            input,
+            source,
+        )? {
+            DirectEvaluation::Estimate(estimate) => Ok(DirectEvaluation::Estimate(estimate)),
+            DirectEvaluation::Complete(()) => self
+                .review_app_update(proposal)
+                .map(DirectEvaluation::Complete),
+        }
+    }
+
+    fn review_app_update(&self, proposal: &Id) -> Result<UpdateStatus, String> {
+        self.host
+            .updates
+            .review(&self.host.ctx, proposal)
+            .map_err(|error| error.to_string())
+    }
+
+    fn review_eval_build_rollback(
+        &self,
+        regression: &Id,
+        received: ControlEpoch,
+    ) -> Result<UpdateStatus, String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Release desktop control and review this rollback again.".into());
+        }
+        let payload = self.eval_regression(regression)?;
+        let adoption = serde_json::from_value(payload["adoption"].clone())
+            .map_err(|_| "The build rollback recommendation is unavailable.")?;
+        self.host
+            .updates
+            .review_eval_rollback(&self.host.ctx, &adoption, &payload["rollback"])
             .map_err(|error| error.to_string())
     }
 
@@ -2106,12 +2359,6 @@ mod usage_shutdown_tests;
 #[path = "host/provider_refresh_lock_tests.rs"]
 mod provider_refresh_lock_tests;
 
-// This is the runtime used by production desktop consumers, including native metadata sockets.
-fn desktop_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-}
 #[cfg(test)]
 mod metadata_runtime_tests {
     #[test]
@@ -2175,6 +2422,34 @@ mod container_credential_boundary_tests {
             Ok("private-token".into())
         );
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn production_host_composes_managed_assignments_with_the_running_image() {
+    let scratch = std::env::temp_dir().join(format!(
+        "devworks-managed-host-{}",
+        HostIds::new().next_id(IdKind::Boot).as_str()
+    ));
+    let config = DesktopConfig::production(&scratch);
+    let image = config
+        .running_image
+        .clone()
+        .expect("kernel-selected executable");
+    let engine = Engine::start(config).expect("native desktop boot");
+    let runtime = engine.host().runtime();
+    assert!(runtime.managed_assignments().is_some());
+    assert_eq!(
+        runtime.has_suite_managed_worker(),
+        cfg!(devworks_bundled_managed_worker)
+    );
+    let recorded = run_write(&**runtime.store(), WriteOptions::recovery(), |tx| {
+        Ok(tx.running_image())
+    })
+    .unwrap();
+    assert_eq!(recorded.as_ref(), Some(&image));
+    assert!(engine.shutdown().is_some());
+    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 #[cfg(test)]

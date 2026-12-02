@@ -2532,7 +2532,7 @@ fn remote_closure_reopening_and_inbound_conflict_escalation_preserve_local_autho
     set_up(&h, &store);
 
     struct TestRoles;
-    impl devworks_core::settings::service::PrincipalRoles for TestRoles {
+    impl devworks_core::services::settings::PrincipalRoles for TestRoles {
         fn role(
             &self,
             _: &InvocationContext,

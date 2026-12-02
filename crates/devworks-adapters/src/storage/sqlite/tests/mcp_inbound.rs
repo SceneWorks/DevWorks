@@ -1,6 +1,6 @@
 use super::{Harness, T0};
 use crate::mcp_inbound::authenticate_http;
-use crate::storage::sqlite::SqliteStore;
+use crate::storage::sqlite::{MIGRATIONS, SqliteStore};
 use devworks_core::admission::{Selection, decode};
 use devworks_core::authority::{DenialReason, HostAuthority};
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
@@ -1087,7 +1087,11 @@ fn check_profile_restore(mut fx: Fixture, signed: bool) {
     let source = archives.create_stage(&proposal).unwrap();
     let cancel = Cancellation::default();
     let checkpoint = fx.store.active_checkpoint().unwrap();
-    assert_eq!(checkpoint.schema_version, if signed { 78 } else { 82 });
+    let current_schema = MIGRATIONS.last().unwrap().version;
+    assert_eq!(
+        checkpoint.schema_version,
+        if signed { 78 } else { current_schema }
+    );
     let checkpoint = fx
         .store
         .capture_checkpoint(checkpoint.sequence, &source, &cancel)
@@ -1125,7 +1129,10 @@ fn check_profile_restore(mut fx: Fixture, signed: bool) {
         }
     };
     let fx = reopen(fx);
-    assert_eq!(fx.store.active_checkpoint().unwrap().schema_version, 82);
+    assert_eq!(
+        fx.store.active_checkpoint().unwrap().schema_version,
+        current_schema
+    );
     let held = invoke(&fx.credentials, &old);
     let options = ReadOptions::default();
     let CommandReply::Recorded {
@@ -1298,7 +1305,8 @@ fn issued_profile_retains_its_original_receipts_when_opened_for_incoming_mcp() {
     assert!(matches!(version, 78 | 80));
     let first = h.store();
     let current = first.active_checkpoint().unwrap();
-    assert_eq!(current.schema_version, 82);
+    let current_schema = MIGRATIONS.last().unwrap().version;
+    assert_eq!(current.schema_version, current_schema);
     assert_eq!(receipts(), original);
     drop(first);
     let second = h.store();
@@ -1308,7 +1316,7 @@ fn issued_profile_retains_its_original_receipts_when_opened_for_incoming_mcp() {
     );
     assert_eq!(receipts(), original);
     eprintln!(
-        "Signed source schema {version} reopened at 82 with {} unchanged original receipts",
+        "Signed source schema {version} reopened at {current_schema} with {} unchanged original receipts",
         original.len()
     );
 }

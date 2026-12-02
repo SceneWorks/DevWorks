@@ -265,6 +265,17 @@ pub fn frame_tool(
     revision: SchemaRevision,
     arguments: Value,
 ) -> Result<Vec<u8>, &'static str> {
+    frame_and_decode_tool(identity, descriptor, mode, revision, arguments).map(|(frame, _)| frame)
+}
+
+/// Builds a host-selected tool frame and returns the admitted request alongside it.
+pub fn frame_and_decode_tool(
+    identity: String,
+    descriptor: &'static OperationDescriptor,
+    mode: Mode,
+    revision: SchemaRevision,
+    arguments: Value,
+) -> Result<(Vec<u8>, DecodedRequest), &'static str> {
     if !descriptor.supports(revision) || descriptor.binding(mode).is_none() {
         return Err("unsupported selected tool binding");
     }
@@ -301,7 +312,7 @@ pub fn frame_tool(
         }
     };
     let bytes = serde_json::to_vec(&value).map_err(|_| "invalid tool frame")?;
-    decode(
+    let admitted = decode(
         Selection {
             operation: descriptor.name,
             mode,
@@ -309,7 +320,7 @@ pub fn frame_tool(
         &bytes,
     )
     .map_err(|_| "tool arguments failed selected-operation admission")?;
-    Ok(bytes)
+    Ok((bytes, admitted))
 }
 
 /// Takes the envelope's `schemaRevision` member (absent means [`SchemaRevision::INITIAL`]) and

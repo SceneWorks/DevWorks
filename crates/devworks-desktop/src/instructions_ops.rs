@@ -16,6 +16,7 @@ pub enum InstructionsSlot {
     InstructionSkills(u64),
     /// A page of the complete active project list the panel gathers (load generation).
     InstructionProjects(u64),
+    SkillDeliveryReport(u64),
     /// The active record of one role (role item ID).
     InstructionRole(String),
     /// A history page of the selected item (detail generation).
@@ -30,6 +31,7 @@ pub enum InstructionsSlot {
     InstructionArtifact(u64),
     /// The `*.draft` / `*.rollback` command (change token).
     InstructionCommand(u64),
+    ObservedReview(u64),
 }
 screen_slot!(InstructionsSlot, Instructions);
 use devworks_core::protocol::helpers::instructions::{
@@ -373,6 +375,13 @@ pub fn set_enabled(id: &str, expected: i64, enabled: bool) -> Option<In> {
             enabled,
         },
     )))
+}
+pub fn propose_observed(id: &str, target: i64, digest: String) -> Option<In> {
+    Some(In::Skills(skills::Input::Propose(skills::ProposeInput {
+        instruction_id: frame::id(id)?,
+        expected_revision: frame::number(target)?,
+        content_digest: digest.try_into().ok()?,
+    })))
 }
 pub fn rollback(kind: Kind, id: &str, expected: i64, target: i64) -> Option<In> {
     let instruction_id = frame::id(id)?;

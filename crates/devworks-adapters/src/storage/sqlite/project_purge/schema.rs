@@ -102,8 +102,20 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// Migration 81 adds workspace archive grants, proposals and restore history. The archived
 /// effect and receipt evidence has no foreign key to an active project.
 /// Migration 82 adds workspace-owned update discovery and approval state.
+/// Migration 83 rebuilds instructions to admit the eval suite kind, with the same columns and
+/// indexes. A suite is always a workspace item; a project-confined suite draft is owned through
+/// the existing confined_project_id like a confined skill draft, so the same purge rule applies.
+/// Migration 84 admits workspace package suites and keeps the same instruction item,
+/// revision and artifact ownership. A package suite row cannot carry project confinement.
+/// Migration 85 adds immutable MCP command reports, which follow their recorded project
+/// (schema85 extension). The partial source and completion indexes change no ownership. Report deletion
+/// uses the same reviewed project-purge permit as native session reports.
+/// Migration 86 stores rubric manifests, votes and human calibration labels, all owned by the
+/// recorded project. The calibration index adds no ownership edge.
+/// Migration 87 indexes recorded reports and suite execution intents by project, suite and time.
+/// Both report tables and the operation journal retain their existing row ownership and purge policy.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "5574026e9e4e629a602b6df9af4822600c3dcf900c89123ee49cc0db25398884";
+    "01b017b0694ae0d905addd4f05ffe7ceb686d85eb19829aed9e88908eee707f0";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

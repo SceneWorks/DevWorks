@@ -847,6 +847,63 @@ pub enum OperationResult {
     EvalsGrade { value: EvalReport },
     #[serde(rename = "evals.results")]
     EvalsResults { value: EvalReportPage },
+    #[schemars(extend("x-since" = 37))]
+    #[serde(rename = "evals.suites")]
+    EvalsSuites { value: EvalSuitePage },
+    #[schemars(extend("x-since" = 37))]
+    #[serde(rename = "evals.suite")]
+    EvalsSuite { value: EvalSuiteRecord },
+    #[schemars(extend("x-since" = 37))]
+    #[serde(rename = "evals.suite_history")]
+    EvalsSuiteHistory { value: EvalSuitePage },
+    #[schemars(extend("x-since" = 37))]
+    #[serde(rename = "evals.draft_suite")]
+    EvalsDraftSuite { value: EvalSuiteRecord },
+    #[schemars(extend("x-since" = 37))]
+    #[serde(rename = "evals.propose_suite")]
+    EvalsProposeSuite { value: ProposalRecord },
+    #[schemars(extend("x-since" = 37))]
+    #[serde(rename = "evals.activate_suite")]
+    EvalsActivateSuite { value: EvalSuiteRecord },
+    #[schemars(extend("x-since" = 37))]
+    #[serde(rename = "evals.accept_exception")]
+    EvalsAcceptException { value: EvalSuiteRecord },
+    #[schemars(extend("x-since" = 39))]
+    #[serde(rename = "evals.grade_mcp_command")]
+    EvalsGradeMcpCommand { value: EvalMcpCommandReport },
+    #[schemars(extend("x-since" = 39))]
+    #[serde(rename = "evals.mcp_results")]
+    EvalsMcpResults { value: EvalMcpCommandPage },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_results")]
+    EvalsSuiteResults { value: EvalSuiteResultsPage },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_evidence")]
+    EvalsSuiteRunEvidence { value: EvalSuiteRunEvidence },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_history")]
+    EvalsSuiteRunHistory { value: EvalSuiteRunHistoryPage },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_policy")]
+    EvalsSuiteRunPolicy { value: EvalSuiteRunPolicyStatus },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run_estimate")]
+    EvalsSuiteRunEstimate { value: EvalSuiteRunEstimate },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.start_suite_run")]
+    EvalsStartSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.suite_run")]
+    EvalsSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.schedule_suite_run")]
+    EvalsScheduleSuiteRun { value: EvalSuiteRun },
+    #[schemars(extend("x-since" = 41))]
+    #[serde(rename = "evals.configure_suite_runs")]
+    EvalsConfigureSuiteRuns { value: EvalSuiteRunPolicy },
+    #[schemars(extend("x-since" = 36))]
+    #[serde(rename = "evals.skill_delivery_report")]
+    EvalsSkillDeliveryReport { value: EvalSkillDeliveryPage },
     #[schemars(extend("x-since" = 8))]
     #[serde(rename = "watch.create")]
     WatchCreate { value: WatcherRecord },
@@ -1261,6 +1318,25 @@ impl OperationResult {
             Self::McpServerSetClientAccess { .. } => "mcp_server.set_client_access",
             Self::EvalsGrade { .. } => "evals.grade",
             Self::EvalsResults { .. } => "evals.results",
+            Self::EvalsSuites { .. } => "evals.suites",
+            Self::EvalsSuite { .. } => "evals.suite",
+            Self::EvalsSuiteHistory { .. } => "evals.suite_history",
+            Self::EvalsDraftSuite { .. } => "evals.draft_suite",
+            Self::EvalsProposeSuite { .. } => "evals.propose_suite",
+            Self::EvalsActivateSuite { .. } => "evals.activate_suite",
+            Self::EvalsAcceptException { .. } => "evals.accept_exception",
+            Self::EvalsGradeMcpCommand { .. } => "evals.grade_mcp_command",
+            Self::EvalsMcpResults { .. } => "evals.mcp_results",
+            Self::EvalsSuiteResults { .. } => "evals.suite_results",
+            Self::EvalsSuiteRunEvidence { .. } => "evals.suite_run_evidence",
+            Self::EvalsSuiteRunHistory { .. } => "evals.suite_run_history",
+            Self::EvalsSuiteRunPolicy { .. } => "evals.suite_run_policy",
+            Self::EvalsSuiteRunEstimate { .. } => "evals.suite_run_estimate",
+            Self::EvalsStartSuiteRun { .. } => "evals.start_suite_run",
+            Self::EvalsSuiteRun { .. } => "evals.suite_run",
+            Self::EvalsScheduleSuiteRun { .. } => "evals.schedule_suite_run",
+            Self::EvalsConfigureSuiteRuns { .. } => "evals.configure_suite_runs",
+            Self::EvalsSkillDeliveryReport { .. } => "evals.skill_delivery_report",
             Self::WatchCreate { .. } => "watch.create",
             Self::WatchList { .. } => "watch.list",
             Self::WatchInspect { .. } => "watch.inspect",
@@ -1665,6 +1741,25 @@ impl Check for OperationResult {
             Self::McpServerSetClientAccess { value } => value.check()?,
             Self::EvalsGrade { value } => value.check()?,
             Self::EvalsResults { value } => value.check()?,
+            Self::EvalsSuites { value } => value.check()?,
+            Self::EvalsSuite { value } => value.check()?,
+            Self::EvalsSuiteHistory { value } => value.check()?,
+            Self::EvalsDraftSuite { value } => value.check()?,
+            Self::EvalsProposeSuite { value } => value.check()?,
+            Self::EvalsActivateSuite { value } => value.check()?,
+            Self::EvalsAcceptException { value } => value.check()?,
+            Self::EvalsGradeMcpCommand { value } => value.check()?,
+            Self::EvalsMcpResults { value } => value.check()?,
+            Self::EvalsSuiteResults { value } => value.check()?,
+            Self::EvalsSuiteRunEvidence { value } => value.check()?,
+            Self::EvalsSuiteRunHistory { value } => value.check()?,
+            Self::EvalsSuiteRunPolicy { value } => value.check()?,
+            Self::EvalsSuiteRunEstimate { value } => value.check()?,
+            Self::EvalsStartSuiteRun { value } => value.check()?,
+            Self::EvalsSuiteRun { value } => value.check()?,
+            Self::EvalsScheduleSuiteRun { value } => value.check()?,
+            Self::EvalsConfigureSuiteRuns { value } => value.check()?,
+            Self::EvalsSkillDeliveryReport { value } => value.check()?,
             Self::WatchCreate { value } => value.check()?,
             Self::WatchList { value } => value.check()?,
             Self::WatchInspect { value } => value.check()?,
@@ -1920,6 +2015,12 @@ impl Revisioned for OperationResult {
             Self::ImportsInspect { value } => value.retain_revision(revision),
             Self::ImportsSettings { value } => value.retain_revision(revision),
             Self::ImportsSync { value } => value.retain_revision(revision),
+            Self::EvalsSuites { value } => value.retain_revision(revision),
+            Self::EvalsSuite { value } => value.retain_revision(revision),
+            Self::EvalsSuiteHistory { value } => value.retain_revision(revision),
+            Self::EvalsDraftSuite { value } => value.retain_revision(revision),
+            Self::EvalsActivateSuite { value } => value.retain_revision(revision),
+            Self::EvalsAcceptException { value } => value.retain_revision(revision),
             Self::WatchCreate { value } => value.retain_revision(revision),
             Self::WatchList { value } => value.retain_revision(revision),
             Self::WatchInspect { value } => value.retain_revision(revision),
@@ -2045,6 +2146,63 @@ impl Revisioned for OperationResult {
             Self::MaintenanceCancel { .. } if revision < 34 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
+            Self::EvalsSuites { .. } if revision < 37 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuite { .. } if revision < 37 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteHistory { .. } if revision < 37 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsDraftSuite { .. } if revision < 37 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsProposeSuite { .. } if revision < 37 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsActivateSuite { .. } if revision < 37 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsAcceptException { .. } if revision < 37 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsGradeMcpCommand { .. } if revision < 39 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsMcpResults { .. } if revision < 39 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteResults { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunEvidence { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunHistory { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunPolicy { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRunEstimate { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsStartSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsScheduleSuiteRun { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsConfigureSuiteRuns { .. } if revision < 41 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
+            Self::EvalsSkillDeliveryReport { .. } if revision < 36 && alias.is_none() => {
+                Err("operation result predates its introduction".into())
+            }
             Self::WatchCreate { .. } if revision < 8 && alias.is_none() => {
                 Err("operation result predates its introduction".into())
             }
@@ -2128,6 +2286,12 @@ impl Revisioned for OperationResult {
             Self::HelpTopicForScreen { value } => value.check_revision(revision),
             Self::HelpPackageGuides { value } => value.check_revision(revision),
             Self::RepositoriesNodes { value } => value.check_revision(revision),
+            Self::EvalsSuites { value } => value.check_revision(revision),
+            Self::EvalsSuite { value } => value.check_revision(revision),
+            Self::EvalsSuiteHistory { value } => value.check_revision(revision),
+            Self::EvalsDraftSuite { value } => value.check_revision(revision),
+            Self::EvalsActivateSuite { value } => value.check_revision(revision),
+            Self::EvalsAcceptException { value } => value.check_revision(revision),
             Self::WatchCreate { value } => value.check_revision(revision),
             Self::WatchList { value } => value.check_revision(revision),
             Self::WatchInspect { value } => value.check_revision(revision),

@@ -12,12 +12,12 @@ use crate::protocol::data::DataScope;
 use crate::protocol::records::{ApprovalContent, ApprovalViewRecord};
 use crate::protocol::results::{DomainDecision, OperationResult};
 use crate::protocol::{CorrelationId, DomainErrorCode, DomainFault, Id};
+use crate::services::settings::PrincipalRoles;
 use crate::services::{
     UseCases,
     cursor::{self, CursorBinding},
     kernel::{Failure, Refusal, not_found, project_visible, query_fault, rev},
 };
-use crate::settings::service::PrincipalRoles;
 use serde_json::Value;
 use std::sync::Arc;
 pub const OPERATIONS: [&str; 5] = [
@@ -75,6 +75,7 @@ pub struct ApprovalService {
     pub(crate) control: Arc<crate::services::runs::ControlService>,
     pub(crate) catalog: ApprovalCatalog,
     pub(crate) owners: Arc<dyn SavedOperationOwners>,
+    pub(crate) artifacts: Option<Arc<crate::services::artifacts::ArtifactService>>,
 }
 impl ApprovalService {
     pub fn new(
@@ -90,6 +91,7 @@ impl ApprovalService {
             control,
             catalog: ApprovalCatalog::default(),
             owners: Arc::new(NoOwners),
+            artifacts: None,
         }
     }
     pub fn with_catalog(mut self, catalog: ApprovalCatalog) -> Self {
@@ -98,6 +100,13 @@ impl ApprovalService {
     }
     pub fn with_owners(mut self, owners: Arc<dyn SavedOperationOwners>) -> Self {
         self.owners = owners;
+        self
+    }
+    pub fn with_artifacts(
+        mut self,
+        artifacts: Arc<crate::services::artifacts::ArtifactService>,
+    ) -> Self {
+        self.artifacts = Some(artifacts);
         self
     }
     pub fn publish_pending_notifications(
@@ -177,9 +186,27 @@ impl ApprovalService {
                 .current(&p.scope, "settings")?
                 .map_or(1, |c| c.revision);
             let mut view = model::settings(&p, n, full)?;
-            view.rationale = s
-                .decisions()
-                .human_decision(ApprovalSource::Settings, id)?
+            if full && matches!(p.state, ProposalState::Pending) {
+                let human =
+                    s.actors().actor_kind(&p.author)? == Some(crate::context::PrincipalKind::Human);
+                let evaluation = crate::services::evals::adoption::settings::review_for(
+                    &mut crate::services::evals::adoption::Reader::Snapshot(s),
+                    &p,
+                    human,
+                    ctx,
+                    self.artifacts.as_deref(),
+                )?;
+                crate::services::evals::adoption::instructions::attach_view(&mut view, evaluation);
+            }
+            let decision = s.decisions().human_decision(ApprovalSource::Settings, id)?;
+            if full && !matches!(p.state, ProposalState::Pending) {
+                let exact = decision
+                    .as_ref()
+                    .and_then(|d| d.reviewed_snapshot.pointer("/reviewedContent/evaluation"))
+                    .cloned();
+                crate::services::evals::adoption::instructions::attach_view(&mut view, exact);
+            }
+            view.rationale = decision
                 .and_then(|a| a.rationale)
                 .map(|v| crate::services::kernel::content(&v));
             return Ok(view);
@@ -209,6 +236,22 @@ impl ApprovalService {
             .filter(|p| project_visible(ctx, p.scope.project_id()))
             .ok_or_else(|| not_found("approval", id))?;
         let mut view = model::generic(&p, full, s.decisions().approval_resume(id)?.as_ref())?;
+        if full {
+            use crate::services::evals::adoption::{Reader, instructions};
+            let evaluation = if p.state == "Pending" {
+                crate::services::evals::adoption::proposal_review(&mut Reader::Snapshot(s), &p)?
+            } else {
+                s.decisions()
+                    .human_decision(ApprovalSource::Generic, id)?
+                    .and_then(|decision| {
+                        decision
+                            .reviewed_snapshot
+                            .pointer("/reviewedContent/evaluation")
+                            .cloned()
+                    })
+            };
+            instructions::attach_view(&mut view, evaluation);
+        }
         if p.state == "Pending" && p.payload["content"]["kind"] == "FindingRisk" {
             let feature: Id = serde_json::from_value(p.payload["content"]["featureId"].clone())
                 .map_err(|_| invalid("finding_risk"))?;

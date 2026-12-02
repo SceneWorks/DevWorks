@@ -4,6 +4,10 @@
 //! deterministic with barriers on the single write owner; no inference, network or sleeps used
 //! as synchronization. Process trees are a scripted fake host (no OS processes).
 mod common;
+#[path = "runs/managed_effects.rs"]
+mod managed_effects;
+#[path = "runs/managed_profiles.rs"]
+mod managed_profiles;
 
 use common::*;
 use devworks_adapters::fs::NativeFilesystem;
@@ -191,6 +195,44 @@ fn seed_local_route(fx: &Fx) {
             None,
         )?;
         Ok(())
+    });
+}
+
+fn seed_paid_model(f: &Fx) {
+    use devworks_core::ports::usage::PublishedTariff;
+    seed_local_route(f);
+    f.tx(|_, tx| {
+        let mut connection = tx.router().connection(&id("watch-connection"))?.unwrap();
+        connection.local_free = false;
+        connection.revision += 1;
+        tx.router().put_connection(&connection, Some(1))?;
+        tx.usage().put_price_override(
+            &StoredPriceOverride {
+                model_id: id("watch-model"),
+                revision: 2,
+                mode: "Set".into(),
+                tariffs: ["Input", "Output"]
+                    .into_iter()
+                    .map(|charge| PublishedTariff {
+                        upstream_model_id: "fixture-model".into(),
+                        service_tier: "Standard".into(),
+                        context_lower_exclusive: None,
+                        context_upper_inclusive: None,
+                        modality: "Text".into(),
+                        charge_kind: charge.into(),
+                        cache_ttl_seconds: None,
+                        unit: "Token".into(),
+                        units: 1_000_000,
+                        amount_usd: if charge == "Output" { "1" } else { "0" }.into(),
+                        region: None,
+                        endpoint_profile: None,
+                    })
+                    .collect(),
+                updated_by: ActorId(id("user-a")),
+                updated_at_ms: T0,
+            },
+            1,
+        )
     });
 }
 
@@ -615,6 +657,72 @@ fn applied(r: &DomainCommandReply) -> Value {
         other => panic!("not applied: {other:?}"),
     }
 }
+async fn approve_observed_skill(
+    fx: &Fx,
+    app: &devworks_engine::Runtime,
+    skill: &StoredInstructionItem,
+    rationale: &str,
+) {
+    let revision = read(&*fx.store, |snapshot| {
+        snapshot
+            .instructions()
+            .instruction_revision(&skill.id, skill.latest_revision)
+    })
+    .expect("observed skill revision");
+    let propose = json!({
+        "mode":"Command","protocol":PROTOCOL,"requestKey":fx.key(),"body":{
+            "kind":"skills.propose","instructionId":skill.id,
+            "expectedRevision":skill.latest_revision.to_string(),"contentDigest":revision.content_digest
+        }
+    });
+    let proposal = applied(
+        &app.command(&fx.user, "skills.propose", propose.to_string().as_bytes())
+            .unwrap(),
+    );
+    let inspect = json!({
+        "mode":"Query","protocol":PROTOCOL,"schemaRevision":3,"queryId":fx.key(),
+        "body":{"kind":"approvals.inspect","proposalId":proposal["id"]}
+    });
+    let DomainQueryReply::Result {
+        result: devworks_core::protocol::results::OperationResult::ApprovalsInspect { value },
+        ..
+    } = app
+        .query(
+            &fx.user,
+            "approvals.inspect",
+            inspect.to_string().as_bytes(),
+        )
+        .unwrap()
+    else {
+        panic!("inspect observed skill approval");
+    };
+    let detail = json!(value);
+    let evaluation = &detail["reviewedContent"]["evaluation"];
+    let reason = devworks_core::services::evals::adoption::decision_reason(
+        evaluation,
+        rationale,
+        evaluation["overrideRequired"] == true,
+    )
+    .expect("bound evaluation rationale");
+    let approve = json!({
+        "mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":fx.key(),"body":{
+            "kind":"approvals.record_human_decision","proposalId":proposal["id"],
+            "expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
+            "decision":"Approve","rationale":reason
+        }
+    });
+    applied(
+        &app.record_human_decision(&fx.user, approve.to_string().as_bytes())
+            .unwrap(),
+    );
+    app.approval_resumes().tick().await.unwrap();
+    let activated = read(&*fx.store, |snapshot| {
+        snapshot.instructions().instruction_item(&skill.id)
+    })
+    .expect("approved skill");
+    assert_eq!(activated.active_revision, Some(skill.latest_revision));
+}
+
 fn unchanged(r: &DomainCommandReply) -> Value {
     match decision(r) {
         DomainDecision::NoChange { result } => {
@@ -1753,6 +1861,7 @@ fn agent_first_context_publishes_the_assignment_brief_and_recovers_exactly() {
                 shared: Some(shared.clone()),
                 harness: harness.clone(),
             },
+            suites: None,
         });
         let app = Arc::new(boot(composed).await.unwrap());
         // The person confirms the shared skill seen for the first time, so it is in effect.
@@ -1769,16 +1878,13 @@ fn agent_first_context_publishes_the_assignment_brief_and_recovers_exactly() {
         })
         .pop()
         .expect("alpha observed");
-        let frame = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":1,
-            "requestKey":fx.key(),"body":{"kind":"skills.rollback","instructionId":alpha.id.as_str(),
-            "expectedRevision":"1","targetRevision":"1"}});
-        let confirmed = app
-            .command(&fx.user, "skills.rollback", frame.to_string().as_bytes())
-            .unwrap();
-        assert!(
-            matches!(&confirmed, CommandReply::Recorded { receipt, .. } if matches!(receipt.decision, DomainDecision::Applied { .. })),
-            "{confirmed:?}"
-        );
+        approve_observed_skill(
+            &fx,
+            &app,
+            &alpha,
+            "Use this shared skill in the assignment context.",
+        )
+        .await;
         applied(&fx.start(&fx.user, "root-i", 1, 1));
         let activation = fx.launch("coordinator-first-prompt");
         let host = principal(&*fx.store, "first-prompt-host", PrincipalKind::Host);
@@ -2195,7 +2301,7 @@ fn agent_first_context_publishes_the_assignment_brief_and_recovers_exactly() {
             assignment_context.project_id.clone(),
         );
         fx.tx(move |_, tx| {
-            devworks_core::settings::service::mirror_role_instructions(
+            devworks_core::services::settings::mirror_role_instructions(
                 tx,
                 &editor,
                 &role_scope,
@@ -3251,7 +3357,7 @@ fn bound_agent_gateway_refuses_sibling_work_and_run_controls() {
     // Omitted-family settings calls still need the assignment fence. A moved Worker cannot
     // retain project-wide read authority while its old provider turn settles.
     let settings = UseCases::new().with_settings(Arc::new(
-        devworks_core::settings::service::SettingsService {
+        devworks_core::services::settings::SettingsService {
             roles: Arc::new(devworks_core::authority::HostRoles {
                 store: fx.store.clone(),
             }),

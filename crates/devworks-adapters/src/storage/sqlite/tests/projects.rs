@@ -140,6 +140,25 @@ fn purge_preparation_and_permit_bind_native_rows_client_and_exact_human_confirma
         "projects.delete",
         &archived,
     )));
+    for (key, project) in [
+        ("purged-eval", &deleted.id),
+        ("surviving-eval", &survivor.id),
+    ] {
+        fx.h.raw()
+            .execute(
+                "INSERT INTO mcp_eval_runs (id,project_id,command_id,source_sequence,
+             measurement_digest,evidence_digest,source_final,report_json)
+             VALUES (?1,?2,?1,1,?3,?4,1,'{}')",
+                rusqlite::params![key, project.0.as_str(), "a".repeat(64), "b".repeat(64)],
+            )
+            .unwrap();
+    }
+    for project in [&deleted.id, &survivor.id] {
+        fx.h.raw().execute(
+            "INSERT INTO eval_evidence(project_id,run_id,evidence_key,body) VALUES (?1,'run','manifest','{}')",
+            [project.0.as_str()],
+        ).unwrap();
+    }
     // This fixture has no publisher/dispatcher. Cancel its never-started deliveries;
     // production composition acceptance exercises real publication before preparation.
     fx.store
@@ -276,6 +295,13 @@ fn purge_preparation_and_permit_bind_native_rows_client_and_exact_human_confirma
         });
     assert!(matches!(rolled_back, Err(StorageError::Cancelled)));
     assert_eq!(
+        fx.h.raw()
+            .query_row("SELECT count(*) FROM mcp_eval_runs", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
         fx.get(&user, &deleted.id).unwrap().name.0,
         "private purge preview"
     );
@@ -308,6 +334,22 @@ fn purge_preparation_and_permit_bind_native_rows_client_and_exact_human_confirma
     ));
     assert_eq!(committed.pending_effects.get(), 1);
     assert!(committed.operation_id.is_some());
+    assert_eq!(
+        fx.h.raw()
+            .query_row("SELECT id FROM mcp_eval_runs", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "surviving-eval",
+    );
+    let surviving_evidence: Vec<String> =
+        fx.h.raw()
+            .prepare("SELECT project_id FROM eval_evidence")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+    assert_eq!(surviving_evidence, [survivor.id.0.as_str()]);
     assert_eq!(
         fx.get(&user, &deleted.id).unwrap().name.0,
         "Deleted project"

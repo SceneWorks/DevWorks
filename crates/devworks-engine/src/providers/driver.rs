@@ -92,6 +92,17 @@ impl ProviderComposition {
         )));
         self
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_skill_source(
+        self,
+        store: Arc<dyn ApplicationStore>,
+        skills: Arc<devworks_core::services::instructions::InstructionService>,
+    ) -> Self {
+        self.with_instruction_guard(Arc::new(
+            crate::instruction_guard::InstructionGuard::new(store, None).with_skills(Some(skills)),
+        ))
+    }
+
     pub(crate) fn with_instruction_guard(
         mut self,
         guard: Arc<crate::instruction_guard::InstructionGuard>,
@@ -115,6 +126,7 @@ impl EmbeddingRegistration {
     }
 }
 pub struct NativeProviders {
+    pub(crate) managed_decisions: std::sync::OnceLock<std::sync::Weak<super::systemone::SystemOne>>,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     connections: Arc<ConnectionService>,
@@ -154,6 +166,7 @@ pub struct ProviderInvocation {
     pub result: ProviderResult,
 }
 pub(crate) struct NativeProduction {
+    pub custody: Option<std::sync::Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     pub source_fences: Vec<devworks_core::ports::AuthorityFence>,
     pub context: InvocationContext,
     pub logical: RequestAdmission,
@@ -355,6 +368,7 @@ impl NativeProviders {
             composition,
             live: Arc::new(super::live::LiveTurns::default()),
             package_codecs: Default::default(),
+            managed_decisions: Default::default(),
         })
     }
     pub(crate) fn verify_instruction_material(
@@ -362,9 +376,12 @@ impl NativeProviders {
         ctx: &InvocationContext,
         context: &devworks_core::protocol::provider::ArtifactRef,
         targets: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<
+        Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
+        StorageError,
+    > {
         let Some(guard) = &self.composition.instruction_guard else {
-            return Ok(());
+            return Ok(None);
         };
         let bytes = self
             .artifacts
@@ -380,15 +397,18 @@ impl NativeProviders {
         ctx: &InvocationContext,
         request: &InferenceRequest,
         targets: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<
+        Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
+        StorageError,
+    > {
         if matches!(request.purpose, InferencePurpose::Dreaming) {
             // The Dreaming owner freezes its two instruction revisions in the sweep.
-            return Ok(());
+            return Ok(None);
         }
         if let InferenceInput::Generation { context, .. } = &request.input {
             self.verify_instruction_material(ctx, context, targets)
         } else {
-            Ok(())
+            Ok(None)
         }
     }
     /// Explicit host-qualified declarations, including Unknown support. Every request still
@@ -472,7 +492,17 @@ impl NativeProviders {
         invocation: NativeInvocation,
         cancellation: Option<Cancellation>,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None)
+        self.produce_with_custody(invocation, cancellation, None)
+            .await
+    }
+
+    pub(crate) async fn produce_with_custody(
+        self: &Arc<Self>,
+        invocation: NativeInvocation,
+        cancellation: Option<Cancellation>,
+        custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+    ) -> Result<ProviderInvocation, StorageError> {
+        self.produce_with_private_dreaming(invocation, cancellation, None, custody)
             .await
     }
 
@@ -482,7 +512,7 @@ impl NativeProviders {
         cancellation: Cancellation,
         lease: devworks_core::services::dreaming::SweepLease,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease))
+        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None)
             .await
     }
 
@@ -491,6 +521,7 @@ impl NativeProviders {
         invocation: NativeInvocation,
         cancellation: Option<Cancellation>,
         dream_lease: Option<devworks_core::services::dreaming::SweepLease>,
+        custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     ) -> Result<ProviderInvocation, StorageError> {
         let dreaming = dream_lease.is_some();
         let NativeInvocation {
@@ -555,17 +586,17 @@ impl NativeProviders {
             });
             if !dreaming {
                 let mut selected_aliases = Vec::new();
-                let is_analysis =
-                    |id: &str| crate::analysis_tools::Alias::from_capability(id).is_some();
+                let is_native_alias =
+                    |id: &str| crate::native_aliases::Alias::from_capability(id).is_some();
                 if tools
                     .iter()
-                    .any(|tool| is_analysis(tool.capability_id.as_str()))
+                    .any(|tool| is_native_alias(tool.capability_id.as_str()))
                 {
                     selected_aliases.extend(
                         self.schemas
                             .selected_builtins(&context)?
                             .into_iter()
-                            .filter(|tool| is_analysis(tool.capability_id.as_str())),
+                            .filter(|tool| is_native_alias(tool.capability_id.as_str())),
                     );
                 }
                 if tools
@@ -577,7 +608,7 @@ impl NativeProviders {
                 if tools.iter().any(|tool| {
                     let id = tool.capability_id.as_str();
                     !id.starts_with("mcp/")
-                        && !is_analysis(id)
+                        && !is_native_alias(id)
                         && super::schemas::builtin_operation(id).is_none()
                 }) {
                     selected_aliases.extend(self.schemas.selected_package_tools(&context)?);
@@ -610,16 +641,22 @@ impl NativeProviders {
             logical.purpose,
             devworks_core::services::router::Purpose::TierClassification
         );
+        let managed_tools = custody.is_some()
+            && nested.is_some()
+            && !classification
+            && !compaction
+            && matches!(&request.input,InferenceInput::Generation{tools,..} if !tools.is_empty());
         let detached = compaction || vision || classification || dreaming || nested.is_some();
         if compaction != (logical.purpose == Purpose::Compaction)
             || vision != (logical.purpose == Purpose::Vision)
             || (detached
                 && !dreaming
+                && !managed_tools
                 && !matches!(&request.input, InferenceInput::Generation { tools, .. } if tools.is_empty()))
             || ((compaction || vision) && nested.is_some())
             || (classification
                 && (!matches!(request.purpose, InferencePurpose::Semantic)
-                    || nested.is_some()
+                    || (nested.is_some() && custody.is_none())
                     || logical.pin_id.is_some()))
         {
             return Err(StorageError::ScopeDenied);
@@ -873,6 +910,7 @@ impl NativeProviders {
         let shared = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(ProviderResult::default()));
         let source = LazySource {
+            custody: custody.clone(),
             owner: self.clone(),
             context: context.clone(),
             request: request.clone(),
@@ -904,6 +942,8 @@ impl NativeProviders {
             shared,
             result: result.clone(),
             turn_start_sequence,
+            managed_tools,
+            private_route_health: custody.is_some(),
             detached,
             inner: None,
         };
@@ -912,6 +952,7 @@ impl NativeProviders {
         let accounting = self
             .usage
             .produce_native(NativeProduction {
+                custody,
                 source_fences,
                 cancellation,
                 context,
@@ -963,8 +1004,14 @@ impl NativeProviders {
             })?
             .ok_or(StorageError::ScopeDenied)?;
             return if context.principal_kind() == PrincipalKind::Human
-                && crate::package_host::inference::is_person_session(&session, context.principal())
-            {
+                && (crate::package_host::inference::is_person_session(
+                    &session,
+                    context.principal(),
+                ) || crate::package_host::inference::is_evaluation_session(
+                    &session,
+                    context,
+                    &nested.tool_operation,
+                )) {
                 Ok(())
             } else {
                 Err(StorageError::ScopeDenied)
@@ -1009,50 +1056,56 @@ impl NativeProviders {
                 {
                     continue;
                 }
-                let page = s.history().page(
-                    &EventFilter::Aggregate {
-                        kind: "provider_result".into(),
-                        id: attempt.attempt_id.as_str().into(),
-                    },
-                    0,
-                    1,
-                )?;
-                if let Some(event) = page.events.first() {
-                    let body = &event.payload;
-                    let outcome = match body["outcome"].as_str() {
-                        Some("Completed") => Some(AttemptEnd::Completed),
-                        Some("ToolCallsReady") => Some(AttemptEnd::ToolCallsReady),
-                        Some("Incomplete") => Some(AttemptEnd::Incomplete),
-                        Some("Failed") => Some(AttemptEnd::Failed),
-                        Some("Cancelled") => Some(AttemptEnd::Cancelled),
-                        Some("UnknownTail") => Some(AttemptEnd::UnknownTail),
-                        _ => None,
-                    };
-                    return Ok(ProviderResult {
-                        attempt_id: serde_json::from_value(body["attemptId"].clone())
-                            .map_err(|_| invalid("stored provider attempt identity"))?,
-                        binding: serde_json::from_value(body["binding"].clone())
-                            .map_err(|_| invalid("stored provider binding"))?,
-                        turn_start_sequence: body["turnStartSequence"].as_i64(),
-                        source_context: serde_json::from_value(body["sourceContext"].clone())
-                            .map_err(|_| invalid("stored provider source context"))?,
-                        instruction_targets: serde_json::from_value(
-                            body["instructionTargets"].clone(),
-                        )
-                        .map_err(|_| invalid("stored provider instruction targets"))?,
-                        vector_artifacts: serde_json::from_value(body["vectorArtifacts"].clone())
-                            .map_err(|_| invalid("stored provider vectors"))?,
-                        result_artifact: serde_json::from_value(body["resultArtifact"].clone())
-                            .map_err(|_| invalid("stored provider result"))?,
-                        outcome,
-                        faults: serde_json::from_value(body["faults"].clone())
-                            .map_err(|_| invalid("stored provider fault"))?,
-                        retry_at_ms: body["retryAtMs"].as_i64(),
-                    });
-                }
+                return Self::attempt_result(s.history(), &attempt);
             }
             Ok(ProviderResult::default())
         })
+    }
+    pub(crate) fn attempt_result(
+        history: &dyn devworks_core::ports::storage::HistoryRead,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<ProviderResult, StorageError> {
+        let page = history.page(
+            &EventFilter::Aggregate {
+                kind: "provider_result".into(),
+                id: attempt.attempt_id.as_str().into(),
+            },
+            0,
+            1,
+        )?;
+        if let Some(event) = page.events.first() {
+            let body = &event.payload;
+            let outcome = match body["outcome"].as_str() {
+                Some("Completed") => Some(AttemptEnd::Completed),
+                Some("ToolCallsReady") => Some(AttemptEnd::ToolCallsReady),
+                Some("Incomplete") => Some(AttemptEnd::Incomplete),
+                Some("Failed") => Some(AttemptEnd::Failed),
+                Some("Cancelled") => Some(AttemptEnd::Cancelled),
+                Some("UnknownTail") => Some(AttemptEnd::UnknownTail),
+                _ => None,
+            };
+            return Ok(ProviderResult {
+                attempt_id: serde_json::from_value(body["attemptId"].clone())
+                    .map_err(|_| invalid("stored provider attempt identity"))?,
+                binding: serde_json::from_value(body["binding"].clone())
+                    .map_err(|_| invalid("stored provider binding"))?,
+                turn_start_sequence: body["turnStartSequence"].as_i64(),
+                source_context: serde_json::from_value(body["sourceContext"].clone())
+                    .map_err(|_| invalid("stored provider source context"))?,
+                instruction_targets: serde_json::from_value(body["instructionTargets"].clone())
+                    .map_err(|_| invalid("stored provider instruction targets"))?,
+                vector_artifacts: serde_json::from_value(body["vectorArtifacts"].clone())
+                    .map_err(|_| invalid("stored provider vectors"))?,
+                result_artifact: serde_json::from_value(body["resultArtifact"].clone())
+                    .map_err(|_| invalid("stored provider result"))?,
+                outcome,
+                faults: serde_json::from_value(body["faults"].clone())
+                    .map_err(|_| invalid("stored provider fault"))?,
+                retry_at_ms: body["retryAtMs"].as_i64(),
+            });
+        }
+
+        Ok(ProviderResult::default())
     }
     /// Only closed core metadata can scope an ephemeral producer registration. The actual
     /// connection/access/current-route/accounting gates still run for every native attempt.
@@ -1372,6 +1425,15 @@ impl NativeProviders {
             model_id: attempt.catalog_model_id.clone(),
             context_epoch,
         };
+        use devworks_core::services::evals::adoption::routing as eval_routing;
+        let mut persistent_routes = vec![(
+            connection.id.clone(),
+            eval_routing::connection_revision(&connection)?,
+        )];
+        if let Some(model) = model.as_ref() {
+            persistent_routes.push((model.id.clone(), eval_routing::model_revision(model)?));
+        }
+        let model_revision = model.as_ref().map(|model| model.revision);
         let upstream =
             super::wire_model::registered_upstream(&connection, model.as_ref(), &bound.query)?;
         let capabilities = self.capabilities(
@@ -1394,7 +1456,7 @@ impl NativeProviders {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| invalid("current OpenRouter policy"))?;
-        self.verify_instruction_context(context, request, targets)?;
+        let skill_eligibility = self.verify_instruction_context(context, request, targets)?;
         let private_schemas = DreamMaterialSchemas;
         let registered_schemas = self.schemas.for_request(context);
         let materials = OwnedMaterials {
@@ -1426,6 +1488,113 @@ impl NativeProviders {
         ) {
             prepared.session_key = None;
         }
+        if let Some(delivery) = &prepared.recorded_context {
+            use devworks_core::services::evals::skill_delivery::{
+                RecordedNativeRevisions, provider_role,
+            };
+            let role_revision =
+                read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    use devworks_core::settings::catalog::AgentRole;
+                    let role = if context.workspace_reply().is_some() {
+                        Some(AgentRole::WorkspaceCoordinator)
+                    } else {
+                        provider_role(&attempt.role).and_then(|id| AgentRole::parse(id.as_str()))
+                    };
+                    let Some(role) = role else { return Ok(None) };
+                    let effective = devworks_core::services::settings::role_instructions(
+                        read.configuration(),
+                        role,
+                        attempt.project_id.as_ref(),
+                    )
+                    .ok();
+                    let digest = &delivery.role_instruction_digest;
+                    if let Some(effective) =
+                        effective.filter(|role| sha256_hex(role.text.as_bytes()) == *digest)
+                    {
+                        let scope = devworks_core::ports::storage::ConfigScope::from(
+                            &effective.source.source_scope,
+                        );
+                        let role_item =
+                            devworks_core::services::instructions::role_item_id(role, &scope);
+                        if let Some(revision) = read
+                            .instructions()
+                            .instruction_item(&role_item)?
+                            .and_then(|item| item.active_revision)
+                            && let Some(source) = read
+                                .instructions()
+                                .instruction_revision(&role_item, revision)?
+                            && source.content["sha256"].as_str() == Some(digest.as_str())
+                        {
+                            return Ok(Some(format!("{}:{}", role_item.as_str(), revision)));
+                        }
+                        return Ok(Some(format!(
+                            "{}:{}",
+                            scope.key(),
+                            effective.source.revision.get()
+                        )));
+                    }
+                    // The initial assignment may still be on the role saved at launch.
+                    if let Some(assignment) = attempt.assignment_id.as_ref()
+                        && let Some(source) = read.runs().agent_assignment_context(assignment)?
+                        && sha256_hex(source.role_instructions.as_bytes()) == *digest
+                    {
+                        return Ok(Some(source.role_revisions.to_string()));
+                    }
+                    Ok(None)
+                })
+                .unwrap_or(None);
+            let routing_revision =
+                devworks_core::fingerprint::canonical_digest(&serde_json::json!({
+                    "model": attempt.catalog_model_id, "modelRevision": model_revision,
+                    "connection": connection.id, "connectionRevision": connection.revision,
+                    "accountRevision": connection.account_revision, "selection": bound.selection,
+                }))
+                .map_err(|_| invalid("admitted routing revision"))?;
+            let route = devworks_core::services::evals::production::route_digest(
+                &attempt.catalog_model_id,
+                &connection.id,
+                connection.account_revision,
+                &connection.profile,
+                &prepared.identity.upstream_model,
+            )?;
+            let tools_digest = devworks_core::fingerprint::canonical_digest(&serde_json::json!(
+                prepared
+                    .tools
+                    .iter()
+                    .map(|tool| serde_json::json!([tool.capability_id, tool.input_schema]))
+                    .collect::<Vec<_>>()
+            ))
+            .map_err(|_| invalid("selected tool schemas"))?;
+            let role = if context.workspace_reply().is_some() {
+                Some(devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator)
+            } else {
+                provider_role(&attempt.role)
+                    .and_then(|id| devworks_core::settings::catalog::AgentRole::parse(id.as_str()))
+            };
+            prepared.evaluation_sources =
+                read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    devworks_core::services::evals::production::prepared_sources(
+                        read,
+                        attempt,
+                        role,
+                        delivery,
+                        skill_eligibility.as_ref(),
+                        route.as_str(),
+                        &tools_digest,
+                        &persistent_routes,
+                        &bound.selection,
+                    )
+                })?;
+            let app_revision = option_env!("DEVWORKS_RELEASE_BUILD")
+                .or(option_env!("GITHUB_SHA"))
+                .unwrap_or(concat!("devworks/", env!("CARGO_PKG_VERSION")));
+            prepared.recorded_revisions = Some(RecordedNativeRevisions {
+                role_revision,
+                routing_revision,
+                app_revision: app_revision.into(),
+            });
+        }
+        prepared.skill_eligibility = skill_eligibility;
         Ok((prepared, connection))
     }
 }
@@ -1451,6 +1620,7 @@ impl devworks_core::providers::materialize::SchemaDocuments for DreamMaterialSch
 
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
+    custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     owner: Arc<NativeProviders>,
     context: InvocationContext,
     request: InferenceRequest,
@@ -1517,6 +1687,7 @@ impl OwnedInferenceSource for LazySource {
         let publication = prepared.clone();
         let expected_revision = connection.revision;
         let source_fences = self.source_fences.clone();
+        let custody = self.custody.clone();
         let context_head_fence = self.context_head_fence.clone();
         let instruction_request = self.request.clone();
         let instruction_targets = self.instruction_targets.clone();
@@ -1548,12 +1719,16 @@ impl OwnedInferenceSource for LazySource {
             let captured = captured.clone();
             let publication = publication.clone();
             let source_fences = source_fences.clone();
+            let custody = custody.clone();
             let context_head_fence = context_head_fence.clone();
             owner
                 .usage
                 .accounting_fence()
                 .write(owner.store.as_ref(), move |tx| {
                     super::sink::validate(tx, &context, &captured)?;
+                    if let Some(custody) = &custody {
+                        custody.before_send(tx, &captured)?;
+                    }
                     if let Some(selection) = mcp_selection {
                         selection.check(tx.configuration())?;
                     }
@@ -1691,6 +1866,8 @@ struct LazySink {
     result: ResultChannel,
     turn_start_sequence: Option<i64>,
     detached: bool,
+    managed_tools: bool,
+    private_route_health: bool,
     inner: Option<ProviderSink>,
 }
 impl LazySink {
@@ -1732,10 +1909,13 @@ impl LazySink {
                 embedding,
                 self.result.clone(),
             )
+            .with_private_route_health(self.private_route_health)
             .with_turn_start_sequence(self.turn_start_sequence);
             self.inner = Some(
                 if matches!(self.request.purpose, InferencePurpose::Compaction) {
                     sink.with_compaction()
+                } else if self.managed_tools {
+                    sink.with_managed_turn()
                 } else if matches!(self.request.purpose, InferencePurpose::Vision) {
                     sink.with_document_vision()
                 } else if matches!(self.request.purpose, InferencePurpose::Dreaming) {

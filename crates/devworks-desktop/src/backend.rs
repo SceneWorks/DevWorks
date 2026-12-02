@@ -14,8 +14,10 @@ use devworks_core::locks::LockExt;
 use devworks_core::ports::secrets::Secret;
 use devworks_core::protocol::CommandReply;
 use devworks_core::protocol::helpers::ControlEpoch;
-use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::protocol::{Id, ProjectId, records::EvalSuiteRunEstimate};
 use devworks_core::settings::view::Health;
+use devworks_engine::evals::rubric::{DirectEvaluation, DirectJudgeApproval};
+use devworks_engine::trials::native::DreamingComparison;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -26,8 +28,53 @@ use tokio::sync::watch;
 /// Wakes the frame loop from another thread (egui `request_repaint`).
 pub type Waker = Box<dyn Fn() + Send + Sync>;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct BuildEvaluationInput {
+    pub project: ProjectId,
+    pub model: Id,
+    pub suite: Option<Id>,
+    pub repetitions: u16,
+    pub max_output_tokens: u32,
+    pub judge_approval: Option<DirectJudgeApproval>,
+}
+
+pub enum EvalRollbackOutcome {
+    Submitted,
+    Dreaming(devworks_core::protocol::records::DreamRevertOutcome),
+}
+
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
+    fn assess_eval_failure(
+        &self,
+        _group: &Id,
+        _index: usize,
+        _fingerprint: devworks_core::protocol::provider::Digest,
+        _assessment: devworks_core::services::evals::failure_review::Assessment,
+        _reason: String,
+        _received: ControlEpoch,
+    ) -> Result<Id, String> {
+        Err("Failure review unavailable".into())
+    }
+    fn draft_eval_improvements(
+        &self,
+        _drafts: devworks_engine::evals::failures::ImprovementDrafts,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Failure review unavailable".into())
+    }
+    fn eval_regression(&self, _id: &Id) -> Result<serde_json::Value, String> {
+        Err("Evaluation monitor unavailable".into())
+    }
+    fn confirm_eval_rollback(
+        &self,
+        _id: &Id,
+        _reviewed: &serde_json::Value,
+        _received: ControlEpoch,
+    ) -> Result<EvalRollbackOutcome, String> {
+        Err("Evaluation monitor unavailable".into())
+    }
+
     /// Boot-local automatic scheduling state. The native implementation never reads the store
     /// or waits for a command from the frame thread.
     fn keep_working_status(
@@ -123,6 +170,34 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
     fn update_status(&self) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn evaluate_dreaming(
+        &self,
+        _request: DreamingComparison,
+        _received: ControlEpoch,
+    ) -> Result<DirectEvaluation<()>, String> {
+        Err("Dreaming trials are unavailable.".into())
+    }
+    fn evaluate_app_update(
+        &self,
+        _proposal: &Id,
+        _input: BuildEvaluationInput,
+        _received: ControlEpoch,
+    ) -> Result<DirectEvaluation<devworks_core::services::update::UpdateStatus>, String> {
+        Err("Build evaluation is unavailable.".into())
+    }
+    fn review_app_update(
+        &self,
+        _proposal: &Id,
+    ) -> Result<devworks_core::services::update::UpdateStatus, String> {
+        Err("App updates are unavailable.".into())
+    }
+    fn review_eval_build_rollback(
+        &self,
+        _regression: &Id,
+        _received: ControlEpoch,
+    ) -> Result<devworks_core::services::update::UpdateStatus, String> {
         Err("App updates are unavailable.".into())
     }
     fn poll_updates(&self, _manual: bool) -> Result<(), String> {
@@ -538,6 +613,7 @@ pub enum Slot {
     AddOns(crate::addons_ops::AddonsSlot),
     Knowledge(crate::knowledge_ops::KnowledgeSlot),
     Dreaming(crate::dreaming_screen::DreamingSlot),
+    Evals(crate::evals_screen::EvalsSlot),
     Purge(crate::purge_ops::PurgeSlot),
 }
 impl Slot {
@@ -567,6 +643,7 @@ impl Slot {
             Self::AddOns(_) => ScreenId::AddOns,
             Self::Knowledge(_) => ScreenId::Knowledge,
             Self::Dreaming(_) => ScreenId::Dreaming,
+            Self::Evals(_) => ScreenId::Evals,
             Self::Purge(_) => ScreenId::Purge,
         }
     }
@@ -614,6 +691,8 @@ pub enum TaskOutput {
     },
     WorkspaceArchive(Box<crate::settings_screen::archives::Status>),
     AppUpdateStatus(Box<devworks_core::services::update::UpdateStatus>),
+    BuildEvaluationEstimate(Box<((Id, BuildEvaluationInput), EvalSuiteRunEstimate)>),
+    DreamingEvaluationEstimate(Box<(DreamingComparison, EvalSuiteRunEstimate)>),
     WorkspaceBackupFolder(Id, i64),
     WorkspaceEffectObserved(bool),
     /// A prepared command frame (attachment, provider or package), not admitted yet.
@@ -665,7 +744,9 @@ pub enum TaskOutput {
     McpContent(String),
     WorkImportReport(String),
     AnalysisEvidence(String),
+    EvalRegression(serde_json::Value),
     RepositoryDocumentation(String),
+    EvalRollback(EvalRollbackOutcome),
     SystemOneCompletion(Box<Option<devworks_core::protocol::results::OperationCompletion>>),
     IncomingMcp {
         status: Box<devworks_core::protocol::records::McpInboundStatus>,

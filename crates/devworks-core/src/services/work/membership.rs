@@ -545,7 +545,7 @@ fn release_destination_capacity_holds(
     control: &ControlService,
     project: &ProjectId,
 ) -> Result<usize, StorageError> {
-    let limit = crate::settings::service::max_subagents(tx.configuration(), project)?;
+    let limit = crate::services::settings::max_subagents(tx.configuration(), project)?;
     let actor = tx.store().host_actor.clone();
     let mut changed = 0;
     let mut after = None;

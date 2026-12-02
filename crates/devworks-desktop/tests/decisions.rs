@@ -118,6 +118,8 @@ fn native_approval_inspects_frozen_content_and_promotes_only_through_trusted_hum
     assert!(ops::command_result(b.command("approvals.record_human_decision", &generic)).is_err());
     assert!(get(&*b, &feature).approval.is_none());
     let mut h = open(&engine, &root, &p);
+    assert!(has_text(&h, "Evaluation comparison"));
+    assert!(has_text(&h, "No evaluation comparison is attached"));
     assert!(has_text(&h, "Exact proposed plan"));
     assert!(has_text(
         &h,

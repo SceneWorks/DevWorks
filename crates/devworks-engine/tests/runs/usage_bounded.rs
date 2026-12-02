@@ -564,3 +564,123 @@ fn late_attempts_of_a_usage_report_page_linearly() {
         "late attempts cost more than linearly: {small:?} -> {large:?}"
     );
 }
+
+#[test]
+fn managed_custody_rolls_back_reservation_and_retries_only_before_native_dispatch() {
+    use devworks_core::services::usage::host::AttemptCustody;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Custody(AtomicUsize);
+    impl AttemptCustody for Custody {
+        fn claim(
+            &self,
+            _: &mut dyn WriteTransaction,
+            _: &StoredInferenceAttempt,
+        ) -> Result<(), StorageError> {
+            if self.0.load(Ordering::SeqCst) == 0 {
+                Err(StorageError::ScopeDenied)
+            } else {
+                Ok(())
+            }
+        }
+        fn dispatch(
+            &self,
+            _: &mut dyn WriteTransaction,
+            _: &StoredInferenceAttempt,
+        ) -> Result<(), StorageError> {
+            match self.0.load(Ordering::SeqCst) {
+                1 => Err(StorageError::Busy),
+                2 => Err(StorageError::ScopeDenied),
+                _ => Ok(()),
+            }
+        }
+        fn before_send(
+            &self,
+            _: &mut dyn WriteTransaction,
+            _: &StoredInferenceAttempt,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+    struct Count(Arc<AtomicUsize>, AttemptEnd);
+    impl OwnedInferenceSource for Count {
+        fn start(&mut self, _: &StoredInferenceAttempt) -> Result<(), StorageError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn next(&mut self, _: &Cancellation) -> Result<Option<InferenceFrame>, StorageError> {
+            Ok(Some(InferenceFrame::Terminal(self.1)))
+        }
+        fn close(&mut self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+    let _case = native_runtime_case();
+    let f = Fx::new();
+    let host = AttemptHost::new(f.store.clone(), f.service.clone(), router(&f));
+    let guard = Arc::new(Custody(AtomicUsize::new(0)));
+    let sent = Arc::new(AtomicUsize::new(0));
+    for (n, gate, tail) in [
+        (1, 2, AttemptEnd::Completed),
+        (2, 3, AttemptEnd::Completed),
+        (3, 3, AttemptEnd::UnknownTail),
+    ] {
+        let (ctx, logical, request) = host_attempt(&f, n);
+        let admit = || {
+            host.admit_with_custody(
+                ctx.clone(),
+                logical.clone(),
+                ReportCategory::Other,
+                request.clone(),
+                vec![],
+                Some(guard.clone()),
+            )
+        };
+        guard.0.store(0, Ordering::SeqCst);
+        assert!(matches!(admit(), Err(StorageError::ScopeDenied)));
+        assert!(read(&*f.store, |s| s.router().route_request(&logical.request_id)).is_none());
+        guard.0.store(1, Ordering::SeqCst);
+        let Admission::Admitted { attempt, .. } = admit().unwrap() else {
+            panic!("expected native admission")
+        };
+        let drive = || {
+            host.drive_with_custody(
+                attempt.attempt_id.clone(),
+                Box::new(Count(sent.clone(), tail)),
+                None,
+                Cancellation::new(),
+                Some(guard.clone()),
+            )
+        };
+        let count = sent.load(Ordering::SeqCst);
+        assert!(matches!(drive(), Err(StorageError::Busy)));
+        assert_eq!(count, sent.load(Ordering::SeqCst));
+        assert_eq!(
+            read(&*f.store, |s| s
+                .usage()
+                .inference_attempt(&attempt.attempt_id))
+            .unwrap()
+            .state,
+            AttemptState::Admitted
+        );
+        guard.0.store(gate, Ordering::SeqCst);
+        if gate == 2 {
+            assert!(matches!(drive(), Err(StorageError::ScopeDenied)));
+            assert_eq!(
+                read(&*f.store, |s| s
+                    .usage()
+                    .inference_attempt(&attempt.attempt_id))
+                .unwrap()
+                .state,
+                AttemptState::CancelledBeforeDispatch
+            );
+            assert_eq!(sent.load(Ordering::SeqCst), count);
+        } else {
+            let DriveOutcome::Settled(balance) = drive().unwrap() else {
+                panic!("attempt did not settle")
+            };
+            assert_eq!(balance.unknown_tail, tail == AttemptEnd::UnknownTail);
+            assert!(matches!(drive().unwrap(), DriveOutcome::AlreadyDispatched));
+            assert_eq!(sent.load(Ordering::SeqCst), count + 1);
+        }
+    }
+}

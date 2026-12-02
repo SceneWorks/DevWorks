@@ -1,4 +1,5 @@
 //! Approval and notification view state. All eligibility, promotion, and wakeups are server-owned.
+mod eval_failures;
 use crate::paged::Paged;
 use crate::theme;
 use devworks_core::protocol::records::{
@@ -19,6 +20,7 @@ pub struct DecisionsUi {
     pub(crate) inspecting: Option<String>,
     pub(crate) current: Option<ApprovalStatus>,
     pub rationale: String,
+    trial: DreamingControls,
     pub text: Option<ApprovalText>,
     pub decision_error: Option<String>,
     /// The Knowledge review queue of the project, every page read before it shows.
@@ -28,6 +30,10 @@ pub struct DecisionsUi {
     pub notifications: Paged<NotificationRecord>,
     /// A refused notification read or change (the list's own failure is `notifications.error`).
     pub notification_error: Option<String>,
+    pub(crate) regression: Option<(String, serde_json::Value)>,
+    pub(crate) regression_id: Option<String>,
+    pub(crate) rollback_result: Option<devworks_core::protocol::records::DreamRevertOutcome>,
+    pub(crate) failure_editor: eval_failures::ReviewEditor,
     pub notification_project: Option<String>,
     pub unread_only: bool,
     pub unacknowledged_only: bool,
@@ -44,7 +50,146 @@ pub struct DecisionsUi {
     pub(crate) config_kinds_saving: Option<String>,
 }
 
+struct DreamingControls {
+    project: Option<String>,
+    model: String,
+    repetitions: u16,
+    max_pairs: u16,
+    max_tokens: u32,
+    estimate: Option<
+        crate::evals_screen::DirectJudgeReview<devworks_engine::trials::native::DreamingComparison>,
+    >,
+}
+impl Default for DreamingControls {
+    fn default() -> Self {
+        Self {
+            project: None,
+            model: String::new(),
+            repetitions: 1,
+            max_pairs: 10,
+            max_tokens: 512,
+            estimate: None,
+        }
+    }
+}
+impl DreamingControls {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        p: &ApprovalViewRecord,
+        result: &serde_json::Value,
+        projects: &[(String, String)],
+        enabled: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        use devworks_core::protocol::{Id, ProjectId, data::DataScope};
+        let Some(suites) = result["suites"].as_array().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(subject) = result["subject"]["sourceId"]
+            .as_str()
+            .and_then(|s| Id::new(s).ok())
+        else {
+            return;
+        };
+        egui::CollapsingHeader::new("Run a proposal evaluation")
+            .id_salt((p.id.as_str(), subject.as_str()))
+            .show(ui, |ui| {
+                let project = match &p.scope {
+                    Some(DataScope::Project { project_id }) => Some(project_id.clone()),
+                    _ => {
+                        project_filter(ui, "Trial project", projects, &mut self.project);
+                        self.project
+                            .as_deref()
+                            .and_then(|p| Id::new(p).ok())
+                            .map(ProjectId)
+                    }
+                };
+                if project.is_none() {
+                    ui.label("Select the project whose trial environment you want to use.");
+                }
+                let label = ui.label("Trial model ID");
+                ui.text_edit_singleline(&mut self.model)
+                    .labelled_by(label.id);
+                ui.horizontal(|ui| {
+                    ui.label("Repetitions per case and arm");
+                    ui.add(egui::DragValue::new(&mut self.repetitions).range(1..=1000));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Maximum output tokens per turn");
+                    ui.add(egui::DragValue::new(&mut self.max_tokens).range(1..=4096));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Maximum total baseline and candidate pairs");
+                    ui.add(egui::DragValue::new(&mut self.max_pairs).range(1..=1000));
+                });
+                let Some(preparation) = result["preparation"].as_str() else {
+                    return;
+                };
+                let model = Id::new(self.model.trim()).ok();
+                for suite in suites {
+                    let Some(id) = suite["id"].as_str().and_then(|s| Id::new(s).ok()) else {
+                        continue;
+                    };
+
+                    if let (Some(project), Some(model)) = (project.clone(), model.clone()) {
+                        let mut request = devworks_engine::trials::native::DreamingComparison {
+                            project,
+                            proposal: p.id.clone(),
+                            subject: subject.clone(),
+                            suite: id,
+                            model,
+                            repetitions: self.repetitions,
+                            max_pairs: self.max_pairs,
+                            expected_preparation: preparation.into(),
+                            max_tokens: self.max_tokens,
+                            judge_approval: None,
+                        };
+                        let mut label = "Evaluate with";
+                        if let Some(review) = self
+                            .estimate
+                            .as_mut()
+                            .filter(|review| review.request == request)
+                        {
+                            request.judge_approval = review.show(ui);
+                            label = if request.judge_approval.is_some() {
+                                "Confirm and evaluate with"
+                            } else {
+                                "Refresh estimate for"
+                            };
+                        }
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::Button::new(format!("{label} {}", request.suite.as_str())),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::EvaluateDreaming(request));
+                        }
+                    } else {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(format!("Evaluate with {}", id.as_str())),
+                        );
+                    }
+                }
+            });
+    }
+}
 impl DecisionsUi {
+    pub(crate) fn set_dreaming_estimate(
+        &mut self,
+        result: Option<(
+            devworks_engine::trials::native::DreamingComparison,
+            devworks_core::protocol::records::EvalSuiteRunEstimate,
+        )>,
+    ) {
+        self.trial.estimate = result.map(|(request, estimate)| {
+            crate::evals_screen::DirectJudgeReview::new(request, estimate)
+        });
+    }
+
     pub(crate) fn purge_owned(
         &mut self,
         scope: &devworks_core::ports::storage::ProjectPurgeClientScope,
@@ -61,6 +206,17 @@ impl DecisionsUi {
         }
         self.approvals.reset();
         self.reviews.reset();
+        self.failure_editor = Default::default();
+        if self
+            .trial
+            .estimate
+            .as_ref()
+            .is_some_and(|review| review.request.project == scope.project_id)
+        {
+            self.trial.estimate = None;
+        }
+        self.regression = None;
+        self.regression_id = None;
         self.notifications.reset();
         self.notification = None;
         self.reading_notification = None;
@@ -81,6 +237,7 @@ pub(crate) struct ApprovalStatus {
     pub(crate) stale: Option<bool>,
     pub(crate) content_digest: String,
     pub(crate) target_revision: String,
+    pub(crate) evaluation_binding: Option<String>,
 }
 impl From<&ApprovalViewRecord> for ApprovalStatus {
     fn from(p: &ApprovalViewRecord) -> Self {
@@ -90,8 +247,17 @@ impl From<&ApprovalViewRecord> for ApprovalStatus {
             stale: p.stale,
             content_digest: p.content_digest.as_str().into(),
             target_revision: p.target_revision.as_str().into(),
+            evaluation_binding: evaluation_binding(p).map(str::to_owned),
         }
     }
+}
+
+fn evaluation_binding(p: &ApprovalViewRecord) -> Option<&str> {
+    p.reviewed_content
+        .as_ref()?
+        .0
+        .pointer("/evaluation/binding")?
+        .as_str()
 }
 
 pub struct ApprovalText {
@@ -100,6 +266,111 @@ pub struct ApprovalText {
     pub(crate) page: usize,
     pub(crate) next: Option<String>,
     pub(crate) error: Option<String>,
+}
+
+/// The proposal owner attaches the comparison it can still substantiate for this review.
+fn eval_evidence_status(result: &serde_json::Value) -> &'static str {
+    let suites = result["suites"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let with_comparison = suites
+        .iter()
+        .filter(|suite| suite["comparison"].is_object())
+        .count();
+    if !suites.is_empty() && with_comparison == suites.len() {
+        "Recorded comparison evidence"
+    } else if with_comparison > 0 {
+        "Some suite comparisons lack current evidence"
+    } else if result["pairedContrast"].is_object() {
+        "Paired contrast available"
+    } else {
+        "Current comparison evidence unavailable"
+    }
+}
+
+/// Show measured behavior and coverage alongside the signed-off result.
+pub(crate) fn eval_summary(ui: &mut Ui, result: &serde_json::Value) {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or("unknown").to_owned();
+    ui.strong(format!(
+        "{} · {}",
+        text(&result["subject"]["subject"]["name"]),
+        text(&result["label"])
+    ));
+    ui.label(eval_evidence_status(result));
+    for suite in result["suites"].as_array().into_iter().flatten() {
+        let comparison = &suite["comparison"];
+        ui.label(format!(
+            "Suite {} · revision {} · {}",
+            text(&suite["id"]),
+            suite["revision"],
+            text(&suite["label"])
+        ));
+        if !comparison.is_object() {
+            ui.label("Current comparison evidence unavailable");
+        }
+        for metric in comparison["metrics"].as_array().into_iter().flatten() {
+            let target = if metric["metric"] == comparison["targetMetric"] {
+                " (target)"
+            } else {
+                ""
+            };
+            ui.label(format!(
+                "{}{} · {}",
+                text(&metric["metric"]),
+                target,
+                text(&metric["label"])
+            ));
+            if let (Some(delta), Some(lower), Some(upper)) = (
+                metric["estimate"]["difference"].as_f64(),
+                metric["estimate"]["lower"].as_f64(),
+                metric["estimate"]["upper"].as_f64(),
+            ) {
+                ui.label(format!(
+                    "Change {:+.1} percentage points · interval {:+.1} to {:+.1}",
+                    delta * 100.,
+                    lower * 100.,
+                    upper * 100.
+                ));
+            }
+            ui.label(format!(
+                "{} · {} uncertainty",
+                text(&metric["method"]),
+                text(&metric["uncertainty"])
+            ));
+            for (name, count, coverage) in [
+                ("Baseline", "baselineRuns", "baselineCoverage"),
+                ("Candidate", "candidateRuns", "candidateCoverage"),
+            ] {
+                ui.label(format!(
+                    "{name} · {} runs · {} of {} eligible observations graded",
+                    metric[count],
+                    text(&metric[coverage]["graded"]),
+                    text(&metric[coverage]["eligible"])
+                ));
+            }
+        }
+    }
+    if let Some(contrast) = result.get("pairedContrast").filter(|v| v.is_object()) {
+        ui.label(format!(
+            "Paired contrast · {} baseline runs · {} candidate runs",
+            contrast["baselineRunCount"], contrast["candidateRunCount"]
+        ));
+        if let Some(total) = contrast["totalClaims"].as_u64() {
+            ui.label(format!(
+                "{} of {total} claims have supporting steps in the originating project",
+                contrast["supportedClaims"]
+            ));
+        }
+        for claim in contrast["claims"].as_array().into_iter().flatten() {
+            let support = if claim["supported"] == true {
+                "linked steps"
+            } else {
+                "unsupported"
+            };
+            ui.label(format!("{} · {support}", text(&claim["statement"])));
+        }
+    }
 }
 
 /// A small owner-derived package review carries its source bundle as an attachment. Large
@@ -296,9 +567,23 @@ pub(crate) fn required_approval_text(
 }
 #[derive(Clone)]
 pub(crate) enum Action {
+    AssessFailure(
+        String,
+        usize,
+        devworks_core::protocol::provider::Digest,
+        devworks_core::services::evals::failure_review::Assessment,
+        String,
+    ),
+    DraftImprovements(
+        String,
+        Box<devworks_engine::evals::failures::ImprovementDrafts>,
+    ),
+    ConfirmEvalRollback(String, serde_json::Value),
+    ReviewEvalBuildRollback(String),
     Reload,
     Inspect(String),
     Decide(bool),
+    EvaluateDreaming(devworks_engine::trials::native::DreamingComparison),
     WaitForDesktop,
     ReloadNotifications,
     Read(String),
@@ -353,6 +638,7 @@ pub(crate) fn approval_detail(
     ui: &mut Ui,
     d: &mut DecisionsUi,
     actions: &mut Vec<Action>,
+    projects: &[(String, String)],
     enabled: bool,
 ) {
     if let Some(e) = &d.decision_error {
@@ -409,6 +695,10 @@ pub(crate) fn approval_detail(
         current.revision != p.revision.as_str()
             || current.content_digest != p.content_digest.as_str()
             || current.target_revision != p.target_revision.as_str()
+            || current
+                .evaluation_binding
+                .as_deref()
+                .is_some_and(|b| Some(b) != evaluation_binding(p))
     });
     if changed {
         ui.colored_label(theme::AMBER,"A newer proposal revision is available. This draft remains bound to the inspected revision.");
@@ -589,6 +879,34 @@ pub(crate) fn approval_detail(
     if ui.button("Refresh inspected proposal").clicked() {
         actions.push(Action::Inspect(p.id.as_str().into()));
     }
+    let evaluation = p
+        .reviewed_content
+        .as_ref()
+        .and_then(|v| v.0.get("evaluation"));
+    let override_required = evaluation.is_some_and(|v| v["overrideRequired"] == true);
+    ui.separator();
+    ui.heading("Evaluation comparison");
+    if let Some(results) = evaluation.and_then(|v| v["subjects"].as_array()) {
+        for result in results {
+            eval_summary(ui, result);
+            if matches!(p.state, ApprovalState::Pending) && p.operation_kind.0 == "dreaming.propose"
+            {
+                d.trial.show(
+                    ui,
+                    p,
+                    result,
+                    projects,
+                    enabled && !stale && !changed,
+                    actions,
+                );
+            }
+        }
+        if override_required {
+            ui.label("This change requires an explicit override. Record why you accept the evaluation result.");
+        }
+    } else {
+        ui.label("No evaluation comparison is attached to this proposal.");
+    }
     let desktop_takeover = p.operation_kind.0 == "desktop.request_control";
     if desktop_takeover {
         ui.label("Desktop control is waiting for your OK. Wait keeps this request pending and sends no input.");
@@ -623,6 +941,8 @@ pub(crate) fn approval_detail(
             approve,
             egui::Button::new(if desktop_takeover {
                 "OK"
+            } else if override_required {
+                "Override evaluation and approve exact proposal"
             } else if matches!(p.payload, Some(ApprovalContent::FindingRisk { .. })) {
                 "Accept this finding's risk"
             } else {
@@ -912,5 +1232,77 @@ mod artifact_review_tests {
             );
         }
         assert!(required_approval_text(&proposal("git.commit")).is_some());
+    }
+}
+
+pub(crate) fn dreaming_rollback_result(
+    ui: &mut Ui,
+    result: &devworks_core::protocol::records::DreamRevertOutcome,
+) {
+    ui.heading("Dreaming rollback");
+    if result.applied.0.is_empty() {
+        if result.conflicts.0.is_empty() {
+            ui.label("No Dreaming actions needed to be reverted.");
+        } else {
+            ui.label("No Dreaming actions were reverted.");
+        }
+    } else {
+        for action in &result.applied.0 {
+            ui.label(format!("Reverted action {}", action.as_str()));
+        }
+    }
+    if !result.conflicts.0.is_empty() {
+        ui.label(format!("Remaining conflicts ({})", result.remaining.get()));
+        for conflict in &result.conflicts.0 {
+            let observed = conflict.current_revision.as_ref().map_or_else(
+                || "the target is missing".to_owned(),
+                |revision| format!("found revision {}", revision.get()),
+            );
+            ui.label(format!(
+                "Action {} could not revert {} (expected revision {}, {}).",
+                conflict.action_id.as_str(),
+                conflict.target_id.as_str(),
+                conflict.expected_revision.get(),
+                observed,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod rollback_result_tests {
+    use super::dreaming_rollback_result;
+    use devworks_core::protocol::records::{DreamRevertConflict, DreamRevertOutcome};
+    use devworks_core::protocol::support::BoundedList;
+    use devworks_core::protocol::{Counter, Id, Revision};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn renders_dreaming_noop_and_partial_rollback() {
+        let id = |value| Id::new(value).unwrap();
+        let mut outcome = DreamRevertOutcome {
+            run_id: id("run"),
+            applied: BoundedList(Vec::new()),
+            conflicts: BoundedList(Vec::new()),
+            remaining: Counter::new(0).unwrap(),
+        };
+        let noop = outcome.clone();
+        let h = Harness::new_ui(move |ui| dreaming_rollback_result(ui, &noop));
+        h.get_by_label("No Dreaming actions needed to be reverted.");
+
+        outcome.applied.0.push(id("reverted"));
+        outcome.conflicts.0.push(DreamRevertConflict {
+            action_id: id("conflicting"),
+            target_id: id("edited"),
+            expected_revision: Revision::new(1).unwrap(),
+            current_revision: Some(Revision::new(2).unwrap()),
+        });
+        outcome.remaining = Counter::new(1).unwrap();
+        let h = Harness::new_ui(move |ui| dreaming_rollback_result(ui, &outcome));
+        h.get_by_label("Reverted action reverted");
+        h.get_by_label("Remaining conflicts (1)");
+        h.get_by_label(
+            "Action conflicting could not revert edited (expected revision 1, found revision 2).",
+        );
     }
 }

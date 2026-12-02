@@ -1,12 +1,11 @@
 //! The native feature-plan review step uses an isolated child session and a host-owned result.
 use crate::{store, turn_engine::TurnEngine};
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
-use devworks_core::ports::IdKind;
 use devworks_core::ports::storage::{
     ApplicationStore, ArtifactScope, ReadOptions, ReadSnapshot, StorageError, WorkRead,
     WriteOptions, WriteTransaction, read_snapshot,
 };
-use devworks_core::protocol::provider::{TranscriptBody, UserContent};
+
 use devworks_core::protocol::{Counter, Id, Revision, RootId};
 use devworks_core::providers::context::{
     ContentBlock, Message, MessageRole, ProviderContext, TextBlock,
@@ -14,10 +13,7 @@ use devworks_core::providers::context::{
 use devworks_core::services::agents::AgentService;
 use devworks_core::services::artifacts::evidence::Evidence;
 use devworks_core::services::runs::scope::{ExecutionScope, PlanState, RecordedScope};
-use devworks_core::services::sessions::{
-    transcript::{BatchOutcome, SessionBatch, SessionWriter},
-    turn::batch_of,
-};
+
 use devworks_core::services::work::{
     MAX_PLAN_DOCUMENT,
     plan_review::{self, PlanReview, Report, ReviewOutcome, ReviewTarget},
@@ -95,23 +91,25 @@ pub(crate) fn attempt_is_current_in(
 pub(crate) fn bind_prompt(
     engine: &TurnEngine,
     ctx: &InvocationContext,
+    prompt: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
+    bind_from_store(engine.store().as_ref(), engine.artifacts(), ctx, prompt)
+}
+
+pub(crate) fn bind_from_store(
+    store: &dyn ApplicationStore,
+    artifacts: &devworks_core::services::artifacts::ArtifactService,
+    ctx: &InvocationContext,
     mut prompt: ProviderContext,
 ) -> Result<ProviderContext, StorageError> {
-    let (review, target) = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |s| {
-        binding(s.work(), ctx)
-    })?
-    .ok_or(StorageError::ScopeDenied)?;
+    let (review, target) =
+        read_snapshot(store, &ReadOptions::default(), |s| binding(s.work(), ctx))?
+            .ok_or(StorageError::ScopeDenied)?;
     if !matches!(review.outcome, ReviewOutcome::Running) {
         return Err(StorageError::ScopeDenied);
     }
-    let bytes = engine
-        .artifacts()
-        .read_exact(
-            engine.store().as_ref(),
-            ctx,
-            &target.draft.content,
-            MAX_PLAN_DOCUMENT as u64,
-        )
+    let bytes = artifacts
+        .read_exact(store, ctx, &target.draft.content, MAX_PLAN_DOCUMENT as u64)
         .map_err(|_| StorageError::InvalidRecord("the exact plan document is unavailable".into()))?
         .0;
     let text = String::from_utf8(bytes)
@@ -248,59 +246,11 @@ pub(crate) async fn report(
     engine: &TurnEngine,
     ctx: &InvocationContext,
 ) -> Result<Report, StorageError> {
-    let session = ctx.session_id().cloned().ok_or(StorageError::ScopeDenied)?;
-    let actor = ctx.principal().clone();
-    let text = store::read(engine.store(), move |s| {
-        let mut after = 0;
-        let mut last = None;
-        loop {
-            let entries = s.sessions().entries(&session, after, 100)?;
-            let more = entries.len() == 100;
-            for entry in entries {
-                after = entry.sequence;
-                if entry.kind == "AssistantAttempt" && entry.actor == actor {
-                    let body: TranscriptBody =
-                        serde_json::from_value(entry.body).map_err(|_| {
-                            StorageError::InvalidRecord("invalid review transcript".into())
-                        })?;
-                    if let TranscriptBody::AssistantAttempt {
-                        visible_text,
-                        interrupted: false,
-                        ..
-                    } = body
-                    {
-                        last = Some(visible_text);
-                    }
-                }
-            }
-            if !more {
-                return Ok(last);
-            }
-        }
+    let ctx = ctx.clone();
+    store::read(engine.store(), move |s| {
+        plan_review::report_in(s.sessions(), &ctx)
     })
-    .await?
-    .ok_or_else(|| StorageError::InvalidRecord("the reviewer returned no report".into()))?;
-    let report: Report = serde_json::from_str(text.trim()).map_err(|_| {
-        StorageError::InvalidRecord(
-            "the reviewer did not return the requested structured report".into(),
-        )
-    })?;
-    if report.findings.len() > 100
-        || report.findings.iter().any(|finding| {
-            [
-                &finding.concern,
-                &finding.consequence,
-                &finding.acceptance_case,
-            ]
-            .into_iter()
-            .any(|field| field.trim().is_empty() || field.len() > 4096)
-        })
-    {
-        return Err(StorageError::InvalidRecord(
-            "the review findings are incomplete or exceed the report limit".into(),
-        ));
-    }
-    Ok(report)
+    .await
 }
 
 pub(crate) async fn enable_sources(
@@ -310,23 +260,21 @@ pub(crate) async fn enable_sources(
     let ctx = ctx.clone();
     let host = host_context(engine, &ctx);
     store::write(engine.store(), WriteOptions::host_state(), move |tx| {
-        let (review, _) = binding(tx.work(), &ctx)?.ok_or(StorageError::ScopeDenied)?;
-        if !plan_review::begin_source_phase(tx, &ctx)? {
-            return Err(StorageError::InvalidRecord(
-                "no verified source views are available for this review".into(),
-            ));
-        }
-        let views = review.source_views.iter().map(Id::as_str).collect::<Vec<_>>().join(", ");
-        append_host_message(
-            tx, &host, &review.session,
-            format!("Use the allowed exact source views to resolve the material uncertainties, then return the final JSON report. Allowed view IDs: {views}."),
-        )
-    }).await
+        plan_review::enable_sources_in(tx, &host, &ctx)
+    })
+    .await
 }
 
 fn host_context(engine: &TurnEngine, ctx: &InvocationContext) -> InvocationContext {
-    let info = engine.store().info();
-    HostIngress::new(engine.store().as_ref()).context(
+    review_host(engine.store().as_ref(), ctx)
+}
+
+pub(crate) fn review_host(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+) -> InvocationContext {
+    let info = store.info();
+    HostIngress::new(store).context(
         info.host_actor,
         PrincipalKind::Host,
         ctx.invocation_id().clone(),
@@ -334,33 +282,6 @@ fn host_context(engine: &TurnEngine, ctx: &InvocationContext) -> InvocationConte
         Counter::new(info.restore_epoch).expect("store epoch"),
         Revision::new(1).expect("revision"),
     )
-}
-
-fn append_host_message(
-    tx: &mut dyn WriteTransaction,
-    host: &InvocationContext,
-    session: &Id,
-    text: String,
-) -> Result<(), StorageError> {
-    let session = tx
-        .sessions()
-        .session(session)?
-        .ok_or(StorageError::ScopeDenied)?;
-    let host = host.clone().with_session(session.id.clone());
-    let batch = batch_of(
-        &session.id,
-        tx.new_id(IdKind::TranscriptBatch),
-        session.context_epoch,
-        session.next_sequence,
-        vec![TranscriptBody::UserMessage {
-            content: vec![UserContent::Text { text }],
-        }],
-        || tx.new_id(IdKind::TranscriptEntry),
-    );
-    match SessionWriter::append_in(tx, &host, &SessionBatch::entries(batch))? {
-        BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_) => Ok(()),
-        BatchOutcome::Refused(_) => Err(StorageError::ScopeDenied),
-    }
 }
 
 pub(crate) async fn settle(
@@ -404,6 +325,7 @@ pub(crate) async fn settle(
                 reason: reason.clone(),
             },
             reason,
+            None,
         )?;
         Ok(())
     })
@@ -416,6 +338,28 @@ fn publish_report(
     host: &InvocationContext,
     report: Report,
 ) -> Result<(), StorageError> {
+    publish_report_in(
+        engine.store().as_ref(),
+        engine.artifacts(),
+        ctx,
+        host,
+        report,
+        None,
+    )
+}
+
+pub(crate) fn publish_report_in(
+    store: &dyn ApplicationStore,
+    artifacts: &devworks_core::services::artifacts::ArtifactService,
+    ctx: &InvocationContext,
+    host: &InvocationContext,
+    report: Report,
+    sources: Option<plan_review::ProjectedPlanSources>,
+) -> Result<(), StorageError> {
+    if report.needs_source {
+        return Err(StorageError::ScopeDenied);
+    }
+    let expected_report = serde_json::to_value(&report).map_err(|_| StorageError::ScopeDenied)?;
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     let redactor = devworks_core::authority::redact::Redactor::new();
     let findings: Vec<_> = report
@@ -434,8 +378,8 @@ fn publish_report(
     let bytes = json!({"findings": findings}).to_string().into_bytes();
     let count = findings.len();
     let (report_ctx, report_host) = (ctx.clone(), host.clone());
-    engine.artifacts().publish_evidence(
-        engine.store().as_ref(),
+    artifacts.publish_evidence(
+        store,
         Evidence {
             scope: ArtifactScope::Project(
                 ctx.project_id().ok_or(StorageError::ScopeDenied)?.clone(),
@@ -452,13 +396,17 @@ fn publish_report(
         },
         &bytes,
         move |tx, reference| {
+            let actual_report = plan_review::report_in(tx.sessions(), &report_ctx)?;
+            if serde_json::to_value(actual_report).map_err(|_| StorageError::ScopeDenied)? != expected_report {
+                return Err(StorageError::ScopeDenied);
+            }
             let notice = format!(
                 "The independent plan review completed with {count} material findings. Read artifact {} at version {}. In the readiness assessment, record a disposition for every finding using its supplied ID and the report as evidence. Check findings against the plan and code before escalating.",
                 reference.artifact_id.as_str(), reference.version_id.as_str(),
             );
             record(tx, &report_ctx, &report_host, ReviewOutcome::Complete {
                 report: reference.clone(), findings: count,
-            }, notice)?
+            }, notice, sources.as_ref())?
                 .then_some(())
                 .ok_or(StorageError::ScopeDenied)
         },
@@ -473,8 +421,14 @@ fn record(
     host: &InvocationContext,
     outcome: ReviewOutcome,
     notice: String,
+    sources: Option<&plan_review::ProjectedPlanSources>,
 ) -> Result<bool, StorageError> {
-    if !plan_review::settle(tx, ctx, outcome)? {
+    let settled = if let Some(sources) = sources {
+        plan_review::settle_projected(tx, ctx, outcome, sources)?
+    } else {
+        plan_review::settle(tx, ctx, outcome)?
+    };
+    if !settled {
         return Ok(false);
     }
     if let Some(assignment) = ctx.assignment_id()
@@ -486,7 +440,7 @@ fn record(
             .session(&parent.session_id)?
             .is_some_and(|s| !s.closed())
     {
-        append_host_message(tx, host, &parent.session_id, notice)?;
+        plan_review::append_host_message(tx, host, &parent.session_id, notice)?;
     }
     Ok(true)
 }

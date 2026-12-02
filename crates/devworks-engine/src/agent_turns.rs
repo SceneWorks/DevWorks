@@ -199,7 +199,7 @@ async fn drive_agent_turn_once(
     };
     let activation_id = activation_id.clone();
     if !is_plan_reviewer(coordinator)
-        && let Err(error) = acknowledge_native_instructions(engine, ctx, coordinator).await
+        && let Err(error) = acknowledge_native_instructions(engine, ctx).await
     {
         return turn_failure(error);
     }
@@ -489,32 +489,16 @@ pub(crate) fn is_plan_reviewer(agent: &AgentRecord) -> bool {
 async fn acknowledge_native_instructions(
     engine: &TurnEngine,
     ctx: &InvocationContext,
-    coordinator: &AgentRecord,
 ) -> Result<(), StorageError> {
     let (activation_id, epoch) = ctx.activation().ok_or(StorageError::ScopeDenied)?;
     let control = engine.runs().service().clone();
-    let root_id = coordinator.root_id.clone();
     let coordinator_assignment = ctx
         .assignment_id()
         .ok_or(StorageError::ScopeDenied)?
         .clone();
     let execution = activation_id.clone();
     let ack = store::write(engine.store(), WriteOptions::observed(), move |tx| {
-        let assignment = tx
-            .runs()
-            .assignment(&coordinator_assignment)?
-            .ok_or(StorageError::ScopeDenied)?;
-        if assignment.parent_id.is_some() {
-            return Ok(Ok(()));
-        }
-        let revision = tx
-            .runs()
-            .root_control(&root_id)?
-            .ok_or(StorageError::ScopeDenied)?
-            .instruction_revision;
-        control
-            .acknowledge_instructions(tx, &execution, epoch, revision)
-            .map(|result| result.map(|_| ()))
+        control.acknowledge_assignment_instructions(tx, &coordinator_assignment, &execution, epoch)
     })
     .await;
     match ack {
@@ -659,7 +643,7 @@ async fn run_native_loop(
                         if !crate::auto_routing::needs_assignment(&engine, &ctx)? {
                             return Ok(None);
                         }
-                        initial_assignment_context(engine.store().as_ref(), &ctx, &agent, false)
+                        classifier_assignment_context(engine.store().as_ref(), &ctx, &agent)
                             .map(Some)
                     })
                     .await?
@@ -839,7 +823,7 @@ async fn run_native_loop(
         binding = prepared_binding;
         let window = sweep.window(windows);
         if !is_plan_reviewer(agent) {
-            acknowledge_native_instructions(engine, ctx, agent).await?;
+            acknowledge_native_instructions(engine, ctx).await?;
         }
         // A context this turn just compacted is sent as it is, even if it still reaches the
         // threshold: compacting it again could not shrink it.
@@ -1130,6 +1114,62 @@ fn publish_agent_continuation(
         Err(StorageError::ScopeDenied) if transcript_position(store, session)? > observed => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Recover the actual SessionWriter continuation, including settled native provider items,
+/// initial tool responses and any later host input. Shared with source-phase trial turns.
+pub(crate) fn recover_generation_context(
+    store: &dyn ApplicationStore,
+    artifacts: &Arc<devworks_core::services::artifacts::ArtifactService>,
+    ctx: &InvocationContext,
+) -> Result<(ArtifactRef, NativeBinding, i64), StorageError> {
+    use crate::tool_turn;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let (mut head, binding, sequence) =
+        tool_turn::recover_context_head(store, artifacts, ctx, session)?
+            .ok_or(StorageError::ScopeDenied)?;
+    if let Some(turn) = unpublished_turn(store, ctx, session, sequence)? {
+        let UnpublishedTurn::Settled {
+            attempt_id,
+            has_tools,
+        } = turn
+        else {
+            return Err(StorageError::ScopeDenied);
+        };
+        let material = tool_turn::continuation_context(
+            store,
+            artifacts,
+            ctx,
+            tool_turn::TurnSource {
+                session_id: session,
+                attempt_id: &attempt_id,
+                after_sequence: sequence,
+                has_tools,
+            },
+            &binding,
+            &head,
+        )?;
+        head = tool_turn::publish_continuation(
+            store,
+            artifacts,
+            ctx,
+            session,
+            &attempt_id,
+            &binding,
+            material,
+        )?;
+    }
+    let head = tool_turn::append_operation_updates(store, artifacts, ctx, session, &head)?;
+    let (current, actual_binding, observed) =
+        tool_turn::recover_context_head(store, artifacts, ctx, session)?
+            .ok_or(StorageError::ScopeDenied)?;
+    if current != head
+        || actual_binding != binding
+        || observed != transcript_position(store, session)?
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok((current, actual_binding, observed))
 }
 
 fn transcript_position(store: &dyn ApplicationStore, session: &Id) -> Result<i64, StorageError> {
@@ -1570,7 +1610,7 @@ fn binding_for_route(
 const DEFAULT_OUTPUT_HEADROOM: i64 = 8_192;
 const MAX_ALIASES_PER_TURN: usize = 256;
 
-fn tool_window<T>(all: &[T], index: usize) -> Result<&[T], StorageError> {
+pub(crate) fn tool_window<T>(all: &[T], index: usize) -> Result<&[T], StorageError> {
     let start = index
         .checked_mul(MAX_ALIASES_PER_TURN)
         .ok_or(StorageError::ScopeDenied)?;
@@ -1819,7 +1859,7 @@ pub(crate) fn compaction_due(
                 .ok_or(StorageError::ScopeDenied)?;
             Ok((
                 model.context_tokens,
-                devworks_core::settings::service::compaction_threshold_percent(
+                devworks_core::services::settings::compaction_threshold_percent(
                     read.configuration(),
                 )?,
             ))
@@ -2014,6 +2054,21 @@ pub fn route_context_head(
     Err(TurnError::RouteChanged)
 }
 
+pub(crate) fn generation_requirements(
+    mut required: Vec<String>,
+    tools_required: bool,
+    needs_images: bool,
+) -> Vec<String> {
+    if tools_required && !required.iter().any(|capability| capability == "tools") {
+        required.push("tools".into());
+    }
+    if needs_images && !required.iter().any(|capability| capability == "vision") {
+        required.push("vision".into());
+    }
+    required.sort();
+    required
+}
+
 fn route_observed_head(
     engine: &TurnEngine,
     ctx: &InvocationContext,
@@ -2023,8 +2078,33 @@ fn route_observed_head(
     tools_required: bool,
     needs_images: bool,
 ) -> Result<RouteChoice, TurnError> {
-    let (intent, effort, mut required, pin_revision, reviewer) =
-        read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+    route_session_head(
+        engine.store().as_ref(),
+        engine.inference_router.as_deref(),
+        ctx,
+        session_id,
+        context_epoch,
+        head_digest,
+        tools_required,
+        needs_images,
+        |actor, frame| engine.command(actor, "router.route", frame),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_session_head(
+    store: &dyn devworks_core::ports::storage::ApplicationStore,
+    router: Option<&devworks_core::services::router::InferenceRouter>,
+    ctx: &InvocationContext,
+    session_id: &Id,
+    context_epoch: i64,
+    head_digest: Option<&str>,
+    tools_required: bool,
+    needs_images: bool,
+    command: impl FnOnce(&InvocationContext, &[u8]) -> devworks_core::gateway::CommandOutcome,
+) -> Result<RouteChoice, TurnError> {
+    let (intent, effort, required, pin_revision, reviewer) =
+        read_snapshot(store, &ReadOptions::default(), |read| {
             let session = read
                 .sessions()
                 .session(session_id)?
@@ -2062,13 +2142,7 @@ fn route_observed_head(
                 }
             }
         })?;
-    if tools_required && !required.iter().any(|capability| capability == "tools") {
-        required.push("tools".into());
-    }
-    if needs_images && !required.iter().any(|capability| capability == "vision") {
-        required.push("vision".into());
-    }
-    required.sort();
+    let required = generation_requirements(required, tools_required, needs_images);
     let mut route_identity = format!(
         "agent-route:{}:{context_epoch}:{pin_revision}:{}:{}",
         session_id.as_str(),
@@ -2083,8 +2157,7 @@ fn route_observed_head(
         // A prior routing refusal must never mask freshly available members of the saved tier.
         static ROUTE_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let attempt = ROUTE_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let boot = engine
-            .store()
+        let boot = store
             .info()
             .boot_id
             .as_ref()
@@ -2112,8 +2185,8 @@ fn route_observed_head(
     // Reviewers cannot issue Commands. Routing is host bookkeeping for their own validated
     // session; their later selected tool inventory still uses the read-only reviewer principal.
     let route_ctx = if reviewer {
-        let info = engine.store().info();
-        let mut host = HostIngress::new(engine.store().as_ref())
+        let info = store.info();
+        let mut host = HostIngress::new(store)
             .context(
                 info.host_actor,
                 PrincipalKind::Host,
@@ -2136,8 +2209,7 @@ fn route_observed_head(
         ctx.clone()
     };
     let refused = |detail: String, retry| TurnError::Command { detail, retry };
-    let reply = engine
-        .command(&route_ctx, "router.route", &frame)
+    let reply = command(&route_ctx, &frame)
         .map_err(|error| refused(format!("agent route gateway: {error}"), RetryAdvice::Never))?;
     let choice = match reply {
         CommandReply::Recorded { receipt, .. } => match receipt.decision {
@@ -2159,8 +2231,13 @@ fn route_observed_head(
                 let auto = matches!(intent, RouteIntent::DevWorksAuto {});
                 if auto
                     && fault.code == devworks_core::protocol::DomainErrorCode::CapacityWait
-                    && let Some(until_ms) = crate::auto_routing::cooldown(
-                        engine, session_id, &intent, &effort, &required,
+                    && let Some(until_ms) = crate::auto_routing::cooldown_for(
+                        store,
+                        router.ok_or(StorageError::ScopeDenied)?,
+                        session_id,
+                        &intent,
+                        &effort,
+                        &required,
                     )?
                 {
                     return Err(TurnError::Cooling { until_ms });
@@ -2189,7 +2266,7 @@ fn route_observed_head(
             RetryAdvice::ResolveReceipt,
         )),
     }?;
-    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+    read_snapshot(store, &ReadOptions::default(), |read| {
         let pin = read
             .router()
             .session_pin(session_id)?
@@ -2203,7 +2280,7 @@ fn route_observed_head(
     .ok_or(TurnError::RouteChanged)
 }
 
-fn context_has_images(context: &ProviderContext) -> bool {
+pub(crate) fn context_has_images(context: &ProviderContext) -> bool {
     context
         .messages
         .iter()
@@ -2238,6 +2315,16 @@ pub fn initial_context(
     agent: &AgentRecord,
 ) -> Result<ProviderContext, StorageError> {
     initial_assignment_context(store, ctx, agent, true)
+}
+
+/// The classifier's first native assignment excludes subsequent redirects. The actual agent
+/// first-turn context below includes its entitled redirect attachments.
+pub(crate) fn classifier_assignment_context(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+    agent: &AgentRecord,
+) -> Result<ProviderContext, StorageError> {
+    initial_assignment_context(store, ctx, agent, false)
 }
 
 fn initial_assignment_context(
@@ -2292,7 +2379,11 @@ fn initial_assignment_context(
                 for instruction in page {
                     after = instruction.seq;
                     if instruction.session_id.as_ref() != Some(&session.id) {
-                        unlinked.push(instruction);
+                        let attachments =
+                            serde_json::from_value(instruction.attachments).map_err(|_| {
+                                StorageError::InvalidRecord("stored redirect attachments".into())
+                            })?;
+                        unlinked.push((instruction.message, attachments));
                     }
                 }
                 if !more {
@@ -2301,6 +2392,18 @@ fn initial_assignment_context(
             }
             Ok((source.role_instructions, source.brief, tasks, unlinked))
         })?;
+    render_assignment_context(role, brief, &tasks, &agent.assignment_id.0, unlinked)
+}
+
+/// Takes typed identity fields so a verified trial can compare two native renders without
+/// replacing ID-like substrings inside instructions, user text, documents or patches.
+pub(crate) fn render_assignment_context(
+    role: String,
+    brief: String,
+    tasks: &[Id],
+    assignment: &Id,
+    redirects: Vec<(String, Vec<ArtifactRef>)>,
+) -> Result<ProviderContext, StorageError> {
     let brief = if tasks.is_empty() {
         brief
     } else {
@@ -2330,23 +2433,21 @@ fn initial_assignment_context(
                     cache: None,
                 },
                 ContentBlock::Text {
-                    text: format!("Current assignment ID: {}", agent.assignment_id.0.as_str()),
+                    text: format!("Current assignment ID: {}", assignment.as_str()),
                     cache: None,
                 },
             ],
         }],
         parameters: GenerationParameters::default(),
     };
-    for instruction in unlinked {
+    for (message, attachments) in redirects {
         let mut content = Vec::new();
-        if !instruction.message.is_empty() {
+        if !message.is_empty() {
             content.push(ContentBlock::Text {
-                text: instruction.message,
+                text: message,
                 cache: None,
             });
         }
-        let attachments: Vec<ArtifactRef> = serde_json::from_value(instruction.attachments)
-            .map_err(|_| StorageError::InvalidRecord("stored redirect attachments".into()))?;
         for artifact in attachments {
             if artifact.media_type.starts_with("image/") {
                 content.push(ContentBlock::Image {
@@ -2377,12 +2478,7 @@ fn initial_assignment_context(
     Ok(context)
 }
 
-/// Host guidance after the role text when the selected tools span several windows. It is not
-/// part of the role: adopting a changed role keeps it.
-pub(crate) const TOOL_WINDOW_NOTICE: &str = "Selected tools are presented in successive windows. A completed \
-    response may be followed by another turn with the remaining tools \
-    before the assignment closes. If a needed tool is absent, state the \
-    intended operation and continue when the next window appears.";
+pub(crate) use devworks_core::providers::instructions::TOOL_WINDOW_NOTICE;
 
 /// A membership handoff advances the session epoch in the same transaction as its root change.
 /// Rebuild the provider root before the destination child sends another native request.
@@ -2857,15 +2953,12 @@ fn publish_first_context_until(
         .schemas()
         .selected_agent_tools(ctx)?
         .len();
-    if tool_window_count(selected_count) > 1 {
-        prompt.instructions.push(TextBlock {
-            text: TOOL_WINDOW_NOTICE.into(),
-            cache: None,
-        });
-    }
-    if binding.endpoint_profile != EndpointProfile::CodexSubscriptionResponses {
-        prompt.parameters.max_output_tokens = Some(headroom as u32);
-    }
+    prepare_first_generation(
+        &mut prompt,
+        &binding.endpoint_profile,
+        headroom,
+        selected_count,
+    );
     let code_review = if agent.role_id.as_str() == AgentRole::CodeReviewer.as_str() {
         crate::code_review::bound(engine, ctx)?
     } else {
@@ -2922,6 +3015,24 @@ fn publish_first_context_until(
     }
     let head = engine.publish_initial_native_context(ctx, session_id, &binding, &bound)?;
     Ok((head, binding))
+}
+
+/// Apply the native renderer's first-turn output boundary and selected tool-window notice.
+pub(crate) fn prepare_first_generation(
+    prompt: &mut ProviderContext,
+    endpoint_profile: &EndpointProfile,
+    headroom: i64,
+    selected_count: usize,
+) {
+    if tool_window_count(selected_count) > 1 {
+        prompt.instructions.push(TextBlock {
+            text: TOOL_WINDOW_NOTICE.into(),
+            cache: None,
+        });
+    }
+    if *endpoint_profile != EndpointProfile::CodexSubscriptionResponses {
+        prompt.parameters.max_output_tokens = Some(headroom as u32);
+    }
 }
 
 fn route_pin_matches(pin: &StoredPin, route: &RouteChoice) -> bool {

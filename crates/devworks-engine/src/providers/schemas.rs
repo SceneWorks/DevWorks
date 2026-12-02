@@ -1,5 +1,5 @@
 //! The current selected-operation and installed-package registry, never caller schema bytes.
-use crate::analysis_tools::{self, Alias};
+use crate::native_aliases::{self, Alias};
 use devworks_core::{
     authority::policy::{self, Verdict},
     context::InvocationContext,
@@ -126,6 +126,156 @@ fn matches_builtin_capability(capability: &str, operation: &str, mode: Mode) -> 
     })
 }
 
+fn builtin_tool(
+    operation: &str,
+    mode: Mode,
+    revision: SchemaRevision,
+    wire_name: &str,
+    selected: &registry::ModeBinding,
+) -> Result<ToolSchema, ProviderError> {
+    let schema: Value = selected.input_schema(revision).to_value();
+    let reference = schema_ref(operation, mode, revision, &schema)?;
+    Ok(ToolSchema {
+        wire_name: wire_name.into(),
+        capability_id: QualifiedId::try_from(format!("devworks/{operation}"))
+            .map_err(ProviderError::InvalidInput)?,
+        input_schema: reference,
+    })
+}
+/// Current built-in tools the shared selection permits this agent to see. This is the
+/// complete inventory, not a provider request: a turn planner must project a bounded
+/// subset before dispatch because one request accepts at most 256 aliases. Query and
+/// command bindings have distinct frozen IDs so both modes can be offered in one turn.
+fn render_builtins(
+    selected: Vec<(&'static str, Mode, SchemaRevision)>,
+) -> Result<Vec<ToolSchema>, StorageError> {
+    let mut tools = selected
+        .into_iter()
+        .map(|(name, mode, revision)| {
+            let mode_name = match mode {
+                Mode::Query => "query",
+                Mode::Command => "command",
+            };
+            let wire_name = if name == "database.mysql_readonly_query" {
+                "mysql_readonly_query".into()
+            } else {
+                format!("{}_{}", name.replace('.', "_"), mode_name)
+            };
+            if wire_name.len() > 128 {
+                return Err(StorageError::InvalidRecord(
+                    "built-in alias too long".into(),
+                ));
+            }
+            let binding = registry::find(name)
+                .and_then(|descriptor| descriptor.binding(mode))
+                .ok_or(StorageError::ScopeDenied)?;
+            let mut tool =
+                builtin_tool(name, mode, revision, &wire_name, binding).map_err(|error| {
+                    StorageError::InvalidRecord(format!("built-in schema: {error:?}"))
+                })?;
+            tool.capability_id =
+                QualifiedId::try_from(format!("{}/{}", mode_namespace(mode), name))
+                    .map_err(|error| StorageError::InvalidRecord(error.into()))?;
+            Ok(tool)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let aliases = native_aliases::selected(&tools)
+        .map(|alias| {
+            alias
+                .tool()
+                .map_err(|_| StorageError::InvalidRecord("invalid analysis tool schema".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    tools.extend(aliases);
+    tools.sort_by(|a, b| {
+        a.capability_id
+            .as_str()
+            .cmp(b.capability_id.as_str())
+            .then_with(|| a.wire_name.cmp(&b.wire_name))
+    });
+    if tools
+        .iter()
+        .map(|tool| tool.wire_name.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        != tools.len()
+    {
+        return Err(StorageError::InvalidRecord(
+            "ambiguous built-in alias".into(),
+        ));
+    }
+    Ok(tools)
+}
+
+fn selected_builtin_bindings(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+    descriptors: impl Iterator<Item = &'static registry::OperationDescriptor>,
+    required_mode: Option<Mode>,
+    registered: impl Fn(&str, Mode) -> bool,
+) -> Result<Vec<(&'static str, Mode, SchemaRevision)>, StorageError> {
+    if ctx.principal_kind() != devworks_core::context::PrincipalKind::Agent {
+        return Err(StorageError::ScopeDenied);
+    }
+    read_snapshot(store, &ReadOptions::default(), |snapshot| {
+        current_context(snapshot, ctx)?;
+        let worktree = assignment_worktree(snapshot, ctx)?;
+        let ctx = worktree.as_ref().unwrap_or(ctx);
+        let principal = snapshot.authority().principal(ctx.principal())?;
+        let plan_reviewer = principal.as_ref().and_then(|p| p.role)
+            == Some(devworks_core::settings::catalog::AgentRole::PlanReviewer);
+        let source_enabled = if plan_reviewer {
+            crate::plan_review::source_enabled(snapshot.work(), ctx)?
+        } else {
+            false
+        };
+        let effective = policy::resolve_policy(snapshot.configuration(), ctx.project_id())?;
+        let mut selected = Vec::new();
+        for descriptor in descriptors {
+            if plan_reviewer && !(source_enabled && descriptor.name == "code.source") {
+                continue;
+            }
+            for binding in descriptor.modes {
+                if required_mode.is_none_or(|mode| mode == binding.mode)
+                    && registered(descriptor.name, binding.mode)
+                    && matches!(
+                        policy::registered_tool_visibility(
+                            ctx,
+                            principal.as_ref(),
+                            &effective,
+                            descriptor,
+                            binding,
+                            binding.effect,
+                        ),
+                        Verdict::Allow
+                    )
+                {
+                    let revision = *descriptor.revisions.last().ok_or_else(|| {
+                        StorageError::InvalidRecord("operation has no schema revision".into())
+                    })?;
+                    selected.push((descriptor.name, binding.mode, revision));
+                }
+            }
+        }
+        Ok(selected)
+    })
+}
+
+/// The disposable reviewer mounts only the frozen parent code.source read owner.
+/// Use the same native operation policy and alias/schema renderer as the runtime.
+pub(crate) fn managed_plan_tools(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+) -> Result<Vec<ToolSchema>, StorageError> {
+    render_builtins(selected_builtin_bindings(
+        store,
+        ctx,
+        registry::find("code.source").into_iter(),
+        Some(Mode::Query),
+        |operation, mode| operation == "code.source" && mode == Mode::Query,
+    )?)
+}
+
 impl RegisteredSchemas {
     pub fn new(
         store: Arc<dyn ApplicationStore>,
@@ -167,78 +317,15 @@ impl RegisteredSchemas {
         if !descriptor.supports(revision) || !self.registered(operation, mode) {
             return Err(ProviderError::MaterialUnavailable);
         }
-        let schema: Value = selected.input_schema(revision).to_value();
-        let reference = schema_ref(operation, mode, revision, &schema)?;
-        Ok(ToolSchema {
-            wire_name: wire_name.into(),
-            capability_id: QualifiedId::try_from(format!("devworks/{operation}"))
-                .map_err(ProviderError::InvalidInput)?,
-            input_schema: reference,
-        })
+        builtin_tool(operation, mode, revision, wire_name, selected)
     }
-    /// Current built-in tools the shared selection permits this agent to see. This is the
-    /// complete inventory, not a provider request: a turn planner must project a bounded
-    /// subset before dispatch because one request accepts at most 256 aliases. Query and
-    /// command bindings have distinct frozen IDs so both modes can be offered in one turn.
+
     pub fn selected_builtins(
         &self,
         ctx: &InvocationContext,
     ) -> Result<Vec<ToolSchema>, StorageError> {
         let selected = self.selected_builtin_bindings(ctx, registry::all().iter(), None)?;
-        let mut tools = selected
-            .into_iter()
-            .map(|(name, mode, revision)| {
-                let mode_name = match mode {
-                    Mode::Query => "query",
-                    Mode::Command => "command",
-                };
-                let wire_name = if name == "database.mysql_readonly_query" {
-                    "mysql_readonly_query".into()
-                } else {
-                    format!("{}_{}", name.replace('.', "_"), mode_name)
-                };
-                if wire_name.len() > 128 {
-                    return Err(StorageError::InvalidRecord(
-                        "built-in alias too long".into(),
-                    ));
-                }
-                let mut tool = self
-                    .builtin(name, mode, revision, &wire_name)
-                    .map_err(|error| {
-                        StorageError::InvalidRecord(format!("built-in schema: {error:?}"))
-                    })?;
-                tool.capability_id =
-                    QualifiedId::try_from(format!("{}/{}", mode_namespace(mode), name))
-                        .map_err(|error| StorageError::InvalidRecord(error.into()))?;
-                Ok(tool)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let aliases = analysis_tools::selected(&tools)
-            .map(|alias| {
-                alias
-                    .tool()
-                    .map_err(|_| StorageError::InvalidRecord("invalid analysis tool schema".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        tools.extend(aliases);
-        tools.sort_by(|a, b| {
-            a.capability_id
-                .as_str()
-                .cmp(b.capability_id.as_str())
-                .then_with(|| a.wire_name.cmp(&b.wire_name))
-        });
-        if tools
-            .iter()
-            .map(|tool| tool.wire_name.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != tools.len()
-        {
-            return Err(StorageError::InvalidRecord(
-                "ambiguous built-in alias".into(),
-            ));
-        }
-        Ok(tools)
+        render_builtins(selected)
     }
 
     fn selected_builtin_bindings(
@@ -247,51 +334,13 @@ impl RegisteredSchemas {
         descriptors: impl Iterator<Item = &'static registry::OperationDescriptor>,
         required_mode: Option<Mode>,
     ) -> Result<Vec<(&'static str, Mode, SchemaRevision)>, StorageError> {
-        if ctx.principal_kind() != devworks_core::context::PrincipalKind::Agent {
-            return Err(StorageError::ScopeDenied);
-        }
-        read_snapshot(self.store.as_ref(), &ReadOptions::default(), |snapshot| {
-            current_context(snapshot, ctx)?;
-            let worktree = assignment_worktree(snapshot, ctx)?;
-            let ctx = worktree.as_ref().unwrap_or(ctx);
-            let principal = snapshot.authority().principal(ctx.principal())?;
-            let plan_reviewer = principal.as_ref().and_then(|p| p.role)
-                == Some(devworks_core::settings::catalog::AgentRole::PlanReviewer);
-            let source_enabled = if plan_reviewer {
-                crate::plan_review::source_enabled(snapshot.work(), ctx)?
-            } else {
-                false
-            };
-            let effective = policy::resolve_policy(snapshot.configuration(), ctx.project_id())?;
-            let mut selected = Vec::new();
-            for descriptor in descriptors {
-                if plan_reviewer && !(source_enabled && descriptor.name == "code.source") {
-                    continue;
-                }
-                for binding in descriptor.modes {
-                    if required_mode.is_none_or(|mode| mode == binding.mode)
-                        && self.registered(descriptor.name, binding.mode)
-                        && matches!(
-                            policy::registered_tool_visibility(
-                                ctx,
-                                principal.as_ref(),
-                                &effective,
-                                descriptor,
-                                binding,
-                                binding.effect,
-                            ),
-                            Verdict::Allow
-                        )
-                    {
-                        let revision = *descriptor.revisions.last().ok_or_else(|| {
-                            StorageError::InvalidRecord("operation has no schema revision".into())
-                        })?;
-                        selected.push((descriptor.name, binding.mode, revision));
-                    }
-                }
-            }
-            Ok(selected)
-        })
+        selected_builtin_bindings(
+            self.store.as_ref(),
+            ctx,
+            descriptors,
+            required_mode,
+            |name, mode| self.registered(name, mode),
+        )
     }
 
     pub fn selected_mcp_tools(
@@ -465,7 +514,7 @@ impl RegisteredSchemas {
         }
         None
     }
-    pub(crate) fn selected_analysis_alias(
+    pub(crate) fn selected_native_alias(
         &self,
         ctx: &InvocationContext,
         alias: Alias,
@@ -475,20 +524,40 @@ impl RegisteredSchemas {
         if !equal(&expected.input_schema, reference) {
             return Err(ProviderError::MaterialUnavailable);
         }
-        // Use the same selection policy as the inventory, checking only this alias's query
+        // Use the same selection policy as the inventory, checking only this alias's operation
         // dependencies. Resolving or rechecking one alias must not rebuild unrelated schemas.
         let operations = alias.operations();
         let selected = self
             .selected_builtin_bindings(
                 ctx,
                 operations.iter().filter_map(|name| registry::find(name)),
-                Some(Mode::Query),
+                None,
             )
             .map_err(|_| ProviderError::MaterialUnavailable)?;
-        if selected.len() != operations.len() {
+        if !alias.selected(|op, mode| {
+            selected
+                .iter()
+                .any(|(name, active_mode, _)| *name == op && *active_mode == mode)
+        }) {
             return Err(ProviderError::MaterialUnavailable);
         }
         Ok(expected)
+    }
+    /// Execute a host-defined tool through its exact selected native operations. Agent tool
+    /// dispatch calls this after recording the dispatch marker and reading the bound arguments.
+    pub fn dispatch_native_alias(
+        &self,
+        engine: &crate::turn_engine::TurnEngine,
+        ctx: &InvocationContext,
+        capability: &QualifiedId,
+        reference: &SchemaRef,
+        options: &ReadOptions,
+        arguments: &Value,
+    ) -> Result<Value, StorageError> {
+        let alias = Alias::from_capability(capability.as_str()).ok_or(StorageError::ScopeDenied)?;
+        self.selected_native_alias(ctx, alias, reference)
+            .map_err(|_| StorageError::ScopeDenied)?;
+        alias.dispatch(engine, ctx, options, arguments)
     }
     fn registered(&self, op: &str, mode: Mode) -> bool {
         match mode {
@@ -840,7 +909,7 @@ impl SchemaDocuments for RegisteredSchemas {
         reference: &SchemaRef,
     ) -> Result<Value, ProviderError> {
         if let Some(alias) = Alias::from_schema(reference.schema_id.as_str()) {
-            self.selected_analysis_alias(ctx, alias, reference)?;
+            self.selected_native_alias(ctx, alias, reference)?;
             return Ok(alias.document());
         }
         let decision = devworks_core::providers::systemone::result_reference();
@@ -871,7 +940,7 @@ impl SchemaDocuments for RegisteredSchemas {
         alias: &ToolSchema,
     ) -> Result<PreparedTool, ProviderError> {
         if let Some(analysis) = Alias::from_capability(alias.capability_id.as_str()) {
-            let expected = self.selected_analysis_alias(ctx, analysis, &alias.input_schema)?;
+            let expected = self.selected_native_alias(ctx, analysis, &alias.input_schema)?;
             if expected.wire_name != alias.wire_name {
                 return Err(ProviderError::MaterialUnavailable);
             }

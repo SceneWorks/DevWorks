@@ -4,6 +4,14 @@
 //! resource housekeeping, run supervision and the diagnostics monitor, and only then returns the
 //! [`Runtime`] through which commands and queries are admitted. See the crate documentation ("Boot
 //! sequence") for the order and why each step sits where it does.
+/// Native desktop consumers need both the I/O reactor (process pipes and metadata
+/// sockets) and timers. Native qualification uses precisely this boot configuration.
+pub fn desktop_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 use crate::approvals::{ResumeAdmission, ResumeDispatcher};
 use crate::browser::{BrowserComposition, Supervision as BrowserSupervision};
 pub use crate::core_services::RunComposition;
@@ -332,6 +340,9 @@ impl std::fmt::Debug for StartupAdmission {
 
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    pub managed_profiles:
+        Option<Arc<dyn devworks_core::services::evals::managed_profile::ProfileStores>>,
+    pub managed_worker: Option<Arc<crate::trials::build::BundledManagedWorker>>,
     pub startup_admission: Option<StartupAdmission>,
     /// The native desktop adapter. It remains registered when an OS permission is missing so
     /// inspect can report the actual capability state.
@@ -411,6 +422,8 @@ pub struct InstructionComposition {
     pub source: Arc<dyn devworks_core::ports::indexing::SourceTree>,
     pub files: Arc<dyn devworks_core::ports::skill_files::SkillFiles>,
     pub roots: devworks_core::services::instructions::SkillRoots,
+    /// The eval suite folders (`None`: the host keeps no suites).
+    pub suites: Option<devworks_core::services::instructions::SuiteFolders>,
 }
 impl std::fmt::Debug for InstructionComposition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -423,6 +436,8 @@ impl RuntimeConfig {
     pub fn new(owner: Id) -> Self {
         Self {
             desktop: None,
+            managed_profiles: None,
+            managed_worker: None,
             dispatcher: DispatcherConfig::new(owner),
             purge: None,
             workspace_archives: None,
@@ -524,6 +539,7 @@ impl Collector {
 /// the gateway does; delivery and collection run on the Tokio runtime [`boot`] was awaited on.
 /// Dropping it stops delivery and collection (as [`Runtime::shutdown`] does, without waiting).
 pub struct Runtime {
+    managed_assignments: Option<crate::trials::native::managed_assignment::ManagedAssignments>,
     store: Arc<dyn ApplicationStore>,
     clock: Arc<dyn Clock>,
     keep_working: Arc<crate::keep_working::KeepWorking>,
@@ -566,6 +582,7 @@ pub struct Runtime {
     #[cfg(any(test, feature = "test-support"))]
     scheduled_inference: Option<Arc<crate::scheduled_inference::ScheduledInference>>,
     evals: Arc<EvalSupervisor>,
+    suite_worker: Arc<crate::evals::runs::Worker>,
     approvals: Arc<ApprovalService>,
     resumes: Arc<ResumeDispatcher>,
     prices: Option<Arc<crate::prices::PriceSupervisor>>,
@@ -651,6 +668,7 @@ struct Engine {
     monitor: Arc<Monitor>,
     notifications: Option<Arc<OsNotificationSupervisor>>,
     evals: Arc<EvalSupervisor>,
+    suite_worker: Arc<crate::evals::runs::Worker>,
     admission_closed: Arc<std::sync::RwLock<bool>>,
     admitter: Arc<Admitter>,
     scheduler: Arc<Scheduler>,
@@ -808,6 +826,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         }
         None => None,
     };
+    let suite_git_transport = git.as_ref().and_then(|g| g.config.transport.clone());
     let github_client = git
         .as_ref()
         .and_then(|composition| composition.config.github.clone());
@@ -1037,7 +1056,39 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             p.client.clone(),
         ))
     });
-    let eval_service = Arc::new(EvalService::new(ids.clone(), clock.clone()));
+    let eval_service = Arc::new(
+        EvalService::new(ids.clone(), clock.clone()).with_recorded_artifacts(artifacts.clone()),
+    );
+    let suite_worker = crate::evals::runs::Worker::new(
+        store.clone(),
+        artifacts.clone(),
+        eval_service.clone(),
+        config.managed_worker.clone(),
+    );
+    consumers.push(suite_worker.consumer());
+    let suite_git = suite_git_transport.and_then(|files| {
+        let git = devworks_core::services::process::executables::PathExecutables::from_settings(
+            store.clone(),
+        )
+        .lookup("git")?;
+        Some((git.canonical, files))
+    });
+    let mut use_cases = use_cases;
+    let suite_service = Arc::new(devworks_core::services::evals::runs::Service::new(
+        ids.clone(),
+        use_cases.inference_router(),
+        suite_git.is_some() && config.providers.is_some(),
+        store.clone(),
+        artifacts.clone(),
+    ));
+    suite_worker.install_service(suite_service.clone());
+    for operation in devworks_core::services::evals::runs::OPERATIONS {
+        use_cases.register(
+            operation,
+            Some(suite_service.clone()),
+            Some(suite_service.clone()),
+        );
+    }
     let use_cases = use_cases
         .with_evals(eval_service.clone())
         .with_projects(Arc::new(projects))
@@ -1457,13 +1508,15 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
                     source: c.source,
                     files: c.files,
                     roots: c.roots,
+                    suites: c.suites,
                 },
                 ids.clone(),
                 Arc::new(devworks_core::authority::HostRoles {
                     store: store.clone(),
                 }),
                 clock.clone(),
-            ),
+            )
+            .with_packages(package_service.clone()),
         )
     });
     let use_cases = match &instructions {
@@ -1511,6 +1564,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             control.clone(),
         )
         .with_catalog(ApprovalCatalog::qualified(&use_cases))
+        .with_artifacts(artifacts.clone())
         .with_owners(Arc::new(owners)),
     );
     if let Some(git) = &git {
@@ -1546,17 +1600,38 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
             if let Some(systemone) = &systemone {
                 let _ = systemone.schemas.set(schemas.clone());
             }
-            Some(crate::providers::driver::NativeProviders::new(
+            let native = crate::providers::driver::NativeProviders::new(
                 store.clone(),
                 artifacts.clone(),
                 connections,
                 usage.clone(),
                 schemas,
                 provider,
-            ))
+            );
+            if let Some(decision) = &systemone {
+                let _ = native.managed_decisions.set(Arc::downgrade(decision));
+            }
+            Some(native)
         }
         None => None,
     };
+    if let (Some((git, files)), Some(provider), Some(router)) =
+        (suite_git, &providers, use_cases.inference_router())
+    {
+        let mut trials = crate::trials::native::NativeTrials::new(
+            store.clone(),
+            artifacts.clone(),
+            provider.clone(),
+            router.clone(),
+            git,
+            files,
+            process_host.clone(),
+        );
+        if let Some(instructions) = &instructions {
+            trials = trials.with_instructions(instructions.clone());
+        }
+        suite_worker.install(trials, provider.clone(), router);
+    }
     if let (Some(service), Some(provider), Some(router)) =
         (&analysis, &providers, use_cases.inference_router())
         && !service.install_model(Arc::new(crate::repository_analysis::Model {
@@ -1819,6 +1894,7 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
         monitor,
         notifications,
         evals,
+        suite_worker,
         admission_closed,
         admitter,
         scheduler,
@@ -1934,6 +2010,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         monitor,
         notifications,
         evals,
+        suite_worker,
         admission_closed,
         admitter,
         scheduler,
@@ -2765,7 +2842,20 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
             ),
         );
     }
+    let managed_assignments = config
+        .managed_profiles
+        .zip(use_cases.inference_router())
+        .map(|(profiles, router)| {
+            crate::trials::native::managed_assignment::ManagedAssignments::new(
+                store.clone(),
+                artifacts.clone(),
+                router,
+                profiles,
+                admitter.ids.clone(),
+            )
+        });
     Ok(Runtime {
+        managed_assignments,
         store,
         clock,
         keep_working,
@@ -2798,6 +2888,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         #[cfg(any(test, feature = "test-support"))]
         scheduled_inference,
         evals,
+        suite_worker,
         approvals,
         resumes,
         prices,
@@ -2908,6 +2999,13 @@ struct PollingStates {
 }
 
 impl Runtime {
+    /// Managed routing trials use the host's private profile stores and ordinary admission services.
+    pub fn managed_assignments(
+        &self,
+    ) -> Option<&crate::trials::native::managed_assignment::ManagedAssignments> {
+        self.managed_assignments.as_ref()
+    }
+
     /// The handles agent turns run on.
     pub fn turn_engine(&self) -> &crate::turn_engine::TurnEngine {
         &self.turn
@@ -3060,6 +3158,38 @@ impl Runtime {
     /// Host automatic grading supervisor (suite activation is supplied at composition).
     pub fn evals(&self) -> &Arc<EvalSupervisor> {
         &self.evals
+    }
+    /// Scoped human calibration and results remain available with providers offline.
+    /// Install the native host's verified application build trial owner.
+    pub fn install_suite_builds(
+        &self,
+        source: Arc<dyn crate::evals::runs::SuiteBuildSource>,
+    ) -> bool {
+        self.suite_worker.install_builds(source)
+    }
+
+    /// Enable a configured worker to create its private runtime profile after boot.
+    pub fn attach_suite_managed_runtime(self: &Arc<Self>) {
+        self.suite_worker.attach_managed_runtime(self);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn has_suite_managed_worker(&self) -> bool {
+        self.suite_worker.has_managed_worker()
+    }
+
+    pub fn rubric_reviews(&self) -> crate::evals::rubric::RubricReviews {
+        crate::evals::rubric::RubricReviews::new(self.store.clone())
+    }
+
+    /// Explicit live model grading. The recorded grading supervisor never calls this service.
+    pub fn rubric_judges(&self) -> Option<crate::evals::rubric::RubricJudges> {
+        Some(crate::evals::rubric::RubricJudges::new(
+            self.store.clone(),
+            self.artifacts.clone(),
+            self.providers.clone()?,
+            self.turn.inference_router.clone()?,
+        ))
     }
     /// How far shutdown has progressed (AD20: the progress surface stays responsive).
     pub fn shutdown_stage(&self) -> ShutdownStage {

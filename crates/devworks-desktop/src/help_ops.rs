@@ -17,6 +17,7 @@ pub enum HelpSlot {
     HelpProbe(u64),
     /// A passage read (read generation).
     HelpRead(u64),
+    SuiteRead(u64),
     HelpGenerate,
 }
 impl From<HelpSlot> for Slot {

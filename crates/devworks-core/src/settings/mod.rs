@@ -7,18 +7,17 @@
 //!   directory checks).
 //! * [`model`] — stored revision bodies, Workspace → Project inheritance, source chains and the
 //!   complete-revision plan.
-//! * [`service`] — [`service::SettingsService`], the gateway handler for the four `settings.*`
+//! * [`crate::services::settings`] — [`crate::services::settings::SettingsService`], the gateway handler for the four `settings.*`
 //!   operations, and the transaction-scoped proposal/rollback/adoption functions.
 //! * [`view`] — the Settings view model the native shell renders.
 //!
 //! Agents never change settings directly. Agent drafting of settings and role instructions
 //! (SET-05/06) reaches users through the proposal commands owned by the approvals and roles
-//! services, which stage through [`service::stage_proposal`]; human approval, rejection,
+//! services, which stage through [`crate::services::settings::stage_proposal`]; human approval, rejection,
 //! reconciliation and rollback go through those services' decision commands into the same
 //! service functions.
 pub mod catalog;
 pub mod model;
 pub(crate) mod secrets;
-pub mod service;
 pub mod validate;
 pub mod view;

@@ -123,7 +123,7 @@ impl Fx {
             &**engine.host().runtime().store(),
             WriteOptions::fixture(),
             move |tx| {
-                devworks_core::settings::service::apply_human_assignments(
+                devworks_core::services::settings::apply_human_assignments(
                     tx,
                     &user,
                     &ConfigScope::Workspace,

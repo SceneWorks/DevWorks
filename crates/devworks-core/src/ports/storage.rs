@@ -762,6 +762,10 @@ impl Savepoint {
 
 /// The single write unit of work. All repositories borrow this transaction.
 pub trait WriteTransaction {
+    /// Exact native image measured at process launch, when the host can identify it.
+    fn running_image(&self) -> Option<crate::protocol::provider::Digest> {
+        None
+    }
     /// Transaction timestamp (UTC ms by the store clock), fixed when the transaction began.
     fn now_ms(&self) -> i64;
     /// Allocates an opaque identifier from the store's injected source.
@@ -902,6 +906,10 @@ impl SnapshotStamp {
 
 /// One coherent read snapshot. Rolled-back and later-committed changes are never visible.
 pub trait ReadSnapshot {
+    /// Exact native image measured by the same store owner as the write transaction.
+    fn running_image(&self) -> Option<crate::protocol::provider::Digest> {
+        None
+    }
     fn stamp(&self) -> &SnapshotStamp;
     fn actors(&self) -> &dyn ActorRead;
     fn receipts(&self) -> &dyn CommandLedgerRead;

@@ -162,7 +162,7 @@ fn repository_analysis_uses_the_router_and_records_synthesis_once() {
         }).collect::<Vec<_>>();
         let owner = user.clone();
         write(f.store.as_ref(), move |tx| {
-            devworks_core::settings::service::apply_human_assignments(
+            devworks_core::services::settings::apply_human_assignments(
                 tx, &owner, &ConfigScope::Workspace, &settings, json!({})
             ).map_err(|error| StorageError::InvalidRecord(format!("{error:?}")))?;
             Ok(())

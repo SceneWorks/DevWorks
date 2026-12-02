@@ -31,8 +31,8 @@ use devworks_core::protocol::{
 };
 use devworks_core::registry::Mode;
 use devworks_core::services::UseCases;
+use devworks_core::services::settings::{self as svc, PrincipalRoles, SettingsService};
 use devworks_core::settings::catalog::{AgentRole, descriptor};
-use devworks_core::settings::service::{self as svc, PrincipalRoles, SettingsService};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

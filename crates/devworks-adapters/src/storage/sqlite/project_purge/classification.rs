@@ -133,6 +133,16 @@ const POLICY_DOCUMENTS: &[PolicyDocument] = &[
         Tables,
         "schema82-app-update-extension.json"
     ),
+    policy_document!(
+        "mcpEvalExtension",
+        Tables,
+        "schema85-mcp-eval-extension.json"
+    ),
+    policy_document!(
+        "evalEvidenceExtension",
+        Tables,
+        "schema86-eval-evidence-extension.json"
+    ),
 ];
 /// The SHA-256 of each policy document, by its digest key.
 fn document_digests() -> BTreeMap<&'static str, String> {

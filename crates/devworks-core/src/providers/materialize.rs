@@ -67,39 +67,14 @@ impl Materials for OwnedMaterials<'_> {
         binding: &NativeBinding,
         max_bytes: u64,
     ) -> Result<Vec<u8>, ProviderError> {
-        let (bytes, provenance) =
-            self.artifacts
-                .read_exact_artifact(self.store, self.context, reference, max_bytes)?;
-        let host = self.store.info().host_actor.0.as_str().to_owned();
-        let original: NativeBinding =
-            serde_json::from_value(provenance["derived"]["nativeBinding"].clone())
-                .map_err(|_| ProviderError::ForeignNative)?;
-        if original != *binding
-            || provenance["principalKind"] != "Host"
-            || provenance["producedBy"].as_str() != Some(&host)
-            || !crate::kernel::derivation::DerivedKind::ProviderNativeContinuation
-                .is_in(&provenance)
-        {
-            return Err(ProviderError::ForeignNative);
-        }
-        let version = crate::ports::storage::read_snapshot(
+        exact_native(
+            self.artifacts,
             self.store,
-            &crate::ports::storage::ReadOptions::default(),
-            |s| s.artifacts().version(&reference.version_id),
+            self.context,
+            reference,
+            binding,
+            max_bytes,
         )
-        .map_err(|_| ProviderError::MaterialUnavailable)?
-        .ok_or(ProviderError::MaterialUnavailable)?;
-        if !version.live()
-            || version.artifact_id != reference.artifact_id
-            || version.blob_digest != reference.sha256.as_str()
-            || version.byte_count != reference.byte_length.get()
-            || version.media_type != reference.media_type
-            || version.source["principalKind"] != "Host"
-            || version.source["producedBy"].as_str() != Some(&host)
-        {
-            return Err(ProviderError::ForeignNative);
-        }
-        Ok(bytes)
     }
     fn tool(&self, alias: &ToolSchema) -> Result<PreparedTool, ProviderError> {
         self.schemas.tool(self.context, alias)
@@ -218,4 +193,46 @@ impl Materials for TrackedMaterials<'_> {
     fn tool(&self, alias: &ToolSchema) -> Result<PreparedTool, ProviderError> {
         self.source.tool(alias)
     }
+}
+
+/// Verify the current native artifact and its original host and account binding before replay.
+pub fn exact_native(
+    artifacts: &dyn ExactArtifacts,
+    store: &dyn ApplicationStore,
+    context: &InvocationContext,
+    reference: &ArtifactRef,
+    binding: &NativeBinding,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ProviderError> {
+    let (bytes, provenance) =
+        artifacts.read_exact_artifact(store, context, reference, max_bytes)?;
+    let host = store.info().host_actor.0.as_str().to_owned();
+    let original: NativeBinding =
+        serde_json::from_value(provenance["derived"]["nativeBinding"].clone())
+            .map_err(|_| ProviderError::ForeignNative)?;
+    if original != *binding
+        || provenance["principalKind"] != "Host"
+        || provenance["producedBy"].as_str() != Some(&host)
+        || !crate::kernel::derivation::DerivedKind::ProviderNativeContinuation.is_in(&provenance)
+    {
+        return Err(ProviderError::ForeignNative);
+    }
+    let version = crate::ports::storage::read_snapshot(
+        store,
+        &crate::ports::storage::ReadOptions::default(),
+        |s| s.artifacts().version(&reference.version_id),
+    )
+    .map_err(|_| ProviderError::MaterialUnavailable)?
+    .ok_or(ProviderError::MaterialUnavailable)?;
+    if !version.live()
+        || version.artifact_id != reference.artifact_id
+        || version.blob_digest != reference.sha256.as_str()
+        || version.byte_count != reference.byte_length.get()
+        || version.media_type != reference.media_type
+        || version.source["principalKind"] != "Host"
+        || version.source["producedBy"].as_str() != Some(&host)
+    {
+        return Err(ProviderError::ForeignNative);
+    }
+    Ok(bytes)
 }

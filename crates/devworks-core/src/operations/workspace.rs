@@ -119,6 +119,13 @@ pub struct ApproveInstallInput {
     pub expected_revision: Revision,
     pub binary_digest: Digest,
     pub proposal_id: Id,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Text", extend("x-since" = 40))]
+    pub evaluation_reason: Option<Text>,
 }
 impl Check for ApproveInstallInput {
     fn check(&self) -> Result<(), String> {
@@ -126,11 +133,16 @@ impl Check for ApproveInstallInput {
         self.expected_revision.check()?;
         self.binary_digest.check()?;
         self.proposal_id.check()?;
+        self.evaluation_reason.check()?;
         Ok(())
     }
 }
 impl Revisioned for ApproveInstallInput {
-    fn retain_revision(&mut self, _: u32) {}
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 40 {
+            self.evaluation_reason = None;
+        }
+    }
 }
 
 /// `workspace.logs` Query input.

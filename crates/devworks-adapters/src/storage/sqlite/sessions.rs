@@ -1105,6 +1105,53 @@ macro_rules! session_reads {
                     .map(entry_of)
                     .collect()
             }
+            fn eval_entries(
+                &self, session: &Id, start_ms: i64, end_ms: i64, after: i64, limit: u16,
+            ) -> Result<Vec<StoredEntry>, StorageError> {
+                let n = bounded(limit)?;
+                let mut stmt = db(self.conn.prepare_cached(&format!(
+                    "SELECT {ENTRY_COLUMNS} FROM transcript_chunks
+                     WHERE session_id=?1 AND seq>?2 AND created_at>=?3 AND created_at<?4
+                       AND kind IN ('AssistantAttempt', 'ToolCallRecorded')
+                     ORDER BY seq LIMIT ?5"
+                )))?;
+                let rows = db(stmt.query_map(params![session.as_str(),after,start_ms,end_ms,n], entry_row))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+                    .into_iter().map(entry_of).collect()
+            }
+            fn has_entry_in_period(
+                &self, session: &Id, start_ms: i64, end_ms: i64,
+            ) -> Result<bool, StorageError> {
+                exists(self.conn,
+                    "SELECT 1 FROM transcript_chunks WHERE session_id=?1 AND created_at>=?2 AND created_at<?3 LIMIT 1",
+                    params![session.as_str(),start_ms,end_ms])
+            }
+            fn eval_context_boundary(
+                &self, session: &Id, epoch: i64, through: i64, limit: u16,
+            ) -> Result<Vec<StoredContextSource>, StorageError> {
+                let n = bounded(limit)?;
+                let mut stmt = db(self.conn.prepare_cached(
+                    "SELECT ordinal,source_id,kind,source_revision,artifact_json,token_estimate,disposition,seq
+                     FROM session_context_sources
+                     WHERE session_id=?1 AND epoch=?2
+                       AND (kind='EvaluationRevisionManifest' OR kind GLOB 'eval.*')
+                       AND seq=(SELECT seq FROM session_context_sources
+                                WHERE session_id=?1 AND epoch=?2 AND seq<=?3
+                                  AND (kind='EvaluationRevisionManifest' OR kind GLOB 'eval.*')
+                                ORDER BY ordinal DESC LIMIT 1)
+                     ORDER BY ordinal LIMIT ?4",
+                ))?;
+                let rows = db(stmt.query_map(params![session.as_str(),epoch,through,n], |r| {
+                    Ok((r.get(0)?,r.get::<_, String>(1)?,r.get(2)?,r.get(3)?,
+                        r.get::<_,Option<String>>(4)?,r.get(5)?,r.get(6)?,r.get(7)?))
+                }))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter()
+                    .map(|(ordinal, id, kind, source_revision, artifact, token_estimate, disposition, sequence)|
+                        Ok(StoredContextSource { session_id: session.clone(), epoch, ordinal,
+                            source_id: id_of(id)?, kind, source_revision, artifact: artifact.as_deref().map(json_of).transpose()?,
+                            token_estimate, disposition, sequence }))
+                    .collect()
+            }
             fn entry_exists(&self, session: &Id, entry_id: &Id) -> Result<bool, StorageError> {
                 exists(
                     self.conn,

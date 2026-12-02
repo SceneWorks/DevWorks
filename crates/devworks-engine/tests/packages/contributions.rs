@@ -141,7 +141,7 @@ fn native_and_scip_packages_publish_semantic_rows_in_a_real_index_generation() {
     .unwrap();
     let user = a.user.clone();
     write(&*a.store, move |tx| {
-        devworks_core::settings::service::apply_human_assignments(
+        devworks_core::services::settings::apply_human_assignments(
             tx,
             &user,
             &ConfigScope::Workspace,

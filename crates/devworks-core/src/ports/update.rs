@@ -52,6 +52,15 @@ pub struct ReleaseFile {
     pub executable: bool,
 }
 
+/// Optional attribution by the release signer to one workspace's authenticated human.
+/// A signature on an unattributed release authenticates the bytes only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignedHumanAuthor {
+    pub store: StoreId,
+    pub actor: ActorId,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReleaseManifest {
@@ -68,13 +77,15 @@ pub struct ReleaseManifest {
     pub migrations: Vec<MigrationWitness>,
     pub files: Vec<ReleaseFile>,
     pub destructive_migration: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_author: Option<SignedHumanAuthor>,
 }
 
 impl ReleaseManifest {
     /// GitHub metadata supplies discovery and revocation. Only the verified signed
     /// manifest supplies content authority after identity is compared to this observation.
     pub fn check(&self, release: &Release, target: &str) -> Result<(), ReleaseError> {
-        if self.format != 1
+        if !matches!((self.format, &self.human_author), (1, None) | (2, Some(_)))
             || self.product != "SceneWorks/DevWorks"
             || self.release_id != release.id
             || self.tag != release.tag
@@ -297,6 +308,16 @@ pub trait ReleaseSource: Send + Sync {
         progress: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<StagedRelease, ReleaseError>;
 
+    /// Open only the signed entrypoint for host-side build evaluation.
+    fn trial_entrypoint(
+        &self,
+        _stage: &StagedRelease,
+    ) -> Result<Box<dyn std::io::Read + Send>, ReleaseError> {
+        Err(ReleaseError::rejected(
+            "The staged executable is unavailable for evaluation.",
+        ))
+    }
+
     /// Retire private archived stages not referenced by the durable update state.
     fn retain(&self, _stages: &[&str]) {}
 
@@ -339,6 +360,11 @@ pub struct InstallApproval {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateState {
+    /// The repository stores retained stages separately from the legacy updater record.
+    #[serde(default, skip_serializing)]
+    pub installed_stage: Option<StagedRelease>,
+    #[serde(default, skip_serializing)]
+    pub previous_stage: Option<StagedRelease>,
     pub generation: i64,
     pub profile: Option<(StoreId, i64)>,
     pub channel: UpdateChannel,
@@ -356,6 +382,8 @@ pub struct UpdateState {
 impl Default for UpdateState {
     fn default() -> Self {
         Self {
+            installed_stage: None,
+            previous_stage: None,
             generation: 1,
             profile: None,
             channel: UpdateChannel::Stable,

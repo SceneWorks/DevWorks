@@ -42,6 +42,25 @@ pub const CAPABILITY: &str = "package.invoke";
 /// The consumer that runs queued package tool invocations.
 pub const CONSUMER: &str = "package-tools";
 
+/// A recorded package tool call names its durable invocation independently of the current
+/// package registry and of the initial tool response's optional operation link.
+pub fn tool_operation_id(
+    session: &crate::protocol::Id,
+    call: &crate::protocol::provider::ToolCallKey,
+) -> OperationId {
+    let identity = sha256_hex(
+        format!(
+            "{}\0{}\0{}\0{}",
+            session.as_str(),
+            call.attempt_id.0.as_str(),
+            call.native_call_id,
+            call.ordinal.as_str()
+        )
+        .as_bytes(),
+    );
+    OperationId(crate::protocol::Id::new(format!("pkginv-{identity}")).expect("bounded ID"))
+}
+
 /// What verifying an invocation outside the unit of work found: the manifest digest it verified
 /// the tool and input against, or the refusal.
 pub(super) type Verified = Result<String, (DomainErrorCode, &'static str)>;

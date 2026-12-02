@@ -428,6 +428,13 @@ impl ImportService {
                 d.expected_scope_revision,
                 resources,
             )?;
+            crate::services::evals::adoption::knowledge::convention(
+                tx,
+                ctx.principal(),
+                None,
+                &row,
+                "ConventionImported",
+            )?;
             if ctx.principal_kind() != crate::context::PrincipalKind::McpClient {
                 index.record_changed(tx, &ctx, &row)?;
             }

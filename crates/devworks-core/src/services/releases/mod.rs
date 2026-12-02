@@ -326,7 +326,7 @@ fn policy_value(entry: &SettingEntry) -> Result<ReleasePolicy, StorageError> {
 }
 
 fn policy_entry(read: &dyn ConfigurationRead, target: &Target) -> Result<SettingEntry, Failure> {
-    crate::settings::service::publication_setting(
+    crate::services::settings::publication_setting(
         read,
         &target.project,
         &target.repository,

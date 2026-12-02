@@ -4,8 +4,70 @@ Recorded evaluation measures durable evidence without running a model or mutatin
 
 Choose the exact session/work, suite and evidence source supported by the current operation contract. Reports retain source identity, evaluator/suite versions, coverage and actual outcomes. Distinguish a failed behavior, a grader error, missing/unvalidated evidence, and an inconclusive result. A closed conversation or an agent's success statement is not verified completion.
 
-Automatic recorded grading is not yet active: this build activates no suites, because suite versioning and approval are not built yet, so completed and stopped work is not graded automatically. Grade a session with `evals.grade`. When suites can be activated, automatic grading uses actual settled work/evidence boundaries and must not mistake an open durable session for a live owner. Do not repeatedly grade mutable evidence and present it as a comparable historical measurement. Use the report's source/suite identity when comparing results.
+Activate a suite to record the approved measurement. To grade a specific recorded session, submit its suite snapshot with `evals.grade`. Activating a managed suite does not schedule grading. Do not repeatedly grade mutable evidence and present it as a comparable historical measurement. Use the report's source/suite identity when comparing results.
 
-Live model judges, rubric calibration, inference trials and runtime gate activation are separate capabilities. Their schemas or planned UI do not make them available. Ordinary unit/integration tests must not execute learned model inference. A real inference trial needs its explicitly authorized isolated runtime and evidence; Help does not dispatch one.
+## External MCP command reports
+
+Use `evals.grade_mcp_command` with the project, the command ID from History, and a suite snapshot. Use `evals.mcp_results` to read the saved reports for that command. Each report identifies the client, project, command and recorded decision. It keeps available historical client and server settings revisions and marks the overall revision context Mixed.
+
+A tool-success check names the exact recorded DevWorks operation, such as `issues.edit`. Use `*` to check any recorded operation. The evaluator checks the command's linked journal for asynchronous effects and follows an indexing receipt to its client-owned runs when it can verify every repository in the receipt. Unresolved effects have explicit ungraded outcomes, and only passes and failures enter the rate. Historical-field checks can read the recorded operation, decision, schema revision and subject identity. Transcript-dependent checks report `evidence_unavailable`.
+
+When the host configures an automatic suite, DevWorks grades completed and stopped command evidence across restart. An effect that is still running is revisited on a later pass. Repeated observation of the same command, suite and evidence reuses its report.
+
+## Inspect suites and results
+
+Open **Evals** under **Intelligence** and choose a suite. Enter a known suite ID in **Open suite history** to read authorized revisions and reports after a suite is retired. Pick a revision to see its exact definition, case files, graders and accepted exceptions. **Read this revision in Help** opens that revision's captured `SUITE.md`, including the instructions and reported limits that shipped with it.
+
+Results follow the project selector. With no project selected, Evals shows reports from workspace sessions. Use **Selected revision only** to limit the report list, and **Older results** to extend the trend across more reports. Each row preserves its source and measurement digest. Two rows can share a suite revision and still use different supplied measurements. Compare graded and eligible counts before comparing rates.
+
+Expand a result and its failing check to inspect the recorded evidence, the source entry and its revision attribution, and any exception accepted for that exact instance. The failure stays visible with its original outcome after an exception is accepted. The Approvals inspection shows the evaluated comparison, its coverage and its current evidence status when the proposal carries one.
+
+Agent tools use the same `evals.suites`, `evals.suite`, `evals.suite_history`, `evals.suite_results`, `evals.grade`, `evals.grade_mcp_command` and `evals.draft_suite` operations. Their existing tool access and project reach govern which requests are available. An agent can propose its exact draft. A person's decision is required for adoption or an exception.
+
+### Run an approved suite on demand
+
+Select the project and the active suite revision. Choose a model, repetition count, output token ceiling and spending limit in **Run suite on demand**. **Get run estimate** shows the expected trial, rubric and recorded counts and the estimated cost. If an input changes, get a fresh estimate before starting. The same permitted operations are available to agents through `evals.suite_run_estimate`, `evals.start_suite_run` and `evals.suite_run`.
+
+Use **Suite run history** to compare campaign verdicts and coverage by revision. Select a saved run or enter its ID to inspect it. Use **Inspect suite run** to check the saved state, usage, spending and available evidence references. The run shows whether it started on demand, for a proposal or from a scheduled job. Open a trial receipt, rubric vote or recorded report to read its verdict, coverage and durable source references. The same evidence is available through `evals.suite_run_evidence`. A spending-limited run may pause when the remaining budget cannot cover another attempt.
+
+### Evaluate proposals and schedule a suite
+
+In **Suite run policy**, select the model, repetitions, output token limit and spending limit for this project and suite. Enable the policy and select **Evaluate new matching proposals**, then save it. The policy applies when a new matching proposal is created. Add a live assignment ID for Managed Auto when the host has a qualified signed worker for the approved cases.
+
+To schedule the suite, open **Jobs**, choose the same project and create a **Maintenance** job with capability `evals.schedule_suite_run`. Set the normal schedule and timezone. In **Arguments (JSON)**, provide `projectId`, `suiteId`, `suiteRevision`, `modelId`, `repetitions` and `maxTokens`. Use decimal strings for the revision, repetitions and output token limit. Scheduled runs report usage and cost and have no spending limit.
+
+## Eval suites
+
+An eval suite is a folder kept apart from the skills, roles and other subjects it measures. Shared suites are read in place from `~/.agents/evals` and never written. DevWorks keeps its own suites in the `evals` folder of its data folder. A suite folder holds:
+
+- `SUITE.md`, its documentation, with four sections: `## What it measures`, `## Graders` (a `### <check id>` part for every check, with a `Checks:` line saying what it checks and a `Cannot check:` line saying what it cannot), `## How to run` and `## Reading results`;
+- `suite.json`, the subjects it measures (`measures`) and its deterministic checks (`checks`);
+- `exceptions.json`, the exceptions a person accepted, which only DevWorks writes;
+- cases, graders, rubrics and fixtures under `cases/`, `graders/`, `rubrics/` and `fixtures/`. Any other file is a document.
+
+A folder that is missing a section, a grader note or a valid `suite.json` is not recorded, and the listing does not show it. A suite never holds a skill (`SKILL.md`). A skill proposal whose files hold a suite (`SUITE.md` or `suite.json`) is refused, so one proposal never changes both a subject and the suite that measures it.
+
+Every change makes a new, unchangeable revision. `evals.suites` lists each suite with its origin (shared, harness or package), its location, its active revision and its latest revision. `evals.suite` reads one revision, and `evals.suite_history` lists every revision with its author, rationale and approval outcome.
+
+- **A person's change** (`evals.draft_suite`) is approved and active at once. A change to a shared suite becomes a DevWorks suite of the same name.
+- **An agent's change** is a draft that changes nothing. The agent proposes its exact revision with `evals.propose_suite`. Only after a person approves that proposal in Approvals does `evals.activate_suite` make it active.
+- **A change made in a suite folder on disk** is recorded as a revision that waits for a person to confirm it with `evals.activate_suite`. The previous revision stays active until then. A folder change that alters `exceptions.json` is never confirmed.
+- **A person can restore** an earlier approved revision with `evals.activate_suite`. A package revision can be restored while its exact package version is enabled.
+
+### Suites contributed by packages
+
+A package author declares an `EvalSuite` contribution with its own qualified ID and a bundle-relative `directory` in manifest schema revision 4. List the directory's files and their digests in the normal manifest inventory. Use `PackageContribution` subjects in `suite.json` and give each subject the exact ID of a different, non-suite contribution in the same package version. Use a tool-success check naming one of those subjects so the recorded call identifies the contribution being measured. Package suite assets are read as data from the verified installation. Keep executable files, skill manifests, exception files and assets already used by the package's contributions, schemas or Help outside the suite directory.
+
+The suite list shows the package version, manifest digest, contribution ID and bundle location in `packageOrigin` at eval schema revision 34. Installation makes the suite a draft. Use `evals.propose_suite` to review its exact revision separately, then approve it in Approvals. Each new package version starts with its own draft. Disabling the package, a project opt-out or uninstall removes it from the corresponding current list. History keeps the package version for every revision. Captured documents and fixtures remain workspace evidence governed by artifact permissions. Use `evals.accept_exception` to record a person's exception on an active package suite.
+
+Only a person can accept an exception, with `evals.accept_exception`. It names the check, the matched instance (session, sequence, entry and kind) and a reason. DevWorks records the exception with the person as its approver in a new approved, active revision. An exception for an unknown check, or a second exception for the same instance, is refused. An agent's later draft keeps the accepted exceptions unchanged.
+
+## Model-graded rubrics
+
+An explicit rubric run sends each vote through the configured judge model. Its report identifies the rubric revision, judge settings, sampled population and vote split. Read the reasons for each output alongside the split. A missing or malformed ballot leaves the instance ineligible for an approval gate.
+
+The judge sees the outputs in a random order that DevWorks records for each instance. Human calibration uses the same presentation. The report shows how many human labels agreed with the judge, how many were collected, and how many people gave their verdict blind. A change to the rubric, judge model or settings needs its own calibration. A model verdict with visible producer identity remains available for inspection and cannot gate approval.
+
+Recorded automatic grading does not run live votes. Unit and integration tests use scripted model responses.
 
 See [Git and delivery](help:git-delivery), [Readiness](help:features), [History](help:overview), and [Capability reference](help:capability-reference).

@@ -163,6 +163,7 @@ pub mod deletion;
 pub mod destructive;
 pub mod disclosure;
 mod git;
+pub(crate) mod managed_restart;
 pub mod policy;
 pub mod reach;
 pub mod reads;

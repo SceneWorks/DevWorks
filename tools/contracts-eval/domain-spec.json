@@ -5225,12 +5225,409 @@
         "disposition": "Label"
       }
     },
+    "EvalSuiteRunTrigger": {
+      "kind": "union",
+      "variants": {
+        "OnDemand": {},
+        "Proposal": {
+          "proposal_id": "Id",
+          "proposal_revision": "Revision"
+        },
+        "Scheduled": {
+          "job_run_id": "Id"
+        }
+      }
+    },
+    "EvalSuiteRunState": {
+      "kind": "enum",
+      "values": [
+        "Queued",
+        "Running",
+        "Complete",
+        "Paused",
+        "Cancelled",
+        "Unavailable"
+      ]
+    },
+    "EvalSuiteRunEstimate": {
+      "kind": "record",
+      "fields": {
+        "fingerprint": "Digest",
+        "expected_trials": "Counter",
+        "expected_votes": "Counter",
+        "expected_recorded_runs": "Counter",
+        "estimated_micro_usd": "?Counter",
+        "monetary_complete": "bool",
+        "package": "?EvalSuitePackage"
+      }
+    },
+    "EvalSuiteRunUsage": {
+      "kind": "record",
+      "fields": {
+        "attempts": "Counter",
+        "reported_micro_usd": "Counter",
+        "estimated_micro_usd": "Counter",
+        "spent_micro_usd": "Counter",
+        "reserved_micro_usd": "Counter",
+        "free_attempts": "Counter",
+        "untracked_attempts": "Counter",
+        "monetary_incomplete_attempts": "Counter",
+        "unknown_tail_attempts": "Counter"
+      }
+    },
+    "EvalSuiteRun": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "trigger": "EvalSuiteRunTrigger",
+        "state": "EvalSuiteRunState",
+        "estimate": "EvalSuiteRunEstimate",
+        "usage": "EvalSuiteRunUsage",
+        "limit_micro_usd": "?Counter",
+        "trial_ids": "Items<Id>",
+        "rubric_run_ids": "Items<Id>",
+        "recorded_report_ids": "Items<Id>",
+        "detail": "?Content"
+      }
+    },
+    "EvalSuiteRunPolicy": {
+      "kind": "record",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "revision": "Revision",
+        "enabled": "bool",
+        "auto_run_proposals": "bool",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "Counter",
+        "managed_assignment_id": "?AssignmentId"
+      }
+    },
+    "EvalSuiteRunPolicyStatus": {
+      "kind": "record",
+      "fields": {
+        "revision": "Revision",
+        "policy": "?EvalSuiteRunPolicy"
+      }
+    },
     "EvalReportPage": {
       "kind": "record",
       "fields": {
         "items": "Rows<EvalReport>",
         "next_cursor": "?Cursor",
         "has_more": "bool"
+      }
+    },
+  "EvalSkillDeliveryCoverage": {
+    "kind": "record",
+    "fields": {
+      "native_sessions": "Counter",
+      "eligibility_evidence_unavailable": "Counter",
+      "external_mcp_records_evidence_unavailable": "Counter",
+      "delivery_evidence_unavailable": "Counter",
+      "opening_evidence_unavailable": "Counter",
+      "always_on_evidence_unavailable": "Counter"
+    }
+  },
+  "EvalSkillDeliveryRow": {
+    "kind": "union",
+    "variants": {
+      "Skill": {
+        "instruction_id": "Id",
+        "revision": "Revision",
+        "eligible_sessions": "Counter",
+        "delivery_observed_sessions": "Counter",
+        "delivered_sessions": "Counter",
+        "opening_observed_sessions": "Counter",
+        "opened_sessions": "Counter",
+        "unreachable": "bool",
+        "unused": "bool"
+      },
+      "AlwaysOn": {
+        "role": "Id",
+        "role_revision": "?Label",
+        "mixed": "bool",
+        "session_count": "Counter",
+        "median_tokens_times_two": "Counter",
+        "min_tokens": "Counter",
+        "max_tokens": "Counter"
+      }
+    }
+  },
+  "EvalSkillDeliveryPage": {
+    "kind": "record",
+    "fields": {
+      "scope": "DataScope",
+      "start_ms": "Counter",
+      "end_ms": "Counter",
+      "source_watermark": "Counter",
+      "coverage": "EvalSkillDeliveryCoverage",
+      "items": "Rows<EvalSkillDeliveryRow>",
+      "next_cursor": "?Cursor",
+      "has_more": "bool"
+    }
+  },
+    "EvalMcpCommandSource": {
+      "kind": "record",
+      "fields": {
+        "project_id": "ProjectId",
+        "client_id": "ActorId",
+        "command_id": "Id",
+        "event_id": "Id",
+        "sequence": "Counter",
+        "operation": "?Label"
+      }
+    },
+    "EvalMcpCommandRun": {
+      "kind": "record",
+      "fields": {
+        "outcome": "EvalOutcome",
+        "coverage": "EvalCoverage",
+        "instances": "Rows<EvalInstanceResult>"
+      }
+    },
+    "EvalMcpCommandReport": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "source": "EvalMcpCommandSource",
+        "suite": "EvalSuiteSnapshot",
+        "created_at_ms": "Counter",
+        "measurement_digest": "Digest",
+        "evidence_digest": "Digest",
+        "outcome": "EvalOutcome",
+        "coverage": "EvalCoverage",
+        "run": "EvalMcpCommandRun"
+      }
+    },
+    "EvalMcpCommandPage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<EvalMcpCommandReport>",
+        "next_cursor": "?Cursor",
+        "has_more": "bool"
+      }
+    },
+    "EvalSuiteResult": {
+      "kind": "union",
+      "variants": {
+        "RecordedSession": {
+          "report": "EvalReport"
+        },
+        "RecordedMcpCommand": {
+          "report": "EvalMcpCommandReport"
+        }
+      }
+    },
+    "EvalSuiteResultsPage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<EvalSuiteResult>",
+        "next_cursor": "?Cursor",
+        "has_more": "bool",
+        "related_exceptions": "?EvalSuiteExceptionOverlay"
+      }
+    },
+    "EvalSuiteExceptionOverlay": {
+      "kind": "record",
+      "fields": {
+        "suite_id": "Id",
+        "source_revision": "Revision",
+        "suite_revision": "Revision",
+        "latest_revision": "Revision",
+        "checks": "Items<EvalDeterministicCheck>",
+        "exceptions": "Items<EvalAcceptedException>"
+      }
+    },
+    "EvalSuiteRunHistoryItem": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "created_at_ms": "Counter",
+        "suite_revision": "Revision",
+        "state": "EvalSuiteRunState",
+        "trial_passed": "Counter",
+        "trial_failed": "Counter",
+        "trial_unavailable": "Counter",
+        "expected_trials": "Counter",
+        "rubric_runs": "Counter",
+        "recorded_reports": "Counter"
+      }
+    },
+    "EvalSuiteRunHistoryPage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<EvalSuiteRunHistoryItem>",
+        "next_cursor": "?Cursor",
+        "has_more": "bool"
+      }
+    },
+    "EvalSuiteEvidenceKind": {
+      "kind": "enum",
+      "values": [
+        "Trial",
+        "Rubric",
+        "RecordedSession"
+      ]
+    },
+    "EvalRubricOutputCoverage": {
+      "kind": "record",
+      "fields": {
+        "output_id": "Id",
+        "outcome": "EvalOutcome",
+        "passed": "Counter",
+        "failed": "Counter",
+        "unclear": "Counter"
+      }
+    },
+    "EvalSuiteRunEvidence": {
+      "kind": "union",
+      "variants": {
+        "Trial": {
+          "id": "Id",
+          "check_id": "Id",
+          "repetition": "Counter",
+          "outcome": "EvalOutcome",
+          "score": "?Probability",
+          "case_digest": "?Digest",
+          "measurement_digest": "Digest",
+          "isolation_verified": "bool",
+          "step_ids": "Items<Id>",
+          "detection_limit": "Content"
+        },
+        "Rubric": {
+          "id": "Id",
+          "instance_id": "Id",
+          "rubric_id": "Id",
+          "rubric_revision": "Revision",
+          "expected_votes": "Counter",
+          "received_votes": "Counter",
+          "grader_errors": "Counter",
+          "blind": "bool",
+          "gate_eligible": "bool",
+          "outputs": "Items<EvalRubricOutputCoverage>"
+        },
+        "RecordedSession": {
+          "report": "EvalReport"
+        }
+      }
+    },
+    "EvalSuiteOrigin": {
+      "kind": "enum",
+      "values": [
+        "Shared",
+        "Harness",
+        "Package"
+      ],
+      "introducedVariants": {
+        "Package": 38
+      }
+    },
+    "EvalSubjectKind": {
+      "kind": "enum",
+      "values": [
+        "Skill",
+        "Role",
+        "Convention",
+        "LessonRule",
+        "Routing",
+        "Build",
+        "PackageContribution"
+      ],
+      "introducedVariants": {
+        "PackageContribution": 38
+      }
+    },
+    "EvalSuitePart": {
+      "kind": "enum",
+      "values": [
+        "Case",
+        "Grader",
+        "Rubric",
+        "Fixture",
+        "Document"
+      ]
+    },
+    "EvalSubjectRef": {
+      "kind": "record",
+      "fields": {
+        "kind": "EvalSubjectKind",
+        "name": "Label"
+      }
+    },
+    "EvalAcceptedException": {
+      "kind": "record",
+      "fields": {
+        "check_id": "Id",
+        "matched_instance": "EvalStepSource",
+        "reason": "Content",
+        "approver": "ActorId",
+        "accepted_at_ms": "Counter"
+      }
+    },
+    "EvalSuiteResource": {
+      "kind": "record",
+      "fields": {
+        "path": "RelativePath",
+        "part": "EvalSuitePart",
+        "artifact": "ArtifactRef"
+      }
+    },
+    "EvalSuiteResourceInput": {
+      "kind": "record",
+      "fields": {
+        "path": "RelativePath",
+        "artifact": "ArtifactRef"
+      }
+    },
+    "EvalSuitePackage": {
+      "kind": "record",
+      "fields": {
+        "package_id": "Id",
+        "version": "Label",
+        "manifest_digest": "Digest",
+        "contribution_id": "Label",
+        "directory": "RelativePath"
+      }
+    },
+    "EvalSuiteRecord": {
+      "kind": "record",
+      "fields": {
+        "id": "Id",
+        "name": "Label",
+        "origin": "EvalSuiteOrigin",
+        "location": "?RegisteredPath",
+        "revision": "Revision",
+        "latest_revision": "Revision",
+        "active_revision": "?Revision",
+        "state": "InstructionState",
+        "approved": "bool",
+        "content_digest": "Digest",
+        "documentation": "ArtifactRef",
+        "description": "?Text",
+        "measures": "Items<EvalSubjectRef>",
+        "checks": "Items<EvalDeterministicCheck>",
+        "resources": "Items<EvalSuiteResource>",
+        "exceptions": "Items<EvalAcceptedException>",
+        "author": "?ActorId",
+        "rationale": "?Content",
+        "approval_outcome": "?ApprovalState",
+        "package_origin": "?EvalSuitePackage"
+      },
+      "since": {
+        "package_origin": 38
+      }
+    },
+    "EvalSuitePage": {
+      "kind": "record",
+      "fields": {
+        "items": "Rows<EvalSuiteRecord>",
+        "next_cursor": "?Cursor"
       }
     },
     "EvalRecordSource": {
@@ -12279,8 +12676,10 @@
         "update_id": "Id",
         "expected_revision": "Revision",
         "binary_digest": "Digest",
-        "proposal_id": "Id"
+        "proposal_id": "Id",
+        "evaluation_reason": "?Text"
       },
+      "since": {"evaluation_reason": 40},
       "result": "UpdateRecord",
       "effect": "External",
       "authority": "HumanDecision",
@@ -12799,6 +13198,107 @@
       "authority": "Scoped",
       "rules": "Replaces the tag set (empty clears it) of a live, explicitly retained artifact the caller sees and whose owner scope its authorized scope covers, under the expected artifact revision; an equal set is NoChange. Receipt replies are never retagged."
     },
+    "evals.suite_run_policy": {
+      "operation": "evals.suite_run_policy",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id"
+      },
+      "result": "EvalSuiteRunPolicyStatus",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Read the exact proposal-run policy revision in one visible project as a person. Revision 1 with no policy is the initial state. Reading never authorizes or starts a run.",
+      "introducedRevision": 41
+    },
+    "evals.suite_run_estimate": {
+      "operation": "evals.suite_run_estimate",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "?Counter"
+      },
+      "result": "EvalSuiteRunEstimate",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Preview the approved suite revision in the project, with expected trial, vote and recorded-run counts and a routed, explicitly partial cost estimate. Binds the selected suite, package, settings and applicable quote revisions. Does not send inference.",
+      "introducedRevision": 41
+    },
+    "evals.start_suite_run": {
+      "operation": "evals.start_suite_run",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "?Counter",
+        "expected_estimate": "Digest"
+      },
+      "result": "EvalSuiteRun",
+      "effect": "Journaled",
+      "authority": "Scoped",
+      "rules": "Queue the exact committed estimate for a scoped on-demand suite run under the caller's spending authority. Persist the run and its routed usage before sending. A limit can pause the run; unpriced usage is reported with partial coverage.",
+      "introducedRevision": 41
+    },
+    "evals.suite_run": {
+      "operation": "evals.suite_run",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "run_id": "Id"
+      },
+      "result": "EvalSuiteRun",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Read one scoped durable suite run, including the estimate, state, evidence and priced, estimated, free and untracked usage. Does not rerun the suite.",
+      "introducedRevision": 41
+    },
+    "evals.schedule_suite_run": {
+      "operation": "evals.schedule_suite_run",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "Revision",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter"
+      },
+      "result": "EvalSuiteRun",
+      "effect": "Journaled",
+      "authority": "HostMaintenance",
+      "rules": "Run the exact authorized suite and model for one native schedule occurrence. Capture the estimate and attribute usage to the schedule occurrence and suite. Scheduled runs have no spending ceiling.",
+      "introducedRevision": 41
+    },
+    "evals.configure_suite_runs": {
+      "operation": "evals.configure_suite_runs",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "expected_revision": "Revision",
+        "enabled": "bool",
+        "auto_run_proposals": "bool",
+        "model_id": "Id",
+        "repetitions": "Counter",
+        "max_tokens": "Counter",
+        "limit_micro_usd": "Counter",
+        "managed_assignment_id": "?AssignmentId"
+      },
+      "result": "EvalSuiteRunPolicy",
+      "effect": "Local",
+      "authority": "HumanConfiguration",
+      "rules": "A person authorizes one project's suite settings and capped automated spending. Eligible proposals queue covered runs automatically. Authorized tools can run the approved settings within the ceiling.",
+      "introducedRevision": 41
+    },
     "evals.grade": {
       "operation": "evals.grade",
       "mode": "Command",
@@ -12822,6 +13322,197 @@
       "effect": "Local",
       "authority": "Scoped",
       "rules": "Read immutable reports for one currently visible session through bounded, scope-revalidated pagination. Historical reports retain their source watermark, supplied measurement digest, suite snapshot, per-step revision attribution, explicit outcomes and coverage; no report is recomputed or adopted by this query."
+    },
+    "evals.grade_mcp_command": {
+      "operation": "evals.grade_mcp_command",
+      "mode": "Command",
+      "fields": {
+        "project_id": "ProjectId",
+        "command_id": "Id",
+        "suite": "EvalSuiteSnapshot"
+      },
+      "result": "EvalMcpCommandReport",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Grade a recorded incoming MCP command of the selected project from its committed decision and exact journal evidence. Retain explicit outcomes and coverage in an immutable report. Recheck the exact evidence and project access in the write transaction.",
+      "introducedRevision": 39
+    },
+  "evals.skill_delivery_report": {
+    "operation": "evals.skill_delivery_report",
+    "mode": "Query",
+    "fields": {
+      "scope": "DataScope",
+      "start_ms": "Counter",
+      "end_ms": "Counter",
+      "page": "PageRequest"
+    },
+    "result": "EvalSkillDeliveryPage",
+    "effect": "Local",
+    "authority": "Scoped",
+    "rules": "Measure recorded skill eligibility, delivery and reads, and always-on context estimates for one visible workspace or project during a half-open UTC period. Outputs are paged from one read-only history snapshot. Missing native evidence and external MCP command records remain visible in coverage. No inference.",
+    "introducedRevision": 36
+  },
+    "evals.mcp_results": {
+      "operation": "evals.mcp_results",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "command_id": "Id",
+        "page": "PageRequest"
+      },
+      "result": "EvalMcpCommandPage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Page immutable reports for an attributed incoming MCP command of the selected project. Current project access is required. Revoking an MCP client preserves its historical evidence.",
+      "introducedRevision": 39
+    },
+    "evals.suite_results": {
+      "operation": "evals.suite_results",
+      "mode": "Query",
+      "fields": {
+        "suite_id": "Id",
+        "project_id": "?ProjectId",
+        "suite_revision": "?Revision",
+        "page": "PageRequest"
+      },
+      "result": "EvalSuiteResultsPage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Page the newest immutable recorded session and incoming MCP command reports for one suite and optional exact suite revision. Select one project, or omit the project for workspace-owned sessions. Current project, session and command evidence visibility still applies. Supplied draft measurements retain their own digest and never qualify as approval evidence through this read.",
+      "introducedRevision": 41
+    },
+    "evals.suite_run_evidence": {
+      "operation": "evals.suite_run_evidence",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "run_id": "Id",
+        "evidence_kind": "EvalSuiteEvidenceKind",
+        "evidence_id": "Id",
+        "instance_index": "?Counter"
+      },
+      "result": "EvalSuiteRunEvidence",
+      "effect": "Local",
+      "authority": "Scoped",
+      "introducedRevision": 41,
+      "rules": "Read one exact evidence member of a visible completed, paused or unavailable suite run. The same project, work scope and caller or human reach as the parent run applies before receipt lookup. Trial and rubric projections keep their verdicts, coverage and durable source identities. Private trial actions, observations and judge text stay with the evidence owner."
+    },
+    "evals.suite_run_history": {
+      "operation": "evals.suite_run_history",
+      "mode": "Query",
+      "fields": {
+        "project_id": "ProjectId",
+        "suite_id": "Id",
+        "suite_revision": "?Revision",
+        "page": "PageRequest"
+      },
+      "result": "EvalSuiteRunHistoryPage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "introducedRevision": 41,
+      "rules": "Page retained paid suite run intents in one visible project and optional exact suite revision, newest first. Respect the same caller and work scope as evals.suite_run. Summarize terminal trial outcomes and evidence counts without exposing private worker material or mixing them with recorded check coverage."
+    },
+    "evals.suites": {
+      "operation": "evals.suites",
+      "mode": "Query",
+      "fields": {
+        "page": "PageRequest"
+      },
+      "result": "EvalSuitePage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "List the workspace's shared and harness eval suites in ID order, each at its active revision (else its latest visible one) with its origin, folder location, active and latest revision, documentation, measured subjects, checks, resources and accepted exceptions. Reads only. Revision 34 includes installed package suites in the caller's scope, with exact version and manifest identity. It selects an active package revision only while its exact package version is eligible.",
+      "introducedRevision": 37
+    },
+    "evals.suite": {
+      "operation": "evals.suite",
+      "mode": "Query",
+      "fields": {
+        "suite_id": "Id",
+        "revision": "?Revision"
+      },
+      "result": "EvalSuiteRecord",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Read one visible suite at a revision (default: its active revision, else its latest visible one). Revision 34 includes package suite identity and bundle-relative location. Earlier callers cannot address package suites.",
+      "introducedRevision": 37
+    },
+    "evals.suite_history": {
+      "operation": "evals.suite_history",
+      "mode": "Query",
+      "fields": {
+        "suite_id": "Id",
+        "page": "PageRequest"
+      },
+      "result": "EvalSuitePage",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Every visible revision of one suite, newest first, with its state, author, rationale and approval outcome. Revisions are immutable. Revision 34 retains exact package provenance for every historical revision. Earlier callers cannot address package suites.",
+      "introducedRevision": 37
+    },
+    "evals.draft_suite": {
+      "operation": "evals.draft_suite",
+      "mode": "Command",
+      "fields": {
+        "suite_id": "?Id",
+        "expected_revision": "?Revision",
+        "name": "Label",
+        "documentation": "ArtifactRef",
+        "measures": "NonEmpty<EvalSubjectRef>",
+        "checks": "NonEmpty<EvalDeterministicCheck>",
+        "resources": "Items<EvalSuiteResourceInput>",
+        "rationale": "?Content"
+      },
+      "result": "EvalSuiteRecord",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Write a complete new suite revision: SUITE.md documentation (what it measures, each grader with what it checks and cannot check, how to run it, how to read its results), measured subjects, deterministic checks, and case, grader, rubric, fixture and document resources. A person's save is approved and active at once; an agent's draft takes effect only through its own approved proposal. A shared suite is never written: a change becomes a same-name harness suite. Accepted exceptions carry over unchanged. A suite carries no skill (SKILL.md) and no exceptions file of its own.",
+      "introducedRevision": 37
+    },
+    "evals.propose_suite": {
+      "operation": "evals.propose_suite",
+      "mode": "Command",
+      "fields": {
+        "suite_id": "Id",
+        "expected_revision": "Revision",
+        "content_digest": "Digest"
+      },
+      "result": "ProposalRecord",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Stage an agent's exact suite draft for a person's approval as its own proposal; the approval activates that revision through evals.activate_suite. A proposal changes one suite and never a subject it measures. Revision 34 lets authorized humans and agents propose an exact package draft while its version is eligible. Package installation gives no measurement approval.",
+      "introducedRevision": 37
+    },
+    "evals.activate_suite": {
+      "operation": "evals.activate_suite",
+      "mode": "Command",
+      "fields": {
+        "suite_id": "Id",
+        "expected_revision": "Revision",
+        "target_revision": "Revision",
+        "proposal_id": "?Id"
+      },
+      "result": "EvalSuiteRecord",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "Make a revision the suite's active one: a person restores an approved revision or confirms a folder change observed on disk; agent content activates only with its exact approved proposal. Confirming a folder change that alters accepted exceptions is refused. Revision 34 activates a package draft only through a separate approved proposal bound to its exact installed package version. A human may restore a previously approved revision of the current package version.",
+      "introducedRevision": 37
+    },
+    "evals.accept_exception": {
+      "operation": "evals.accept_exception",
+      "mode": "Command",
+      "fields": {
+        "suite_id": "Id",
+        "expected_revision": "Revision",
+        "check_id": "Id",
+        "matched_instance": "EvalStepSource",
+        "reason": "Content"
+      },
+      "result": "EvalSuiteRecord",
+      "effect": "Local",
+      "authority": "Scoped",
+      "rules": "A person accepts an exception to one check of the suite's active revision for one matched instance, with a reason; it is recorded with its approver in a new approved, active suite revision. Only a person may accept an exception. Revision 34 accepts a human exception on a currently active package suite and preserves that revision's exact package provenance.",
+      "introducedRevision": 37
     },
     "next_work.inspect_queue": {
       "operation": "next_work.inspect_queue",
@@ -13078,6 +13769,15 @@
     "code.repository_dependencies": "GraphPage"
   },
   "schemaAliases": {
+    "evals.accept_exception": {"23": 37, "34": 38},
+    "evals.activate_suite": {"23": 37, "34": 38},
+    "evals.propose_suite": {"23": 37, "34": 38},
+    "evals.draft_suite": {"23": 37, "34": 38},
+    "evals.suite_history": {"23": 37, "34": 38},
+    "evals.suite": {"23": 37, "34": 38},
+    "evals.suites": {"23": 37, "34": 38},
+    "evals.mcp_results": {"35": 39},
+    "evals.grade_mcp_command": {"35": 39},
     "dreaming.run": {"9": 24},
     "dreaming.runs": {"9": 24},
     "dreaming.report": {"9": 24},
@@ -13113,6 +13813,7 @@
     "repository_docs.generate": {"14": 35}
   },
   "schemaRevisions": {
+    "workspace.approve_install": [1, 40],
     "repository_docs.generate": [1, 35],
     "documents.transfer_propose": [29],
     "documents.transfer_respond": [29],
@@ -13129,6 +13830,27 @@
     "agents.list": [
       21
     ],
+    "evals.suite_run_policy": [41],
+    "evals.suite_run_estimate": [41],
+    "evals.start_suite_run": [41],
+    "evals.suite_run": [41],
+    "evals.schedule_suite_run": [41],
+    "evals.configure_suite_runs": [41],
+    "evals.grade_mcp_command": [39],
+    "evals.skill_delivery_report": [
+      36
+    ],
+    "evals.mcp_results": [39],
+    "evals.suite_results": [41],
+    "evals.suite_run_evidence": [41],
+    "evals.suite_run_history": [41],
+    "evals.suites": [37, 38],
+    "evals.suite": [37, 38],
+    "evals.suite_history": [37, 38],
+    "evals.draft_suite": [37, 38],
+    "evals.propose_suite": [37, 38],
+    "evals.activate_suite": [37, 38],
+    "evals.accept_exception": [37, 38],
     "runs.start": [
       1,
       20
@@ -14660,8 +15382,27 @@
     "mcp_server.configure": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
     "mcp_server.clients": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
     "mcp_server.set_client_access": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "evals.suite_run_policy": {"assignmentScope": "assignmentDenied", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
+    "evals.suite_run_estimate": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.start_suite_run": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.suite_run": {"assignmentScope": "project","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.schedule_suite_run": {"assignmentScope": "assignmentDenied","nativeExecution": false,"approvalRequired": false,"humanOnly": false},
+    "evals.configure_suite_runs": {"assignmentScope": "assignmentDenied","nativeExecution": false,"approvalRequired": false,"humanOnly": true},
     "evals.grade": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "evals.results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.grade_mcp_command": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.skill_delivery_report": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.mcp_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_results": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_run_evidence": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_run_history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suites": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.suite_history": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.draft_suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.propose_suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
+    "evals.activate_suite": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": true, "humanOnly": false},
+    "evals.accept_exception": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": true},
     "watch.create": {"assignmentScope": "project", "nativeExecution": true, "approvalRequired": false, "humanOnly": false},
     "watch.list": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},
     "watch.inspect": {"assignmentScope": "project", "nativeExecution": false, "approvalRequired": false, "humanOnly": false},

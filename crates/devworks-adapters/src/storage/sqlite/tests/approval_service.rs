@@ -8,10 +8,7 @@ use devworks_core::protocol::records::SettingAssignment;
 use devworks_core::protocol::results::{DomainDecision, DomainQueryReply, OperationResult};
 use devworks_core::protocol::{ActorId, CommandReply, Counter, DomainErrorCode, Id, Revision};
 use devworks_core::services::{UseCases, approvals::ApprovalService, runs::ControlService};
-use devworks_core::settings::{
-    catalog::{AgentRole, descriptor},
-    service::PrincipalRoles,
-};
+use devworks_core::settings::catalog::{AgentRole, PrincipalRoles, descriptor};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -146,7 +143,7 @@ impl Fx {
         )
         .unwrap();
         run_write(&self.s, WriteOptions::fixture(), move |tx| {
-            devworks_core::settings::service::stage_proposal(
+            devworks_core::services::settings::stage_proposal(
                 tx,
                 &context,
                 &Roles,
@@ -246,7 +243,7 @@ fn settings_proposals_whose_values_would_be_redacted_are_refused_before_review()
         let ctx = f.ctx("agent");
         run_write(&f.s, WriteOptions::fixture(), move |tx| {
             Ok(
-                match devworks_core::settings::service::stage_proposal(
+                match devworks_core::services::settings::stage_proposal(
                     tx,
                     &ctx,
                     &Roles,
@@ -255,8 +252,8 @@ fn settings_proposals_whose_values_would_be_redacted_are_refused_before_review()
                     &entries,
                 ) {
                     Ok(p) => Ok(p),
-                    Err(devworks_core::settings::service::Failure::Refused(r)) => Err(r),
-                    Err(devworks_core::settings::service::Failure::Storage(e)) => return Err(e),
+                    Err(devworks_core::services::settings::Failure::Refused(r)) => Err(r),
+                    Err(devworks_core::services::settings::Failure::Storage(e)) => return Err(e),
                 },
             )
         })
@@ -345,7 +342,15 @@ fn settings_proposals_whose_values_would_be_redacted_are_refused_before_review()
         serde_json::to_value(&inspected).unwrap()["reviewedSource"]["entries"],
         serde_json::to_value(&plain).unwrap()
     );
-    let input = json!({"proposalId":p.id,"expectedRevision":"1","contentDigest":p.body["contentDigest"],"decision":"Approve","rationale":"Reviewed"});
+    let wire = serde_json::to_value(&inspected).unwrap();
+    let evaluation = &wire["reviewedContent"]["evaluation"];
+    let reason = devworks_core::services::evals::adoption::decision_reason(
+        evaluation,
+        "Keep the reviewed role instructions",
+        true,
+    )
+    .expect("authenticated evaluation override rationale");
+    let input = json!({"proposalId":p.id,"expectedRevision":"1","contentDigest":p.body["contentDigest"],"decision":"Approve","rationale":reason});
     let typed = serde_json::from_value(input.clone()).unwrap();
     let bound = HostIngress::new(&f.s)
         .human_decision_context(&f.ctx("user"), &typed)
@@ -562,7 +567,7 @@ fn legal_multibyte_settings_snapshot_exceeds_dynamic_json_but_inspects_without_t
     assert!(wanted.to_string().len() > 1048576);
     let ctx = f.ctx("agent");
     let p = run_write(&f.s, WriteOptions::fixture(), move |tx| {
-        devworks_core::settings::service::stage_proposal(
+        devworks_core::services::settings::stage_proposal(
             tx,
             &ctx,
             &Roles,

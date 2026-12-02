@@ -74,6 +74,26 @@ pub enum DriveOutcome {
     CancelledBeforeDispatch,
 }
 
+/// Additional custody of a native attempt borrowed by a managed evaluation. Both calls
+/// run inside the owner's write transaction, before a reservation or dispatch can commit.
+pub trait AttemptCustody: Send + Sync {
+    fn before_send(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError>;
+    fn claim(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError>;
+    fn dispatch(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError>;
+}
+
 pub struct AttemptHost {
     store: Arc<dyn ApplicationStore>,
     control: Arc<ControlService>,
@@ -136,6 +156,18 @@ impl AttemptHost {
         request: accounting::AttemptRequest,
         source_fences: Vec<crate::ports::AuthorityFence>,
     ) -> Result<Admission, StorageError> {
+        self.admit_with_custody(context, logical, category, request, source_fences, None)
+    }
+
+    pub fn admit_with_custody(
+        &self,
+        context: crate::context::InvocationContext,
+        logical: crate::services::router::RequestAdmission,
+        category: crate::services::router::accounting::ReportCategory,
+        request: accounting::AttemptRequest,
+        source_fences: Vec<crate::ports::AuthorityFence>,
+        custody: Option<Arc<dyn AttemptCustody>>,
+    ) -> Result<Admission, StorageError> {
         if logical.request_id != request.request_id {
             return Err(StorageError::ScopeDenied);
         }
@@ -178,6 +210,9 @@ impl AttemptHost {
                 &request,
                 process.as_ref(),
             )?;
+            if let (Some(custody), Admission::Admitted { attempt, .. }) = (&custody, &admission) {
+                custody.claim(tx, attempt)?;
+            }
             if let Some(savepoint) = admission_point {
                 if matches!(admission, Admission::Admitted { .. }) {
                     tx.release(savepoint)?;
@@ -207,9 +242,20 @@ impl AttemptHost {
     pub fn drive_with_sink(
         &self,
         id: Id,
+        source: Box<dyn OwnedInferenceSource>,
+        sink: Option<Box<dyn OwnedInferenceSink>>,
+        cancellation: Cancellation,
+    ) -> Result<DriveOutcome, StorageError> {
+        self.drive_with_custody(id, source, sink, cancellation, None)
+    }
+
+    pub fn drive_with_custody(
+        &self,
+        id: Id,
         mut source: Box<dyn OwnedInferenceSource>,
         mut sink: Option<Box<dyn OwnedInferenceSink>>,
         cancellation: Cancellation,
+        custody: Option<Arc<dyn AttemptCustody>>,
     ) -> Result<DriveOutcome, StorageError> {
         if cancellation.is_cancelled() {
             self.write(move |tx| {
@@ -220,9 +266,25 @@ impl AttemptHost {
         let router = self.router.clone();
         let control = self.control.clone();
         let dispatch_id = id.clone();
+        let live_custody = custody.clone();
         let admission = self.write(move |tx| {
             let dispatch = tx.savepoint()?;
-            let admission = match router.mark_attempt_dispatched(tx, &control, &dispatch_id) {
+            let checked = router
+                .mark_attempt_dispatched(tx, &control, &dispatch_id)
+                .and_then(|result| {
+                    if let (
+                        Some(custody),
+                        Admission::Admitted {
+                            attempt,
+                            reused: false,
+                        },
+                    ) = (&custody, &result)
+                    {
+                        custody.dispatch(tx, attempt)?;
+                    }
+                    Ok(result)
+                });
+            let admission = match checked {
                 Ok(admission) => {
                     tx.release(dispatch)?;
                     admission
@@ -275,7 +337,7 @@ impl AttemptHost {
         // registry polls `cancellation_required` and cancels this handle, so a streamed frame
         // costs no store read.
         if failure.is_none() {
-            match self.interrupted(&attempt) {
+            match self.custody_interrupted(&attempt, live_custody) {
                 Err(error) => {
                     failure = Some(error);
                     cancellation.cancel();
@@ -415,11 +477,36 @@ impl AttemptHost {
     }
 
     pub fn cancellation_required(&self, id: &Id) -> Result<bool, StorageError> {
+        self.cancellation_with_custody(id, None)
+    }
+    pub fn cancellation_with_custody(
+        &self,
+        id: &Id,
+        custody: Option<Arc<dyn AttemptCustody>>,
+    ) -> Result<bool, StorageError> {
         let attempt = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
             s.usage().inference_attempt(id)
         })?
         .ok_or_else(|| StorageError::InvalidRecord("owned inference attempt disappeared".into()))?;
-        self.interrupted(&attempt)
+        self.custody_interrupted(&attempt, custody)
+    }
+    fn custody_interrupted(
+        &self,
+        attempt: &StoredInferenceAttempt,
+        custody: Option<Arc<dyn AttemptCustody>>,
+    ) -> Result<bool, StorageError> {
+        if self.interrupted(attempt)? {
+            return Ok(true);
+        }
+        if let Some(custody) = custody {
+            let attempt = attempt.clone();
+            return self.write(move |tx| match custody.before_send(tx, &attempt) {
+                Ok(()) => Ok(false),
+                Err(StorageError::ScopeDenied | StorageError::LeaseLost { .. }) => Ok(true),
+                Err(e) => Err(e),
+            });
+        }
+        Ok(false)
     }
     fn interrupted(&self, attempt: &StoredInferenceAttempt) -> Result<bool, StorageError> {
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {

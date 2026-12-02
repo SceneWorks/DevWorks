@@ -5,8 +5,8 @@ use devworks_core::ports::secrets::{Secret, SecretKey};
 use devworks_core::services::router::auto_routing::Assignment;
 
 #[derive(Default)]
-struct AutoWire {
-    requests: Mutex<Vec<Value>>,
+pub(super) struct AutoWire {
+    pub(super) requests: Mutex<Vec<Value>>,
 }
 impl StreamingHttp for AutoWire {
     fn open(
@@ -66,7 +66,7 @@ impl StreamingHttp for AutoWire {
     }
 }
 
-fn seed_auto(f: &Fx, managed: bool) {
+pub(super) fn seed_auto(f: &Fx, managed: bool) {
     seed_local_route(f);
     f.tx(move |_, tx| {
         let template = tx.router().route_model(&id("watch-model"))?.unwrap();
@@ -737,4 +737,42 @@ fn the_tier_survives_an_unavailable_generation_pool_and_reopen_without_reclassif
         assert_eq!(wire.requests.lock().unwrap().len(), 3);
         app.shutdown().await;
     });
+}
+
+pub(super) fn price_decisions(f: &Fx) {
+    let clock = f.h.clock();
+    let auth = HostAuthority {
+        store: f.store.as_ref(),
+        clock: clock.as_ref(),
+        protected_branches: &[],
+    };
+    let gate = Gateway {
+        authority: &auth,
+        store: f.store.as_ref(),
+        ids: f.h.ids.as_ref(),
+    };
+    let cases = UseCases::new().with_prices(Arc::new(
+        devworks_core::services::prices::PriceService::new(f.h.ids.clone(), clock.clone(), false),
+    ));
+    for model in ["decision-a", "decision-b"] {
+        // The SystemOne owner reserves for both cache paths, even when this response has no cache usage.
+        let prices = ["Input", "Output", "CacheRead", "CacheWrite"].map(|kind| {
+            json!({
+                "upstreamModelId":format!("{model}-upstream"),
+                "endpointProfile":"SystemOne","modality":"Text","serviceTier":"Standard",
+                "chargeKind":kind,"unit":"Token","units":"1000000","amountUsd":"1"
+            })
+        });
+        let frame = json!({"protocol":PROTOCOL,"mode":"Command","schemaRevision":3,"requestKey":format!("test-price-{model}"),"body":{"kind":"router.price_override","modelId":model,"expectedRevision":"1","change":{"kind":"Set","tariffs":prices}}});
+        applied(
+            &cases
+                .command(
+                    &gate,
+                    &f.user,
+                    "router.price_override",
+                    frame.to_string().as_bytes(),
+                )
+                .unwrap(),
+        );
+    }
 }

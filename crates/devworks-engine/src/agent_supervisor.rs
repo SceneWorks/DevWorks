@@ -68,7 +68,10 @@ impl AgentLauncher {
         }
     }
 
-    fn host_context(store: &dyn ApplicationStore, ids: &dyn IdSource) -> InvocationContext {
+    pub(crate) fn host_context(
+        store: &dyn ApplicationStore,
+        ids: &dyn IdSource,
+    ) -> InvocationContext {
         let info = store.info();
         HostIngress::new(store).context(
             info.host_actor,
@@ -80,7 +83,7 @@ impl AgentLauncher {
         )
     }
 
-    fn turn_context(
+    pub(crate) fn turn_context(
         store: &dyn ApplicationStore,
         ids: &dyn IdSource,
         session: StoredSession,
@@ -305,7 +308,7 @@ async fn supervise_children(
                     .sessions()
                     .work_root(&target_root)?
                     .ok_or(StorageError::ScopeDenied)?;
-                let cap = devworks_core::settings::service::max_subagents(
+                let cap = devworks_core::services::settings::max_subagents(
                     snapshot.configuration(),
                     &work.project_id,
                 )?;

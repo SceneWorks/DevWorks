@@ -295,7 +295,7 @@ impl Cx {
         ));
         let cases = UseCases::new()
             .with_settings(Arc::new(
-                devworks_core::settings::service::SettingsService {
+                devworks_core::services::settings::SettingsService {
                     roles: Arc::new(devworks_core::authority::HostRoles {
                         store: store.clone(),
                     }),
@@ -537,9 +537,9 @@ impl Cx {
 }
 
 struct NoPaths;
-impl devworks_core::settings::service::PathProbe for NoPaths {
-    fn probe(&self, _: &str) -> devworks_core::settings::service::PathHealth {
-        devworks_core::settings::service::PathHealth::Missing
+impl devworks_core::services::settings::PathProbe for NoPaths {
+    fn probe(&self, _: &str) -> devworks_core::services::settings::PathHealth {
+        devworks_core::services::settings::PathHealth::Missing
     }
 }
 
@@ -3780,7 +3780,7 @@ fn settings_secret_replacement_keeps_every_retained_rollback_target_beyond_one_h
             .configuration()
             .current(&ConfigScope::Workspace, "settings")?
             .unwrap();
-        let rolled = devworks_core::settings::service::rollback(
+        let rolled = devworks_core::services::settings::rollback(
             tx,
             &user,
             &ConfigScope::Workspace,
@@ -3896,7 +3896,7 @@ fn settings_secret_pending_and_decided_proposals_hold_values_but_reconciled_away
     let user = cx.user();
     let role_store = cx.store.clone();
     let proposal = cx.write(move |tx| {
-        devworks_core::settings::service::stage_proposal(
+        devworks_core::services::settings::stage_proposal(
             tx,
             &user,
             &devworks_core::authority::HostRoles { store: role_store },
@@ -3924,7 +3924,7 @@ fn settings_secret_pending_and_decided_proposals_hold_values_but_reconciled_away
     let proposal_id = proposal.id.clone();
     let user = cx.user();
     cx.write(move |tx| {
-        devworks_core::settings::service::reconcile_proposal(
+        devworks_core::services::settings::reconcile_proposal(
             tx,
             &user,
             &proposal_id,
@@ -3944,7 +3944,7 @@ fn settings_secret_pending_and_decided_proposals_hold_values_but_reconciled_away
     let proposal_id = proposal.id;
     let user = cx.user();
     cx.write(move |tx| {
-        devworks_core::settings::service::reject_proposal(tx, &user, &proposal_id, 2)
+        devworks_core::services::settings::reject_proposal(tx, &user, &proposal_id, 2)
             .map_err(|e| StorageError::InvalidRecord(format!("{e:?}")))
     });
     cx.advance(2 * 60 * 60 * 1000);
@@ -4092,6 +4092,146 @@ fn a_settings_secret_resolved_through_the_resolver_never_reaches_a_diagnostic_ex
         text.contains("the search provider echoed [REDACTED]"),
         "{text}"
     );
+}
+
+#[test]
+fn eval_rollback_reopens_the_router_owner_and_preserves_independent_tier_memberships() {
+    use devworks_core::services::evals::monitor::{Adoption, RollbackProposal, rollback_proposal};
+
+    let cx = Cx::new();
+    let apply = |operation: &str, args: Value, key: &str| {
+        let revision = devworks_core::registry::find(operation)
+            .unwrap()
+            .revisions
+            .iter()
+            .max()
+            .unwrap()
+            .0;
+        summary(cx.command_keyed(&cx.user(), operation, key, args, Some(revision)));
+    };
+
+    cx.add(
+        "retained-route",
+        "CompatibleChat",
+        "http://localhost:11435/v1",
+        None,
+    );
+    let model = json!({
+        "id":"monitored-model","displayName":"Prior name","endpointProfile":"CompatibleChat",
+        "upstreamModelId":"provider-model","enabled":true,"tierMemberships":[],"efforts":[],
+        "imageInput":false,"tools":true,"revision":"1"
+    });
+    summary(cx.configure(json!({"kind":"Model","model":model})));
+    let mut adopted = model.clone();
+    adopted["displayName"] = json!("Adopted name");
+    summary(cx.configure(json!({"kind":"Model","model":adopted,"expectedRevision":"1"})));
+    let prior_change = cx
+        .read(|read| {
+            read.evals()
+                .current_eval_adoption(&id("monitored-model"), &ConfigScope::Workspace)
+        })
+        .unwrap();
+    let revision = cx
+        .read(|read| {
+            devworks_core::settings::model::current_layer(
+                read.configuration(),
+                &ConfigScope::Workspace,
+            )
+        })
+        .revision;
+    summary(cx.configure(json!({"kind":"Tier","tier":"High","expectedRevision":revision.to_string(),"memberIds":["monitored-model"]})));
+    let tier_id = id(&devworks_core::fingerprint::canonical_digest(&json!([
+        "workspace",
+        "routing.tierHigh.members"
+    ]))
+    .unwrap());
+    let first_tier = cx
+        .read(|r| {
+            r.evals()
+                .current_eval_adoption(&tier_id, &ConfigScope::Workspace)
+        })
+        .unwrap();
+    let expected = devworks_core::services::evals::production::route_digest(
+        &id("monitored-model"),
+        &id("retained-route"),
+        1,
+        "CompatibleChat",
+        "provider-model",
+    )
+    .unwrap();
+    let captured = first_tier.payload["evidence"]["derivedRoutes"]["candidate"]
+        .as_array()
+        .unwrap();
+    assert!(
+        captured.iter().any(|r| r["model"] == "monitored-model"
+            && r["connection"] == "retained-route"
+            && r["digest"] == json!(expected)),
+        "captured {captured:?}, expected {expected:?}"
+    );
+    let change = Adoption::from_event(prior_change).unwrap().unwrap();
+    let original_change = change.clone();
+    let proposal = cx.write(move |tx| rollback_proposal(tx, &change));
+    let RollbackProposal::Review {
+        operation,
+        arguments,
+    } = proposal
+    else {
+        panic!("{proposal:?}")
+    };
+    assert_eq!(operation, "router.configure");
+    assert_eq!(
+        arguments["action"]["model"]["tierMemberships"],
+        json!(["High"])
+    );
+    assert_eq!(
+        cx.read(|r| r.router().route_model(&id("monitored-model")))
+            .unwrap()
+            .display_name,
+        "Adopted name"
+    );
+    apply(&operation, arguments, "reviewed-model-rollback");
+    assert_eq!(
+        cx.read(|r| r.router().route_model(&id("monitored-model")))
+            .unwrap()
+            .display_name,
+        "Prior name"
+    );
+    assert_eq!(
+        cx.read(|r| devworks_core::services::router::tier_members(r.configuration()))["High"],
+        vec![id("monitored-model")]
+    );
+    assert!(matches!(
+        cx.write(move |tx| rollback_proposal(tx, &original_change)),
+        RollbackProposal::Conflict { .. }
+    ));
+
+    let endpoint = "http://localhost:11434/v1";
+    cx.add("monitored-connection", "CompatibleChat", endpoint, None);
+    summary(edit_connection(
+        &cx,
+        "monitored-connection",
+        "CompatibleChat",
+        endpoint,
+        json!({"enabled":false}),
+    ));
+    let proposal = cx.write(|tx| {
+        let event = tx
+            .evals()
+            .current_eval_adoption(&id("monitored-connection"), &ConfigScope::Workspace)?
+            .unwrap();
+        rollback_proposal(tx, &Adoption::from_event(event)?.unwrap())
+    });
+    let RollbackProposal::Review {
+        operation,
+        arguments,
+    } = proposal
+    else {
+        panic!("{proposal:?}")
+    };
+    assert_eq!(operation, "router.configure");
+    assert!(!cx.row("monitored-connection").enabled);
+    apply(&operation, arguments, "reviewed-connection-rollback");
+    assert!(cx.row("monitored-connection").enabled);
 }
 
 #[test]

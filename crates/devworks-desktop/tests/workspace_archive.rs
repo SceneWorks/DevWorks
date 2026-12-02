@@ -1,6 +1,7 @@
 //! Manually scoped backup and restore through the real native gateway and SQLite owners.
 mod common;
 use common::*;
+use devworks_adapters::storage::sqlite::MIGRATIONS;
 use devworks_core::ports::mcp::{McpEndpoint, McpRemote, McpRemoteFault};
 use devworks_core::ports::secrets::{
     Secret, SecretError, SecretKey, SecretRef, SecretResolver, SecretStore, SecretUnavailable,
@@ -491,36 +492,84 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
     // Restore must obtain separate approval to add the app update state.
     let current_schema = metadata.checkpoint.schema_version;
     {
-        let external = Connection::open(bundle.join("workspace.sqlite")).unwrap();
-        external
-            .execute_batch("DROP VIEW unexpected_archive_view; DROP TABLE app_update_state;")
-            .unwrap();
-        let removed = metadata.checkpoint.migrations.pop().unwrap();
-        assert_eq!(removed.version, 82, "canonical app update state migration");
-        assert_eq!(removed.version, current_schema);
-        external
-            .execute(
-                "DELETE FROM schema_migrations WHERE version=?1",
-                [removed.version],
+        let mut external = Connection::open(bundle.join("workspace.sqlite")).unwrap();
+        external.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = external.transaction().unwrap();
+        let eval_rows: i64 = tx
+            .query_row(
+                "SELECT (SELECT count(*) FROM mcp_eval_runs) + (SELECT count(*) FROM eval_evidence)",
+                [],
+                |row| row.get(0),
             )
             .unwrap();
+        assert_eq!(
+            eval_rows, 0,
+            "the pre-update fixture has no later eval data"
+        );
+        // The later eval migrations rebuilt instructions and added only these objects.
+        // Restore the shipped predecessor table and preserve every instruction row.
+        let instructions_schema = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 49)
+            .unwrap()
+            .sql
+            .split_once("CREATE TABLE instruction_revisions")
+            .unwrap()
+            .0;
+        tx.execute_batch(
+            "DROP VIEW unexpected_archive_view;
+             DROP TABLE app_update_state;
+             DROP TABLE mcp_eval_runs;
+             DROP TABLE eval_evidence;
+             DROP INDEX event_external_eval_candidates;
+             DROP INDEX eval_runs_suite;
+             DROP INDEX operations_suite_run_history;
+             CREATE TEMP TABLE archived_instructions AS SELECT * FROM instructions;
+             DROP TABLE instructions;",
+        )
+        .unwrap();
+        tx.execute_batch(instructions_schema).unwrap();
+        tx.execute_batch(
+            "INSERT INTO instructions SELECT * FROM archived_instructions;
+             DROP TABLE archived_instructions;",
+        )
+        .unwrap();
+        assert_eq!(
+            metadata.checkpoint.migrations.last().unwrap().version,
+            current_schema
+        );
+        let first_pending = metadata
+            .checkpoint
+            .migrations
+            .iter()
+            .position(|m| m.version == 82)
+            .expect("canonical app update state migration");
+        let removed = metadata.checkpoint.migrations.split_off(first_pending);
         let previous = metadata.checkpoint.migrations.last().unwrap();
-        external
-            .pragma_update(None, "user_version", previous.version)
+        assert_eq!(previous.version, 81);
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM schema_migrations WHERE version>?1",
+                [previous.version],
+            )
+            .unwrap(),
+            removed.len()
+        );
+        tx.pragma_update(None, "user_version", previous.version)
             .unwrap();
         metadata.checkpoint.schema_version = previous.version;
         metadata.checkpoint.minimum_reader = previous.minimum_reader;
         metadata.checkpoint.minimum_writer = previous.minimum_writer;
-        external
-            .execute(
-                "UPDATE store_meta SET schema_version=?1,minimum_reader=?2,minimum_writer=?3",
-                rusqlite::params![
-                    previous.version,
-                    previous.minimum_reader,
-                    previous.minimum_writer
-                ],
-            )
-            .unwrap();
+        tx.execute(
+            "UPDATE store_meta SET schema_version=?1,minimum_reader=?2,minimum_writer=?3",
+            rusqlite::params![
+                previous.version,
+                previous.minimum_reader,
+                previous.minimum_writer
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
     }
     refresh_manifest(&bundle, &mut metadata);
     connection

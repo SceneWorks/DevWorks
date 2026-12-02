@@ -360,7 +360,7 @@ fn combined_installer_upgrades_with_watcher_identity_and_pending_events() {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            82
+            MIGRATIONS.last().unwrap().version
         );
         let entries = super::super::migrations::ledger(&conn).unwrap();
         assert_eq!(entries.len(), MIGRATIONS.len());

@@ -3,14 +3,14 @@
   "architectureVersion": "1.1",
   "status": "Reviewed architecture publication candidates; actual MCP schema projection and client interoperability unimplemented",
   "source": "contracts/family-coverage.json",
-  "sourceSha256": "a02bbf8115ff1a336a64905d63d402698890e025227d1edd4e69af75460221ca",
+  "sourceSha256": "7add6353833f2f2e15475b71281702f2accd33ab242404be6a9b4123ed273212",
   "contract": "mcp-server-contracts.html",
   "argumentProjection": "Existing selected request schema and exact mode; adapter pins protocol and operation and derives authenticated actor/context. A JSON-RPC ID is not a command idempotency key.",
   "newRegistrationPolicy": "Disabled and no grants; human approval selects reads/scopes; commands remain separately opt-in.",
   "resourcePolicy": "Static safe devworks:// templates; object enumeration/read is an authenticated scoped tool/resource projection of these exact queries, preserving the query stamp and citations.",
   "counts": {
-    "catalogOperations": 398,
-    "modeDispositions": 403,
+    "catalogOperations": 417,
+    "modeDispositions": 422,
     "tools": 153,
     "readTools": 97,
     "commandTools": 56
@@ -5771,6 +5771,120 @@
       "mode": "Query",
       "disposition": "InternalOnly",
       "reason": "Private evaluation results."
+    },
+    {
+      "operation": "evals.suites",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_history",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.draft_suite",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.propose_suite",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.activate_suite",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.accept_exception",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.grade_mcp_command",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.mcp_results",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_results",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_evidence",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_history",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_policy",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_estimate",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.start_suite_run",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.schedule_suite_run",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
+    },
+    {
+      "operation": "evals.configure_suite_runs",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
+    },
+    {
+      "operation": "evals.skill_delivery_report",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },
     {
       "operation": "watch.create",

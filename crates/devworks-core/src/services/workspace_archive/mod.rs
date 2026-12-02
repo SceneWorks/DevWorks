@@ -293,7 +293,7 @@ fn grant_matches(ctx: &InvocationContext, grant: &StoredBackupFolder, now: i64) 
         && grant.expires_at_ms > now
 }
 
-fn human(ctx: &InvocationContext) -> Result<(), StorageError> {
+pub(super) fn human(ctx: &InvocationContext) -> Result<(), StorageError> {
     if ctx.principal_kind() != PrincipalKind::Human
         || ctx.session_id().is_some()
         || ctx.project_id().is_some()

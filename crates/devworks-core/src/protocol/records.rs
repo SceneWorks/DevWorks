@@ -14383,6 +14383,210 @@ impl Check for EvalRevisionSource {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSuiteRunTrigger {
+    OnDemand {},
+    Proposal {
+        proposal_id: Id,
+        proposal_revision: Revision,
+    },
+    Scheduled {
+        job_run_id: Id,
+    },
+}
+impl Check for EvalSuiteRunTrigger {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::OnDemand {} => {}
+            Self::Proposal {
+                proposal_id,
+                proposal_revision,
+            } => {
+                proposal_id.check()?;
+                proposal_revision.check()?;
+            }
+            Self::Scheduled { job_run_id } => {
+                job_run_id.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSuiteRunState {
+    Queued,
+    Running,
+    Complete,
+    Paused,
+    Cancelled,
+    Unavailable,
+}
+impl Check for EvalSuiteRunState {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunEstimate {
+    pub fingerprint: Digest,
+    pub expected_trials: Counter,
+    pub expected_votes: Counter,
+    pub expected_recorded_runs: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_micro_usd: Option<Counter>,
+    pub monetary_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<EvalSuitePackage>,
+}
+impl Check for EvalSuiteRunEstimate {
+    fn check(&self) -> Result<(), String> {
+        self.fingerprint.check()?;
+        self.expected_trials.check()?;
+        self.expected_votes.check()?;
+        self.expected_recorded_runs.check()?;
+        self.estimated_micro_usd.check()?;
+        self.monetary_complete.check()?;
+        self.package.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunEstimate",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunUsage {
+    pub attempts: Counter,
+    pub reported_micro_usd: Counter,
+    pub estimated_micro_usd: Counter,
+    pub spent_micro_usd: Counter,
+    pub reserved_micro_usd: Counter,
+    pub free_attempts: Counter,
+    pub untracked_attempts: Counter,
+    pub monetary_incomplete_attempts: Counter,
+    pub unknown_tail_attempts: Counter,
+}
+impl Check for EvalSuiteRunUsage {
+    fn check(&self) -> Result<(), String> {
+        self.attempts.check()?;
+        self.reported_micro_usd.check()?;
+        self.estimated_micro_usd.check()?;
+        self.spent_micro_usd.check()?;
+        self.reserved_micro_usd.check()?;
+        self.free_attempts.check()?;
+        self.untracked_attempts.check()?;
+        self.monetary_incomplete_attempts.check()?;
+        self.unknown_tail_attempts.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunUsage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRun {
+    pub id: Id,
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub suite_revision: Revision,
+    pub trigger: EvalSuiteRunTrigger,
+    pub state: EvalSuiteRunState,
+    pub estimate: EvalSuiteRunEstimate,
+    pub usage: EvalSuiteRunUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_micro_usd: Option<Counter>,
+    pub trial_ids: Items<Id>,
+    pub rubric_run_ids: Items<Id>,
+    pub recorded_report_ids: Items<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Content>,
+}
+impl Check for EvalSuiteRun {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.trigger.check()?;
+        self.state.check()?;
+        self.estimate.check()?;
+        self.usage.check()?;
+        self.limit_micro_usd.check()?;
+        self.trial_ids.check()?;
+        self.rubric_run_ids.check()?;
+        self.recorded_report_ids.check()?;
+        self.detail.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunPolicy {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub revision: Revision,
+    pub enabled: bool,
+    pub auto_run_proposals: bool,
+    pub model_id: Id,
+    pub repetitions: Counter,
+    pub max_tokens: Counter,
+    pub limit_micro_usd: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_assignment_id: Option<AssignmentId>,
+}
+impl Check for EvalSuiteRunPolicy {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.revision.check()?;
+        self.enabled.check()?;
+        self.auto_run_proposals.check()?;
+        self.model_id.check()?;
+        self.repetitions.check()?;
+        self.max_tokens.check()?;
+        self.limit_micro_usd.check()?;
+        self.managed_assignment_id.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunPolicy",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunPolicyStatus {
+    pub revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<EvalSuiteRunPolicy>,
+}
+impl Check for EvalSuiteRunPolicyStatus {
+    fn check(&self) -> Result<(), String> {
+        self.revision.check()?;
+        self.policy.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunPolicyStatus",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvalReportPage {
     pub items: Rows<EvalReport>,
@@ -14399,6 +14603,773 @@ impl Check for EvalReportPage {
             "EvalReportPage",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
         )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSkillDeliveryCoverage {
+    pub native_sessions: Counter,
+    pub eligibility_evidence_unavailable: Counter,
+    pub external_mcp_records_evidence_unavailable: Counter,
+    pub delivery_evidence_unavailable: Counter,
+    pub opening_evidence_unavailable: Counter,
+    pub always_on_evidence_unavailable: Counter,
+}
+impl Check for EvalSkillDeliveryCoverage {
+    fn check(&self) -> Result<(), String> {
+        self.native_sessions.check()?;
+        self.eligibility_evidence_unavailable.check()?;
+        self.external_mcp_records_evidence_unavailable.check()?;
+        self.delivery_evidence_unavailable.check()?;
+        self.opening_evidence_unavailable.check()?;
+        self.always_on_evidence_unavailable.check()?;
+        crate::protocol::rules::record(
+            "EvalSkillDeliveryCoverage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSkillDeliveryRow {
+    Skill {
+        instruction_id: Id,
+        revision: Revision,
+        eligible_sessions: Counter,
+        delivery_observed_sessions: Counter,
+        delivered_sessions: Counter,
+        opening_observed_sessions: Counter,
+        opened_sessions: Counter,
+        unreachable: bool,
+        unused: bool,
+    },
+    AlwaysOn {
+        role: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_revision: Option<Label>,
+        mixed: bool,
+        session_count: Counter,
+        median_tokens_times_two: Counter,
+        min_tokens: Counter,
+        max_tokens: Counter,
+    },
+}
+impl Check for EvalSkillDeliveryRow {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Skill {
+                instruction_id,
+                revision,
+                eligible_sessions,
+                delivery_observed_sessions,
+                delivered_sessions,
+                opening_observed_sessions,
+                opened_sessions,
+                unreachable,
+                unused,
+            } => {
+                instruction_id.check()?;
+                revision.check()?;
+                eligible_sessions.check()?;
+                delivery_observed_sessions.check()?;
+                delivered_sessions.check()?;
+                opening_observed_sessions.check()?;
+                opened_sessions.check()?;
+                unreachable.check()?;
+                unused.check()?;
+            }
+            Self::AlwaysOn {
+                role,
+                role_revision,
+                mixed,
+                session_count,
+                median_tokens_times_two,
+                min_tokens,
+                max_tokens,
+            } => {
+                role.check()?;
+                role_revision.check()?;
+                mixed.check()?;
+                session_count.check()?;
+                median_tokens_times_two.check()?;
+                min_tokens.check()?;
+                max_tokens.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSkillDeliveryPage {
+    pub scope: DataScope,
+    pub start_ms: Counter,
+    pub end_ms: Counter,
+    pub source_watermark: Counter,
+    pub coverage: EvalSkillDeliveryCoverage,
+    pub items: Rows<EvalSkillDeliveryRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalSkillDeliveryPage {
+    fn check(&self) -> Result<(), String> {
+        self.scope.check()?;
+        self.start_ms.check()?;
+        self.end_ms.check()?;
+        self.source_watermark.check()?;
+        self.coverage.check()?;
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "EvalSkillDeliveryPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandSource {
+    pub project_id: ProjectId,
+    pub client_id: ActorId,
+    pub command_id: Id,
+    pub event_id: Id,
+    pub sequence: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Label>,
+}
+impl Check for EvalMcpCommandSource {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.client_id.check()?;
+        self.command_id.check()?;
+        self.event_id.check()?;
+        self.sequence.check()?;
+        self.operation.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandSource",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandRun {
+    pub outcome: EvalOutcome,
+    pub coverage: EvalCoverage,
+    pub instances: Rows<EvalInstanceResult>,
+}
+impl Check for EvalMcpCommandRun {
+    fn check(&self) -> Result<(), String> {
+        self.outcome.check()?;
+        self.coverage.check()?;
+        self.instances.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandRun",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandReport {
+    pub id: Id,
+    pub source: EvalMcpCommandSource,
+    pub suite: EvalSuiteSnapshot,
+    pub created_at_ms: Counter,
+    pub measurement_digest: Digest,
+    pub evidence_digest: Digest,
+    pub outcome: EvalOutcome,
+    pub coverage: EvalCoverage,
+    pub run: EvalMcpCommandRun,
+}
+impl Check for EvalMcpCommandReport {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.source.check()?;
+        self.suite.check()?;
+        self.created_at_ms.check()?;
+        self.measurement_digest.check()?;
+        self.evidence_digest.check()?;
+        self.outcome.check()?;
+        self.coverage.check()?;
+        self.run.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandReport",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalMcpCommandPage {
+    pub items: Rows<EvalMcpCommandReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalMcpCommandPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "EvalMcpCommandPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSuiteResult {
+    RecordedSession { report: EvalReport },
+    RecordedMcpCommand { report: EvalMcpCommandReport },
+}
+impl Check for EvalSuiteResult {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::RecordedSession { report } => {
+                report.check()?;
+            }
+            Self::RecordedMcpCommand { report } => {
+                report.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteResultsPage {
+    pub items: Rows<EvalSuiteResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_exceptions: Option<EvalSuiteExceptionOverlay>,
+}
+impl Check for EvalSuiteResultsPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        self.related_exceptions.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteResultsPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteExceptionOverlay {
+    pub suite_id: Id,
+    pub source_revision: Revision,
+    pub suite_revision: Revision,
+    pub latest_revision: Revision,
+    pub checks: Items<EvalDeterministicCheck>,
+    pub exceptions: Items<EvalAcceptedException>,
+}
+impl Check for EvalSuiteExceptionOverlay {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.source_revision.check()?;
+        self.suite_revision.check()?;
+        self.latest_revision.check()?;
+        self.checks.check()?;
+        self.exceptions.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteExceptionOverlay",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunHistoryItem {
+    pub id: Id,
+    pub created_at_ms: Counter,
+    pub suite_revision: Revision,
+    pub state: EvalSuiteRunState,
+    pub trial_passed: Counter,
+    pub trial_failed: Counter,
+    pub trial_unavailable: Counter,
+    pub expected_trials: Counter,
+    pub rubric_runs: Counter,
+    pub recorded_reports: Counter,
+}
+impl Check for EvalSuiteRunHistoryItem {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.created_at_ms.check()?;
+        self.suite_revision.check()?;
+        self.state.check()?;
+        self.trial_passed.check()?;
+        self.trial_failed.check()?;
+        self.trial_unavailable.check()?;
+        self.expected_trials.check()?;
+        self.rubric_runs.check()?;
+        self.recorded_reports.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunHistoryItem",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRunHistoryPage {
+    pub items: Rows<EvalSuiteRunHistoryItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+impl Check for EvalSuiteRunHistoryPage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        self.has_more.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRunHistoryPage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSuiteEvidenceKind {
+    Trial,
+    Rubric,
+    RecordedSession,
+}
+impl Check for EvalSuiteEvidenceKind {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalRubricOutputCoverage {
+    pub output_id: Id,
+    pub outcome: EvalOutcome,
+    pub passed: Counter,
+    pub failed: Counter,
+    pub unclear: Counter,
+}
+impl Check for EvalRubricOutputCoverage {
+    fn check(&self) -> Result<(), String> {
+        self.output_id.check()?;
+        self.outcome.check()?;
+        self.passed.check()?;
+        self.failed.check()?;
+        self.unclear.check()?;
+        crate::protocol::rules::record(
+            "EvalRubricOutputCoverage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum EvalSuiteRunEvidence {
+    Trial {
+        id: Id,
+        check_id: Id,
+        repetition: Counter,
+        outcome: EvalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        score: Option<Probability>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case_digest: Option<Digest>,
+        measurement_digest: Digest,
+        isolation_verified: bool,
+        step_ids: Items<Id>,
+        detection_limit: Content,
+    },
+    Rubric {
+        id: Id,
+        instance_id: Id,
+        rubric_id: Id,
+        rubric_revision: Revision,
+        expected_votes: Counter,
+        received_votes: Counter,
+        grader_errors: Counter,
+        blind: bool,
+        gate_eligible: bool,
+        outputs: Items<EvalRubricOutputCoverage>,
+    },
+    RecordedSession {
+        report: EvalReport,
+    },
+}
+impl Check for EvalSuiteRunEvidence {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Trial {
+                id,
+                check_id,
+                repetition,
+                outcome,
+                score,
+                case_digest,
+                measurement_digest,
+                isolation_verified,
+                step_ids,
+                detection_limit,
+            } => {
+                id.check()?;
+                check_id.check()?;
+                repetition.check()?;
+                outcome.check()?;
+                score.check()?;
+                case_digest.check()?;
+                measurement_digest.check()?;
+                isolation_verified.check()?;
+                step_ids.check()?;
+                detection_limit.check()?;
+            }
+            Self::Rubric {
+                id,
+                instance_id,
+                rubric_id,
+                rubric_revision,
+                expected_votes,
+                received_votes,
+                grader_errors,
+                blind,
+                gate_eligible,
+                outputs,
+            } => {
+                id.check()?;
+                instance_id.check()?;
+                rubric_id.check()?;
+                rubric_revision.check()?;
+                expected_votes.check()?;
+                received_votes.check()?;
+                grader_errors.check()?;
+                blind.check()?;
+                gate_eligible.check()?;
+                outputs.check()?;
+            }
+            Self::RecordedSession { report } => {
+                report.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSuiteOrigin {
+    Shared,
+    Harness,
+    #[schemars(extend("x-since" = 38))]
+    Package,
+}
+impl Check for EvalSuiteOrigin {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSuiteOrigin {
+    fn retain_revision(&mut self, _revision: u32) {}
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        if revision < 38 && matches!(self, Self::Package) {
+            return Err("enum variant predates its introduction: Package".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSubjectKind {
+    Skill,
+    Role,
+    Convention,
+    LessonRule,
+    Routing,
+    Build,
+    #[schemars(extend("x-since" = 38))]
+    PackageContribution,
+}
+impl Check for EvalSubjectKind {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSubjectKind {
+    fn retain_revision(&mut self, _revision: u32) {}
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        if revision < 38 && matches!(self, Self::PackageContribution) {
+            return Err("enum variant predates its introduction: PackageContribution".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum EvalSuitePart {
+    Case,
+    Grader,
+    Rubric,
+    Fixture,
+    Document,
+}
+impl Check for EvalSuitePart {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSubjectRef {
+    pub kind: EvalSubjectKind,
+    pub name: Label,
+}
+impl Check for EvalSubjectRef {
+    fn check(&self) -> Result<(), String> {
+        self.kind.check()?;
+        self.name.check()?;
+        crate::protocol::rules::record(
+            "EvalSubjectRef",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSubjectRef {
+    fn retain_revision(&mut self, revision: u32) {
+        self.kind.retain_revision(revision);
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.kind.check_revision(revision)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalAcceptedException {
+    pub check_id: Id,
+    pub matched_instance: EvalStepSource,
+    pub reason: Content,
+    pub approver: ActorId,
+    pub accepted_at_ms: Counter,
+}
+impl Check for EvalAcceptedException {
+    fn check(&self) -> Result<(), String> {
+        self.check_id.check()?;
+        self.matched_instance.check()?;
+        self.reason.check()?;
+        self.approver.check()?;
+        self.accepted_at_ms.check()?;
+        crate::protocol::rules::record(
+            "EvalAcceptedException",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteResource {
+    pub path: RelativePath,
+    pub part: EvalSuitePart,
+    pub artifact: ArtifactRef,
+}
+impl Check for EvalSuiteResource {
+    fn check(&self) -> Result<(), String> {
+        self.path.check()?;
+        self.part.check()?;
+        self.artifact.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteResource",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteResourceInput {
+    pub path: RelativePath,
+    pub artifact: ArtifactRef,
+}
+impl Check for EvalSuiteResourceInput {
+    fn check(&self) -> Result<(), String> {
+        self.path.check()?;
+        self.artifact.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteResourceInput",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuitePackage {
+    pub package_id: Id,
+    pub version: Label,
+    pub manifest_digest: Digest,
+    pub contribution_id: Label,
+    pub directory: RelativePath,
+}
+impl Check for EvalSuitePackage {
+    fn check(&self) -> Result<(), String> {
+        self.package_id.check()?;
+        self.version.check()?;
+        self.manifest_digest.check()?;
+        self.contribution_id.check()?;
+        self.directory.check()?;
+        crate::protocol::rules::record(
+            "EvalSuitePackage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuiteRecord {
+    pub id: Id,
+    pub name: Label,
+    pub origin: EvalSuiteOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<RegisteredPath>,
+    pub revision: Revision,
+    pub latest_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_revision: Option<Revision>,
+    pub state: InstructionState,
+    pub approved: bool,
+    pub content_digest: Digest,
+    pub documentation: ArtifactRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<Text>,
+    pub measures: Items<EvalSubjectRef>,
+    pub checks: Items<EvalDeterministicCheck>,
+    pub resources: Items<EvalSuiteResource>,
+    pub exceptions: Items<EvalAcceptedException>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<ActorId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<Content>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_outcome: Option<ApprovalState>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "EvalSuitePackage", extend("x-since" = 38))]
+    pub package_origin: Option<EvalSuitePackage>,
+}
+impl Check for EvalSuiteRecord {
+    fn check(&self) -> Result<(), String> {
+        self.id.check()?;
+        self.name.check()?;
+        self.origin.check()?;
+        self.location.check()?;
+        self.revision.check()?;
+        self.latest_revision.check()?;
+        self.active_revision.check()?;
+        self.state.check()?;
+        self.approved.check()?;
+        self.content_digest.check()?;
+        self.documentation.check()?;
+        self.description.check()?;
+        self.measures.check()?;
+        self.checks.check()?;
+        self.resources.check()?;
+        self.exceptions.check()?;
+        self.author.check()?;
+        self.rationale.check()?;
+        self.approval_outcome.check()?;
+        self.package_origin.check()?;
+        crate::protocol::rules::record(
+            "EvalSuiteRecord",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSuiteRecord {
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 38 {
+            self.package_origin = None;
+        }
+        self.origin.retain_revision(revision);
+        self.measures.retain_revision(revision);
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.origin.check_revision(revision)?;
+        self.measures.check_revision(revision)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvalSuitePage {
+    pub items: Rows<EvalSuiteRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+}
+impl Check for EvalSuitePage {
+    fn check(&self) -> Result<(), String> {
+        self.items.check()?;
+        self.next_cursor.check()?;
+        crate::protocol::rules::record(
+            "EvalSuitePage",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
+    }
+}
+
+impl Revisioned for EvalSuitePage {
+    fn retain_revision(&mut self, revision: u32) {
+        self.items.retain_revision(revision);
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.items.check_revision(revision)?;
         Ok(())
     }
 }

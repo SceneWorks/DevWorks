@@ -46,6 +46,7 @@ impl ConventionService {
         owner: &StoredConvention,
         reference: &ArtifactRef,
         text: Option<bool>,
+        resource_id: Option<&crate::protocol::Id>,
     ) -> Result<SourceCapture, Failure> {
         if text.is_some() && reference.byte_length.get() as u64 > model::MAX_MARKDOWN_BYTES {
             return Err(invalid("convention_source_size"));
@@ -125,6 +126,27 @@ impl ConventionService {
                         }
                         before = rows.last().map(|r| r.revision);
                         for prior in rows {
+                            if let Some(id) = resource_id
+                                && let Some(resource) = read.conventions().convention_resource(
+                                    &owner.id,
+                                    id,
+                                    Some(prior.revision),
+                                    &scoped.readable,
+                                )?
+                                && resource.lifecycle != "Deleted"
+                                && same(Some(&resource.content_ref), reference)
+                            {
+                                return Ok((
+                                    self.artifacts.resolve_convention_source(
+                                        read,
+                                        ctx,
+                                        Some(&owner_scope),
+                                        &prior,
+                                        ConventionSourceSelection::Resource(&resource),
+                                    )?,
+                                    false,
+                                ));
+                            }
                             let selection = if same(prior.content_ref.as_ref(), reference) {
                                 Some(ConventionSourceSelection::Markdown)
                             } else if same(prior.raw_content_ref.as_ref(), reference) {
@@ -221,20 +243,28 @@ impl ConventionService {
                 input.scope.as_ref(),
             ))
         })??;
-        let mut sources = vec![self.capture(ctx, env, &owner, &input.content, Some(true))?];
+        let mut sources = vec![self.capture(ctx, env, &owner, &input.content, Some(true), None)?];
         if let Some(ConventionRawChange::Set { content }) = input.raw_content.as_ref() {
-            sources.push(self.capture(ctx, env, &owner, content, Some(false))?);
+            sources.push(self.capture(ctx, env, &owner, content, Some(false), None)?);
         }
         if let Some(changes) = input.resources.as_ref() {
             for change in &changes.0 {
                 match change {
                     ConventionResourceChange::Attach { content, .. } => {
-                        sources.push(self.capture(ctx, env, &owner, content, None)?)
+                        sources.push(self.capture(ctx, env, &owner, content, None, None)?)
                     }
                     ConventionResourceChange::Update {
                         content: Some(content),
+                        resource_id,
                         ..
-                    } => sources.push(self.capture(ctx, env, &owner, content, None)?),
+                    } => sources.push(self.capture(
+                        ctx,
+                        env,
+                        &owner,
+                        content,
+                        None,
+                        Some(resource_id),
+                    )?),
                     _ => {}
                 }
             }

@@ -3,16 +3,18 @@
 
 //! Selected-operation inputs for the `evals` family (owner: EvaluationService).
 //!
-//! Scoped recorded-session grading with immutable supplied measurement and bounded report reads; no inference, measurement activation or work/repository/Knowledge mutation
+//! Recorded grading is scoped and uses immutable measurement. Live suite runs use the internal router, attribute usage, and observe the applicable spending limit. Native scheduled runs report usage without a spending limit. People approve exact suite drafts and accept exceptions.
 //!
 //! Domain-envelope inputs are the `/body` members other than the `kind` discriminator; the
 //! registry decodes a body only into the input of the operation and mode the host selected.
 //! Specialized envelopes keep their recorded candidate shape and selector.
-use crate::protocol::Id;
+use crate::protocol::data::DataScope;
+use crate::protocol::provider::{ArtifactRef, Digest};
 #[allow(unused_imports)]
 use crate::protocol::records::*;
 #[allow(unused_imports)]
 use crate::protocol::support::*;
+use crate::protocol::{AssignmentId, Counter, Id, ProjectId, Revision};
 use crate::registry::Mode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,456 @@ impl Revisioned for ResultsInput {
     fn retain_revision(&mut self, _: u32) {}
 }
 
+/// `evals.suites` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuitesInput {
+    pub page: PageRequest,
+}
+impl Check for SuitesInput {
+    fn check(&self) -> Result<(), String> {
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuitesInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteInput {
+    pub suite_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+impl Check for SuiteInput {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.revision.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_history` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteHistoryInput {
+    pub suite_id: Id,
+    pub page: PageRequest,
+}
+impl Check for SuiteHistoryInput {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteHistoryInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.draft_suite` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DraftSuiteInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<Revision>,
+    pub name: Label,
+    pub documentation: ArtifactRef,
+    pub measures: NonEmpty<EvalSubjectRef>,
+    pub checks: NonEmpty<EvalDeterministicCheck>,
+    pub resources: Items<EvalSuiteResourceInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<Content>,
+}
+impl Check for DraftSuiteInput {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.expected_revision.check()?;
+        self.name.check()?;
+        self.documentation.check()?;
+        self.measures.check()?;
+        self.checks.check()?;
+        self.resources.check()?;
+        self.rationale.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for DraftSuiteInput {
+    fn retain_revision(&mut self, revision: u32) {
+        self.measures.retain_revision(revision);
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.measures.check_revision(revision)?;
+        Ok(())
+    }
+}
+
+/// `evals.propose_suite` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProposeSuiteInput {
+    pub suite_id: Id,
+    pub expected_revision: Revision,
+    pub content_digest: Digest,
+}
+impl Check for ProposeSuiteInput {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.expected_revision.check()?;
+        self.content_digest.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for ProposeSuiteInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.activate_suite` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActivateSuiteInput {
+    pub suite_id: Id,
+    pub expected_revision: Revision,
+    pub target_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<Id>,
+}
+impl Check for ActivateSuiteInput {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.expected_revision.check()?;
+        self.target_revision.check()?;
+        self.proposal_id.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for ActivateSuiteInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.accept_exception` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcceptExceptionInput {
+    pub suite_id: Id,
+    pub expected_revision: Revision,
+    pub check_id: Id,
+    pub matched_instance: EvalStepSource,
+    pub reason: Content,
+}
+impl Check for AcceptExceptionInput {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.expected_revision.check()?;
+        self.check_id.check()?;
+        self.matched_instance.check()?;
+        self.reason.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for AcceptExceptionInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.grade_mcp_command` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GradeMcpCommandInput {
+    pub project_id: ProjectId,
+    pub command_id: Id,
+    pub suite: EvalSuiteSnapshot,
+}
+impl Check for GradeMcpCommandInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.command_id.check()?;
+        self.suite.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for GradeMcpCommandInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.mcp_results` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpResultsInput {
+    pub project_id: ProjectId,
+    pub command_id: Id,
+    pub page: PageRequest,
+}
+impl Check for McpResultsInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.command_id.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for McpResultsInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_results` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteResultsInput {
+    pub suite_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_revision: Option<Revision>,
+    pub page: PageRequest,
+}
+impl Check for SuiteResultsInput {
+    fn check(&self) -> Result<(), String> {
+        self.suite_id.check()?;
+        self.project_id.check()?;
+        self.suite_revision.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteResultsInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_run_evidence` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunEvidenceInput {
+    pub project_id: ProjectId,
+    pub run_id: Id,
+    pub evidence_kind: EvalSuiteEvidenceKind,
+    pub evidence_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_index: Option<Counter>,
+}
+impl Check for SuiteRunEvidenceInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.run_id.check()?;
+        self.evidence_kind.check()?;
+        self.evidence_id.check()?;
+        self.instance_index.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunEvidenceInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_run_history` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunHistoryInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_revision: Option<Revision>,
+    pub page: PageRequest,
+}
+impl Check for SuiteRunHistoryInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunHistoryInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_run_policy` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunPolicyInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+}
+impl Check for SuiteRunPolicyInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunPolicyInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_run_estimate` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunEstimateInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub suite_revision: Revision,
+    pub model_id: Id,
+    pub repetitions: Counter,
+    pub max_tokens: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_micro_usd: Option<Counter>,
+}
+impl Check for SuiteRunEstimateInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.model_id.check()?;
+        self.repetitions.check()?;
+        self.max_tokens.check()?;
+        self.limit_micro_usd.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunEstimateInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.start_suite_run` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartSuiteRunInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub suite_revision: Revision,
+    pub model_id: Id,
+    pub repetitions: Counter,
+    pub max_tokens: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_micro_usd: Option<Counter>,
+    pub expected_estimate: Digest,
+}
+impl Check for StartSuiteRunInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.model_id.check()?;
+        self.repetitions.check()?;
+        self.max_tokens.check()?;
+        self.limit_micro_usd.check()?;
+        self.expected_estimate.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for StartSuiteRunInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.suite_run` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SuiteRunInput {
+    pub project_id: ProjectId,
+    pub run_id: Id,
+}
+impl Check for SuiteRunInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.run_id.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SuiteRunInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.schedule_suite_run` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleSuiteRunInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub suite_revision: Revision,
+    pub model_id: Id,
+    pub repetitions: Counter,
+    pub max_tokens: Counter,
+}
+impl Check for ScheduleSuiteRunInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.suite_revision.check()?;
+        self.model_id.check()?;
+        self.repetitions.check()?;
+        self.max_tokens.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for ScheduleSuiteRunInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.configure_suite_runs` Command input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigureSuiteRunsInput {
+    pub project_id: ProjectId,
+    pub suite_id: Id,
+    pub expected_revision: Revision,
+    pub enabled: bool,
+    pub auto_run_proposals: bool,
+    pub model_id: Id,
+    pub repetitions: Counter,
+    pub max_tokens: Counter,
+    pub limit_micro_usd: Counter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_assignment_id: Option<AssignmentId>,
+}
+impl Check for ConfigureSuiteRunsInput {
+    fn check(&self) -> Result<(), String> {
+        self.project_id.check()?;
+        self.suite_id.check()?;
+        self.expected_revision.check()?;
+        self.enabled.check()?;
+        self.auto_run_proposals.check()?;
+        self.model_id.check()?;
+        self.repetitions.check()?;
+        self.max_tokens.check()?;
+        self.limit_micro_usd.check()?;
+        self.managed_assignment_id.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for ConfigureSuiteRunsInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
+/// `evals.skill_delivery_report` Query input.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillDeliveryReportInput {
+    pub scope: DataScope,
+    pub start_ms: Counter,
+    pub end_ms: Counter,
+    pub page: PageRequest,
+}
+impl Check for SkillDeliveryReportInput {
+    fn check(&self) -> Result<(), String> {
+        self.scope.check()?;
+        self.start_ms.check()?;
+        self.end_ms.check()?;
+        self.page.check()?;
+        Ok(())
+    }
+}
+impl Revisioned for SkillDeliveryReportInput {
+    fn retain_revision(&mut self, _: u32) {}
+}
+
 /// An admitted input of the `evals` family, built only for the selected operation and mode.
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -60,18 +512,94 @@ pub enum Input {
     Grade(GradeInput),
     /// `evals.results` (Query).
     Results(ResultsInput),
+    /// `evals.suites` (Query).
+    Suites(SuitesInput),
+    /// `evals.suite` (Query).
+    Suite(SuiteInput),
+    /// `evals.suite_history` (Query).
+    SuiteHistory(SuiteHistoryInput),
+    /// `evals.draft_suite` (Command).
+    DraftSuite(DraftSuiteInput),
+    /// `evals.propose_suite` (Command).
+    ProposeSuite(ProposeSuiteInput),
+    /// `evals.activate_suite` (Command).
+    ActivateSuite(ActivateSuiteInput),
+    /// `evals.accept_exception` (Command).
+    AcceptException(AcceptExceptionInput),
+    /// `evals.grade_mcp_command` (Command).
+    GradeMcpCommand(GradeMcpCommandInput),
+    /// `evals.mcp_results` (Query).
+    McpResults(McpResultsInput),
+    /// `evals.suite_results` (Query).
+    SuiteResults(SuiteResultsInput),
+    /// `evals.suite_run_evidence` (Query).
+    SuiteRunEvidence(SuiteRunEvidenceInput),
+    /// `evals.suite_run_history` (Query).
+    SuiteRunHistory(SuiteRunHistoryInput),
+    /// `evals.suite_run_policy` (Query).
+    SuiteRunPolicy(SuiteRunPolicyInput),
+    /// `evals.suite_run_estimate` (Query).
+    SuiteRunEstimate(SuiteRunEstimateInput),
+    /// `evals.start_suite_run` (Command).
+    StartSuiteRun(StartSuiteRunInput),
+    /// `evals.suite_run` (Query).
+    SuiteRun(SuiteRunInput),
+    /// `evals.schedule_suite_run` (Command).
+    ScheduleSuiteRun(ScheduleSuiteRunInput),
+    /// `evals.configure_suite_runs` (Command).
+    ConfigureSuiteRuns(ConfigureSuiteRunsInput),
+    /// `evals.skill_delivery_report` (Query).
+    SkillDeliveryReport(SkillDeliveryReportInput),
 }
 impl Input {
     pub fn operation(&self) -> &'static str {
         match self {
             Self::Grade(_) => "evals.grade",
             Self::Results(_) => "evals.results",
+            Self::Suites(_) => "evals.suites",
+            Self::Suite(_) => "evals.suite",
+            Self::SuiteHistory(_) => "evals.suite_history",
+            Self::DraftSuite(_) => "evals.draft_suite",
+            Self::ProposeSuite(_) => "evals.propose_suite",
+            Self::ActivateSuite(_) => "evals.activate_suite",
+            Self::AcceptException(_) => "evals.accept_exception",
+            Self::GradeMcpCommand(_) => "evals.grade_mcp_command",
+            Self::McpResults(_) => "evals.mcp_results",
+            Self::SuiteResults(_) => "evals.suite_results",
+            Self::SuiteRunEvidence(_) => "evals.suite_run_evidence",
+            Self::SuiteRunHistory(_) => "evals.suite_run_history",
+            Self::SuiteRunPolicy(_) => "evals.suite_run_policy",
+            Self::SuiteRunEstimate(_) => "evals.suite_run_estimate",
+            Self::StartSuiteRun(_) => "evals.start_suite_run",
+            Self::SuiteRun(_) => "evals.suite_run",
+            Self::ScheduleSuiteRun(_) => "evals.schedule_suite_run",
+            Self::ConfigureSuiteRuns(_) => "evals.configure_suite_runs",
+            Self::SkillDeliveryReport(_) => "evals.skill_delivery_report",
         }
     }
     pub fn mode(&self) -> Mode {
         match self {
             Self::Grade(_) => Mode::Command,
             Self::Results(_) => Mode::Query,
+            Self::Suites(_) => Mode::Query,
+            Self::Suite(_) => Mode::Query,
+            Self::SuiteHistory(_) => Mode::Query,
+            Self::DraftSuite(_) => Mode::Command,
+            Self::ProposeSuite(_) => Mode::Command,
+            Self::ActivateSuite(_) => Mode::Command,
+            Self::AcceptException(_) => Mode::Command,
+            Self::GradeMcpCommand(_) => Mode::Command,
+            Self::McpResults(_) => Mode::Query,
+            Self::SuiteResults(_) => Mode::Query,
+            Self::SuiteRunEvidence(_) => Mode::Query,
+            Self::SuiteRunHistory(_) => Mode::Query,
+            Self::SuiteRunPolicy(_) => Mode::Query,
+            Self::SuiteRunEstimate(_) => Mode::Query,
+            Self::StartSuiteRun(_) => Mode::Command,
+            Self::SuiteRun(_) => Mode::Query,
+            Self::ScheduleSuiteRun(_) => Mode::Command,
+            Self::ConfigureSuiteRuns(_) => Mode::Command,
+            Self::SkillDeliveryReport(_) => Mode::Query,
         }
     }
     /// The `/body` members of this input, without the `kind` discriminator.
@@ -79,6 +607,25 @@ impl Input {
         match self {
             Self::Grade(i) => serde_json::to_value(i),
             Self::Results(i) => serde_json::to_value(i),
+            Self::Suites(i) => serde_json::to_value(i),
+            Self::Suite(i) => serde_json::to_value(i),
+            Self::SuiteHistory(i) => serde_json::to_value(i),
+            Self::DraftSuite(i) => serde_json::to_value(i),
+            Self::ProposeSuite(i) => serde_json::to_value(i),
+            Self::ActivateSuite(i) => serde_json::to_value(i),
+            Self::AcceptException(i) => serde_json::to_value(i),
+            Self::GradeMcpCommand(i) => serde_json::to_value(i),
+            Self::McpResults(i) => serde_json::to_value(i),
+            Self::SuiteResults(i) => serde_json::to_value(i),
+            Self::SuiteRunEvidence(i) => serde_json::to_value(i),
+            Self::SuiteRunHistory(i) => serde_json::to_value(i),
+            Self::SuiteRunPolicy(i) => serde_json::to_value(i),
+            Self::SuiteRunEstimate(i) => serde_json::to_value(i),
+            Self::StartSuiteRun(i) => serde_json::to_value(i),
+            Self::SuiteRun(i) => serde_json::to_value(i),
+            Self::ScheduleSuiteRun(i) => serde_json::to_value(i),
+            Self::ConfigureSuiteRuns(i) => serde_json::to_value(i),
+            Self::SkillDeliveryReport(i) => serde_json::to_value(i),
         }
     }
 }

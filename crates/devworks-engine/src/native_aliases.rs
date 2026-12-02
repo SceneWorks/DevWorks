@@ -1,4 +1,4 @@
-//! Retained analysis tools translate arguments into the same authorized native reads as the UI.
+//! Provider aliases compose selected native operations under the caller’s existing authority.
 use crate::{tool_turn::frame_as, turn_engine::TurnEngine};
 use devworks_core::{
     context::InvocationContext,
@@ -115,23 +115,42 @@ const ALIASES: &[Alias] = &[
     },
 ];
 
+const DRAFT: Alias = Alias {
+    name: "draft_eval_improvements",
+    operations: &["evals.results", "evals.mcp_results", "knowledge.record"],
+    fields: &[],
+    required: &[],
+};
+const DRAFT_CAPABILITY: &str = "devworks-evals/draft_eval_improvements";
+
 pub(crate) fn selected(builtins: &[ToolSchema]) -> impl Iterator<Item = Alias> + '_ {
-    ALIASES.iter().copied().filter(|alias| {
-        alias.operations().iter().all(|op| {
+    ALIASES.iter().copied().chain([DRAFT]).filter(|alias| {
+        alias.selected(|operation, mode| {
             builtins.iter().any(|tool| {
                 crate::providers::schemas::builtin_operation(tool.capability_id.as_str())
-                    .is_some_and(|(name, mode)| name == *op && mode == Some(Mode::Query))
+                    == Some((operation, Some(mode)))
             })
         })
     })
 }
 
 impl Alias {
+    pub(crate) fn selected(self, has: impl Fn(&str, Mode) -> bool) -> bool {
+        if self.name == DRAFT.name {
+            has("knowledge.record", Mode::Command)
+                && (has("evals.results", Mode::Query) || has("evals.mcp_results", Mode::Query))
+        } else {
+            self.operations.iter().all(|op| has(op, Mode::Query))
+        }
+    }
     pub(crate) fn operations(self) -> &'static [&'static str] {
         self.operations
     }
 
     pub(crate) fn document(self) -> Value {
+        if self.name == DRAFT.name {
+            return crate::evals::failures::draft_tool_schema();
+        }
         let mut properties = serde_json::Map::new();
         for &field in self.fields {
             let value = match field {
@@ -164,7 +183,11 @@ impl Alias {
         let document = self.document();
         let bytes = devworks_core::jcs::canonicalize(&document)
             .map_err(|_| ProviderError::MaterialUnavailable)?;
-        let name = format!("{NAMESPACE}{}", self.name);
+        let name = if self.name == DRAFT.name {
+            DRAFT_CAPABILITY.into()
+        } else {
+            format!("{NAMESPACE}{}", self.name)
+        };
         Ok(ToolSchema {
             wire_name: self.name.into(),
             capability_id: QualifiedId::try_from(name.clone())
@@ -181,6 +204,9 @@ impl Alias {
     }
 
     pub(crate) fn from_capability(id: &str) -> Option<Self> {
+        if id == DRAFT_CAPABILITY {
+            return Some(DRAFT);
+        }
         let name = id.strip_prefix(NAMESPACE)?;
         ALIASES.iter().copied().find(|alias| alias.name == name)
     }
@@ -196,6 +222,9 @@ impl Alias {
         options: &ReadOptions,
         args: &Value,
     ) -> Result<Value, StorageError> {
+        if self.name == DRAFT.name {
+            return crate::evals::failures::dispatch_drafts(engine, ctx, args);
+        }
         let reader = Reader {
             engine,
             ctx,

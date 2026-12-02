@@ -49,6 +49,7 @@ mod instructions;
 mod jobs;
 mod knowledge;
 mod maintenance;
+pub mod managed_profiles;
 mod migrations;
 mod notification_delivery;
 mod packages;
@@ -126,6 +127,8 @@ pub struct SqliteConfig {
     pub workspace_archives: Option<Arc<crate::fs::workspace_archive::NativeWorkspaceArchives>>,
     /// Signed update startup must verify the exact stopped-store witness before any writes.
     pub app_update: Option<devworks_core::ports::update::InstallApproval>,
+    /// Executable digest supplied by the trusted desktop composition.
+    pub running_image: Option<devworks_core::protocol::provider::Digest>,
     /// Size of the query-only read connection pool.
     pub read_connections: usize,
     /// Bound of each writer mailbox (per priority class).
@@ -222,6 +225,7 @@ impl SqliteConfig {
             clock,
             ids,
             host_actor,
+            running_image: None,
             app_build: concat!("devworks-adapters/", env!("CARGO_PKG_VERSION")).to_owned(),
             read_connections: 4,
             mailbox_capacity: 64,
@@ -319,6 +323,7 @@ pub struct SqliteStore {
     writer: Option<WriterHandle>,
     readers: ReadPool,
     info: StoreInfo,
+    running_image: Option<devworks_core::protocol::provider::Digest>,
     runtime: RuntimeIdentity,
     clock: Arc<dyn Clock>,
     build_schema_version: i64,
@@ -423,6 +428,7 @@ impl SqliteStore {
                     writer_conn,
                     lock,
                     WriterConfig {
+                        running_image: config.running_image.clone(),
                         capacity: config.mailbox_capacity,
                         bulk_share: config.bulk_share,
                         clock: config.clock.clone(),
@@ -442,6 +448,7 @@ impl SqliteStore {
                 wait: config.read_wait,
             },
             info,
+            running_image: config.running_image,
             runtime,
             clock: config.clock,
             build_schema_version: migrations.last().map_or(0, |m| m.version),
@@ -670,6 +677,7 @@ impl ApplicationStore for SqliteStore {
                 conn,
                 stamp,
                 host_actor: &self.info.host_actor,
+                running_image: self.running_image.as_ref(),
             };
             let pages = self.work_probe.as_ref().map(|_| page_fetches(conn));
             work(&snapshot)?;

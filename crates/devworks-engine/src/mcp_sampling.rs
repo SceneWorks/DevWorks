@@ -57,12 +57,18 @@ pub struct McpSampling {
     router: Arc<InferenceRouter>,
     /// Who asked: an MCP server's sampling, or a package's brokered inference.
     origin: Origin,
+    evaluation_route: Option<devworks_core::services::router::AuxiliaryRoute>,
+    evaluation_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
 }
 
 /// Who a routed text inference during a tool call answers.
 #[derive(Clone)]
 enum Origin {
     Mcp,
+    Evaluation {
+        request: Id,
+        model: Id,
+    },
     Analysis {
         request: Id,
     },
@@ -74,6 +80,13 @@ enum Origin {
 
 fn unavailable(reason: &'static str) -> impl Fn(StorageError) -> SamplingRefusal {
     move |_| SamplingRefusal::Failed(reason)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputBudget {
+    Requested,
+    NativeClassifier,
+    ManagedTrial,
 }
 
 impl McpSampling {
@@ -89,6 +102,8 @@ impl McpSampling {
             providers,
             router,
             origin: Origin::Mcp,
+            evaluation_route: None,
+            evaluation_custody: None,
         }
     }
 
@@ -107,6 +122,29 @@ impl McpSampling {
         }
     }
 
+    /// Native evaluation requests name one exact catalog model and use the owning suite
+    /// operation's grant. Each request gets an independent context and an accounted identity.
+    pub fn for_evaluation(
+        store: Arc<dyn ApplicationStore>,
+        artifacts: Arc<ArtifactService>,
+        providers: Arc<NativeProviders>,
+        router: Arc<InferenceRouter>,
+        request: Id,
+        model: Id,
+    ) -> Self {
+        Self {
+            origin: Origin::Evaluation { request, model },
+            ..Self::new(store, artifacts, providers, router)
+        }
+    }
+
+    pub(crate) fn with_evaluation_route(
+        mut self,
+        route: Option<devworks_core::services::router::AuxiliaryRoute>,
+    ) -> Self {
+        self.evaluation_route = route;
+        self
+    }
     pub(crate) fn for_analysis(
         store: Arc<dyn ApplicationStore>,
         artifacts: Arc<ArtifactService>,
@@ -139,7 +177,7 @@ impl McpSampling {
     pub fn identity(&self, grant: &SamplingGrant, ordinal: u8) -> Id {
         match &self.origin {
             Origin::Mcp => Self::request_id(grant, ordinal),
-            Origin::Analysis { request } => request.clone(),
+            Origin::Analysis { request } | Origin::Evaluation { request, .. } => request.clone(),
             Origin::Package { action_key } => {
                 let digest = sha256_hex(
                     format!(
@@ -154,6 +192,14 @@ impl McpSampling {
         }
     }
 
+    pub(crate) fn with_evaluation_custody(
+        mut self,
+        custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+    ) -> Self {
+        self.evaluation_custody = custody;
+        self
+    }
+
     /// Whether the invocation is a person's or an event handler's (run as a person), not an
     /// agent's tool call.
     fn host_run(ctx: &devworks_core::context::InvocationContext) -> bool {
@@ -164,6 +210,7 @@ impl McpSampling {
         match self.origin {
             Origin::Mcp => INSTRUCTIONS,
             Origin::Package { .. } => PACKAGE_INSTRUCTIONS,
+            Origin::Evaluation { .. } => "Follow the evaluation instructions. You have no tools.",
             Origin::Analysis { .. } => {
                 "Return structured evidence only. This request has no tools."
             }
@@ -191,6 +238,23 @@ impl McpSampling {
         call: &SamplingCall,
         cancel: Option<Cancellation>,
     ) -> Result<SampledText, SamplingRefusal> {
+        let (sample, _, _) = self.sample_with_attempt(grant, call, cancel).await?;
+        Ok(sample)
+    }
+
+    pub(crate) async fn sample_with_attempt(
+        &self,
+        grant: &SamplingGrant,
+        call: &SamplingCall,
+        cancel: Option<Cancellation>,
+    ) -> Result<
+        (
+            SampledText,
+            Option<devworks_core::protocol::AttemptId>,
+            devworks_core::protocol::provider::NativeBinding,
+        ),
+        SamplingRefusal,
+    > {
         let request_id = self.identity(grant, call.ordinal);
         let recorded = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
             Ok(read.router().route_request(&request_id)?.is_some())
@@ -201,7 +265,20 @@ impl McpSampling {
                 .providers
                 .recorded_result(&request_id, &request_id)
                 .map_err(unavailable("sampling journal unavailable"))?;
-            if !self.same_material(grant, call, result.source_context.as_ref()) {
+            if matches!(&self.origin, Origin::Evaluation { model, .. }
+                if result.binding.as_ref().is_none_or(|binding| &binding.model_id != model))
+                || self.evaluation_route.as_ref().is_some_and(|route| {
+                    result.binding.as_ref().is_none_or(|binding| {
+                        binding.connection_id != route.connection_id
+                            || serde_json::to_value(&binding.endpoint_profile)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .as_deref()
+                                != Some(&route.endpoint_profile)
+                    })
+                })
+                || !self.same_material(grant, call, result.source_context.as_ref())
+            {
                 return Err(SamplingRefusal::Failed(
                     "a different sampling request was already recorded",
                 ));
@@ -210,7 +287,7 @@ impl McpSampling {
         } else {
             let invocation = self.plan(grant, call)?;
             self.providers
-                .produce_cancellable(invocation, cancel)
+                .produce_with_custody(invocation, cancel, self.evaluation_custody.clone())
                 .await
                 .map_err(unavailable("routed sampling inference was refused"))?
                 .result
@@ -238,17 +315,26 @@ impl McpSampling {
                 MAX_RESULT_BYTES,
             )
             .map_err(|_| SamplingRefusal::Failed("sampled text is unavailable"))?;
-        Ok(SampledText {
-            model: binding.model_id.as_str().into(),
-            text: String::from_utf8(bytes)
-                .map_err(|_| SamplingRefusal::Failed("sampled text is not UTF-8"))?,
-            truncated,
-        })
+        Ok((
+            SampledText {
+                model: binding.model_id.as_str().into(),
+                text: String::from_utf8(bytes)
+                    .map_err(|_| SamplingRefusal::Failed("sampled text is not UTF-8"))?,
+                truncated,
+            },
+            produced.attempt_id,
+            binding.clone(),
+        ))
     }
 
     /// The session's current pin when the router still finds it eligible. A session without a
     /// routed pin has no model to sample with.
-    fn route(&self, grant: &SamplingGrant, call: &SamplingCall) -> Result<Route, SamplingRefusal> {
+    fn route(
+        &self,
+        grant: &SamplingGrant,
+        call: &SamplingCall,
+        budget: OutputBudget,
+    ) -> Result<Route, SamplingRefusal> {
         let ctx = &grant.context;
         let session_id = ctx.session_id().ok_or(SamplingRefusal::Unauthorized(
             "sampling needs an agent session",
@@ -258,7 +344,18 @@ impl McpSampling {
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
             // A package invocation of a person or an event handler has no session pin: it routes
             // through the default pool and is admitted without a pin fence.
-            let (intent, pin) = if host_run {
+            let evaluation = matches!(self.origin, Origin::Evaluation { .. });
+            let (intent, pin) = if let Origin::Evaluation { model, .. } = &self.origin {
+                if !host_run {
+                    return Ok(Err("evaluation requires the suite owner grant"));
+                }
+                (
+                    RouteIntent::Model {
+                        model_id: model.clone(),
+                    },
+                    None,
+                )
+            } else if host_run {
                 (
                     RouteIntent::Tier {
                         tier: HOST_RUN_TIER,
@@ -271,16 +368,22 @@ impl McpSampling {
                 };
                 (choice_of(&pin)?.intent, Some(pin))
             };
-            let route = self.router.route_auxiliary(
-                read,
-                &AuxiliaryRequest {
-                    purpose: Purpose::Enrichment,
-                    session_id: Some(session_id.clone()),
-                    intent: intent.clone(),
-                    effort: EffortName::Default,
-                    required_capabilities: vec![],
-                },
-            )?;
+            // A hypothetical tier has already passed the native router's full pool assessment.
+            // Normal attempt admission independently checks the selected model and connection.
+            let route = if let Some(frozen) = &self.evaluation_route {
+                Ok(frozen.clone())
+            } else {
+                self.router.route_auxiliary(
+                    read,
+                    &AuxiliaryRequest {
+                        purpose: Purpose::Enrichment,
+                        session_id: (!evaluation).then(|| session_id.clone()),
+                        intent: intent.clone(),
+                        effort: EffortName::Default,
+                        required_capabilities: vec![],
+                    },
+                )?
+            };
             let Ok(route) = route.map_err(|_| ()).and_then(|route| {
                 (route.pin_id == pin.as_ref().map(|pin| pin.pin_id.clone()))
                     .then_some(route)
@@ -290,7 +393,9 @@ impl McpSampling {
             };
             // The subscription Responses endpoint accepts no output limit, so it could exceed
             // the requested maxTokens and the attempt's reservation.
-            if route.endpoint_profile == "CodexSubscriptionResponses" {
+            if budget == OutputBudget::Requested
+                && route.endpoint_profile == "CodexSubscriptionResponses"
+            {
                 return Ok(Err("the routed model cannot enforce maxTokens"));
             }
             let model = read
@@ -300,7 +405,20 @@ impl McpSampling {
             let headroom = model
                 .context_tokens
                 .map_or(i64::from(MAX_OUTPUT_TOKENS), |window| (window / 4).max(1));
-            if i64::from(call.max_tokens) > headroom.min(i64::from(MAX_OUTPUT_TOKENS)) {
+            let max = if budget == OutputBudget::ManagedTrial {
+                crate::agent_turns::output_headroom(model.context_tokens)
+            } else {
+                headroom.min(i64::from(MAX_OUTPUT_TOKENS))
+            };
+            if budget == OutputBudget::ManagedTrial
+                && route.endpoint_profile == "CodexSubscriptionResponses"
+                && i64::from(call.max_tokens) != max
+            {
+                return Ok(Err(
+                    "native subscription reservation is not covered by the managed trial",
+                ));
+            }
+            if i64::from(call.max_tokens) > max {
                 return Ok(Err("maxTokens exceeds the routed model's output headroom"));
             }
             let Ok(owner) = auxiliary::ownership(read, &info, ctx) else {
@@ -333,7 +451,15 @@ impl McpSampling {
                 processing_region: None,
                 required_modalities: vec!["Text".into()],
             };
+            let output_headroom = if budget == OutputBudget::NativeClassifier
+                && route.endpoint_profile == "CodexSubscriptionResponses"
+            {
+                crate::agent_turns::output_headroom(model.context_tokens)
+            } else {
+                i64::from(call.max_tokens)
+            };
             Ok(Ok(Route {
+                output_headroom,
                 quote: CatalogPriceResolver.quote(read, &query)?,
                 price_generation: read.usage().price_revision()?,
                 override_revision: read.usage().price_override_revision(&route.model_id)?,
@@ -360,11 +486,7 @@ impl McpSampling {
         grant: &SamplingGrant,
         call: &SamplingCall,
     ) -> Result<NativeInvocation, SamplingRefusal> {
-        let ctx = &grant.context;
-        let session_id = ctx.session_id().ok_or(SamplingRefusal::Unauthorized(
-            "sampling needs an agent session",
-        ))?;
-        let route = self.route(grant, call)?;
+        let route = self.route(grant, call, OutputBudget::Requested)?;
         // Temperature and stop sequences are hints the client may omit. They are sent only to a
         // model whose host registration qualifies them; otherwise encoding would refuse them.
         let qualified = self
@@ -378,6 +500,15 @@ impl McpSampling {
                     && format!("{:?}", caps.binding.endpoint_profile)
                         == route.query.endpoint_profile
             });
+        if matches!(self.origin, Origin::Evaluation { .. })
+            && ((call.temperature.is_some() && !qualified.is_some_and(|c| c.sampling.supported()))
+                || (!call.stop_sequences.is_empty()
+                    && !qualified.is_some_and(|c| c.stop.supported())))
+        {
+            return Err(SamplingRefusal::InvalidRequest(
+                "judge settings are unavailable on the requested model",
+            ));
+        }
         let material = context_material(
             self.instructions(),
             call,
@@ -385,6 +516,51 @@ impl McpSampling {
             qualified.is_some_and(|caps| caps.stop.supported()),
         );
         let context = self.publish_context(grant, &material)?;
+        self.invocation(grant, call, route, context)
+    }
+
+    pub(crate) fn managed_invocation(
+        &self,
+        grant: &SamplingGrant,
+        capacity: u32,
+        context: ArtifactRef,
+        classifier: bool,
+    ) -> Result<NativeInvocation, SamplingRefusal> {
+        let call = SamplingCall {
+            ordinal: 1,
+            messages: vec![],
+            system_prompt: None,
+            max_tokens: capacity,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        self.invocation(
+            grant,
+            &call,
+            self.route(
+                grant,
+                &call,
+                if classifier {
+                    OutputBudget::NativeClassifier
+                } else {
+                    OutputBudget::ManagedTrial
+                },
+            )?,
+            context,
+        )
+    }
+
+    fn invocation(
+        &self,
+        grant: &SamplingGrant,
+        call: &SamplingCall,
+        route: Route,
+        context: ArtifactRef,
+    ) -> Result<NativeInvocation, SamplingRefusal> {
+        let ctx = &grant.context;
+        let session_id = ctx.session_id().ok_or(SamplingRefusal::Unauthorized(
+            "sampling needs an agent session",
+        ))?;
         let request_id = self.identity(grant, call.ordinal);
         let revision = |value: i64| {
             Revision::new(value).map_err(|_| SamplingRefusal::Failed("invalid sampling revision"))
@@ -440,7 +616,7 @@ impl McpSampling {
                 context_epoch: Counter::new(route.owner.expected_context_epoch.unwrap_or(0))
                     .map_err(|_| SamplingRefusal::Failed("invalid context epoch"))?,
                 tools: vec![],
-                response_headroom_tokens: revision(i64::from(call.max_tokens))?,
+                response_headroom_tokens: revision(route.output_headroom)?,
                 requires_images: false,
                 requires_parallel_tools: false,
             },
@@ -481,7 +657,7 @@ impl McpSampling {
                 pin: route.pin,
             },
             input_tokens: context.byte_length.get(),
-            output_headroom: i64::from(call.max_tokens),
+            output_headroom: route.output_headroom,
             unit_headroom: vec![],
             expected_context_epoch: route.owner.expected_context_epoch,
             dispatch: route.owner.dispatch,
@@ -494,7 +670,7 @@ impl McpSampling {
             logical,
             category: match self.origin {
                 Origin::Mcp => ReportCategory::Mcp,
-                Origin::Package { .. } => ReportCategory::Other,
+                Origin::Package { .. } | Origin::Evaluation { .. } => ReportCategory::Other,
                 Origin::Analysis { .. } => ReportCategory::RepositoryAnalysis,
             },
             attempt,
@@ -522,14 +698,18 @@ impl McpSampling {
         let Some(source) = source else {
             return false;
         };
-        let fresh = context_material(self.instructions(), call, false, false);
+        let exact = matches!(self.origin, Origin::Evaluation { .. });
+        let fresh = context_material(self.instructions(), call, exact, exact);
         self.artifacts
             .read_exact(self.store.as_ref(), &grant.context, source, 8 * 1024 * 1024)
             .ok()
             .and_then(|(bytes, _)| serde_json::from_slice::<ProviderContext>(&bytes).ok())
             .is_some_and(|stored| {
-                serde_json::to_value((&stored.instructions, &stored.messages)).ok()
-                    == serde_json::to_value((&fresh.instructions, &fresh.messages)).ok()
+                (!exact
+                    || serde_json::to_value(&stored.parameters).ok()
+                        == serde_json::to_value(&fresh.parameters).ok())
+                    && serde_json::to_value((&stored.instructions, &stored.messages)).ok()
+                        == serde_json::to_value((&fresh.instructions, &fresh.messages)).ok()
             })
     }
 
@@ -544,8 +724,20 @@ impl McpSampling {
         let bytes = serde_json::to_vec(material)
             .map_err(|_| SamplingRefusal::InvalidRequest("sampling request is invalid"))?;
         let failed = |_| SamplingRefusal::Failed("sampling context could not be saved");
-        let provenance = json!({"kind":"McpSamplingContext","sessionId":grant.context.session_id(),
-            "toolOperationId":grant.operation_id});
+        let (title, provenance) = match &self.origin {
+            Origin::Evaluation { request, .. } => (
+                "Evaluation context",
+                json!({
+                    "kind":"EvaluationContext","sessionId":grant.context.session_id(),
+                    "suiteOperationId":grant.operation_id,"requestId":request
+                }),
+            ),
+            _ => (
+                "MCP sampling context",
+                json!({"kind":"McpSamplingContext","sessionId":grant.context.session_id(),
+                "toolOperationId":grant.operation_id}),
+            ),
+        };
         let staged = self
             .artifacts
             .stage_host_bytes(self.store.as_ref(), &bytes, provenance.clone())
@@ -559,7 +751,7 @@ impl McpSampling {
                 tx,
                 &pending,
                 HostArtifactPublication {
-                    title: "MCP sampling context",
+                    title,
                     media_type: "application/vnd.devworks.provider-context+json",
                     provenance,
                     scope: ctx
@@ -578,6 +770,7 @@ impl McpSampling {
 }
 
 struct Route {
+    output_headroom: i64,
     query: PriceQuery,
     quote: devworks_core::ports::usage::PriceQuote,
     price_generation: i64,

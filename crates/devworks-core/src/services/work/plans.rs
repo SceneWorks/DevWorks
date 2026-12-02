@@ -350,7 +350,7 @@ struct Planned {
 impl WorkService {
     /// Inserts a feature with its (empty) plan slot and, when given, its pending plan.
     #[allow(clippy::too_many_arguments)]
-    fn insert_feature(
+    pub(crate) fn insert_feature(
         &self,
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,

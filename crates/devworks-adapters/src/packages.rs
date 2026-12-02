@@ -207,6 +207,7 @@ fn kind(c: &Contribution) -> &'static str {
         Contribution::EventHandler { .. } => "EventHandler",
         Contribution::ContextHook { .. } => "ContextHook",
         Contribution::Content { .. } => "Content",
+        Contribution::EvalSuite { .. } => "EvalSuite",
         Contribution::Provider { .. } => "Provider",
         Contribution::NativeUi { .. } => "NativeUi",
     }

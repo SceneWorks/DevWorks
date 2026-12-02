@@ -1,20 +1,20 @@
 {
   "status": "All retained operation inputs and result tags have concrete candidates; not a public API freeze or production runtime coverage",
   "date": "2026-11-24",
-  "catalogSha256": "5961f5dcf366c1bfd169585c8e420cc34dc517ed0509aa35001be13bab59479d",
+  "catalogSha256": "74cc6c94556bd4039ef9cebbbcbaeca9137b60c6a597886c84d019eac96e78bd",
   "familyCount": 50,
-  "operationCount": 398,
-  "concreteInputCandidates": 398,
+  "operationCount": 417,
+  "concreteInputCandidates": 417,
   "domainInputsPending": 0,
   "nativeSurfaceEvidence": {
     "file": "../validation/native-surfaces.json",
     "compositionCommit": "09de7f0e8d443540dcfbb485890356cfe136ba3a",
     "surfaceSourceCommit": "54152931483b4069471d410d614743eb4f1d9f93",
     "counts": {
-      "catalogOperations": 398,
-      "registeredOperations": 394,
-      "operationsWithAgentTools": 355,
-      "selectedAgentModes": 359,
+      "catalogOperations": 417,
+      "registeredOperations": 413,
+      "operationsWithAgentTools": 370,
+      "selectedAgentModes": 374,
       "inboundMcpOperationsQualifiedSeparately": 4
     },
     "analysisToolAliases": [
@@ -26,7 +26,14 @@
       "get_service_clusters",
       "graph_cluster",
       "repository_report"
-    ]
+    ],
+    "evaluationEvidence": {
+      "verifiedCompositionCommit": "27d50e5e5ef09fce5d406367ea67a54ec96216fa",
+      "verifiedCompositionTree": "036cf6013ce837d2a65dc33781a8986518e45f5d",
+      "featureSourceCommit": "50e313a09085638b8968628530f0d4e8787f0ef1",
+      "baseSourceCommit": "bd9c5d27935f40de25b1f86cdf1ddd9bbd4f5a7b",
+      "verification": "Booted the integrated native macOS arm64 desktop with disposable SQLite. Checked registration for all 21 evaluation operations and every mode. Captured selected tool names for bound project worker, feature coordinator and workspace coordinator roles. Mode visibility and permission to apply a command are separate."
+    }
   },
   "families": [
     {
@@ -26309,6 +26316,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 40,
+              "inputSchema": "domain-request.r40.schema.json",
+              "resultSchema": "operation-result.r39.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r39.schema.json",
+              "completionSchema": "operation-completion.r39.schema.json"
             }
           ],
           "authority": "HumanDecision",
@@ -28811,7 +28826,7 @@
     {
       "family": "evals",
       "owner": "EvaluationService",
-      "effectAndAuthority": "Scoped recorded-session grading with immutable supplied measurement and bounded report reads; no inference, measurement activation or work/repository/Knowledge mutation",
+      "effectAndAuthority": "Recorded grading is scoped and uses immutable measurement. Live suite runs use the internal router, attribute usage, and observe the applicable spending limit. Native scheduled runs report usage without a spending limit. People approve exact suite drafts and accept exceptions.",
       "operations": [
         {
           "operation": "evals.grade",
@@ -28928,6 +28943,1424 @@
             "agentTools": {
               "Query": {
                 "wireName": "evals_results_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 37,
+          "operation": "evals.suites",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suites",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suites"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suites"
+          },
+          "resultValueType": "EvalSuitePage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "shapeRevision": 37,
+              "inputSchema": "domain-request.compat23to37.schema.json",
+              "resultSchema": "operation-result.compat23to37.schema.json",
+              "queryReplySchema": "domain-query-reply.compat23to37.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "shapeRevision": 38,
+              "inputSchema": "domain-request.compat34to38.schema.json",
+              "resultSchema": "operation-result.compat34to38.schema.json",
+              "queryReplySchema": "domain-query-reply.compat34to38.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 37,
+              "inputSchema": "domain-request.r37.schema.json",
+              "resultSchema": "operation-result.r37.schema.json",
+              "queryReplySchema": "domain-query-reply.r37.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 38,
+              "inputSchema": "domain-request.r38.schema.json",
+              "resultSchema": "operation-result.r38.schema.json",
+              "queryReplySchema": "domain-query-reply.r38.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "List the workspace's shared and harness eval suites in ID order, each at its active revision (else its latest visible one) with its origin, folder location, active and latest revision, documentation, measured subjects, checks, resources and accepted exceptions. Reads only. Revision 34 includes installed package suites in the caller's scope, with exact version and manifest identity. It selects an active package revision only while its exact package version is eligible.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suites_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 37,
+          "operation": "evals.suite",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite"
+          },
+          "resultValueType": "EvalSuiteRecord",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "shapeRevision": 37,
+              "inputSchema": "domain-request.compat23to37.schema.json",
+              "resultSchema": "operation-result.compat23to37.schema.json",
+              "queryReplySchema": "domain-query-reply.compat23to37.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "shapeRevision": 38,
+              "inputSchema": "domain-request.compat34to38.schema.json",
+              "resultSchema": "operation-result.compat34to38.schema.json",
+              "queryReplySchema": "domain-query-reply.compat34to38.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 37,
+              "inputSchema": "domain-request.r37.schema.json",
+              "resultSchema": "operation-result.r37.schema.json",
+              "queryReplySchema": "domain-query-reply.r37.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 38,
+              "inputSchema": "domain-request.r38.schema.json",
+              "resultSchema": "operation-result.r38.schema.json",
+              "queryReplySchema": "domain-query-reply.r38.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Read one visible suite at a revision (default: its active revision, else its latest visible one). Revision 34 includes package suite identity and bundle-relative location. Earlier callers cannot address package suites.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suite_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 37,
+          "operation": "evals.suite_history",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_history",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_history"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_history"
+          },
+          "resultValueType": "EvalSuitePage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "shapeRevision": 37,
+              "inputSchema": "domain-request.compat23to37.schema.json",
+              "resultSchema": "operation-result.compat23to37.schema.json",
+              "queryReplySchema": "domain-query-reply.compat23to37.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 34,
+              "shapeRevision": 38,
+              "inputSchema": "domain-request.compat34to38.schema.json",
+              "resultSchema": "operation-result.compat34to38.schema.json",
+              "queryReplySchema": "domain-query-reply.compat34to38.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 37,
+              "inputSchema": "domain-request.r37.schema.json",
+              "resultSchema": "operation-result.r37.schema.json",
+              "queryReplySchema": "domain-query-reply.r37.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 38,
+              "inputSchema": "domain-request.r38.schema.json",
+              "resultSchema": "operation-result.r38.schema.json",
+              "queryReplySchema": "domain-query-reply.r38.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Every visible revision of one suite, newest first, with its state, author, rationale and approval outcome. Revisions are immutable. Revision 34 retains exact package provenance for every historical revision. Earlier callers cannot address package suites.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suite_history_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 37,
+          "operation": "evals.draft_suite",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.draft_suite",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.draft_suite"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.draft_suite"
+          },
+          "resultValueType": "EvalSuiteRecord",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "shapeRevision": 37,
+              "inputSchema": "domain-request.compat23to37.schema.json",
+              "resultSchema": "operation-result.compat23to37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat23to37.schema.json",
+              "completionSchema": "operation-completion.compat23to37.schema.json"
+            },
+            {
+              "revision": 34,
+              "shapeRevision": 38,
+              "inputSchema": "domain-request.compat34to38.schema.json",
+              "resultSchema": "operation-result.compat34to38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat34to38.schema.json",
+              "completionSchema": "operation-completion.compat34to38.schema.json"
+            },
+            {
+              "revision": 37,
+              "inputSchema": "domain-request.r37.schema.json",
+              "resultSchema": "operation-result.r37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r37.schema.json",
+              "completionSchema": "operation-completion.r37.schema.json"
+            },
+            {
+              "revision": 38,
+              "inputSchema": "domain-request.r38.schema.json",
+              "resultSchema": "operation-result.r38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r38.schema.json",
+              "completionSchema": "operation-completion.r38.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Write a complete new suite revision: SUITE.md documentation (what it measures, each grader with what it checks and cannot check, how to run it, how to read its results), measured subjects, deterministic checks, and case, grader, rubric, fixture and document resources. A person's save is approved and active at once; an agent's draft takes effect only through its own approved proposal. A shared suite is never written: a change becomes a same-name harness suite. Accepted exceptions carry over unchanged. A suite carries no skill (SKILL.md) and no exceptions file of its own.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs"
+              ]
+            },
+            "agentTools": {
+              "Command": {
+                "wireName": "evals_draft_suite_command",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 37,
+          "operation": "evals.propose_suite",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.propose_suite",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.propose_suite"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.propose_suite"
+          },
+          "resultValueType": "ProposalRecord",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "shapeRevision": 37,
+              "inputSchema": "domain-request.compat23to37.schema.json",
+              "resultSchema": "operation-result.compat23to37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat23to37.schema.json",
+              "completionSchema": "operation-completion.compat23to37.schema.json"
+            },
+            {
+              "revision": 34,
+              "shapeRevision": 38,
+              "inputSchema": "domain-request.compat34to38.schema.json",
+              "resultSchema": "operation-result.compat34to38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat34to38.schema.json",
+              "completionSchema": "operation-completion.compat34to38.schema.json"
+            },
+            {
+              "revision": 37,
+              "inputSchema": "domain-request.r37.schema.json",
+              "resultSchema": "operation-result.r37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r37.schema.json",
+              "completionSchema": "operation-completion.r37.schema.json"
+            },
+            {
+              "revision": 38,
+              "inputSchema": "domain-request.r38.schema.json",
+              "resultSchema": "operation-result.r38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r38.schema.json",
+              "completionSchema": "operation-completion.r38.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Stage an agent's exact suite draft for a person's approval as its own proposal; the approval activates that revision through evals.activate_suite. A proposal changes one suite and never a subject it measures. Revision 34 lets authorized humans and agents propose an exact package draft while its version is eligible. Package installation gives no measurement approval.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs"
+              ]
+            },
+            "agentTools": {
+              "Command": {
+                "wireName": "evals_propose_suite_command",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 37,
+          "operation": "evals.activate_suite",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.activate_suite",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.activate_suite"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.activate_suite"
+          },
+          "resultValueType": "EvalSuiteRecord",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "shapeRevision": 37,
+              "inputSchema": "domain-request.compat23to37.schema.json",
+              "resultSchema": "operation-result.compat23to37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat23to37.schema.json",
+              "completionSchema": "operation-completion.compat23to37.schema.json"
+            },
+            {
+              "revision": 34,
+              "shapeRevision": 38,
+              "inputSchema": "domain-request.compat34to38.schema.json",
+              "resultSchema": "operation-result.compat34to38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat34to38.schema.json",
+              "completionSchema": "operation-completion.compat34to38.schema.json"
+            },
+            {
+              "revision": 37,
+              "inputSchema": "domain-request.r37.schema.json",
+              "resultSchema": "operation-result.r37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r37.schema.json",
+              "completionSchema": "operation-completion.r37.schema.json"
+            },
+            {
+              "revision": 38,
+              "inputSchema": "domain-request.r38.schema.json",
+              "resultSchema": "operation-result.r38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r38.schema.json",
+              "completionSchema": "operation-completion.r38.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Make a revision the suite's active one: a person restores an approved revision or confirms a folder change observed on disk; agent content activates only with its exact approved proposal. Confirming a folder change that alters accepted exceptions is refused. Revision 34 activates a package draft only through a separate approved proposal bound to its exact installed package version. A human may restore a previously approved revision of the current package version.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs"
+              ]
+            },
+            "agentTools": {
+              "Command": {
+                "wireName": "evals_activate_suite_command",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            },
+            "notes": "Publishing an agent change requires the exact recorded human approval."
+          }
+        },
+        {
+          "introducedRevision": 37,
+          "operation": "evals.accept_exception",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.accept_exception",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.accept_exception"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.accept_exception"
+          },
+          "resultValueType": "EvalSuiteRecord",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 23,
+              "shapeRevision": 37,
+              "inputSchema": "domain-request.compat23to37.schema.json",
+              "resultSchema": "operation-result.compat23to37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat23to37.schema.json",
+              "completionSchema": "operation-completion.compat23to37.schema.json"
+            },
+            {
+              "revision": 34,
+              "shapeRevision": 38,
+              "inputSchema": "domain-request.compat34to38.schema.json",
+              "resultSchema": "operation-result.compat34to38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat34to38.schema.json",
+              "completionSchema": "operation-completion.compat34to38.schema.json"
+            },
+            {
+              "revision": 37,
+              "inputSchema": "domain-request.r37.schema.json",
+              "resultSchema": "operation-result.r37.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r37.schema.json",
+              "completionSchema": "operation-completion.r37.schema.json"
+            },
+            {
+              "revision": 38,
+              "inputSchema": "domain-request.r38.schema.json",
+              "resultSchema": "operation-result.r38.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r38.schema.json",
+              "completionSchema": "operation-completion.r38.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "A person accepts an exception to one check of the suite's active revision for one matched instance, with a reason; it is recorded with its approver in a new approved, active suite revision. Only a person may accept an exception. Revision 34 accepts a human exception on a currently active package suite and preserves that revision's exact package provenance.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs",
+                "crates/devworks-desktop/src/evals_screen/results.rs"
+              ]
+            },
+            "restrictedModes": [
+              {
+                "mode": "Command",
+                "reason": "Human authority"
+              }
+            ]
+          }
+        },
+        {
+          "introducedRevision": 39,
+          "operation": "evals.grade_mcp_command",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.grade_mcp_command",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.grade_mcp_command"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.grade_mcp_command"
+          },
+          "resultValueType": "EvalMcpCommandReport",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 35,
+              "shapeRevision": 39,
+              "inputSchema": "domain-request.compat35to39.schema.json",
+              "resultSchema": "operation-result.compat35to39.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.compat35to39.schema.json",
+              "completionSchema": "operation-completion.compat35to39.schema.json"
+            },
+            {
+              "revision": 39,
+              "inputSchema": "domain-request.r39.schema.json",
+              "resultSchema": "operation-result.r39.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r39.schema.json",
+              "completionSchema": "operation-completion.r39.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Grade a recorded incoming MCP command of the selected project from its committed decision and exact journal evidence. Retain explicit outcomes and coverage in an immutable report. Recheck the exact evidence and project access in the write transaction.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs"
+              ]
+            },
+            "agentTools": {
+              "Command": {
+                "wireName": "evals_grade_mcp_command_command",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 39,
+          "operation": "evals.mcp_results",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.mcp_results",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.mcp_results"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.mcp_results"
+          },
+          "resultValueType": "EvalMcpCommandPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 35,
+              "shapeRevision": 39,
+              "inputSchema": "domain-request.compat35to39.schema.json",
+              "resultSchema": "operation-result.compat35to39.schema.json",
+              "queryReplySchema": "domain-query-reply.compat35to39.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 39,
+              "inputSchema": "domain-request.r39.schema.json",
+              "resultSchema": "operation-result.r39.schema.json",
+              "queryReplySchema": "domain-query-reply.r39.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Page immutable reports for an attributed incoming MCP command of the selected project. Current project access is required. Revoking an MCP client preserves its historical evidence.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "reason": "The native gateway serves stored MCP grading reports by project and command for authorized readers."
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_mcp_results_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_results",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_results",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_results"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_results"
+          },
+          "resultValueType": "EvalSuiteResultsPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Page the newest immutable recorded session and incoming MCP command reports for one suite and optional exact suite revision. Select one project, or omit the project for workspace-owned sessions. Current project, session and command evidence visibility still applies. Supplied draft measurements retain their own digest and never qualify as approval evidence through this read.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen.rs",
+                "crates/devworks-desktop/src/evals_screen/ops.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suite_results_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_run_evidence",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_run_evidence",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_run_evidence"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_run_evidence"
+          },
+          "resultValueType": "EvalSuiteRunEvidence",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Read one exact evidence member of a visible completed, paused or unavailable suite run. The same project, work scope and caller or human reach as the parent run applies before receipt lookup. Trial and rubric projections keep their verdicts, coverage and durable source identities. Private trial actions, observations and judge text stay with the evidence owner.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen/runs.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suite_run_evidence_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_run_history",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_run_history",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_run_history"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_run_history"
+          },
+          "resultValueType": "EvalSuiteRunHistoryPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Page retained paid suite run intents in one visible project and optional exact suite revision, newest first. Respect the same caller and work scope as evals.suite_run. Summarize terminal trial outcomes and evidence counts without exposing private worker material or mixing them with recorded check coverage.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen/runs.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suite_run_history_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_run_policy",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_run_policy",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_run_policy"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_run_policy"
+          },
+          "resultValueType": "EvalSuiteRunPolicyStatus",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Read the exact proposal-run policy revision in one visible project as a person. Revision 1 with no policy is the initial state. Reading never authorizes or starts a run.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen/policy.rs"
+              ]
+            },
+            "restrictedModes": [
+              {
+                "mode": "Query",
+                "reason": "Human authority"
+              }
+            ]
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_run_estimate",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_run_estimate",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_run_estimate"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_run_estimate"
+          },
+          "resultValueType": "EvalSuiteRunEstimate",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Preview the approved suite revision in the project, with expected trial, vote and recorded-run counts and a routed, explicitly partial cost estimate. Binds the selected suite, package, settings and applicable quote revisions. Does not send inference.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen/runs.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suite_run_estimate_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.start_suite_run",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.start_suite_run",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.start_suite_run"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "Scoped",
+              "effect": "Journaled"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.start_suite_run"
+          },
+          "resultValueType": "EvalSuiteRun",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r41.schema.json",
+              "completionSchema": "operation-completion.r41.schema.json"
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Journaled",
+          "semanticRules": "Queue the exact committed estimate for a scoped on-demand suite run under the caller's spending authority. Persist the run and its routed usage before sending. A limit can pause the run; unpriced usage is reported with partial coverage.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen/runs.rs"
+              ]
+            },
+            "agentTools": {
+              "Command": {
+                "wireName": "evals_start_suite_run_command",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.suite_run",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.suite_run",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.suite_run"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.suite_run"
+          },
+          "resultValueType": "EvalSuiteRun",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": "domain-query-reply.r41.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Read one scoped durable suite run, including the estimate, state, evidence and priced, estimated, free and untracked usage. Does not rerun the suite.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen/runs.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_suite_run_query",
+                "roles": [
+                  "project-worker",
+                  "feature-coordinator",
+                  "workspace-coordinator"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.schedule_suite_run",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.schedule_suite_run",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.schedule_suite_run"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "HostMaintenance",
+              "effect": "Journaled"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.schedule_suite_run"
+          },
+          "resultValueType": "EvalSuiteRun",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r41.schema.json",
+              "completionSchema": "operation-completion.r41.schema.json"
+            }
+          ],
+          "authority": "HostMaintenance",
+          "effect": "Journaled",
+          "semanticRules": "Run the exact authorized suite and model for one native schedule occurrence. Capture the estimate and attribute usage to the schedule occurrence and suite. Scheduled runs have no spending ceiling.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "reason": "The native scheduler dispatches this operation from a recorded host job."
+            },
+            "restrictedModes": [
+              {
+                "mode": "Command",
+                "reason": "Host job run authority"
+              }
+            ]
+          }
+        },
+        {
+          "introducedRevision": 41,
+          "operation": "evals.configure_suite_runs",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.configure_suite_runs",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.configure_suite_runs"
+          },
+          "requestModes": [
+            "Command"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Command",
+              "authority": "HumanConfiguration",
+              "effect": "Local"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.configure_suite_runs"
+          },
+          "resultValueType": "EvalSuiteRunPolicy",
+          "queryReplySchema": null,
+          "commandReplySchema": "domain-command-reply.schema.json",
+          "completionSchema": "operation-completion.schema.json",
+          "schemaRevisions": [
+            {
+              "revision": 41,
+              "inputSchema": "domain-request.r41.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r41.schema.json",
+              "completionSchema": "operation-completion.r41.schema.json"
+            }
+          ],
+          "authority": "HumanConfiguration",
+          "effect": "Local",
+          "semanticRules": "A person authorizes one project's suite settings and capped automated spending. Eligible proposals queue covered runs automatically. Authorized tools can run the approved settings within the ceiling.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/evals_screen/policy.rs"
+              ]
+            },
+            "restrictedModes": [
+              {
+                "mode": "Command",
+                "reason": "Human authority"
+              }
+            ]
+          }
+        },
+        {
+          "introducedRevision": 36,
+          "operation": "evals.skill_delivery_report",
+          "inputSchema": "domain-request.schema.json",
+          "variant": "evals.skill_delivery_report",
+          "selectionConstraint": {
+            "pointer": "/body/kind",
+            "equals": "evals.skill_delivery_report"
+          },
+          "requestModes": [
+            "Query"
+          ],
+          "modePolicies": [
+            {
+              "mode": "Query",
+              "authority": "ScopedRead",
+              "effect": "ReadOnly or declared external read"
+            }
+          ],
+          "resultSchema": "operation-result.schema.json",
+          "resultSelectionConstraint": {
+            "pointer": "/kind",
+            "equals": "evals.skill_delivery_report"
+          },
+          "resultValueType": "EvalSkillDeliveryPage",
+          "queryReplySchema": "domain-query-reply.schema.json",
+          "commandReplySchema": null,
+          "completionSchema": null,
+          "schemaRevisions": [
+            {
+              "revision": 36,
+              "inputSchema": "domain-request.r36.schema.json",
+              "resultSchema": "operation-result.r36.schema.json",
+              "queryReplySchema": "domain-query-reply.r36.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            }
+          ],
+          "authority": "Scoped",
+          "effect": "Local",
+          "semanticRules": "Measure recorded skill eligibility, delivery and reads, and always-on context estimates for one visible workspace or project during a half-open UTC period. Outputs are paged from one read-only history snapshot. Missing native evidence and external MCP command records remain visible in coverage. No inference.",
+          "familyRules": "Shared gateway host authority validates current session/project visibility on admission and publication. Supplied snapshots are draft measurements, never active suites or approval evidence. Deterministic evaluation reads immutable durable records and writes only evaluation reports, receipts and their audit history; no work, repository or Knowledge mutation. Only passed and failed enter rates; preserve all explicit ungraded outcomes and reason counts at every level. Per-step complete effective revision manifests are required for Exact attribution; missing attribution is Mixed, never stamped with current revisions.",
+          "admission": "Validate protocol, strict fields and selected operation/mode first; derive host principal, current scope/role/grants, then apply command receipt and dispatch policy. Payload IDs are references, not authority.",
+          "errorSchema": "DomainFault in domain-query-reply or domain-command-reply; shared pre-admission rejections and legacy specialized control replies remain available",
+          "recovery": "Read uses snapshot/cursor revalidation; local mutations replay receipt. Journaled/external/inference commands reconcile uncertain outcomes before retry. A retry hint never clears Pause/Continue/approval/budget holds.",
+          "status": "Concrete input/result candidate; actual service/authority behavior not implemented",
+          "nativeSurface": {
+            "registered": true,
+            "desktop": {
+              "sources": [
+                "crates/devworks-desktop/src/shell/instructions.rs"
+              ]
+            },
+            "agentTools": {
+              "Query": {
+                "wireName": "evals_skill_delivery_report_query",
                 "roles": [
                   "project-worker",
                   "feature-coordinator",

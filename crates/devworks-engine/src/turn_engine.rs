@@ -743,14 +743,14 @@ impl TurnEngine {
                             .ok_or_else(|| StorageError::InvalidRecord("assignment role".into()))?;
                     (role, Some(source.project_id))
                 };
-                let text = devworks_core::settings::service::role_instructions(
+                let text = devworks_core::services::settings::role_instructions(
                     read.configuration(),
                     role,
                     project.as_ref(),
                 )
                 .map_err(|failure| match failure {
-                    devworks_core::settings::service::Failure::Storage(e) => e,
-                    devworks_core::settings::service::Failure::Refused(_) => {
+                    devworks_core::services::settings::Failure::Storage(e) => e,
+                    devworks_core::services::settings::Failure::Refused(_) => {
                         StorageError::InvalidRecord("role instructions".into())
                     }
                 })?
@@ -794,6 +794,7 @@ impl TurnEngine {
         )
         .with_skills(self.instructions.clone())
         .verify(ctx, context, targets)
+        .map(|_| ())
     }
 
     /// The project whose skills an invocation is offered: its own, else its session's.

@@ -6,7 +6,9 @@ use crate::instructions_ops::{self as iop, Kind, Origin, State};
 use crate::paged::{Fetch, Paged};
 use crate::theme;
 use crate::widgets::{self, Tone, ViewState, chip};
-use devworks_core::protocol::records::{InstructionRecord, ProjectRecord, SkillResource};
+use devworks_core::protocol::records::{
+    EvalSkillDeliveryPage, EvalSkillDeliveryRow, InstructionRecord, ProjectRecord, SkillResource,
+};
 use devworks_core::settings::catalog::AgentRole;
 use eframe::egui::{self, RichText, Ui};
 use std::collections::BTreeMap;
@@ -38,6 +40,11 @@ pub enum InstructionAction {
         expected: i64,
         target: i64,
     },
+    ReviewObserved {
+        id: String,
+        target: i64,
+        digest: String,
+    },
     /// Turn a skill off or on; `expected` is its latest revision.
     SetEnabled {
         id: String,
@@ -45,6 +52,9 @@ pub enum InstructionAction {
         enabled: bool,
     },
     OpenApprovals,
+    MeasureSkillDelivery {
+        next: bool,
+    },
 }
 
 /// The item whose detail is shown.
@@ -137,6 +147,8 @@ pub struct InstructionsPanel {
     pub pending: Option<Pending>,
     pub message: Option<(Tone, String)>,
     pub sequence: u64,
+    pub skill_delivery_pending: Option<u64>,
+    pub skill_delivery: Option<Result<EvalSkillDeliveryPage, String>>,
     /// A refresh is re-reading the selected item's record: its details load once that record
     /// arrives, so the shown text and the expected revision come from the same observation.
     pub reload_selected: bool,
@@ -272,6 +284,66 @@ impl InstructionsPanel {
                 if let Some((tone, text)) = &self.message {
                     chip(ui, text.clone(), *tone);
                 }
+                ui.collapsing("Skill delivery and context size", |ui| {
+                    if ui.add_enabled(
+                        self.skill_delivery_pending.is_none(),
+                        egui::Button::new("Measure last 7 days"),
+                    ).clicked() {
+                        actions.push(InstructionAction::MeasureSkillDelivery { next: false });
+                    }
+                    if self.skill_delivery_pending.is_some() {
+                        ui.spinner();
+                    }
+                    match &self.skill_delivery {
+                        Some(Ok(page)) => {
+                            let scope = match &page.scope {
+                                devworks_core::protocol::data::DataScope::Workspace => "Workspace sessions",
+                                devworks_core::protocol::data::DataScope::Project { project_id } => project_id.0.as_str(),
+                            };
+                            ui.label(format!("{} · {} native sessions · {} external MCP records unavailable",
+                                scope, page.coverage.native_sessions.get(),
+                                page.coverage.external_mcp_records_evidence_unavailable.get()));
+                            ui.label(format!("Unavailable session evidence · eligibility {} · delivery {} · reads {} · context size {}",
+                                page.coverage.eligibility_evidence_unavailable.get(),
+                                page.coverage.delivery_evidence_unavailable.get(),
+                                page.coverage.opening_evidence_unavailable.get(),
+                                page.coverage.always_on_evidence_unavailable.get()));
+                            for row in &page.items.0 {
+                                match row {
+                                    EvalSkillDeliveryRow::Skill {
+                                        instruction_id, revision, eligible_sessions,
+                                        delivered_sessions, delivery_observed_sessions,
+                                        opened_sessions, opening_observed_sessions, unreachable, unused,
+                                    } => {
+                                        ui.label(format!("{} r{} · {} eligible · delivered {}/{} · opened {}/{}{}{}",
+                                            instruction_id.as_str(), revision.get(), eligible_sessions.get(),
+                                            delivered_sessions.get(), delivery_observed_sessions.get(),
+                                            opened_sessions.get(), opening_observed_sessions.get(),
+                                            if *unreachable { " · Unreachable" } else { "" },
+                                            if *unused { " · Unused" } else { "" }));
+                                    }
+                                    EvalSkillDeliveryRow::AlwaysOn {
+                                        role, role_revision, session_count, median_tokens_times_two,
+                                        min_tokens, max_tokens, ..
+                                    } => {
+                                        ui.label(format!("{} · {} · {} sessions · median {} tokens · range {}–{}",
+                                            role.as_str(),
+                                            role_revision.as_ref().map_or("Mixed revisions", |revision| revision.0.as_str()),
+                                            session_count.get(), median_tokens_times_two.get() as f64 / 2.0,
+                                            min_tokens.get(), max_tokens.get()));
+                                    }
+                                }
+                            }
+                            if page.has_more && ui.add_enabled(
+                                self.skill_delivery_pending.is_none(), egui::Button::new("Next page"),
+                            ).clicked() {
+                                actions.push(InstructionAction::MeasureSkillDelivery { next: true });
+                            }
+                        }
+                        Some(Err(error)) => { ui.label(error); }
+                        None => {}
+                    }
+                });
                 ui.add_space(6.0);
                 self.skills_ui(ui, actions);
                 ui.add_space(8.0);
@@ -635,17 +707,25 @@ impl InstructionsPanel {
                                 });
                             }
                         } else if iop::confirmable(record) {
-                            let label = format!("Confirm revision {revision}");
+                            let digest = record
+                                .applicability
+                                .0
+                                .iter()
+                                .find_map(|l| l.0.strip_prefix("digest:"));
                             if ui
-                                .add_enabled(!busy && latest.is_some(), egui::Button::new(label))
+                                .add_enabled(
+                                    !busy && digest.is_some(),
+                                    egui::Button::new(format!(
+                                        "Review observed revision {revision}"
+                                    )),
+                                )
                                 .clicked()
-                                && let Some(expected) = latest
+                                && let Some(digest) = digest
                             {
-                                actions.push(InstructionAction::Restore {
-                                    kind: sel.kind,
+                                actions.push(InstructionAction::ReviewObserved {
                                     id: sel.id.clone(),
-                                    expected,
                                     target: revision,
+                                    digest: digest.into(),
                                 });
                             }
                         } else if !record.approved && !s.active && s.state == State::Proposed {
@@ -897,6 +977,38 @@ mod tests {
             "approved": true, "applicability": ["origin:harness", "state:approved", "active"],
         }))
         .expect("record")
+    }
+
+    #[test]
+    fn skill_delivery_report_is_reachable_from_roles_and_skills() {
+        let panel = InstructionsPanel {
+            requested: true,
+            skills: Paged::from_items(vec![]),
+            ..InstructionsPanel::default()
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 1200.0))
+            .build_ui_state(
+                |ui, state: &mut (InstructionsPanel, Vec<InstructionAction>)| {
+                    state.0.ui(ui, true, &mut state.1);
+                },
+                (panel, Vec::new()),
+            );
+        harness.run_steps(2);
+        harness
+            .get_by_label("Skill delivery and context size")
+            .click();
+        harness.run_steps(6);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Measure last 7 days")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .state()
+                .1
+                .contains(&InstructionAction::MeasureSkillDelivery { next: false })
+        );
     }
 
     #[test]

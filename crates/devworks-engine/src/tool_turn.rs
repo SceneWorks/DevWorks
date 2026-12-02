@@ -30,6 +30,7 @@ use devworks_core::{
         documents::evidence::{
             CONTEXT_SOURCE_KIND, DocumentEvidence, DocumentSearchWitness, MEDIA_TYPE,
         },
+        evals::skill_delivery::{RecordedSkillRead, SKILL_READ_FIELD, opened_skill},
         sessions::{
             transcript::{
                 BatchOutcome, ContextSourceInput, SessionBatch, SessionWriter, SourceDisposition,
@@ -782,7 +783,9 @@ pub(crate) fn continuation_context(
     binding: &NativeBinding,
     previous: &devworks_core::protocol::provider::ArtifactRef,
 ) -> Result<ContinuationMaterial, StorageError> {
-    continuation_context_at_epoch(store, artifacts, ctx, source, binding, previous, false)
+    continuation_context_at_epoch(
+        store, artifacts, ctx, source, binding, previous, false, None,
+    )
 }
 
 /// A membership transfer has already incremented the session epoch; assemble the settled
@@ -795,9 +798,115 @@ pub(crate) fn handoff_continuation_context(
     binding: &NativeBinding,
     previous: &devworks_core::protocol::provider::ArtifactRef,
 ) -> Result<ContinuationMaterial, StorageError> {
-    continuation_context_at_epoch(store, artifacts, ctx, source, binding, previous, true)
+    continuation_context_at_epoch(store, artifacts, ctx, source, binding, previous, true, None)
 }
 
+struct ManagedAttempt {
+    session: Id,
+    attempt: AttemptId,
+    binding: NativeBinding,
+}
+fn verify_turn_attempt(
+    usage: &dyn UsageRead,
+    managed: Option<&ManagedAttempt>,
+    session: &Id,
+    id: &AttemptId,
+    binding: &NativeBinding,
+) -> Result<(), StorageError> {
+    let valid = if let Some(m) = managed {
+        &m.session == session && &m.attempt == id && &m.binding == binding
+    } else {
+        usage.inference_attempt(&id.0)?.is_some_and(|a| {
+            a.session_id.as_ref() == Some(session)
+                && a.connection_id == binding.connection_id
+                && a.catalog_model_id == binding.model_id
+                && a.endpoint_profile == format!("{:?}", binding.endpoint_profile)
+        })
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(StorageError::ScopeDenied)
+    }
+}
+
+/// Consume the exact settled parent result without inserting a second usage attempt in the child.
+pub(crate) async fn publish_managed_turn(
+    trials: &crate::trials::native::NativeTrials,
+    profile: std::sync::Arc<crate::trials::native::managed_assignment::ManagedProfile>,
+    reference: crate::trials::native::managed_effect::ManagedResult,
+    has_tools: bool,
+) -> Result<(), StorageError> {
+    use crate::trials::native::managed_effect::ManagedResponse;
+    let row = trials
+        .settled_managed_turn(profile.clone(), &reference)
+        .await?;
+    let t = row.transcript.ok_or(StorageError::ScopeDenied)?;
+    let binding = t.binding;
+    let session = row.session;
+    let attempt_id = AttemptId(row.attempt);
+    let (head, prior, seq) = recover_context_head(
+        profile.store().as_ref(),
+        profile.artifacts(),
+        profile.actor(),
+        &session,
+    )?
+    .ok_or(StorageError::ScopeDenied)?;
+    if prior != binding || seq < t.after_sequence {
+        return Err(StorageError::ScopeDenied);
+    }
+    if seq > t.after_sequence {
+        let matching = read_snapshot(profile.store().as_ref(), &ReadOptions::default(), |s| {
+            Ok(s.sessions()
+                .provider_context_head(&session)?
+                .is_some_and(|h| h.attempt_id.as_ref() == Some(&attempt_id.0)))
+        })?;
+        return if matching {
+            Ok(())
+        } else {
+            Err(StorageError::ScopeDenied)
+        };
+    }
+    if !matches!(
+        row.response,
+        ManagedResponse::Text { .. } | ManagedResponse::Turn { .. }
+    ) {
+        return Err(StorageError::ScopeDenied);
+    }
+    let verified = ManagedAttempt {
+        session: session.clone(),
+        attempt: attempt_id.clone(),
+        binding: binding.clone(),
+    };
+    let material = continuation_context_at_epoch(
+        profile.store().as_ref(),
+        profile.artifacts(),
+        profile.actor(),
+        TurnSource {
+            session_id: &session,
+            attempt_id: &attempt_id,
+            after_sequence: seq,
+            has_tools,
+        },
+        &binding,
+        &head,
+        false,
+        Some(&verified),
+    )?;
+    publish_turn(
+        profile.store().as_ref(),
+        profile.artifacts(),
+        profile.actor(),
+        &session,
+        &attempt_id,
+        &binding,
+        material,
+        Some(verified),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn continuation_context_at_epoch(
     store: &dyn ApplicationStore,
     artifacts: &Arc<ArtifactService>,
@@ -806,6 +915,7 @@ fn continuation_context_at_epoch(
     binding: &NativeBinding,
     previous: &devworks_core::protocol::provider::ArtifactRef,
     handoff: bool,
+    managed: Option<&ManagedAttempt>,
 ) -> Result<ContinuationMaterial, StorageError> {
     let TurnSource {
         session_id,
@@ -841,17 +951,10 @@ fn continuation_context_at_epoch(
                 .sessions()
                 .session(session_id)?
                 .ok_or(StorageError::ScopeDenied)?;
-            let attempt = read
-                .usage()
-                .inference_attempt(&attempt_id.0)?
-                .ok_or(StorageError::ScopeDenied)?;
+            verify_turn_attempt(read.usage(), managed, session_id, attempt_id, binding)?;
             if session.closed()
                 || (session.context_epoch != binding.context_epoch.get()
                     && !(handoff && session.context_epoch == binding.context_epoch.get() + 1))
-                || attempt.session_id.as_ref() != Some(session_id)
-                || attempt.connection_id != binding.connection_id
-                || attempt.catalog_model_id != binding.model_id
-                || attempt.endpoint_profile != format!("{:?}", binding.endpoint_profile)
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -1107,6 +1210,22 @@ pub(crate) fn publish_continuation(
     binding: &NativeBinding,
     material: ContinuationMaterial,
 ) -> Result<devworks_core::protocol::provider::ArtifactRef, StorageError> {
+    publish_turn(
+        store, artifacts, ctx, session_id, attempt_id, binding, material, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_turn(
+    store: &dyn ApplicationStore,
+    artifacts: &Arc<ArtifactService>,
+    ctx: &InvocationContext,
+    session_id: &Id,
+    attempt_id: &AttemptId,
+    binding: &NativeBinding,
+    material: ContinuationMaterial,
+    managed: Option<ManagedAttempt>,
+) -> Result<devworks_core::protocol::provider::ArtifactRef, StorageError> {
     let ContinuationMaterial {
         context,
         observed_sequence,
@@ -1134,19 +1253,18 @@ pub(crate) fn publish_continuation(
             .sessions()
             .session(&session_id)?
             .ok_or(StorageError::ScopeDenied)?;
-        let attempt = tx
-            .usage()
-            .inference_attempt(&attempt_id.0)?
-            .ok_or(StorageError::ScopeDenied)?;
+        verify_turn_attempt(
+            tx.usage(),
+            managed.as_ref(),
+            &session_id,
+            &attempt_id,
+            &binding,
+        )?;
         if session.closed()
             || session.context_epoch != binding.context_epoch.get()
             || (session.last_durable_sequence() != observed_sequence
                 && !(ctx.workspace_reply().is_some()
                     && workspace_input_tail(tx.sessions(), &session, observed_sequence, true)?))
-            || attempt.session_id.as_ref() != Some(&session_id)
-            || attempt.connection_id != binding.connection_id
-            || attempt.catalog_model_id != binding.model_id
-            || attempt.endpoint_profile != format!("{:?}", binding.endpoint_profile)
             || ctx.session_id() != Some(&session_id)
             || tx.store().store_id != *ctx.store_id()
             || tx.store().restore_epoch != ctx.restore_epoch().get()
@@ -1293,9 +1411,13 @@ fn operation_update_text(
     if payload["operationId"] != operation_id.0.as_str() || payload["revision"] != revision.get() {
         return Err(StorageError::ScopeDenied);
     }
+    operation_update_rendered(&bytes)
+}
+
+fn operation_update_rendered(bytes: &[u8]) -> Result<String, StorageError> {
     Ok(format!(
         "Tool operation update: {}",
-        String::from_utf8(bytes).map_err(invalid)?
+        std::str::from_utf8(bytes).map_err(invalid)?
     ))
 }
 
@@ -1825,6 +1947,7 @@ impl ParkedReceive {
                 ResponsePayload {
                     bytes,
                     document: None,
+                    skill_read: None,
                     coordinator,
                 },
             )
@@ -1962,6 +2085,7 @@ pub(crate) fn dispatch_step(
     }
     let mut document = None;
     let mut coordinator = None;
+    let mut skill_read = None;
     let (outcome, bytes) = if call.capability_id.as_str().starts_with("mcp/") {
         let alias = schemas
             .selected_mcp_tools(ctx)?
@@ -2002,12 +2126,7 @@ pub(crate) fn dispatch_step(
             Err(StorageError::InvalidRecord(_)) => failed("tool_invalid_arguments"),
             Err(error) => return Err(error),
         }
-    } else if let Some(alias) =
-        crate::analysis_tools::Alias::from_capability(call.capability_id.as_str())
-    {
-        schemas
-            .selected_analysis_alias(ctx, alias, &call.input_schema)
-            .map_err(|_| StorageError::ScopeDenied)?;
+    } else if crate::native_aliases::Alias::from_capability(call.capability_id.as_str()).is_some() {
         let raw = artifacts
             .read_exact(store, ctx, &call.arguments, 8 * 1024 * 1024)
             .map_err(artifact_read_fault)?
@@ -2015,9 +2134,11 @@ pub(crate) fn dispatch_step(
         let args = devworks_core::framing::parse(&raw)
             .map_err(|_| invalid("recorded analysis tool arguments are invalid"))?;
         mark_dispatch_started(store, ctx, session_id, key, cancellation)?;
-        match alias.dispatch(
+        match schemas.dispatch_native_alias(
             engine,
             ctx,
+            &call.capability_id,
+            &call.input_schema,
             &ReadOptions {
                 cancellation: cancellation.cloned(),
                 deadline_ms: None,
@@ -2098,6 +2219,7 @@ pub(crate) fn dispatch_step(
                     },
                 ) {
                     Ok(reply @ DomainQueryReply::Result { .. }) => {
+                        skill_read = opened_skill(&reply);
                         document = DocumentToolOutput::from_query(descriptor, search, &reply)?;
                         if document.is_none() {
                             coordinator = CoordinatorObservation::new(
@@ -2187,6 +2309,7 @@ pub(crate) fn dispatch_step(
         ResponsePayload {
             bytes,
             document,
+            skill_read,
             coordinator,
         },
     )
@@ -2196,6 +2319,7 @@ pub(crate) fn dispatch_step(
 struct ResponsePayload {
     bytes: Option<Vec<u8>>,
     document: Option<DocumentToolOutput>,
+    skill_read: Option<RecordedSkillRead>,
     coordinator: Option<CoordinatorObservation>,
 }
 
@@ -2419,6 +2543,10 @@ impl DocumentToolOutput {
 }
 
 /// Records the one response of a dispatched call (staging its result bytes as an artifact).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "A response belongs to the exact call, activation and tool owner"
+)]
 fn record_response(
     store: &dyn ApplicationStore,
     artifacts: &Arc<ArtifactService>,
@@ -2450,7 +2578,7 @@ fn record_response(
             .document
             .as_ref()
             .map_or(Ok(None), |document| document.record(tx, &ctx, &session));
-        let mut provenance = json!({"kind":"ToolResult","sessionId":session_id,"call":key});
+        let mut provenance = json!({"kind":"ToolResult","sessionId":session_id,"call":key, (SKILL_READ_FIELD): payload.skill_read});
         let mut document_source = None;
         let document_result = matches!(&recheck, Ok(Some(_)));
         let can_publish = match recheck {
@@ -2509,6 +2637,18 @@ fn record_response(
                 _ => return Err(invalid("tool result artifact without successful outcome")),
             }
         }
+        let recorded_bytes = payload.bytes.as_deref().filter(|_| published);
+        devworks_core::services::evals::production_tools::record(
+            tx,
+            &session_id,
+            &key,
+            &outcome,
+            recorded_bytes,
+        )?;
+        let session = tx
+            .sessions()
+            .session(&session_id)?
+            .ok_or(StorageError::ScopeDenied)?;
         let batch = turn::batch_of(
             &session_id,
             tx.new_id(IdKind::TranscriptBatch),
@@ -2862,6 +3002,22 @@ fn record_observed_operation_update(
             },
         )?;
         let reference = version_ref(&version);
+        if update["untrustedRemoteContent"].is_null() && update.get("approval").is_none() {
+            let mut owners = linked
+                .iter()
+                .filter(|call| call.operation_id.as_ref() == Some(&operation_for_write));
+            if let Some(call) = owners.next()
+                && owners.next().is_none()
+            {
+                devworks_core::services::evals::production_tools::record_operation_status(
+                    tx,
+                    &session_for_write,
+                    call,
+                    &operation,
+                    &operation_update_rendered(&bytes)?,
+                )?;
+            }
+        }
         let batch = turn::batch_of(
             &session_for_write,
             tx.new_id(IdKind::TranscriptBatch),

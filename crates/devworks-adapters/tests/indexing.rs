@@ -429,7 +429,7 @@ impl Fx {
         .unwrap();
         let ctx = self.user();
         self.write(move |tx| {
-            devworks_core::settings::service::apply_human_assignments(
+            devworks_core::services::settings::apply_human_assignments(
                 tx,
                 &ctx,
                 &ConfigScope::Workspace,
@@ -2980,7 +2980,7 @@ fn ended_ref_overlay_records_are_pruned_past_both_limits_in_bounded_passes() {
     .unwrap();
     let ctx = fx.user();
     fx.write(move |tx| {
-        devworks_core::settings::service::apply_human_assignments(
+        devworks_core::services::settings::apply_human_assignments(
             tx,
             &ctx,
             &ConfigScope::Workspace,

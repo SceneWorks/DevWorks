@@ -22,6 +22,7 @@ pub enum DecisionsSlot {
     ApprovalRefresh(String),
     ApprovalContent(String),
     ApprovalDecision(String),
+    EvaluateDreaming(String),
     ReviewQueue,
     NotificationsList,
     CompletionList,
@@ -30,6 +31,10 @@ pub enum DecisionsSlot {
     NotificationSettings,
     NotificationSettingsSave,
     OsNotificationPermission,
+    EvalRegression(String),
+    AssessEvalFailure(String, usize, bool),
+    DraftEvalImprovements(String),
+    ConfirmEvalRollback(String),
 }
 screen_slot!(DecisionsSlot, Decisions);
 
@@ -77,6 +82,22 @@ pub fn approval_inspect(proposal: &str) -> Option<In> {
 }
 /// `approvals.record_human_decision` of the exact content of `p`.
 pub fn decision(p: &ApprovalViewRecord, approve: bool, rationale: &str) -> Option<In> {
+    let bound;
+    let rationale = if approve
+        && let Some(review) = p
+            .reviewed_content
+            .as_ref()
+            .and_then(|v| v.0.get("evaluation"))
+    {
+        bound = devworks_core::services::evals::adoption::decision_reason(
+            review,
+            rationale,
+            review["overrideRequired"] == true,
+        )?;
+        &bound
+    } else {
+        rationale
+    };
     Some(In::Approvals(approvals::Input::RecordHumanDecision(
         approvals::RecordHumanDecisionInput {
             proposal_id: p.id.clone(),

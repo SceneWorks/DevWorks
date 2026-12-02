@@ -109,7 +109,7 @@ pub const RUN_CAPABILITY: &str = "jobs.run";
 /// retained CodeGraph job type to (`job:src/CodeGraph.Jobs/Jobs/*`), plus approved native schema sync.
 /// Only those with a registered
 /// use case are offered and accepted ([`NativeCatalog::qualified`]).
-pub const MAINTENANCE_OPERATIONS: [&str; 12] = [
+pub const MAINTENANCE_OPERATIONS: [&str; 13] = [
     super::maintenance::SCHEDULED_OPERATION,
     "analysis.community_analysis",
     "indexing.discover",
@@ -122,6 +122,7 @@ pub const MAINTENANCE_OPERATIONS: [&str; 12] = [
     super::imports::SYNC_OPERATION,
     "schemas.index",
     crate::services::packages::workflow::OPERATION,
+    crate::services::evals::runs::SCHEDULE,
 ];
 /// Namespace of a native capability's argument schema (`<namespace>/<operation>`).
 pub const ARGUMENT_SCHEMA_NAMESPACE: &str = "devworks.job-arguments";
@@ -745,8 +746,8 @@ impl JobService {
                 }
                 // The arguments are the operation's input body: decoded strictly by its own
                 // reader, so a job can never hold arguments its capability would refuse.
-                let mut body = arguments.value.0.clone();
-                let Some(map) = body.as_object_mut() else {
+                let body = arguments.value.0.clone();
+                let Some(map) = body.as_object() else {
                     return Err(invalid("arguments"));
                 };
                 if map.contains_key("kind") {
@@ -760,6 +761,9 @@ impl JobService {
                 }
                 if op == super::maintenance::SCHEDULED_OPERATION {
                     super::maintenance::validate_schedule(ctx, project, &body)?;
+                }
+                if op == crate::services::evals::runs::SCHEDULE {
+                    crate::services::evals::runs::validate_schedule(ctx, project, &body)?;
                 }
                 (binding.decode)(body, revision).map_err(|_| invalid("arguments"))?;
                 Ok("Native")

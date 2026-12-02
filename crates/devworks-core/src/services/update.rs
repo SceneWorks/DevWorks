@@ -9,18 +9,20 @@ use crate::ports::storage::{
 };
 use crate::ports::update::{
     DownloadedUpdate, InstallApproval, Release, ReleaseError, ReleaseSource, RunningApplication,
-    StagedRelease, UpdateState, asset_name,
+    StagedRelease, UpdateProfile, UpdateState, asset_name,
 };
 use crate::ports::{
     Clock, CommandHandler, Decided, HandlerFailure, IdKind, QueryAnswer, QueryHandler,
 };
 use crate::protocol::provider::Digest;
-use crate::protocol::records::{UpdateChannel, UpdateRecord};
+use crate::protocol::records::{EvalSubjectKind, UpdateChannel, UpdateRecord};
 use crate::protocol::results::{DomainDecision, OperationResult};
 use crate::protocol::support::{BoundedList, Page};
 use crate::protocol::{
-    CorrelationId, DomainErrorCode, DomainFault, Id, OperationState, RetryAdvice,
+    CorrelationId, DomainErrorCode, DomainFault, EventId, Id, OperationState, RetryAdvice,
 };
+use crate::services::evals::adoption::{self, Reader};
+use crate::services::evals::monitor::{Adoption, RollbackProposal};
 use crate::services::kernel::{Failure, Refusal, decided, label, rev};
 use semver::Version;
 use serde_json::json;
@@ -49,11 +51,32 @@ pub struct UpdateStatus {
     pub checked_at_ms: Option<i64>,
     pub issue: Option<String>,
     pub current: Option<DownloadedUpdate>,
+    pub evaluation: Option<serde_json::Value>,
     pub last: Option<UpdateRecord>,
     pub last_detail: Option<String>,
     pub progress: Progress,
     pub can_install: bool,
     pub build: String,
+}
+
+/// Scoped native input for a trial of an already verified release.
+#[non_exhaustive]
+pub struct BuildEvaluationCandidate {
+    pub(crate) change: adoption::Change,
+    pub(crate) preparation: String,
+    pub(crate) baseline_build: String,
+    pub(crate) stage: StagedRelease,
+}
+impl BuildEvaluationCandidate {
+    pub fn change(&self) -> &adoption::Change {
+        &self.change
+    }
+    pub fn preparation(&self) -> &str {
+        &self.preparation
+    }
+    pub fn stage(&self) -> &StagedRelease {
+        &self.stage
+    }
 }
 
 #[derive(Default)]
@@ -69,6 +92,9 @@ pub struct UpdateService {
     running: RunningApplication,
     clock: Arc<dyn Clock>,
     poll: Mutex<ActivePoll>,
+    // The notification owns the durable recommendation. Only this boot's explicitly opened
+    // review can use it as an installer offer.
+    reviewed_rollback: Mutex<Option<DownloadedUpdate>>,
 }
 
 impl UpdateService {
@@ -84,6 +110,7 @@ impl UpdateService {
             running,
             clock,
             poll: Mutex::default(),
+            reviewed_rollback: Mutex::default(),
         }
     }
 
@@ -98,12 +125,14 @@ impl UpdateService {
     pub fn bind_profile(&self) -> Result<(), StorageError> {
         let info = self.store.info();
         let profile = (info.store_id, info.restore_epoch);
-        if self.state()?.profile.as_ref() == Some(&profile) {
+        let state = self.state()?;
+        if state.profile.as_ref() == Some(&profile) && !stale_retention(&self.running, &state) {
             return Ok(());
         }
+        let running = self.running.clone();
         run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             let repo = tx.updates()?;
-            let previous = repo.update_state()?;
+            let mut previous = repo.update_state()?;
             if previous.profile.as_ref() != Some(&profile) {
                 repo.save_update_state(&UpdateState {
                     generation: previous.generation.saturating_add(1),
@@ -111,25 +140,200 @@ impl UpdateService {
                     channel: previous.channel,
                     ..UpdateState::default()
                 })?;
+            } else if stale_retention(&running, &previous) {
+                previous.installed_stage = None;
+                previous.previous_stage = None;
+                repo.save_update_state(&previous)?;
             }
             Ok(())
         })
     }
 
-    pub fn status(&self) -> Result<UpdateStatus, StorageError> {
-        let state = self.state()?;
+    pub fn status(&self, ctx: &InvocationContext) -> Result<UpdateStatus, StorageError> {
+        self.read_status(ctx, None)
+    }
+
+    /// Resolve the selected offer and its comparison together when a human opens the review.
+    pub fn review(
+        &self,
+        ctx: &InvocationContext,
+        proposal: &Id,
+    ) -> Result<UpdateStatus, StorageError> {
+        self.read_status(ctx, Some(proposal))
+    }
+
+    /// Open the exact rollback named by an authenticated regression notification.
+    pub fn review_eval_rollback(
+        &self,
+        ctx: &InvocationContext,
+        event: &EventId,
+        recommendation: &serde_json::Value,
+    ) -> Result<UpdateStatus, StorageError> {
+        let select = |read: &dyn ReadSnapshot| {
+            update_reader(read, ctx)?;
+            let adoption = Adoption::from_event(
+                read.history()
+                    .event(event)?
+                    .ok_or(StorageError::ViewUnavailable)?,
+            )?
+            .ok_or(StorageError::ViewUnavailable)?;
+            let repo = read.updates()?;
+            let state = repo.update_state()?;
+            if state.approval.is_some()
+                || state.profile.as_ref()
+                    != Some(&(read.stamp().store_id.clone(), read.stamp().restore_epoch))
+            {
+                return Err(StorageError::ViewUnavailable);
+            }
+            let offer = retained_rollback(&state, &repo.update_profile()?, &adoption)
+                .map_err(|_| StorageError::ViewUnavailable)?;
+            if !self.eligible_rollback(&state, &offer.stage)
+                || json!(rollback_review(&offer)) != *recommendation
+            {
+                return Err(StorageError::ViewUnavailable);
+            }
+            Ok((state, offer))
+        };
+        let (_, verified) = read_snapshot(&*self.store, &ReadOptions::default(), select)?;
+        self.source
+            .verify(&verified.stage, &Cancellation::default())
+            .map_err(|_| StorageError::ViewUnavailable)?;
+        let (mut state, offer, evaluation) =
+            read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+                let (state, offer) = select(read)?;
+                if offer.proposal_id != verified.proposal_id || offer.stage != verified.stage {
+                    return Err(StorageError::ViewUnavailable);
+                }
+                let installed = self
+                    .running
+                    .installed_binary_digest
+                    .as_ref()
+                    .ok_or(StorageError::ViewUnavailable)?;
+                let evaluation = build_review(
+                    &mut Reader::Snapshot(read),
+                    &read.stamp().store_id,
+                    ctx.principal(),
+                    installed,
+                    &offer.stage,
+                )?;
+                Ok((state, offer, evaluation))
+            })?;
+        *self.reviewed_rollback.locked() = Some(offer.clone());
+        state.update = Some(offer);
+        Ok(self.status_from(state, Some(evaluation), true))
+    }
+
+    fn read_status(
+        &self,
+        ctx: &InvocationContext,
+        proposal: Option<&Id>,
+    ) -> Result<UpdateStatus, StorageError> {
+        let (state, evaluation) = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            update_reader(read, ctx)?;
+            let state = read.updates()?.update_state()?;
+            let evaluation = if let Some(proposal) = proposal {
+                let current = state
+                    .update
+                    .as_ref()
+                    .filter(|update| &update.proposal_id == proposal)
+                    .ok_or(StorageError::ViewUnavailable)?;
+                let old = self
+                    .running
+                    .installed_binary_digest
+                    .as_ref()
+                    .ok_or(StorageError::ViewUnavailable)?;
+                if !self.qualifies(&state, read.stamp().now_ms) {
+                    return Err(StorageError::ViewUnavailable);
+                }
+                Some(build_review(
+                    &mut Reader::Snapshot(read),
+                    &read.stamp().store_id,
+                    ctx.principal(),
+                    old,
+                    &current.stage,
+                )?)
+            } else {
+                None
+            };
+            Ok((state, evaluation))
+        })?;
         let can_install = self.qualifies(&state, self.clock.now_ms().get());
-        Ok(UpdateStatus {
+        Ok(self.status_from(state, evaluation, can_install))
+    }
+
+    fn status_from(
+        &self,
+        state: UpdateState,
+        evaluation: Option<serde_json::Value>,
+        can_install: bool,
+    ) -> UpdateStatus {
+        UpdateStatus {
             channel: state.channel,
             checked_at_ms: state.checked_at_ms,
             issue: state.issue,
             current: state.update,
+            evaluation,
             last: state.last,
             last_detail: state.last_detail,
             progress: self.poll.locked().progress.clone(),
             can_install,
             build: self.running.build.clone(),
+        }
+    }
+
+    pub fn evaluation_candidate(
+        &self,
+        ctx: &InvocationContext,
+        proposal: &Id,
+    ) -> Result<BuildEvaluationCandidate, StorageError> {
+        let selected = |read: &dyn ReadSnapshot| {
+            update_reader(read, ctx)?;
+            let state = read.updates()?.update_state()?;
+            if !self.qualifies(&state, read.stamp().now_ms) {
+                return Err(StorageError::ViewUnavailable);
+            }
+            state
+                .update
+                .filter(|u| &u.proposal_id == proposal)
+                .map(|u| u.stage)
+                .ok_or(StorageError::ScopeDenied)
+        };
+        let stage = read_snapshot(&*self.store, &ReadOptions::default(), selected)?;
+        self.source
+            .verify(&stage, &Cancellation::default())
+            .map_err(|_| StorageError::ViewUnavailable)?;
+        read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            if selected(read)? != stage {
+                return Err(StorageError::ViewUnavailable);
+            }
+            let old = self
+                .running
+                .installed_binary_digest
+                .as_ref()
+                .ok_or(StorageError::ViewUnavailable)?;
+            let change = build_change(old, &stage)?;
+            let preparation = adoption::preparation(
+                read,
+                &crate::ports::storage::ConfigScope::Workspace,
+                &change,
+            )?;
+            Ok(BuildEvaluationCandidate {
+                change,
+                preparation,
+                baseline_build: self.running.build.clone(),
+                stage: stage.clone(),
+            })
         })
+    }
+
+    /// Reopen only the entrypoint of the exact signed stage selected by the update owner.
+    pub fn trial_entrypoint(
+        &self,
+        selected: &BuildEvaluationCandidate,
+    ) -> Result<Box<dyn std::io::Read + Send>, StorageError> {
+        self.source
+            .trial_entrypoint(&selected.stage)
+            .map_err(|_| StorageError::ViewUnavailable)
     }
 
     fn qualifies(&self, state: &UpdateState, now: i64) -> bool {
@@ -158,6 +362,19 @@ impl UpdateService {
             && plan.starts_with(&self.running.migrations)
             && Version::parse(stage.manifest.tag.trim_start_matches('v'))
                 .is_ok_and(|version| version.cmp_precedence(&self.running.version).is_gt())
+    }
+
+    fn eligible_rollback(&self, state: &UpdateState, stage: &StagedRelease) -> bool {
+        let Some(installed) = &state.installed_stage else {
+            return false;
+        };
+        state.previous_stage.as_ref() == Some(stage)
+            && installed_stage_matches(&self.running, installed)
+            && stage.manifest.target == self.running.target
+            && stage.manifest.owner == installed.manifest.owner
+            && !stage.manifest.destructive_migration
+            && stage.manifest.entrypoint().content.sha256
+                != installed.manifest.entrypoint().content.sha256
     }
 
     pub fn set_channel(
@@ -234,7 +451,22 @@ impl UpdateService {
                 .approval
                 .as_ref()
                 .map(|approval| approval.stage.manifest_digest.as_str());
-            let retained: Vec<_> = keep.into_iter().chain(approval).collect();
+            let retained: Vec<_> = keep
+                .into_iter()
+                .chain(approval)
+                .chain(
+                    state
+                        .installed_stage
+                        .as_ref()
+                        .map(|s| s.manifest_digest.as_str()),
+                )
+                .chain(
+                    state
+                        .previous_stage
+                        .as_ref()
+                        .map(|s| s.manifest_digest.as_str()),
+                )
+                .collect();
             self.source.retain(&retained);
         }
         let mut poll = self.poll.locked();
@@ -296,12 +528,14 @@ impl UpdateService {
     ) -> Result<(), StorageError> {
         let cancelled = cancel.is_cancelled();
         let version = self.running.version.clone();
+        let installed = self.running.installed_binary_digest.clone();
         run_write(&*self.store, WriteOptions::host_state(), move |tx| {
             let now = tx.now_ms();
             let mut state = tx.updates()?.update_state()?;
             if state.generation != generation || state.approval.is_some() {
                 return Ok(());
             }
+            let mut created = false;
             match result {
                 _ if cancelled => {
                     update_failure(&mut state, ReleaseError::cancelled(), now);
@@ -331,6 +565,7 @@ impl UpdateService {
                         .zip(stage.as_ref())
                         .is_some_and(|(old, new)| &old.stage == new);
                     if !unchanged {
+                        created = stage.is_some();
                         state.update = stage.map(|stage| {
                             let id = tx.new_id(IdKind::Operation);
                             let proposal_id = tx.new_id(IdKind::Operation);
@@ -369,7 +604,29 @@ impl UpdateService {
                 }
                 Err(error) => update_failure(&mut state, error, now),
             }
-            tx.updates()?.save_update_state(&state)
+            tx.updates()?.save_update_state(&state)?;
+            if created
+                && let (Some(old), Some(update)) = (&installed, &state.update)
+                && update.record.state == OperationState::NeedsInput
+            {
+                let change = build_change(old, &update.stage)?;
+                let evaluation = adoption::evaluate(
+                    &mut Reader::Write(tx),
+                    &crate::ports::storage::ConfigScope::Workspace,
+                    &change,
+                )?;
+                crate::services::evals::runs::queue_proposal(
+                    tx,
+                    crate::services::evals::runs::ProposalSourceKind::ApplicationUpdate,
+                    &update.proposal_id,
+                    update.record.revision.get(),
+                    &update.stage.manifest_digest,
+                    None,
+                    None,
+                    &json!({"subjects":[evaluation]}),
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -405,10 +662,35 @@ impl UpdateService {
             {
                 return Err(StorageError::ScopeDenied);
             }
+            let current = state
+                .update
+                .as_mut()
+                .filter(|offer| {
+                    offer.proposal_id == approval.proposal
+                        && offer.record.id == approval.update
+                        && offer.record.signature_verified
+                        && offer.stage == approval.stage
+                })
+                .ok_or(StorageError::ScopeDenied)?;
             let op = tx
                 .operations()
                 .operation(&approval.operation)?
                 .ok_or(StorageError::ViewUnavailable)?;
+            let evaluation = build_review(
+                &mut Reader::Write(tx),
+                &approval.store,
+                &approval.actor,
+                &approval.old_binary_digest,
+                &approval.stage,
+            )?;
+            if evaluation["ownBuild"] != true
+                && (op.payload["evaluation"] != evaluation
+                    || !op.payload["evaluationReason"]
+                        .as_str()
+                        .is_some_and(|r| adoption::accepts(&evaluation, r)))
+            {
+                return Err(StorageError::ScopeDenied);
+            }
             let attempt =
                 tx.operations()
                     .begin_attempt(&op.id, op.revision, AttemptBinding::default())?;
@@ -419,7 +701,6 @@ impl UpdateService {
                 OperationState::Dispatching,
                 Some(json!({"kind":"VerifiedUpdateShutdown"})),
             )?;
-            let current = state.update.as_mut().ok_or(StorageError::ViewUnavailable)?;
             current.record.state = OperationState::Dispatching;
             current.record.revision = rev(current.record.revision.get() + 1);
             tx.updates()?.save_update_state(&state)
@@ -479,6 +760,18 @@ impl UpdateService {
                     (!no_attempt).then_some(observation),
                 )?;
             }
+            if matches!(outcome, InstallOutcome::Installed) && terminal != op.state {
+                let change = build_change(&approval.old_binary_digest, &approval.stage)?;
+                let scope = crate::ports::storage::ConfigScope::Workspace;
+                let evidence = adoption::evaluate(&mut Reader::Write(tx), &scope, &change)?;
+                adoption::adopted(tx, &approval.actor, &scope, &change, evidence, APPROVE)?;
+                state.previous_stage = state.installed_stage.take().filter(|old| {
+                    old.manifest.build == approval.old_build
+                        && old.manifest.tag.trim_start_matches('v') == approval.old_version
+                        && old.manifest.entrypoint().content.sha256 == approval.old_binary_digest
+                });
+                state.installed_stage = Some(approval.stage.clone());
+            }
             state.last_detail = Some(detail);
             if terminal == OperationState::OutcomeUnknown {
                 if let Some(active) = &mut state.update {
@@ -515,20 +808,22 @@ impl UpdateService {
             .into());
         }
         let mut state = tx.updates()?.update_state()?;
-        if !self.qualifies(&state, tx.now_ms()) {
-            return Err(Refusal::new(
-                DomainErrorCode::SourceChanged,
-                "staged-update",
-                Some(input.update_id.clone()),
-            )
-            .into());
-        }
-        let profile = tx.updates()?.update_profile()?;
-        let current = state.update.as_mut().ok_or(StorageError::ViewUnavailable)?;
-        if current.record.id != input.update_id
-            || current.record.revision != input.expected_revision
-            || current.record.digest != input.binary_digest
-            || current.proposal_id != input.proposal_id
+        let matches_input = |offer: &DownloadedUpdate| {
+            offer.record.id == input.update_id
+                && offer.record.revision == input.expected_revision
+                && offer.record.digest == input.binary_digest
+                && offer.proposal_id == input.proposal_id
+        };
+        let rollback = self
+            .reviewed_rollback
+            .locked()
+            .as_ref()
+            .filter(|offer| matches_input(offer) && self.eligible_rollback(&state, &offer.stage))
+            .cloned();
+        if state.approval.is_some()
+            || (rollback.is_none()
+                && !(self.qualifies(&state, tx.now_ms())
+                    && state.update.as_ref().is_some_and(matches_input)))
         {
             return Err(Refusal::new(
                 DomainErrorCode::SourceChanged,
@@ -537,6 +832,20 @@ impl UpdateService {
             )
             .into());
         }
+        let profile = tx.updates()?.update_profile()?;
+        let mut expires_at_ms = tx.now_ms().saturating_add(APPROVAL_WINDOW);
+        if let Some(rollback) = rollback {
+            if state.profile.as_ref()
+                != Some(&(tx.store().store_id.clone(), tx.store().restore_epoch))
+            {
+                return Err(StorageError::ViewUnavailable.into());
+            }
+            state.update = Some(rollback);
+        } else {
+            expires_at_ms =
+                expires_at_ms.min(state.checked_at_ms.unwrap_or_default().saturating_add(HOUR));
+        }
+        let current = state.update.as_mut().ok_or(StorageError::ViewUnavailable)?;
         let approved_boot = tx
             .store()
             .boot_id
@@ -561,10 +870,7 @@ impl UpdateService {
             actor: ctx.principal().clone(),
             approved_boot,
             request_sha256: command.fingerprint().as_str().into(),
-            expires_at_ms: tx
-                .now_ms()
-                .saturating_add(APPROVAL_WINDOW)
-                .min(state.checked_at_ms.unwrap_or_default().saturating_add(HOUR)),
+            expires_at_ms,
             old_build: self.running.build.clone(),
             old_binary_digest: self
                 .running
@@ -582,6 +888,24 @@ impl UpdateService {
             profile_migrations: source_migrations.to_vec(),
             stage: current.stage.clone(),
         };
+        let evaluation = build_review(
+            &mut Reader::Write(tx),
+            &approval.store,
+            &approval.actor,
+            &approval.old_binary_digest,
+            &approval.stage,
+        )?;
+        let reason = input.evaluation_reason.as_ref().map(|r| r.0.as_str());
+        if evaluation["ownBuild"] != true
+            && !reason.is_some_and(|r| adoption::accepts(&evaluation, r))
+        {
+            return Err(Refusal::new(
+                DomainErrorCode::PermissionDenied,
+                "review_exact_eval_comparison",
+                Some(input.update_id.clone()),
+            )
+            .into());
+        }
         tx.operations().record_intent(NewOperation {
             id: approval.operation.clone(),
             root_id: None,
@@ -589,7 +913,7 @@ impl UpdateService {
             capability: APPROVE.to_owned(),
             schema_version: command.schema_revision().0 as i64,
             args_digest: approval.request_sha256.clone(),
-            payload: json!({"approval":approval}),
+            payload: json!({"approval":approval, "evaluation":evaluation, "evaluationReason":reason}),
         })?;
         current.record.state = OperationState::IntentRecorded;
         current.record.revision = rev(current.record.revision.get() + 1);
@@ -602,6 +926,53 @@ impl UpdateService {
             operation_id: Some(approval.operation),
         })
     }
+}
+
+fn update_reader(read: &dyn ReadSnapshot, ctx: &InvocationContext) -> Result<(), StorageError> {
+    super::workspace_archive::human(ctx)?;
+    if read.stamp().store_id != *ctx.store_id()
+        || read.stamp().restore_epoch != ctx.restore_epoch().get()
+        || read.actors().actor_kind(ctx.principal())? != Some(crate::context::PrincipalKind::Human)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
+}
+
+/// Each executable has an immutable content identity. The release service has no
+/// shared monotone version counter across platforms or rollback installations.
+fn build_change(old_binary: &str, stage: &StagedRelease) -> Result<adoption::Change, StorageError> {
+    Ok(adoption::Change {
+        subject: crate::protocol::records::EvalSubjectRef {
+            kind: crate::protocol::records::EvalSubjectKind::Build,
+            name: crate::protocol::support::BoundedText("DevWorks".into()),
+        },
+        source_id: Id::new("devworks-app").expect("built-in application ID"),
+        baseline: Some(adoption::revision(1, old_binary)?),
+        candidate: adoption::revision(1, &stage.manifest.entrypoint().content.sha256)?,
+    })
+}
+
+fn build_review(
+    read: &mut Reader<'_>,
+    store: &crate::protocol::StoreId,
+    actor: &crate::protocol::ActorId,
+    old_binary: &str,
+    stage: &StagedRelease,
+) -> Result<serde_json::Value, StorageError> {
+    let scope = crate::ports::storage::ConfigScope::Workspace;
+    let mut evidence =
+        adoption::evaluate_staged_build(read, &scope, &build_change(old_binary, stage)?, stage)?;
+    let own = stage
+        .manifest
+        .human_author
+        .as_ref()
+        .is_some_and(|witness| &witness.store == store && &witness.actor == actor);
+    evidence["release"] = json!({"build":stage.manifest.build,"target":stage.manifest.target,"manifestDigest":stage.manifest_digest,"humanAuthor":stage.manifest.human_author});
+    let mut evaluation =
+        adoption::review(vec![evidence], !own).ok_or(StorageError::ViewUnavailable)?;
+    evaluation["ownBuild"] = json!(own);
+    Ok(evaluation)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -673,6 +1044,141 @@ impl QueryHandler for UpdateService {
             },
         })
     }
+}
+
+/// Name the exact retained signed predecessor without changing the updater's normal offer.
+pub(crate) fn propose_eval_rollback(
+    tx: &mut dyn WriteTransaction,
+    adoption: &Adoption,
+) -> Result<RollbackProposal, StorageError> {
+    let state = tx.updates()?.update_state()?;
+    if state.profile.as_ref() != Some(&(tx.store().store_id.clone(), tx.store().restore_epoch)) {
+        return Ok(rollback_unavailable(
+            "The installer has no installation receipt for this profile epoch",
+        ));
+    }
+    Ok(
+        match retained_rollback(&state, &tx.updates()?.update_profile()?, adoption) {
+            Ok(offer) => rollback_review(&offer),
+            Err(proposal) => proposal,
+        },
+    )
+}
+
+fn rollback_unavailable(reason: &str) -> RollbackProposal {
+    RollbackProposal::NotRollbackCapable {
+        reason: reason.into(),
+    }
+}
+
+fn rollback_review(offer: &DownloadedUpdate) -> RollbackProposal {
+    RollbackProposal::Review {
+        operation: APPROVE.into(),
+        arguments: json!({
+            "updateId": offer.record.id,
+            "expectedRevision": offer.record.revision,
+            "binaryDigest": offer.record.digest,
+            "proposalId": offer.proposal_id,
+        }),
+    }
+}
+
+fn installed_stage_matches(running: &RunningApplication, stage: &StagedRelease) -> bool {
+    stage.manifest.build == running.build
+        && stage.manifest.target == running.target
+        && running.installed_binary_digest.as_deref()
+            == Some(&stage.manifest.entrypoint().content.sha256)
+        && stage.manifest.tag.trim_start_matches('v') == running.version.to_string()
+}
+
+fn stale_retention(running: &RunningApplication, state: &UpdateState) -> bool {
+    state.approval.is_none()
+        && running.installed_binary_digest.is_some()
+        && state
+            .installed_stage
+            .as_ref()
+            .is_some_and(|stage| !installed_stage_matches(running, stage))
+}
+
+fn retained_rollback(
+    state: &UpdateState,
+    profile: &UpdateProfile,
+    adoption: &Adoption,
+) -> Result<DownloadedUpdate, RollbackProposal> {
+    if state.approval.is_some() {
+        return Err(rollback_unavailable("An approved app update is pending"));
+    }
+    let subject = &adoption.subject;
+    if adoption.scope != crate::ports::storage::ConfigScope::Workspace
+        || !matches!(subject.subject.kind, EvalSubjectKind::Build)
+        || subject.source_id.as_str() != "devworks-app"
+        || subject.subject.name.0 != "DevWorks"
+    {
+        return Err(rollback_unavailable(
+            "The recommendation is not for the DevWorks installer",
+        ));
+    }
+    let Some(installed) = &state.installed_stage else {
+        return Err(rollback_unavailable(
+            "The installer has no verified signed installation receipt",
+        ));
+    };
+    let old = &subject.baseline.content;
+    let current = &subject.candidate.content;
+    let Some(previous) = state
+        .previous_stage
+        .as_ref()
+        .filter(|s| s.manifest.entrypoint().content.sha256 == old.as_str())
+    else {
+        return Err(rollback_unavailable(
+            "The installer did not retain the exact signed prior build",
+        ));
+    };
+    if installed.manifest.entrypoint().content.sha256 != current.as_str()
+        || installed.manifest.target != previous.manifest.target
+        || installed.manifest.owner != previous.manifest.owner
+    {
+        return Err(RollbackProposal::Conflict {
+            reason: "The installed owner or binary changed after adoption".into(),
+        });
+    }
+    if previous.manifest.destructive_migration
+        || profile
+            .reviewed_prefix(&previous.manifest.migrations)
+            .is_none()
+    {
+        return Err(rollback_unavailable(
+            "The signed prior build cannot read and write the current stored data and migration history",
+        ));
+    }
+    // Bind the proposal published in the durable regression event to these two manifests.
+    let id = |kind| {
+        let identity = format!(
+            "eval-rollback/{kind}/{}/{}/{}",
+            adoption.event.id.0.as_str(),
+            installed.manifest_digest,
+            previous.manifest_digest,
+        );
+        Id::new(crate::fingerprint::sha256_hex(identity.as_bytes())).expect("SHA-256 is an ID")
+    };
+    Ok(DownloadedUpdate {
+        record: UpdateRecord {
+            id: id("update"),
+            revision: rev(1),
+            version: label(previous.manifest.tag.trim_start_matches('v'), "DevWorks"),
+            channel: if previous.manifest.tag.contains('-') {
+                UpdateChannel::Prerelease
+            } else {
+                UpdateChannel::Stable
+            },
+            digest: old.clone(),
+            signature_verified: true,
+            state: OperationState::NeedsInput,
+            migration_required: previous.manifest.migrations.len() as i64 > profile.schema,
+        },
+        stage: previous.clone(),
+        proposal_id: id("proposal"),
+    })
 }
 
 struct PollResult {

@@ -4,6 +4,19 @@ use devworks_core::services::runs::root_assignments;
 use std::path::Path;
 use std::process::Command;
 
+#[path = "managed_code_review.rs"]
+mod managed_code_review;
+
+#[derive(Clone, Copy, Debug)]
+enum ProjectionChange {
+    Execute,
+    Superseded,
+    Misattributed,
+    PullChanged,
+    Removed,
+    Revoked,
+}
+
 struct CodeReviewWire {
     reviews: Mutex<Vec<Value>>,
     requests: Mutex<Vec<Value>>,
@@ -32,7 +45,11 @@ impl StreamingHttp for CodeReviewWire {
             );
             self.reviews.lock().unwrap().push(payload);
         }
-        let content = if reviewed && self.report_finding {
+        let classifier =
+            rendered.contains("Rubric version") && rendered.contains("Return exactly one of Low");
+        let content = if classifier {
+            "High"
+        } else if reviewed && self.report_finding {
             r#"{"findings":[{"summary":"The runtime fixture must check the corrected marker.","location":"lib.rs:1","severity":"Major","repositoryId":"review-git-repository"}]}"#
         } else if reviewed {
             r#"{"findings":[]}"#
@@ -75,18 +92,35 @@ pub(super) fn git(path: &Path, args: &[&str]) -> String {
 
 #[test]
 fn local_code_review_runs_once_over_the_saved_diff_and_satisfies_exact_readiness() {
-    local_review_case(false);
+    local_review_case(false, None);
 }
 
 #[cfg(unix)]
 #[test]
 fn local_code_review_fixes_require_an_observed_check_of_the_corrected_worktree() {
-    local_review_case(true);
+    local_review_case(true, None);
 }
 
-fn local_review_case(report_finding: bool) {
+#[test]
+fn native_managed_code_review_classifies_once_and_preserves_its_exact_git_turn() {
+    local_review_routing(false, None, true);
+}
+
+fn local_review_case(report_finding: bool, projection: Option<(bool, Option<ProjectionChange>)>) {
+    local_review_routing(report_finding, projection, false);
+}
+
+fn local_review_routing(
+    report_finding: bool,
+    projection: Option<(bool, Option<ProjectionChange>)>,
+    managed_auto: bool,
+) {
     let _case = native_runtime_case();
-    let fx = Fx::new();
+    let fx = if projection.is_some() {
+        managed_code_review::fixture()
+    } else {
+        Fx::new()
+    };
     fx.scope.approve(&rid("root-f"), 1, &[]);
     runtime().block_on(async {
         let source = fx.h.root.join("exact-review-repository");
@@ -145,7 +179,9 @@ fn local_review_case(report_finding: bool) {
               let now = tx.now_ms();
               tx.projects().insert_repository(&StoredRepository {
                 id: repo.clone(), location: std::fs::canonicalize(&source).unwrap().to_string_lossy().into_owned(),
-                name:"Review fixture".into(), remote_url:None, primary:true, lifecycle:"Active".into(),
+                name:"Review fixture".into(), remote_url:projection.is_some_and(|(fallback,_)| fallback)
+                    .then(|| format!("https://github.com/fixture/{}.git",repo.as_str())),
+                primary:true, lifecycle:"Active".into(),
                 languages:vec!["rust".into()], revision:1, registered_at_ms:now,
               })?;
               tx.projects().set_members(&project, std::slice::from_ref(&repo))?;
@@ -163,6 +199,10 @@ fn local_review_case(report_finding: bool) {
               Ok(())
             }
         }).unwrap();
+        let mut projected_diffs = vec![(repo.clone(), tree.clone(), base.clone(), head.clone())];
+        if let Some((fallback, _)) = projection {
+            projected_diffs.extend(managed_code_review::add_second(&fx, &source, &worktrees, &tree, &base, fallback));
+        }
         let wire = Arc::new(CodeReviewWire { reviews: Mutex::new(Vec::new()), requests: Mutex::default(), report_finding });
         let mut composed = composition_with(
             &fx, None, Arc::new(FakePower::default()),
@@ -215,10 +255,15 @@ fn local_review_case(report_finding: bool) {
         };
         composed.config.providers = Some(devworks_engine::providers::driver::ProviderComposition::new(wire.clone()));
         let app = Arc::new(boot(composed).await.unwrap());
+        if projection.is_none() {
         app.runs().install_launcher(Arc::new(AgentLauncher::new(
             fx.store.clone(), fx.h.ids.clone(), app.agents().clone(),
             Arc::new(NativeAgentTurnExecutor::new(&app)),
         ))).unwrap();
+        }
+        if projection.is_some_and(|(_,change)| matches!(change, Some(ProjectionChange::Execute))) {
+            super::auto_routing::seed_auto(&fx, false);
+        } else {
         seed_local_route(&fx);
         applied(&app.command(&fx.user, "router.configure", json!({
             "mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":"code-review-routing",
@@ -226,13 +271,23 @@ fn local_review_case(report_finding: bool) {
                 "kind":"Tier","tier":"High","expectedRevision":"1","memberIds":["watch-model"]
             }},
         }).to_string().as_bytes()).unwrap());
-        let target = json!({"taskId":"task-f1","diffs":[{
-            "repositoryId":repo,"worktreeId":tree.id,"base":{"format":"Sha1","hex":base},
+        }
+        if managed_auto {
+            super::plan_review_tests::configure_managed_review(&fx);
+        }
+        let target = json!({"taskId":"task-f1","diffs":projected_diffs.iter().map(|(repository, tree, base, head)| json!({
+            "repositoryId":repository,"worktreeId":tree.id,"base":{"format":"Sha1","hex":base},
             "head":{"format":"Sha1","hex":head}
-        }]});
-        let command = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":15,
+        })).collect::<Vec<_>>()});
+        let review_source = if projection.is_some_and(|(fallback, _)| fallback) {
+            json!({"barrier":managed_code_review::record_final_review(&fx, app.artifacts(), &projected_diffs)})
+        } else {
+            json!({"localTarget":target})
+        };
+        let mut command = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":15,
             "requestKey":"request-local-review","body":{"kind":"reviews.request","rootId":"root-f",
-            "expectedRevision":"1","policyRevision":"1","localTarget":target}});
+            "expectedRevision":"1","policyRevision":"1"}});
+        command["body"].as_object_mut().unwrap().extend(review_source.as_object().unwrap().clone());
         let reply = app.command(&fx.user, "reviews.request", command.to_string().as_bytes()).unwrap();
         let operation = match reply {
             CommandReply::Recorded{receipt,..} => match receipt.decision {
@@ -241,7 +296,24 @@ fn local_review_case(report_finding: bool) {
             },
             other => panic!("review admission {other:?}"),
         };
+        if projection.is_some_and(|(fallback, _)| fallback) {
+            managed_code_review::await_native_fallback(&fx, &operation).await;
+        }
         applied(&app.command(&fx.user, "runs.start", json!({"protocol":PROTOCOL,"requestKey":"start-code-review","command":{"kind":"runs.start","rootId":"root-f","expectedWorkRevision":"1","expectedControlRevision":"1"}}).to_string().as_bytes()).unwrap());
+        if let Some((fallback, change)) = projection {
+            managed_code_review::activate_native_reviewer(&fx, app.agents());
+            managed_code_review::prove_projection(&fx, &app, fallback, change).await;
+            if matches!(change, Some(ProjectionChange::Execute)) {
+                let requests = wire.reviews.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert!(requests.iter().all(|r| r.to_string().contains("+fn second_review_source() {}")));
+                assert_eq!(wire.requests.lock().unwrap().len(), 3);
+            } else {
+                assert!(wire.requests.lock().unwrap().is_empty(), "profile preparation sends no effects");
+            }
+            app.shutdown().await;
+            return;
+        }
         let outcome = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let current = read(&*fx.store, |snapshot| snapshot.operations().operation(&operation)).unwrap();
@@ -272,6 +344,28 @@ fn local_review_case(report_finding: bool) {
             Ok((history,sessions,wire.requests.lock().unwrap().clone()))
         }));
         assert_eq!(wire.reviews.lock().unwrap().len(), 1);
+        let (pin, automatic) = read(&*fx.store, |s| {
+            let review = s.git().code_reviews(Some(&project), Some(&rid("root-f")), None, 3)?.remove(0);
+            let session = id(review.body["local_binding"]["session_id"].as_str().unwrap());
+            Ok((s.router().session_pin(&session)?.unwrap(), s.router().auto_route(&session)?))
+        });
+        {
+            let requests = wire.requests.lock().unwrap();
+            let classifiers: Vec<_> = requests.iter().filter(|request| {
+                let body = request.to_string();
+                body.contains("Assigned role: CodeReviewer") && body.contains("Rubric version")
+            }).collect();
+            assert_eq!(classifiers.len(), usize::from(managed_auto));
+            if let Some(classifier) = classifiers.first() {
+                let text = classifier.to_string();
+                assert!(text.contains("Project:") && text.contains("Work:"));
+                assert!(!text.contains("saved_review_source") && !text.contains("Independently review these exact Git diffs"));
+                assert_eq!(automatic.unwrap().decision.unwrap()["tier"], "High");
+            } else {
+                assert!(automatic.is_none());
+                assert_eq!(serde_json::from_str::<Value>(&pin.intent).unwrap(), json!({"kind":"Tier", "tier":"High"}));
+            }
+        }
         let readiness = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":15,
             "queryId":"review-readiness","body":{"kind":"reviews.readiness","rootId":"root-f",
             "policyRevision":"1","localTarget":target}});

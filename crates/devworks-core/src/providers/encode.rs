@@ -57,6 +57,7 @@ pub fn prepare(
         expanded_artifact_bytes: std::cell::Cell::new(0),
     };
     let mut required_betas = Vec::new();
+    let mut recorded_context = None;
     let (body, tools, response_mode, embedding_dimensions) = match &request.input {
         InferenceInput::Embedding {
             dimensions, inputs, ..
@@ -100,6 +101,8 @@ pub fn prepare(
             let mut context: ProviderContext = serde_json::from_slice(&bytes)
                 .map_err(|_| ProviderError::InvalidInput("provider_context"))?;
             context.validate()?;
+            recorded_context =
+                Some(crate::providers::recording::RecordedProviderContext::from_material(&context));
             required_betas = context
                 .parameters
                 .anthropic_betas
@@ -196,6 +199,10 @@ pub fn prepare(
         response_mode,
         tools,
         embedding_dimensions,
+        recorded_context,
+        skill_eligibility: None,
+        recorded_revisions: None,
+        evaluation_sources: None,
         session_key,
         artifact_refs: tracked.references.into_inner(),
     })

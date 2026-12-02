@@ -1,0 +1,1001 @@
+{
+  "$comment": "Architecture candidate only. Schema validation is followed by typed range, cross-field and authority validation. Not a public v1 SDK.",
+  "$defs": {
+    "ApprovalState": {
+      "enum": [
+        "Pending",
+        "Approved",
+        "Rejected",
+        "Superseded",
+        "Expired"
+      ],
+      "type": "string"
+    },
+    "ArtifactRef": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "$ref": "#/$defs/Id"
+        },
+        "byteLength": {
+          "$ref": "#/$defs/Counter"
+        },
+        "mediaType": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Digest"
+        },
+        "versionId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "artifactId",
+        "versionId",
+        "sha256",
+        "byteLength",
+        "mediaType"
+      ],
+      "type": "object"
+    },
+    "BoundedUntrustedJson": {
+      "description": "Purpose-specific untrusted JSON: at most512KiB,depth64,nodes10000; descriptor payloads additionally require declared schema validation before use. Not an operation or authority escape hatch."
+    },
+    "Counter": {
+      "description": "Canonical decimal 0..9223372036854775807. Typed range validation required.",
+      "pattern": "^(0|[1-9][0-9]{0,18})$",
+      "type": "string"
+    },
+    "Digest": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "DomainErrorCode": {
+      "enum": [
+        "NotFound",
+        "RevisionConflict",
+        "InvalidArgument",
+        "PermissionDenied",
+        "UnsupportedCapability",
+        "UnsupportedTarget",
+        "CredentialsRequired",
+        "ApprovalRequired",
+        "ContinueRequired",
+        "DependencyBlocked",
+        "CapacityWait",
+        "BudgetHold",
+        "SchemaMismatch",
+        "SourceChanged",
+        "ViewUnavailable",
+        "CursorExpired",
+        "LeaseLost",
+        "Conflict",
+        "Cancelled",
+        "ExternalFailure",
+        "OutcomeUnknown",
+        "StorageUnavailable"
+      ],
+      "type": "string"
+    },
+    "DomainFault": {
+      "additionalProperties": false,
+      "properties": {
+        "blockerIds": {
+          "$ref": "#/$defs/List_Id_0_128"
+        },
+        "code": {
+          "$ref": "#/$defs/DomainErrorCode"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "currentRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnosticId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expectedRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry": {
+          "$ref": "#/$defs/RetryAdvice"
+        },
+        "revisionDimension": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionDimension"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetKind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "retry",
+        "correlationId",
+        "blockerIds"
+      ],
+      "type": "object"
+    },
+    "EvalAcceptedException": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptedAtMs": {
+          "$ref": "#/$defs/Counter"
+        },
+        "approver": {
+          "$ref": "#/$defs/Id"
+        },
+        "checkId": {
+          "$ref": "#/$defs/Id"
+        },
+        "matchedInstance": {
+          "$ref": "#/$defs/EvalStepSource"
+        },
+        "reason": {
+          "$ref": "#/$defs/Text0To65536"
+        }
+      },
+      "required": [
+        "checkId",
+        "matchedInstance",
+        "reason",
+        "approver",
+        "acceptedAtMs"
+      ],
+      "type": "object"
+    },
+    "EvalDeterministicCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "measurement": {
+          "$ref": "#/$defs/EvalMeasurementKind"
+        },
+        "predicate": {
+          "$ref": "#/$defs/EvalPredicate"
+        },
+        "ruleRef": {
+          "$ref": "#/$defs/Text1To4096"
+        }
+      },
+      "required": [
+        "id",
+        "ruleRef",
+        "measurement",
+        "predicate"
+      ],
+      "type": "object"
+    },
+    "EvalMeasurementKind": {
+      "enum": [
+        "Proxy",
+        "EnforcedRule"
+      ],
+      "type": "string"
+    },
+    "EvalPredicate": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "ToolSucceeded",
+              "type": "string"
+            },
+            "operation": {
+              "$ref": "#/$defs/Text1To256"
+            }
+          },
+          "required": [
+            "kind",
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "entryKind": {
+              "$ref": "#/$defs/Text1To256"
+            },
+            "kind": {
+              "const": "TranscriptContains",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/Text1To4096"
+            }
+          },
+          "required": [
+            "kind",
+            "entryKind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "expected": {
+              "$ref": "#/$defs/BoundedUntrustedJson"
+            },
+            "kind": {
+              "const": "RecordFieldEquals",
+              "type": "string"
+            },
+            "pointer": {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            "source": {
+              "$ref": "#/$defs/EvalRecordSource"
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "pointer",
+            "expected"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EvalRecordSource": {
+      "enum": [
+        "Session",
+        "HistoryEvent",
+        "GitLink",
+        "PullRequestLink",
+        "ReviewLink",
+        "WorkState"
+      ],
+      "type": "string"
+    },
+    "EvalStepSource": {
+      "additionalProperties": false,
+      "properties": {
+        "entryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "sequence": {
+          "$ref": "#/$defs/Counter"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "sessionId",
+        "sequence",
+        "entryId",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "EvalSubjectKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "Skill",
+            "Role",
+            "Convention",
+            "LessonRule",
+            "Routing",
+            "Build"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "PackageContribution",
+          "type": "string",
+          "x-since": 34
+        }
+      ]
+    },
+    "EvalSubjectRef": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/EvalSubjectKind"
+        },
+        "name": {
+          "$ref": "#/$defs/Text1To256"
+        }
+      },
+      "required": [
+        "kind",
+        "name"
+      ],
+      "type": "object"
+    },
+    "EvalSuiteOrigin": {
+      "oneOf": [
+        {
+          "enum": [
+            "Shared",
+            "Harness"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "Package",
+          "type": "string",
+          "x-since": 34
+        }
+      ]
+    },
+    "EvalSuitePackage": {
+      "additionalProperties": false,
+      "properties": {
+        "contributionId": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "directory": {
+          "$ref": "#/$defs/RelativePath"
+        },
+        "manifestDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "packageId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Text1To256"
+        }
+      },
+      "required": [
+        "packageId",
+        "version",
+        "manifestDigest",
+        "contributionId",
+        "directory"
+      ],
+      "type": "object"
+    },
+    "EvalSuitePage": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "$ref": "#/$defs/List_EvalSuiteRecord_0_500"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "EvalSuitePart": {
+      "enum": [
+        "Case",
+        "Grader",
+        "Rubric",
+        "Fixture",
+        "Document"
+      ],
+      "type": "string"
+    },
+    "EvalSuiteRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "activeRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approvalOutcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checks": {
+          "$ref": "#/$defs/List_EvalDeterministicCheck_0_128"
+        },
+        "contentDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "documentation": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "exceptions": {
+          "$ref": "#/$defs/List_EvalAcceptedException_0_128"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "latestRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "location": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegisteredPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "measures": {
+          "$ref": "#/$defs/List_EvalSubjectRef_0_128"
+        },
+        "name": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "origin": {
+          "$ref": "#/$defs/EvalSuiteOrigin"
+        },
+        "packageOrigin": {
+          "$ref": "#/$defs/EvalSuitePackage",
+          "x-since": 34
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text0To65536"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resources": {
+          "$ref": "#/$defs/List_EvalSuiteResource_0_128"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "state": {
+          "$ref": "#/$defs/InstructionState"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "origin",
+        "revision",
+        "latestRevision",
+        "state",
+        "approved",
+        "contentDigest",
+        "documentation",
+        "measures",
+        "checks",
+        "resources",
+        "exceptions"
+      ],
+      "type": "object"
+    },
+    "EvalSuiteResource": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "part": {
+          "$ref": "#/$defs/EvalSuitePart"
+        },
+        "path": {
+          "$ref": "#/$defs/RelativePath"
+        }
+      },
+      "required": [
+        "path",
+        "part",
+        "artifact"
+      ],
+      "type": "object"
+    },
+    "Id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "InstructionState": {
+      "enum": [
+        "Draft",
+        "Proposed",
+        "Approved",
+        "Rejected"
+      ],
+      "type": "string"
+    },
+    "List_EvalAcceptedException_0_128": {
+      "items": {
+        "$ref": "#/$defs/EvalAcceptedException"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_EvalDeterministicCheck_0_128": {
+      "items": {
+        "$ref": "#/$defs/EvalDeterministicCheck"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_EvalSubjectRef_0_128": {
+      "items": {
+        "$ref": "#/$defs/EvalSubjectRef"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_EvalSuiteRecord_0_500": {
+      "items": {
+        "$ref": "#/$defs/EvalSuiteRecord"
+      },
+      "maxItems": 500,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_EvalSuiteResource_0_128": {
+      "items": {
+        "$ref": "#/$defs/EvalSuiteResource"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "List_Id_0_128": {
+      "items": {
+        "$ref": "#/$defs/Id"
+      },
+      "maxItems": 128,
+      "minItems": 0,
+      "type": "array"
+    },
+    "OperationResult": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.suites",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuitePage"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.suite",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuiteRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.suite_history",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuitePage"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.draft_suite",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuiteRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.propose_suite",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ProposalRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.activate_suite",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuiteRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "evals.accept_exception",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/EvalSuiteRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProposalRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "contentDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "operationKind": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "state": {
+          "$ref": "#/$defs/ApprovalState"
+        },
+        "summary": {
+          "$ref": "#/$defs/Text0To65536"
+        },
+        "targetId": {
+          "$ref": "#/$defs/Id"
+        },
+        "targetRevision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "contentDigest",
+        "state",
+        "operationKind",
+        "targetId",
+        "targetRevision",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "Protocol": {
+      "enum": [
+        "1.0-draft.1"
+      ],
+      "type": "string"
+    },
+    "RegisteredPath": {
+      "additionalProperties": false,
+      "properties": {
+        "relative": {
+          "$ref": "#/$defs/RelativePath"
+        },
+        "rootId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "rootId",
+        "relative"
+      ],
+      "type": "object"
+    },
+    "RelativePath": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^(?![A-Za-z]:)(?:(?!\\.{1,2}(?:[/\\\\]|$))[^/\\\\\\u0000]+)(?:[/\\\\](?:(?!\\.{1,2}(?:[/\\\\]|$))[^/\\\\\\u0000]+))*$",
+      "type": "string"
+    },
+    "RetryAdvice": {
+      "enum": [
+        "Never",
+        "SameCommand",
+        "AfterBlockerClears",
+        "ResolveReceipt",
+        "ReconcileOperation",
+        "RefreshAndNewRequest"
+      ],
+      "type": "string"
+    },
+    "Revision": {
+      "description": "Positive signed-64-bit counter; typed upper-bound validation required.",
+      "pattern": "^[1-9][0-9]{0,18}$",
+      "type": "string"
+    },
+    "RevisionDimension": {
+      "enum": [
+        "work",
+        "control",
+        "blocker",
+        "operation",
+        "policy",
+        "scope",
+        "plan",
+        "authority",
+        "configuration",
+        "registry",
+        "workflow",
+        "queue",
+        "store",
+        "source",
+        "artifact",
+        "reference",
+        "review",
+        "claim",
+        "schedule",
+        "connection",
+        "package"
+      ],
+      "type": "string"
+    },
+    "Text0To65536": {
+      "maxLength": 65536,
+      "minLength": 0,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    },
+    "Text1To256": {
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    },
+    "Text1To4096": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    }
+  },
+  "$id": "urn:devworks:architecture:1.0-draft.1:operation-completion.compat34to38",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Succeeded",
+          "type": "string"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "result": {
+          "$ref": "#/$defs/OperationResult"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "kind",
+        "protocol",
+        "operationId",
+        "revision",
+        "result"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "fault": {
+          "$ref": "#/$defs/DomainFault"
+        },
+        "kind": {
+          "const": "Failed",
+          "type": "string"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "kind",
+        "protocol",
+        "operationId",
+        "revision",
+        "fault"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "const": "OutcomeUnknown",
+          "type": "string"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "kind",
+        "protocol",
+        "operationId",
+        "revision",
+        "correlationId"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "OperationCompletion"
+}

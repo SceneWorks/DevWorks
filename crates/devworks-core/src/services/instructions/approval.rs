@@ -6,8 +6,8 @@ use crate::context::InvocationContext;
 use crate::operations::{OperationInput, roles as role_ops, skills as skill_ops};
 use crate::ports::Preparation;
 use crate::ports::storage::{
-    InstructionKind, InstructionRead, InstructionRevisionState, StoredInstructionItem,
-    StoredInstructionRevision, WriteTransaction,
+    InstructionKind, InstructionOrigin, InstructionRead, InstructionRevisionState,
+    StoredInstructionItem, StoredInstructionRevision, WriteTransaction,
 };
 use crate::protocol::{DomainErrorCode, Id};
 use crate::services::approvals::OwnerPreview;
@@ -23,6 +23,9 @@ pub(crate) fn preview(
     shadows: Option<&str>,
 ) -> OwnerPreview {
     let kind = target_kind(item.kind);
+    let name = target.origin["packageOrigin"]["contributionId"]
+        .as_str()
+        .unwrap_or(&item.name);
     OwnerPreview {
         // A confined draft is reviewed in its own project, where alone it is visible.
         scope: target.confined_project.clone().map_or_else(
@@ -33,7 +36,7 @@ pub(crate) fn preview(
         target_revision: target.revision,
         summary: format!(
             "Review {kind} {} revision {} before it can become active{}",
-            item.name,
+            name,
             target.revision,
             shadows.map_or(String::new(), |name| format!(
                 "; in this project it shadows workspace skill {name}"
@@ -42,7 +45,7 @@ pub(crate) fn preview(
         reviewed: json!({
             "artifact": target.content,
             "instruction": {
-                "id": item.id.as_str(), "kind": item.kind.as_str(), "name": item.name,
+                "id": item.id.as_str(), "kind": item.kind.as_str(), "name": name,
                 "origin": item.origin.as_str(), "sourcePath": item.source_path,
                 "activeRevision": item.active_revision,
             },
@@ -52,7 +55,11 @@ pub(crate) fn preview(
             "origin": target.origin,
             "author": target.author.0.as_str(),
             "shadows": shadows.map(|name| format!("workspace skill {name}")),
-            "effect": "Activation only: a skill or role instruction grants no tool, permission or scope.",
+            "effect": if item.kind == InstructionKind::Suite {
+                "Activation only: the suite changes how the subjects it measures are graded and grants no tool, permission or scope; it changes no subject."
+            } else {
+                "Activation only: a skill or role instruction grants no tool, permission or scope."
+            },
         }),
         binding: binding(item, target, proposal_id, expected),
     }
@@ -63,7 +70,7 @@ fn binding(
     proposal_id: &Id,
     expected: i64,
 ) -> Value {
-    json!({
+    let mut binding = json!({
         "source": "Instruction",
         "instructionId": item.id.as_str(),
         "kind": item.kind.as_str(),
@@ -71,7 +78,11 @@ fn binding(
         "expectedRevision": expected,
         "contentDigest": target.content_digest,
         "proposalId": proposal_id.as_str(),
-    })
+    });
+    if item.origin == InstructionOrigin::Package {
+        binding["packageOrigin"] = target.origin["packageOrigin"].clone();
+    }
+    binding
 }
 /// Whether a stored approval binding names exactly this item, revision, content and proposal.
 pub(crate) fn binding_matches(
@@ -86,6 +97,8 @@ pub(crate) fn binding_matches(
         && stored["targetRevision"] == target.revision
         && stored["contentDigest"] == target.content_digest.as_str()
         && stored["proposalId"] == proposal.as_str()
+        && (item.origin != InstructionOrigin::Package
+            || stored["packageOrigin"] == target.origin["packageOrigin"])
 }
 
 struct Request<'a> {
@@ -111,6 +124,13 @@ fn request(request: &DecodedRequest) -> Result<Request<'_>, Failure> {
             i.target_revision.get(),
             i.proposal_id.as_ref(),
         ),
+        OperationInput::Evals(crate::operations::evals::Input::ActivateSuite(i)) => (
+            InstructionKind::Suite,
+            &i.suite_id,
+            i.expected_revision.get(),
+            i.target_revision.get(),
+            i.proposal_id.as_ref(),
+        ),
         _ => return Err(invalid("saved_activation")),
     };
     Ok(Request {
@@ -130,6 +150,19 @@ fn current(
     let target = super::visible_revision(read, ctx, &item, r.target)?;
     Ok((item, target))
 }
+pub(super) fn expected_revision(
+    read: &dyn InstructionRead,
+    ctx: &InvocationContext,
+    item: &StoredInstructionItem,
+    target: &StoredInstructionRevision,
+) -> Result<i64, Failure> {
+    if item.origin == InstructionOrigin::Package {
+        super::package_suites::latest_for_review(read, item, target)
+    } else {
+        super::visible_latest(read, ctx, item)
+    }
+}
+
 fn changed(id: &Id) -> Failure {
     Refusal::new(
         DomainErrorCode::SourceChanged,
@@ -150,8 +183,16 @@ impl InstructionService {
         let r = request(decoded)?;
         let (item, target, latest, shadows) = env.read(|read| {
             Ok((|| {
+                let ctx = &super::effective_ctx(ctx, read.sessions())?;
                 let (item, target) = current(read.instructions(), ctx, &r)?;
-                let latest = super::visible_latest(read.instructions(), ctx, &item)?;
+                super::package_suites::require_current(
+                    read.packages(),
+                    ctx,
+                    &item,
+                    &target,
+                    decoded.revision.0,
+                )?;
+                let latest = expected_revision(read.instructions(), ctx, &item, &target)?;
                 let shadows = shadowed_workspace_skill(read.instructions(), &item)?;
                 Ok::<_, Failure>((item, target, latest, shadows))
             })())
@@ -180,8 +221,16 @@ impl InstructionService {
         reviewed: &OwnerPreview,
     ) -> Result<(), Failure> {
         let r = request(decoded)?;
+        let ctx = &super::effective_ctx(ctx, tx.sessions())?;
         let (item, target) = current(tx.instructions(), ctx, &r)?;
-        if super::visible_latest(tx.instructions(), ctx, &item)? != r.expected
+        super::package_suites::require_current(
+            tx.packages(),
+            ctx,
+            &item,
+            &target,
+            decoded.revision.0,
+        )?;
+        if expected_revision(tx.instructions(), ctx, &item, &target)? != r.expected
             || preview(&item, &target, r.proposal, r.expected, None).binding != reviewed.binding
         {
             return Err(changed(&item.id));
@@ -263,17 +312,21 @@ pub(crate) fn shadowed_workspace_skill(
     {
         return Ok(None);
     }
+    let name = super::skill_name_key(&item.name);
     Ok(skill_items_in(read, None)?
         .into_iter()
         .find(|(i, standing)| {
-            *standing == Standing::Effective && i.name.eq_ignore_ascii_case(&item.name)
+            *standing == Standing::Effective && super::skill_name_key(&i.name) == name
         })
         .map(|(i, _)| i.name))
 }
 
 impl crate::services::approvals::SavedOperationOwners for InstructionService {
     fn supports(&self, operation: &str) -> bool {
-        matches!(operation, "skills.rollback" | "roles.rollback")
+        matches!(
+            operation,
+            "skills.rollback" | "roles.rollback" | "evals.activate_suite"
+        )
     }
     fn prepare(
         &self,

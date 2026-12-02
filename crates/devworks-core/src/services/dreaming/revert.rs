@@ -58,6 +58,58 @@ pub(super) fn journal_digest(repo: &dyn DreamingRead, run: &Id) -> Result<Digest
     digest_rows(&actions(repo, run)?)
 }
 
+/// Resolve the one original action that changed this exact claim revision. Its
+/// write receipt must also match Knowledge history. The existing revert command
+/// checks the current causal component again when the Human confirms.
+pub(crate) fn review_claim_reversion(
+    repo: &dyn DreamingRead,
+    scope: &crate::ports::storage::KnowledgeScope,
+    history: &crate::ports::storage::StoredHistory,
+    prior: i64,
+) -> Result<Option<RevertInput>, StorageError> {
+    let mut before = None;
+    loop {
+        let runs = repo.dream_runs(scope, before.as_ref().map(|(time, id)| (*time, id)), 100)?;
+        let more = runs.len() == 100;
+        before = runs.last().map(|r| (r.started_at_ms, r.id.clone()));
+        for run in runs {
+            if run.started_at_ms > history.at_ms
+                || run.ended_at_ms.is_some_and(|end| end < history.at_ms)
+            {
+                continue;
+            }
+            for entry in actions(repo, &run.id)? {
+                let result = &entry.action["result"];
+                if result["receipt"]["writeId"].as_str() != Some(history.write_id.as_str()) {
+                    continue;
+                }
+                let changes: Vec<WriteChange> = serde_json::from_value(result["changes"].clone())
+                    .map_err(|_| {
+                    StorageError::InvalidRecord("invalid Dreaming changes".into())
+                })?;
+                if changes.iter().any(|c| {
+                    c.target_kind == "Claim"
+                        && c.id == history.target_id
+                        && c.before == Some(prior)
+                        && c.after == Some(history.revision)
+                }) && repo.dream_reversion(&run.id, &entry.id)?.is_none()
+                {
+                    return Ok(Some(RevertInput {
+                        run_id: run.id,
+                        expected_revision: rev(run.revision),
+                        proposal_id: Some(entry.id.clone()),
+                        expected_change_digest: digest_rows(&[entry])?,
+                        all_changes: None,
+                    }));
+                }
+            }
+        }
+        if !more {
+            return Ok(None);
+        }
+    }
+}
+
 struct Intent {
     row: DreamActionRow,
     changes: Vec<WriteChange>,

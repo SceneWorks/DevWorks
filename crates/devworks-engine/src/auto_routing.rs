@@ -42,6 +42,7 @@ use devworks_core::services::usage::{
     pricing::PricingContext,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 const OUTPUT_TOKENS: i64 = 16;
@@ -125,41 +126,401 @@ pub(crate) async fn assign(
     engine: &TurnEngine,
     ctx: &InvocationContext,
     origin: String,
-    mut material: ProviderContext,
+    material: ProviderContext,
     cancel: &Cancellation,
     capacity: Option<&mut EffectCapacity<'_>>,
 ) -> Result<(), TurnError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?.clone();
     check_cancel(cancel)?;
 
-    let owner_context = {
-        let (info, owner_ctx) = (engine.store().info(), ctx.clone());
-        crate::store::read(engine.store(), move |read| {
-            let ctx = &owner_ctx;
-            let owner =
-                auxiliary::ownership(read, &info, ctx).map_err(|_| StorageError::ScopeDenied)?;
-            let mut context = format!("Assigned role: {}", owner.role);
-            if let (Some(project_id), Some(root_id)) = (ctx.project_id(), ctx.root_id()) {
-                let project = read
-                    .projects()
-                    .project(project_id)?
-                    .ok_or(StorageError::ScopeDenied)?;
-                let root = read
-                    .work()
-                    .work(&root_id.0)?
-                    .ok_or(StorageError::ScopeDenied)?;
-                if root.project_id != *project_id || project.lifecycle != "Active" {
-                    return Err(StorageError::ScopeDenied);
-                }
-                context.push_str(&format!(
-                    "\nProject: {}\nWork: {}",
-                    project.name, root.title
-                ));
+    let (source, bytes) = {
+        let (engine, ctx, cancel) = (engine.clone(), ctx.clone(), cancel.clone());
+        crate::store::blocking(move || {
+            read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+                auxiliary::ownership(read, &engine.store().info(), &ctx)
+                    .map_err(|_| StorageError::ScopeDenied)
+                    .map(|_| ())
+            })?;
+            let material = classifier_material(engine.store().as_ref(), &ctx, material)?;
+            let source = capture_source(
+                engine.store().as_ref(),
+                engine.artifacts(),
+                &ctx,
+                origin,
+                material,
+                &cancel,
+            )?;
+            let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+                read.router()
+                    .auto_route(&session)?
+                    .ok_or(StorageError::ScopeDenied)
+            })?;
+            if record.decision.is_some() {
+                return Ok::<_, StorageError>((source, None));
             }
-            Ok(context)
+            let (bytes, _) = engine
+                .artifacts()
+                .read_exact(
+                    engine.store().as_ref(),
+                    &ctx,
+                    &source.material,
+                    8 * 1024 * 1024,
+                )
+                .map_err(|_| StorageError::ScopeDenied)?;
+            Ok((source, Some(bytes)))
         })
         .await?
     };
+    let Some(bytes) = bytes else {
+        return check_cancel(cancel);
+    };
+    let material: ProviderContext = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let (text, media) = material_for_decision(&material)?;
+
+    if let Some(classification) =
+        classify_systemone(engine, ctx, &source, &text, &media, cancel, capacity).await?
+    {
+        return commit_assignment(engine.store(), ctx, &source, classification, cancel).await;
+    }
+    let router = engine
+        .inference_router
+        .clone()
+        .ok_or(StorageError::ScopeDenied)?;
+    assign_low(
+        engine.store(),
+        engine.clock.as_ref(),
+        &router,
+        engine,
+        ctx,
+        &source,
+        !media.is_empty(),
+        cancel,
+    )
+    .await
+}
+
+/// Direct and isolated assignments use the same Low pool, physical cursor, cooldowns and
+/// decision commit. Only custody of the charged classifier request differs.
+pub(crate) trait LowClassifier: Sync {
+    fn classify(
+        &self,
+        ctx: &InvocationContext,
+        source: &Source,
+        candidate: &LowCandidate,
+        required: &[String],
+        has_images: bool,
+        cancel: &Cancellation,
+    ) -> impl std::future::Future<Output = Result<LowResult, TurnError>> + Send;
+}
+impl LowClassifier for TurnEngine {
+    async fn classify(
+        &self,
+        ctx: &InvocationContext,
+        source: &Source,
+        candidate: &LowCandidate,
+        required: &[String],
+        has_images: bool,
+        cancel: &Cancellation,
+    ) -> Result<LowResult, TurnError> {
+        classify_low(self, ctx, source, candidate, required, has_images, cancel).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn assign_low(
+    store: &Arc<dyn ApplicationStore>,
+    clock: &dyn devworks_core::ports::Clock,
+    router: &std::sync::Arc<devworks_core::services::router::InferenceRouter>,
+    transport: &impl LowClassifier,
+    ctx: &InvocationContext,
+    source: &Source,
+    has_images: bool,
+    cancel: &Cancellation,
+) -> Result<(), TurnError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let mut required = vec![format!(
+        "context:{}",
+        source
+            .material
+            .byte_length
+            .get()
+            .saturating_add(OUTPUT_TOKENS)
+    )];
+    if has_images {
+        required.push("vision".into());
+    }
+    let candidates = loop {
+        check_cancel(cancel)?;
+        let (ctx, session, required, router) = (
+            ctx.clone(),
+            session.clone(),
+            required.clone(),
+            router.clone(),
+        );
+        let plan = crate::store::write(store, WriteOptions::observed(), move |tx| {
+            auto_routing::current_authority(tx, &ctx)?;
+            router.auto_low_candidates(tx, &session, &required, false, &[])
+        })
+        .await?;
+        match plan {
+            Ok(plan) => break plan,
+            Err(blocked) => match blocked.unavailable {
+                devworks_core::services::router::select::Unavailable::Cooling(until) => {
+                    wait_until_clock(clock, until, cancel).await?;
+                }
+                _ => {
+                    return Err(failure(
+                        format!("No eligible Low classifier: {}.", blocked.codes.join(", ")),
+                        RetryAdvice::AfterBlockerClears,
+                    ));
+                }
+            },
+        }
+    };
+    let mut next = Some(candidates);
+    let mut cooling = std::collections::HashMap::<Id, i64>::new();
+    loop {
+        let candidates = match next.take() {
+            Some(candidates) => candidates,
+            None => {
+                let now = clock.now_ms().get();
+                let elapsed = cooling
+                    .iter()
+                    .filter(|(_, until)| **until <= now)
+                    .map(|(model, _)| model.clone())
+                    .collect::<Vec<_>>();
+                let (ctx, session, required, router) = (
+                    ctx.clone(),
+                    session.clone(),
+                    required.clone(),
+                    router.clone(),
+                );
+                let plan = crate::store::write(store, WriteOptions::observed(), move |tx| {
+                    auto_routing::current_authority(tx, &ctx)?;
+                    router.auto_low_candidates(tx, &session, &required, true, &elapsed)
+                })
+                .await?;
+                match plan {
+                    Ok(plan) if !plan.is_empty() => plan,
+                    other => {
+                        let from_router =
+                            other.err().and_then(|blocked| match blocked.unavailable {
+                                devworks_core::services::router::select::Unavailable::Cooling(
+                                    until,
+                                ) => Some(until),
+                                _ => None,
+                            });
+                        let earliest = from_router
+                            .into_iter()
+                            .chain(cooling.values().copied().filter(|until| *until > now))
+                            .min();
+                        if let Some(until) = earliest {
+                            wait_until_clock(clock, until, cancel).await?;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+        for candidate in candidates {
+            check_cancel(cancel)?;
+            if candidate.ordinal != 0 {
+                cooling.remove(&candidate.model_id);
+            }
+            match transport
+                .classify(ctx, source, &candidate, &required, has_images, cancel)
+                .await?
+            {
+                LowResult::Assigned(classification) => {
+                    return commit_assignment(store, ctx, source, classification, cancel).await;
+                }
+                LowResult::Cooling(until) if candidate.ordinal == 0 => {
+                    cooling.insert(candidate.model_id, until);
+                }
+                _ => {}
+            }
+        }
+    }
+    let session = session.clone();
+    if crate::store::read(store, move |read| {
+        Ok(read
+            .router()
+            .auto_route(&session)?
+            .is_some_and(|record| record.decision.is_some()))
+    })
+    .await?
+    {
+        return check_cancel(cancel);
+    }
+    Err(failure(
+        "No eligible classifier returned a valid tier.".into(),
+        RetryAdvice::AfterBlockerClears,
+    ))
+}
+
+fn check_cancel(cancel: &Cancellation) -> Result<(), TurnError> {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
+    Ok(())
+}
+
+fn invalid(error: impl std::fmt::Display) -> StorageError {
+    StorageError::InvalidRecord(format!("automatic route: {error}"))
+}
+
+fn failure(detail: String, retry: RetryAdvice) -> TurnError {
+    TurnError::Command { detail, retry }
+}
+
+pub(crate) fn capture_source(
+    store: &dyn ApplicationStore,
+    service: &std::sync::Arc<devworks_core::services::artifacts::ArtifactService>,
+    ctx: &InvocationContext,
+    origin: String,
+    material: ProviderContext,
+    cancel: &Cancellation,
+) -> Result<Source, StorageError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    if let Some(current) = read_snapshot(store, &ReadOptions::default(), |read| {
+        read.router().auto_route(session)
+    })? {
+        return serde_json::from_value(current.source).map_err(invalid);
+    }
+    material
+        .validate()
+        .map_err(|_| invalid("invalid initial assignment"))?;
+    let bytes = serde_json::to_vec(&material).map_err(invalid)?;
+    let provenance =
+        json!({"kind":"AutoTierInput","sessionId":session,"rubricVersion":RUBRIC_VERSION});
+    let staged = service
+        .stage_host_bytes(store, &bytes, provenance.clone())
+        .map_err(|_| StorageError::ScopeDenied)?
+        .map_err(|_| StorageError::ScopeDenied)?;
+    let (artifacts, pending, ctx, session, cancel) = (
+        service.clone(),
+        staged.clone(),
+        ctx.clone(),
+        session.clone(),
+        cancel.clone(),
+    );
+    let committed = run_write(store, WriteOptions::observed(), move |tx| {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        if let Some(current) = tx.router().auto_route(&session)? {
+            return Ok((
+                serde_json::from_value(current.source).map_err(invalid)?,
+                false,
+            ));
+        }
+        let fences = auto_routing::current_authority(tx, &ctx)?;
+        if tx.router().session_pin(&session)?.is_some() {
+            return Err(StorageError::ScopeDenied);
+        }
+        let policy_digest = fences
+            .into_iter()
+            .find_map(|fence| match fence {
+                devworks_core::ports::AuthorityFence::Policy { digest, .. } => Some(digest),
+                _ => None,
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        let version = artifacts.commit_host_bytes_in_scope(
+            tx,
+            &pending,
+            HostArtifactPublication {
+                title: "DevWorks Auto initial assignment",
+                media_type: "application/vnd.devworks.provider-context+json",
+                provenance,
+                scope: ctx
+                    .project_id()
+                    .cloned()
+                    .map_or(ArtifactScope::Workspace, ArtifactScope::Project),
+                owner: ctx.principal().clone(),
+            },
+        )?;
+        let source = Source {
+            material: version_ref(&version),
+            origin,
+            rubric_version: RUBRIC_VERSION,
+            authority_digest: policy_digest,
+            criteria: RUBRIC
+                .iter()
+                .map(|(name, description)| (name.to_string(), description.to_string()))
+                .collect(),
+            classifier_instructions: CLASSIFIER_INSTRUCTIONS.into(),
+        };
+        tx.router()
+            .begin_auto_route(&session, &serde_json::to_value(&source).map_err(invalid)?)?;
+        Ok((source, true))
+    });
+    service.settle_host_bytes(store, &staged, matches!(committed, Ok((_, true))));
+    committed.map(|(source, _)| source)
+}
+
+/// The exact initial assignment that the native typed and Low classifiers consume.
+pub(crate) fn classifier_material(
+    store: &dyn ApplicationStore,
+    ctx: &InvocationContext,
+    material: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
+    let owner_context = read_snapshot(store, &ReadOptions::default(), |read| {
+        use devworks_core::context::PrincipalKind;
+        if read.stamp().store_id != *ctx.store_id()
+            || read.stamp().restore_epoch != ctx.restore_epoch().get()
+            || ctx.principal_kind() != PrincipalKind::Agent
+            || read.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Agent)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let session = read
+            .sessions()
+            .session(ctx.session_id().ok_or(StorageError::ScopeDenied)?)?
+            .filter(|session| {
+                !session.closed()
+                    && session.agent_id == *ctx.principal()
+                    && session.project_id.as_ref() == ctx.project_id()
+                    && session.root_id.as_ref() == ctx.root_id()
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        let role = read
+            .authority()
+            .principal(ctx.principal())?
+            .filter(|principal| {
+                principal.active
+                    && principal.kind == PrincipalKind::Agent
+                    && principal.project_id == session.project_id
+            })
+            .and_then(|principal| principal.role)
+            .ok_or(StorageError::ScopeDenied)?;
+        let mut context = format!("Assigned role: {role:?}");
+        if let (Some(project_id), Some(root_id)) = (ctx.project_id(), ctx.root_id()) {
+            let project = read
+                .projects()
+                .project(project_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let root = read
+                .work()
+                .work(&root_id.0)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if root.project_id != *project_id || project.lifecycle != "Active" {
+                return Err(StorageError::ScopeDenied);
+            }
+            context.push_str(&format!(
+                "\nProject: {}\nWork: {}",
+                project.name, root.title
+            ));
+        }
+        Ok(context)
+    })?;
+    render_classifier_prompt(owner_context, material)
+}
+
+pub(crate) fn render_classifier_prompt(
+    owner_context: String,
+    mut material: ProviderContext,
+) -> Result<ProviderContext, StorageError> {
     let saved_role = std::mem::take(&mut material.instructions)
         .into_iter()
         .map(|block| block.text)
@@ -194,287 +555,13 @@ pub(crate) async fn assign(
     // The common encoder applies the request's response headroom as the output limit on
     // endpoints that support it. A Codex subscription must omit that wire parameter.
     material.parameters = GenerationParameters::default();
-    let (source, bytes) = {
-        let (engine, ctx, session, cancel) =
-            (engine.clone(), ctx.clone(), session.clone(), cancel.clone());
-        crate::store::blocking(move || {
-            let source = capture_source(&engine, &ctx, origin, material, &cancel)?;
-            let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-                read.router()
-                    .auto_route(&session)?
-                    .ok_or(StorageError::ScopeDenied)
-            })?;
-            if record.decision.is_some() {
-                return Ok((source, None));
-            }
-            let (bytes, _) = engine
-                .artifacts()
-                .read_exact(
-                    engine.store().as_ref(),
-                    &ctx,
-                    &source.material,
-                    8 * 1024 * 1024,
-                )
-                .map_err(|_| StorageError::ScopeDenied)?;
-            Ok::<_, StorageError>((source, Some(bytes)))
-        })
-        .await?
-    };
-    let Some(bytes) = bytes else {
-        return check_cancel(cancel);
-    };
-    let material: ProviderContext = serde_json::from_slice(&bytes).map_err(invalid)?;
-    let (text, media) = material_for_decision(&material)?;
-
-    if let Some(classification) =
-        classify_systemone(engine, ctx, &source, &text, &media, cancel, capacity).await?
-    {
-        return commit_assignment(engine, ctx, &source, classification, cancel).await;
-    }
-    let mut required = vec![format!(
-        "context:{}",
-        source
-            .material
-            .byte_length
-            .get()
-            .saturating_add(OUTPUT_TOKENS)
-    )];
-    if !media.is_empty() {
-        required.push("vision".into());
-    }
-    let router = engine
-        .inference_router
-        .clone()
-        .ok_or(StorageError::ScopeDenied)?;
-    let candidates = loop {
-        check_cancel(cancel)?;
-        let (ctx, session, required, router) = (
-            ctx.clone(),
-            session.clone(),
-            required.clone(),
-            router.clone(),
-        );
-        let plan = crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
-            auto_routing::current_authority(tx, &ctx)?;
-            router.auto_low_candidates(tx, &session, &required, false, &[])
-        })
-        .await?;
-        match plan {
-            Ok(plan) => break plan,
-            Err(blocked) => match blocked.unavailable {
-                devworks_core::services::router::select::Unavailable::Cooling(until) => {
-                    wait_until(engine, until, cancel).await?;
-                }
-                _ => {
-                    return Err(failure(
-                        format!("No eligible Low classifier: {}.", blocked.codes.join(", ")),
-                        RetryAdvice::AfterBlockerClears,
-                    ));
-                }
-            },
-        }
-    };
-    let mut next = Some(candidates);
-    let mut cooling = std::collections::HashMap::<Id, i64>::new();
-    loop {
-        let candidates = match next.take() {
-            Some(candidates) => candidates,
-            None => {
-                let now = engine.clock.now_ms().get();
-                let elapsed = cooling
-                    .iter()
-                    .filter(|(_, until)| **until <= now)
-                    .map(|(model, _)| model.clone())
-                    .collect::<Vec<_>>();
-                let (ctx, session, required, router) = (
-                    ctx.clone(),
-                    session.clone(),
-                    required.clone(),
-                    router.clone(),
-                );
-                let plan =
-                    crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
-                        auto_routing::current_authority(tx, &ctx)?;
-                        router.auto_low_candidates(tx, &session, &required, true, &elapsed)
-                    })
-                    .await?;
-                match plan {
-                    Ok(plan) if !plan.is_empty() => plan,
-                    other => {
-                        let from_router =
-                            other.err().and_then(|blocked| match blocked.unavailable {
-                                devworks_core::services::router::select::Unavailable::Cooling(
-                                    until,
-                                ) => Some(until),
-                                _ => None,
-                            });
-                        let earliest = from_router
-                            .into_iter()
-                            .chain(cooling.values().copied().filter(|until| *until > now))
-                            .min();
-                        if let Some(until) = earliest {
-                            wait_until(engine, until, cancel).await?;
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-        };
-        for candidate in candidates {
-            check_cancel(cancel)?;
-            if candidate.ordinal != 0 {
-                cooling.remove(&candidate.model_id);
-            }
-            match classify_low(
-                engine,
-                ctx,
-                &source,
-                &candidate,
-                &required,
-                !media.is_empty(),
-                cancel,
-            )
-            .await?
-            {
-                LowResult::Assigned(classification) => {
-                    return commit_assignment(engine, ctx, &source, classification, cancel).await;
-                }
-                LowResult::Cooling(until) if candidate.ordinal == 0 => {
-                    cooling.insert(candidate.model_id, until);
-                }
-                _ => {}
-            }
-        }
-    }
-    let session = session.clone();
-    if crate::store::read(engine.store(), move |read| {
-        Ok(read
-            .router()
-            .auto_route(&session)?
-            .is_some_and(|record| record.decision.is_some()))
-    })
-    .await?
-    {
-        return check_cancel(cancel);
-    }
-    Err(failure(
-        "No eligible classifier returned a valid tier.".into(),
-        RetryAdvice::AfterBlockerClears,
-    ))
-}
-
-fn check_cancel(cancel: &Cancellation) -> Result<(), TurnError> {
-    if cancel.is_cancelled() {
-        return Err(StorageError::Cancelled.into());
-    }
-    Ok(())
-}
-
-fn invalid(error: impl std::fmt::Display) -> StorageError {
-    StorageError::InvalidRecord(format!("automatic route: {error}"))
-}
-
-fn failure(detail: String, retry: RetryAdvice) -> TurnError {
-    TurnError::Command { detail, retry }
-}
-
-fn capture_source(
-    engine: &TurnEngine,
-    ctx: &InvocationContext,
-    origin: String,
-    material: ProviderContext,
-    cancel: &Cancellation,
-) -> Result<Source, StorageError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
-    if let Some(current) =
-        read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-            read.router().auto_route(session)
-        })?
-    {
-        return serde_json::from_value(current.source).map_err(invalid);
-    }
     material
         .validate()
-        .map_err(|_| invalid("invalid initial assignment"))?;
-    let bytes = serde_json::to_vec(&material).map_err(invalid)?;
-    let provenance =
-        json!({"kind":"AutoTierInput","sessionId":session,"rubricVersion":RUBRIC_VERSION});
-    let staged = engine
-        .artifacts()
-        .stage_host_bytes(engine.store().as_ref(), &bytes, provenance.clone())
-        .map_err(|_| StorageError::ScopeDenied)?
-        .map_err(|_| StorageError::ScopeDenied)?;
-    let (artifacts, pending, ctx, session, cancel) = (
-        engine.artifacts().clone(),
-        staged.clone(),
-        ctx.clone(),
-        session.clone(),
-        cancel.clone(),
-    );
-    let committed = run_write(
-        engine.store().as_ref(),
-        WriteOptions::observed(),
-        move |tx| {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled);
-            }
-            if let Some(current) = tx.router().auto_route(&session)? {
-                return Ok((
-                    serde_json::from_value(current.source).map_err(invalid)?,
-                    false,
-                ));
-            }
-            let fences = auto_routing::current_authority(tx, &ctx)?;
-            if tx.router().session_pin(&session)?.is_some() {
-                return Err(StorageError::ScopeDenied);
-            }
-            let policy_digest = fences
-                .into_iter()
-                .find_map(|fence| match fence {
-                    devworks_core::ports::AuthorityFence::Policy { digest, .. } => Some(digest),
-                    _ => None,
-                })
-                .ok_or(StorageError::ScopeDenied)?;
-            let version = artifacts.commit_host_bytes_in_scope(
-                tx,
-                &pending,
-                HostArtifactPublication {
-                    title: "DevWorks Auto initial assignment",
-                    media_type: "application/vnd.devworks.provider-context+json",
-                    provenance,
-                    scope: ctx
-                        .project_id()
-                        .cloned()
-                        .map_or(ArtifactScope::Workspace, ArtifactScope::Project),
-                    owner: ctx.principal().clone(),
-                },
-            )?;
-            let source = Source {
-                material: version_ref(&version),
-                origin,
-                rubric_version: RUBRIC_VERSION,
-                authority_digest: policy_digest,
-                criteria: RUBRIC
-                    .iter()
-                    .map(|(name, description)| (name.to_string(), description.to_string()))
-                    .collect(),
-                classifier_instructions: CLASSIFIER_INSTRUCTIONS.into(),
-            };
-            tx.router()
-                .begin_auto_route(&session, &serde_json::to_value(&source).map_err(invalid)?)?;
-            Ok((source, true))
-        },
-    );
-    engine.artifacts().settle_host_bytes(
-        engine.store().as_ref(),
-        &staged,
-        matches!(committed, Ok((_, true))),
-    );
-    committed.map(|(source, _)| source)
+        .map_err(|_| invalid("classifier context"))?;
+    Ok(material)
 }
 
-fn material_for_decision(
+pub(crate) fn material_for_decision(
     material: &ProviderContext,
 ) -> Result<(Vec<String>, Vec<MediaRef>), StorageError> {
     let mut text = Vec::new();
@@ -495,19 +582,12 @@ fn material_for_decision(
     Ok((text, media))
 }
 
-async fn classify_systemone(
-    engine: &TurnEngine,
-    ctx: &InvocationContext,
+pub(crate) fn auto_decision_input(
     source: &Source,
     text: &[String],
     media: &[MediaRef],
-    cancel: &Cancellation,
-    capacity: Option<&mut EffectCapacity<'_>>,
-) -> Result<Option<Assignment>, TurnError> {
-    let Some(service) = &engine.auto_decisions else {
-        return Ok(None);
-    };
-    let request = DecideInput {
+) -> DecideInput {
+    DecideInput {
         model_id: None,
         expected_model_revision: None,
         state: DynamicJson(
@@ -534,7 +614,22 @@ async fn classify_systemone(
         videos: BoundedList(Vec::new()),
         timeout_ms: PositiveCounter("30000".into()),
         use_pool: Some(true),
+    }
+}
+
+async fn classify_systemone(
+    engine: &TurnEngine,
+    ctx: &InvocationContext,
+    source: &Source,
+    text: &[String],
+    media: &[MediaRef],
+    cancel: &Cancellation,
+    capacity: Option<&mut EffectCapacity<'_>>,
+) -> Result<Option<Assignment>, TurnError> {
+    let Some(service) = &engine.auto_decisions else {
+        return Ok(None);
     };
+    let request = auto_decision_input(source, text, media);
     let operation = {
         let (service, ctx, cancel) = (service.clone(), ctx.clone(), cancel.clone());
         crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
@@ -628,14 +723,14 @@ async fn wait_for_systemone(
     }
 }
 
-fn tier_at(value: &Value) -> Option<TierName> {
+pub(crate) fn tier_at(value: &Value) -> Option<TierName> {
     value
         .pointer("/answers/tier/choice")
         .and_then(Value::as_str)
         .and_then(auto_routing::parse_tier)
 }
 
-fn assignment(
+pub(crate) fn assignment(
     source: &Source,
     tier: TierName,
     classifier: ClassifierKind,
@@ -653,42 +748,47 @@ fn assignment(
 }
 
 async fn commit_assignment(
-    engine: &TurnEngine,
+    store: &Arc<dyn ApplicationStore>,
     ctx: &InvocationContext,
     source: &Source,
     decision: Assignment,
     cancel: &Cancellation,
 ) -> Result<(), TurnError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
-    let encoded = serde_json::to_value(decision).map_err(invalid)?;
-    let (ctx, session, material, cancelling) = (
-        ctx.clone(),
-        session.clone(),
-        source.material.clone(),
-        cancel.clone(),
-    );
-    crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
-        if cancelling.is_cancelled() {
-            return Err(StorageError::Cancelled);
-        }
-        auto_routing::current_authority(tx, &ctx)?;
-        let current = tx
-            .router()
-            .auto_route(&session)?
-            .ok_or(StorageError::ScopeDenied)?;
-        let saved: Source = serde_json::from_value(current.source).map_err(invalid)?;
-        if material.sha256 != saved.material.sha256 {
-            return Err(StorageError::ScopeDenied);
-        }
-        tx.router().finish_auto_route(&session, &encoded)?;
-        Ok(())
+    let (ctx, source, cancelling) = (ctx.clone(), source.clone(), cancel.clone());
+    crate::store::write(store, WriteOptions::observed(), move |tx| {
+        commit_assignment_in(tx, &ctx, &source, &decision, &cancelling)
     })
     .await?;
     // Cancellation after the decision commits must still stop the generation of this request.
     check_cancel(cancel)
 }
 
-enum LowResult {
+pub(crate) fn commit_assignment_in(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    source: &Source,
+    decision: &Assignment,
+    cancel: &Cancellation,
+) -> Result<(), StorageError> {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled);
+    }
+    auto_routing::current_authority(tx, ctx)?;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let current = tx
+        .router()
+        .auto_route(session)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let saved: Source = serde_json::from_value(current.source).map_err(invalid)?;
+    if source.material.sha256 != saved.material.sha256 {
+        return Err(StorageError::ScopeDenied);
+    }
+    tx.router()
+        .finish_auto_route(session, &serde_json::to_value(decision).map_err(invalid)?)?;
+    Ok(())
+}
+
+pub(crate) enum LowResult {
     Assigned(Assignment),
     Cooling(i64),
     Unusable,
@@ -1106,18 +1206,15 @@ fn low_invocation(
     })
 }
 
-pub(crate) fn cooldown(
-    engine: &TurnEngine,
+pub(crate) fn cooldown_for(
+    store: &dyn ApplicationStore,
+    router: &devworks_core::services::router::InferenceRouter,
     session: &Id,
     intent: &RouteIntent,
     effort: &EffortName,
     required: &[String],
 ) -> Result<Option<i64>, StorageError> {
-    let router = engine
-        .inference_router
-        .as_ref()
-        .ok_or(StorageError::ScopeDenied)?;
-    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+    read_snapshot(store, &ReadOptions::default(), |read| {
         let pin = read.router().session_pin(session)?;
         let capabilities: Vec<_> = required.iter().map(String::as_str).collect();
         router
@@ -1139,7 +1236,15 @@ pub(crate) async fn wait_until(
     until_ms: i64,
     cancel: &Cancellation,
 ) -> Result<(), TurnError> {
-    let now = engine.clock.now_ms().get();
+    wait_until_clock(engine.clock.as_ref(), until_ms, cancel).await
+}
+
+async fn wait_until_clock(
+    clock: &dyn devworks_core::ports::Clock,
+    until_ms: i64,
+    cancel: &Cancellation,
+) -> Result<(), TurnError> {
+    let now = clock.now_ms().get();
     let delay = Duration::from_millis(until_ms.saturating_sub(now).max(1) as u64);
     let wake = std::sync::Arc::new(Wake::default());
     cancel.wake_on_cancel(&wake);

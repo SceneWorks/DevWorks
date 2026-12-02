@@ -1,10 +1,20 @@
 //! The actual owned producer, SQLite accounting, current connection owner, artifacts and
 //! SessionWriter. Controlled transport bytes exercise native protocols without model execution.
+#[path = "common/build_suite.rs"]
+mod build_suite;
+#[path = "providers/build_trials.rs"]
+mod build_trials;
+#[path = "providers/build_update_stage.rs"]
+mod build_update_stage;
 mod common;
 #[path = "providers/repository_analysis.rs"]
 mod repository_analysis;
+#[path = "providers/rubric.rs"]
+mod rubric;
 #[path = "providers/systemone.rs"]
 mod systemone;
+#[path = "providers/trials.rs"]
+mod trials;
 use common::*;
 use devworks_adapters::fs::{
     NativeFilesystem, artifacts::NativeArtifactFiles, sources::HostArtifactSources,
@@ -2994,3 +3004,307 @@ mod document_embeddings;
 mod document_vision;
 #[path = "providers/knowledge_vectors.rs"]
 mod knowledge_vectors;
+fn qualifies_recorded_skill(
+    f: &mut Fx,
+) -> Arc<devworks_core::services::instructions::InstructionService> {
+    use devworks_core::services::instructions::{InstructionService, SkillAccess, SkillRoots};
+    let skill_root = f.h.root.join("skills");
+    let source_root = f.h.root.join("external-skills-fixture");
+    let content = f.bytes(b"Measured skill text");
+    write(f.store.as_ref(), move |tx| {
+        let project = devworks_core::protocol::ProjectId(id("skill-project"));
+        tx.projects().insert_project(&StoredProject {
+            id: project.clone(),
+            name: "Foreign skill project".into(),
+            description: String::new(),
+            lifecycle: "Active".into(),
+            revision: 1,
+            scope_revision: 1,
+            created_at_ms: T0,
+            updated_at_ms: T0,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            archive_epoch: 0,
+            archive_stop_pending: false,
+        })?;
+        for (key, name, scope) in [
+            ("skill-a", "Prepared skill", ConfigScope::Workspace),
+            (
+                "another-project-skill",
+                "Foreign skill",
+                ConfigScope::Project(project),
+            ),
+        ] {
+            let mut item = StoredInstructionItem {
+                id: id(key),
+                kind: InstructionKind::Skill,
+                name: name.into(),
+                scope,
+                origin: InstructionOrigin::Shared,
+                root_path: Some(source_root.to_string_lossy().into_owned()),
+                source_path: Some(source_root.join(key).to_string_lossy().into_owned()),
+                latest_revision: 0,
+                active_revision: None,
+                enabled: true,
+                materialized_digest: None,
+                observed_digest: None,
+                present: true,
+                version: 1,
+                created_at_ms: T0,
+                updated_at_ms: T0,
+                confined_project: None,
+            };
+            tx.instructions().insert_instruction_item(&item)?;
+            for revision in 1..=2 {
+                tx.instructions()
+                    .insert_instruction_revision(&StoredInstructionRevision {
+                        instruction_id: item.id.clone(),
+                        revision,
+                        content: json!(content),
+                        content_digest: "b".repeat(64),
+                        state: InstructionRevisionState::Approved,
+                        author: ActorId(id("host")),
+                        origin: json!({"kind":"HumanSaved"}),
+                        resources: json!([]),
+                        applicability: vec![],
+                        approval_id: None,
+                        created_at_ms: T0,
+                        decided_at_ms: Some(T0),
+                        confined_project: None,
+                    })?;
+                item.latest_revision = revision;
+                item.active_revision = Some(revision);
+                item.version += 1;
+                tx.instructions().update_instruction_item(&item)?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let instructions = Arc::new(InstructionService::new(
+        f.store.clone(),
+        f.artifacts.clone(),
+        SkillAccess {
+            source: Arc::new(NativeSourceTree::new()),
+            files: Arc::new(devworks_adapters::fs::skills::NativeSkillFiles::new(
+                &skill_root,
+            )),
+            roots: SkillRoots {
+                shared: None,
+                harness: skill_root,
+            },
+            suites: None,
+        },
+        f.h.ids.clone(),
+        Arc::new(devworks_core::authority::HostRoles {
+            store: f.store.clone(),
+        }),
+        f.h.clock(),
+    ));
+    let schemas = Arc::new(RegisteredSchemas::new(
+        f.store.clone(),
+        UseCases::new().with_instructions(instructions.clone()),
+        None,
+        f.artifacts.clone(),
+    ));
+    f.driver = NativeProviders::new(
+        f.store.clone(),
+        f.artifacts.clone(),
+        f.connections.clone(),
+        f.usage.clone(),
+        schemas,
+        ProviderComposition::new(f.http.clone())
+            .with_skill_source(f.store.clone(), instructions.clone()),
+    );
+    instructions
+}
+
+fn bound_skill_request(f: &Fx, tools: Vec<ToolSchema>) -> (InferenceRequest, ProviderContext) {
+    use devworks_core::providers::instructions::bind_skills;
+    use devworks_core::services::instructions::effective_skills;
+    let mut request = f.generation(tools);
+    let InferenceInput::Generation { context, .. } = &mut request.input else {
+        panic!("expected generation");
+    };
+    let base: ProviderContext = serde_json::from_slice(
+        &f.artifacts
+            .read_exact(f.store.as_ref(), &f.context, context, 8192)
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    let stamp = read(f.store.as_ref(), |snapshot| {
+        effective_skills(snapshot.instructions())
+    })
+    .stamp()
+    .unwrap();
+    let bound = bind_skills(base, stamp).unwrap();
+    *context = f.bytes(&serde_json::to_vec(&bound).unwrap());
+    (request, bound)
+}
+
+#[test]
+fn native_skill_delivery_records_the_sent_catalog_and_exact_read_target() {
+    use devworks_core::registry::{Mode, SchemaRevision};
+    use devworks_core::services::evals::{
+        EvalService,
+        skill_delivery::{SkillDeliveryPeriod, SkillDeliveryScope},
+    };
+
+    runtime().block_on(async {
+        let arguments = r#"{"instructionId":"skill-a","revision":"2"}"#;
+        let event = json!({"choices":[{"index":0,"delta":{"tool_calls":[
+            {"index":0,"id":"skill-call","type":"function","function":{"name":"read_skill","arguments":arguments}}
+        ]},"finish_reason":null}]});
+        let wire = format!(
+            "data: {event}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let mut f = Fx::new("CompatibleChat", Script::sse(&wire), false);
+        qualifies_recorded_skill(&mut f);
+        let tool = f.driver.schemas().builtin("skills.read", Mode::Query, SchemaRevision(1), "read_skill").unwrap();
+        let (request, bound) = bound_skill_request(&f, vec![tool]);
+        let expected_instructions: Vec<_> = bound.instructions.iter().map(|block| block.text.as_str()).collect();
+        let result = f.produce(request).await.unwrap();
+        assert_eq!(result.result.outcome, Some(AttemptEnd::ToolCallsReady));
+        let outbound = f.http.lock().unwrap().requests.lock().unwrap()[0].body.clone().unwrap();
+        let outbound: Value = serde_json::from_slice(&outbound).unwrap();
+        assert_eq!(outbound["messages"][0]["role"], "system");
+        assert_eq!(outbound["messages"][0]["content"], expected_instructions.join("\n\n"));
+        assert!(outbound.get("evalContext").is_none());
+        let grader = EvalService::new(f.h.ids.clone(), f.h.clock())
+            .with_recorded_artifacts(f.artifacts.clone());
+        let report = grader.skill_delivery_report(
+            f.store.as_ref(),
+            &SkillDeliveryScope::Workspace,
+            SkillDeliveryPeriod { start_ms: T0, end_ms: T0 + 1 },
+            &ReadOptions::default(),
+        ).unwrap();
+        assert_eq!(report.native_sessions, 1);
+        assert_eq!(report.eligibility_evidence_unavailable, 0);
+        assert_eq!(report.delivery_evidence_unavailable, 0);
+        assert_eq!(report.opening_evidence_unavailable, 0);
+        assert_eq!(report.skills.len(), 1);
+        let skill = &report.skills[0];
+        assert_eq!(skill.skill.instruction_id, id("skill-a"));
+        assert_eq!(skill.skill.revision.get(), 2);
+        assert_eq!((skill.eligible_sessions, skill.delivered_sessions, skill.opened_sessions), (1, 1, 1));
+
+        // Retain the same native history in the shape written before the projections existed.
+        // Both the exact input and the arguments were already immutable host artifacts.
+        let connection = rusqlite::Connection::open(
+            f.h.root.join(devworks_adapters::storage::sqlite::DATABASE_FILE),
+        ).unwrap();
+        connection.execute("DELETE FROM events WHERE kind='EvalNativeContextObserved'", []).unwrap();
+        connection.execute(
+            "UPDATE events SET payload_json=json_remove(payload_json, '$.evalContext', '$.evalRole', '$.sessionId', '$.evalSkillEligibility', '$.evalRevisions')
+             WHERE kind='ProviderResultRecorded'",
+            [],
+        ).unwrap();
+        connection.execute(
+            "UPDATE artifacts SET provenance_json=json_remove(provenance_json, '$.derived.evalSkillRead')
+             WHERE title='Provider tool arguments'",
+            [],
+        ).unwrap();
+        let legacy = grader.skill_delivery_report(
+            f.store.as_ref(),
+            &SkillDeliveryScope::Workspace,
+            SkillDeliveryPeriod { start_ms: T0, end_ms: T0 + 1 },
+            &ReadOptions::default(),
+        ).unwrap();
+        assert_eq!(legacy.delivery_evidence_unavailable, 0);
+        assert_eq!(legacy.opening_evidence_unavailable, 0);
+        assert_eq!(legacy.skills[0].delivered_sessions, 1);
+        assert_eq!(legacy.skills[0].opened_sessions, 1);
+    });
+}
+
+#[test]
+fn native_skill_delivery_keeps_eligibility_when_transport_cannot_prove_delivery() {
+    use devworks_core::services::evals::{
+        EvalService,
+        skill_delivery::{SkillDeliveryPeriod, SkillDeliveryScope},
+    };
+    runtime().block_on(async {
+        let mut script = Script::sse("");
+        script.status = 503;
+        let mut f = Fx::new("CompatibleChat", script, false);
+        qualifies_recorded_skill(&mut f);
+        let (request, _) = bound_skill_request(&f, vec![]);
+        assert_ne!(
+            f.produce(request).await.unwrap().result.outcome,
+            Some(AttemptEnd::Completed)
+        );
+        let report = EvalService::new(f.h.ids.clone(), f.h.clock())
+            .skill_delivery_report(
+                f.store.as_ref(),
+                &SkillDeliveryScope::Workspace,
+                SkillDeliveryPeriod {
+                    start_ms: T0,
+                    end_ms: T0 + 1,
+                },
+                &ReadOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(report.eligibility_evidence_unavailable, 0);
+        assert_eq!(report.delivery_evidence_unavailable, 1);
+        assert_eq!(report.skills[0].eligible_sessions, 1);
+        assert_eq!(report.skills[0].delivery_observed_sessions, 0);
+        assert!(!report.skills[0].unreachable);
+    });
+}
+
+#[test]
+fn native_skill_delivery_accepts_empty_success_and_refuses_a_foreign_skill_catalog() {
+    use devworks_core::providers::instructions::bind_skills;
+    use devworks_core::services::{
+        evals::{
+            EvalService,
+            skill_delivery::{SkillDeliveryPeriod, SkillDeliveryScope},
+        },
+        instructions::effective_skills_in,
+    };
+    runtime().block_on(async {
+        let wire = concat!(r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#, "\n\ndata: [DONE]\n\n");
+        let mut f = Fx::new("CompatibleChat", Script::sse(wire), false);
+        qualifies_recorded_skill(&mut f);
+        let mut wrong = f.generation(vec![]);
+        if let InferenceInput::Generation { context, .. } = &mut wrong.input {
+            let base: ProviderContext = serde_json::from_slice(&f.artifacts
+                .read_exact(f.store.as_ref(), &f.context, context, 8192).unwrap().0).unwrap();
+            let foreign = read(f.store.as_ref(), |snapshot| {
+                let project = devworks_core::protocol::ProjectId(id("skill-project"));
+                effective_skills_in(snapshot.instructions(), Some(&project))
+            }).stamp().unwrap();
+            assert!(foreign.skills.iter().any(|skill| skill.instruction_id == id("another-project-skill")));
+            let forged = bind_skills(base, foreign).unwrap();
+            *context = f.bytes(&serde_json::to_vec(&forged).unwrap());
+        }
+        wrong.request_id = id("wrong-request");
+        let refused = f.produce(wrong).await;
+        assert!(refused.is_err() || refused.unwrap().result.outcome != Some(AttemptEnd::Completed));
+        assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
+
+        let (request, _) = bound_skill_request(&f, vec![]);
+        assert_eq!(f.produce(request).await.unwrap().result.outcome, Some(AttemptEnd::Completed));
+        assert!(f.transcript().is_empty());
+        f.h.advance(1);
+        let visible = concat!(r#"data: {"choices":[{"index":0,"delta":{"content":"Visible"},"finish_reason":"stop"}]}"#, "\n\ndata: [DONE]\n\n");
+        f.http.lock().unwrap().body = VecDeque::from([visible.as_bytes().to_vec()]);
+        let (mut request, _) = bound_skill_request(&f, vec![]);
+        request.request_id = id("visible-request");
+        assert_eq!(f.produce(request).await.unwrap().result.outcome, Some(AttemptEnd::Completed));
+        assert_eq!(f.transcript().len(), 1);
+        let witnessed = read(f.store.as_ref(), |snapshot| snapshot.evals()
+            .session_eval_events(&id("session"), T0, T0 + 2, 0, 20));
+        assert_eq!(witnessed.len(), 2);
+        let report = EvalService::new(f.h.ids.clone(), f.h.clock())
+            .skill_delivery_report(f.store.as_ref(), &SkillDeliveryScope::Workspace,
+                SkillDeliveryPeriod { start_ms:T0, end_ms:T0+2 }, &ReadOptions::default()).unwrap();
+        assert_eq!(report.eligibility_evidence_unavailable, 0);
+        assert_eq!(report.delivery_evidence_unavailable, 0);
+        assert_eq!(report.skills.len(), 1);
+        assert_eq!(report.skills[0].eligible_sessions, 1);
+        assert_eq!(report.skills[0].delivered_sessions, 1);
+        assert!(report.skills[0].unused);
+    });
+}

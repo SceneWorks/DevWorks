@@ -1334,7 +1334,7 @@ fn registering_a_family_the_engine_builds_is_a_composition_error() {
         }),
         ("settings", |c, u| {
             u.with_settings(Arc::new(
-                devworks_core::settings::service::SettingsService {
+                devworks_core::services::settings::SettingsService {
                     roles: Arc::new(devworks_core::authority::HostRoles {
                         store: c.store.clone(),
                     }),

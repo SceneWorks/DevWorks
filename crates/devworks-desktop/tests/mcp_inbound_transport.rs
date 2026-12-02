@@ -421,6 +421,58 @@ fn native_bindings_use_the_gateway_in_both_mcp_wire_profiles() {
         "{lookup}"
     );
 
+    // Grade the receipt created by the actual MCP gateway using the authorized desktop.
+    let grade_operation = "evals.grade_mcp_command";
+    let revision = devworks_core::registry::find(grade_operation)
+        .unwrap()
+        .revisions
+        .last()
+        .unwrap()
+        .0;
+    let grade = json!({
+        "protocol": "1.0-draft.1", "mode": "Command", "requestKey": "grade-wire-knowledge",
+        "schemaRevision": revision,
+        "body": {
+            "kind": grade_operation, "projectId": project.id, "commandId": first["receipt"]["commandId"],
+            "suite": {
+                "id": "wire-qualification", "revision": "1", "name": "Authenticated MCP command",
+                "checks": [{
+                    "id": "wire-succeeded", "ruleRef": "EVAL-02", "measurement": "Proxy",
+                    "predicate": {"kind": "ToolSucceeded", "operation": "knowledge.record"}
+                }]
+            }
+        }
+    });
+    let grade_reply = backend
+        .command(grade_operation, grade.to_string().as_bytes())
+        .unwrap();
+    let CommandReply::Recorded { receipt, .. } = grade_reply else {
+        panic!("MCP grading did not record a decision: {grade_reply:?}");
+    };
+    let DomainDecision::Applied {
+        result: OperationResult::EvalsGradeMcpCommand { value: report },
+    } = receipt.decision
+    else {
+        panic!(
+            "MCP grading did not return a native report: {:?}",
+            receipt.decision
+        );
+    };
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["source"]["commandId"], first["receipt"]["commandId"]);
+    assert_eq!(report["source"]["clientId"], json!(active.client_id));
+    assert_eq!(report["source"]["projectId"], json!(project.id));
+    assert_eq!(report["source"]["operation"], "knowledge.record");
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(report["coverage"]["eligible"], "1");
+    assert_eq!(report["coverage"]["graded"], "1");
+    assert_eq!(report["coverage"]["passed"], "1");
+    let revision = &report["run"]["instances"][0]["revision"];
+    assert_eq!(revision["kind"], "Mixed");
+    assert_eq!(revision["sources"][0]["kind"], "McpClientGrant");
+    assert_eq!(revision["sources"][0]["revision"], json!(active.revision));
+    assert_eq!(revision["sources"][1]["kind"], "McpServerSettings");
+
     #[cfg(unix)]
     if let Some(probe) = std::env::var_os("DEVWORKS_MCP_INTEROP_COMMAND") {
         let status = std::process::Command::new(probe)
@@ -589,16 +641,18 @@ fn bridge_child_uses_the_test_desktop_image() {
 #[test]
 fn cli_bridge_leaves_a_missing_profile_untouched() {
     let root = common::Root::new("no-running-desktop");
-    let absent = root.0.join("absent-profile");
+    let profile_name = "--devworks-build-trial-worker-profile";
+    let absent = root.0.join(profile_name);
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_devworks-desktop"))
+        .current_dir(&root.0)
         .arg("mcp")
         .arg("--data-dir")
-        .arg(&absent)
+        .arg(profile_name)
         .env("DEVWORKS_MCP_TOKEN", "unregistered-test-client")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(!status.status.success());
+    assert_eq!(status.status.code(), Some(1), "{status:?}");
     assert!(status.stdout.is_empty());
     assert!(!absent.exists());
 }

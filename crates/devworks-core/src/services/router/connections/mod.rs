@@ -293,7 +293,9 @@ fn unchanged(id: &Id, revision: i64) -> DomainDecision {
 }
 
 /// Every connection, in ID order.
-fn all_connections(read: &dyn RouterRead) -> Result<Vec<StoredConnection>, StorageError> {
+pub(super) fn all_connections(
+    read: &dyn RouterRead,
+) -> Result<Vec<StoredConnection>, StorageError> {
     let mut out: Vec<StoredConnection> = Vec::new();
     loop {
         let after = out.last().map(|c| c.id.as_str().to_owned());
@@ -305,7 +307,9 @@ fn all_connections(read: &dyn RouterRead) -> Result<Vec<StoredConnection>, Stora
         }
     }
 }
-fn all_decision_models(read: &dyn RouterRead) -> Result<Vec<StoredDecisionModel>, StorageError> {
+pub(super) fn all_decision_models(
+    read: &dyn RouterRead,
+) -> Result<Vec<StoredDecisionModel>, StorageError> {
     let mut out: Vec<StoredDecisionModel> = Vec::new();
     loop {
         let after = out.last().map(|m| m.id.as_str().to_owned());

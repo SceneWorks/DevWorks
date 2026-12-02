@@ -1,0 +1,332 @@
+{
+  "$comment": "Architecture candidate only. Schema validation is followed by typed range, cross-field and authority validation. Not a public v1 SDK.",
+  "$defs": {
+    "BoundedUntrustedJson": {
+      "description": "Purpose-specific untrusted JSON: at most512KiB,depth64,nodes10000; descriptor payloads additionally require declared schema validation before use. Not an operation or authority escape hatch."
+    },
+    "DomainCommand": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "kind": {
+              "const": "evals.grade_mcp_command",
+              "type": "string"
+            },
+            "projectId": {
+              "$ref": "#/$defs/Id"
+            },
+            "suite": {
+              "$ref": "#/$defs/EvalSuiteSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId",
+            "commandId",
+            "suite"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DomainQuery": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "kind": {
+              "const": "evals.mcp_results",
+              "type": "string"
+            },
+            "page": {
+              "$ref": "#/$defs/PageRequest"
+            },
+            "projectId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId",
+            "commandId",
+            "page"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EvalDeterministicCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "measurement": {
+          "$ref": "#/$defs/EvalMeasurementKind"
+        },
+        "predicate": {
+          "$ref": "#/$defs/EvalPredicate"
+        },
+        "ruleRef": {
+          "$ref": "#/$defs/Text1To4096"
+        }
+      },
+      "required": [
+        "id",
+        "ruleRef",
+        "measurement",
+        "predicate"
+      ],
+      "type": "object"
+    },
+    "EvalMeasurementKind": {
+      "enum": [
+        "Proxy",
+        "EnforcedRule"
+      ],
+      "type": "string"
+    },
+    "EvalPredicate": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "ToolSucceeded",
+              "type": "string"
+            },
+            "operation": {
+              "$ref": "#/$defs/Text1To256"
+            }
+          },
+          "required": [
+            "kind",
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "entryKind": {
+              "$ref": "#/$defs/Text1To256"
+            },
+            "kind": {
+              "const": "TranscriptContains",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/Text1To4096"
+            }
+          },
+          "required": [
+            "kind",
+            "entryKind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "expected": {
+              "$ref": "#/$defs/BoundedUntrustedJson"
+            },
+            "kind": {
+              "const": "RecordFieldEquals",
+              "type": "string"
+            },
+            "pointer": {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            "source": {
+              "$ref": "#/$defs/EvalRecordSource"
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "pointer",
+            "expected"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EvalRecordSource": {
+      "enum": [
+        "Session",
+        "HistoryEvent",
+        "GitLink",
+        "PullRequestLink",
+        "ReviewLink",
+        "WorkState"
+      ],
+      "type": "string"
+    },
+    "EvalSuiteSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "$ref": "#/$defs/List_EvalDeterministicCheck_1_128"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "name": {
+          "$ref": "#/$defs/Text1To256"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "name",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "Id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "Limit": {
+      "maximum": 500,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "List_EvalDeterministicCheck_1_128": {
+      "items": {
+        "$ref": "#/$defs/EvalDeterministicCheck"
+      },
+      "maxItems": 128,
+      "minItems": 1,
+      "type": "array"
+    },
+    "PageRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text1To4096"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "$ref": "#/$defs/Limit"
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "Protocol": {
+      "enum": [
+        "1.0-draft.1"
+      ],
+      "type": "string"
+    },
+    "Revision": {
+      "description": "Positive signed-64-bit counter; typed upper-bound validation required.",
+      "pattern": "^[1-9][0-9]{0,18}$",
+      "type": "string"
+    },
+    "Text1To256": {
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    },
+    "Text1To4096": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^[^\\u0000]*$",
+      "type": "string"
+    }
+  },
+  "$id": "urn:devworks:architecture:1.0-draft.1:domain-request.compat35to39",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/DomainQuery"
+        },
+        "mode": {
+          "const": "Query",
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "queryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "schemaRevision": {
+          "description": "Negotiated operation schema revision. Absent means 1. Only revisions the selected operation registers are admitted; any other is UnsupportedSchema before authority.",
+          "maximum": 35,
+          "minimum": 35,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mode",
+        "protocol",
+        "queryId",
+        "body",
+        "schemaRevision"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/DomainCommand"
+        },
+        "mode": {
+          "const": "Command",
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "requestKey": {
+          "$ref": "#/$defs/Id"
+        },
+        "schemaRevision": {
+          "description": "Negotiated operation schema revision. Absent means 1. Only revisions the selected operation registers are admitted; any other is UnsupportedSchema before authority.",
+          "maximum": 35,
+          "minimum": 35,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mode",
+        "protocol",
+        "requestKey",
+        "body",
+        "schemaRevision"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "DomainRequest"
+}

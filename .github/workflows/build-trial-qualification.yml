@@ -1,0 +1,82 @@
+name: Build trial qualification
+on:
+  workflow_dispatch:
+    inputs:
+      signed_stage:
+        description: Verify a signed update through the installed desktop review
+        type: boolean
+        default: false
+  push:
+    branches: [feature/dw-f13]
+    paths:
+      - .github/workflows/build-trial-qualification.yml
+      - tools/ci/build-trial/**
+      - crates/devworks-desktop/build.rs
+      - crates/devworks-desktop/src/build_evaluation.rs
+      - crates/devworks-desktop/src/host.rs
+      - crates/devworks-desktop/src/main.rs
+      - crates/devworks-desktop/tests/production_build_identity.rs
+      - crates/devworks-engine/Cargo.toml
+      - crates/devworks-engine/src/trials/**
+      - crates/devworks-engine/src/bin/devworks-trial-worker.rs
+      - crates/devworks-engine/src/evals/runs.rs
+      - crates/devworks-engine/tests/providers/build_trials.rs
+      - crates/devworks-engine/tests/runs/managed_*.rs
+      - crates/devworks-adapters/src/build_trial/**
+      - crates/devworks-adapters/build.rs
+      - crates/devworks-core/src/ports/build_trials.rs
+      - crates/devworks-core/src/services/evals/builds.rs
+      - crates/devworks-core/src/services/evals/adoption.rs
+      - crates/devworks-core/src/services/evals/adoption/settings.rs
+permissions:
+  contents: read
+concurrency:
+  group: build-trial-${{ github.ref }}-${{ inputs.signed_stage && 'signed-stage' || 'standard' }}
+  cancel-in-progress: true
+jobs:
+  native:
+    # This image ships AppArmor’s Bubblewrap profile and supports disabled nested namespaces.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.signed_stage && '["signed-stage"]' || '["managed", "signed-stage"]') }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: symbols
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install the pinned toolchain and Linux system packages
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
+      - name: Qualify the native namespace, descriptor, network, and cancellation controls
+        if: ${{ matrix.lane == 'managed' }}
+        run: python3 -I tools/ci/build-trial/qualify.py --host-preflight
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          shared-key: test-desktop
+          save-if: 'false'
+      - name: Verify the desktop runtime drives native process pipes
+        if: ${{ matrix.lane == 'managed' }}
+        run: cargo test --locked -p devworks-engine --test providers build_trials::native_runtime_drives_qualification_process_pipes -- --exact
+      - name: Run the two managed binaries through native trials and paired comparison
+        if: ${{ matrix.lane == 'managed' }}
+        run: python3 -I tools/ci/build-trial/qualify.py
+      - name: Install the signed update desktop test dependencies
+        id: signed_dependencies
+        if: ${{ matrix.lane == 'signed-stage' && hashFiles('tools/ci/build-trial/signed_stage.py') != '' }}
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core dbus-daemon dconf-gsettings-backend dconf-service gir1.2-atspi-2.0 \
+            gsettings-desktop-schemas libglib2.0-bin libxkbcommon-x11-0 mesa-vulkan-drivers \
+            openbox openssl python3-gi xauth xdotool xvfb
+      - name: Verify the signed update through the installed desktop review
+        if: ${{ matrix.lane == 'signed-stage' && steps.signed_dependencies.outcome == 'success' }}
+        run: python3 -I tools/ci/build-trial/signed_stage.py

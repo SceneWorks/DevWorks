@@ -13,6 +13,7 @@
 //! claim that its caller assembled all currently active instructions.
 pub mod driver;
 pub mod live;
+pub mod managed_turn;
 pub mod schemas;
 pub mod sink;
 pub mod source;

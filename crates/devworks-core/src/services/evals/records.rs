@@ -58,7 +58,12 @@ fn evaluation_event(event: &EventRecord) -> bool {
         .payload
         .get("operation")
         .and_then(Value::as_str)
-        .is_some_and(|operation| matches!(operation, "evals.grade" | "evals.results"))
+        .is_some_and(|operation| {
+            matches!(
+                operation,
+                "evals.grade" | "evals.results" | "evals.grade_mcp_command" | "evals.mcp_results"
+            )
+        })
 }
 
 fn event_body(e: &EventRecord) -> Value {

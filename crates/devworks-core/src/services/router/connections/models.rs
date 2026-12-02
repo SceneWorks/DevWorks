@@ -1,5 +1,6 @@
 //! `router.configure` decisions for catalog models, tiers and decision models.
 use super::*;
+use crate::services::evals::adoption::routing;
 
 /// `Model`: a catalog model edit (create, or compare-and-set update).
 pub(super) fn configure_model(
@@ -141,6 +142,17 @@ pub(super) fn configure_model(
         }
     }
     let saved = tx.router().put_route_model(&next, expected)?;
+    routing::adopt(
+        tx,
+        actor,
+        &saved.id,
+        current.as_ref().map(routing::model_revision).transpose()?,
+        routing::model_revision(&saved)?,
+        "RouteModelConfigured",
+    )?;
+    if let Some(prior) = &current {
+        crate::services::evals::router_rollback::model(tx, prior, &saved)?;
+    }
     // A configuration change ends the model's cooldown (its cause may be gone).
     if current.as_ref().is_some_and(|c| {
         c.endpoint_profile != saved.endpoint_profile
@@ -195,7 +207,7 @@ pub(super) fn configure_tier(
     }
     let ids: Vec<&str> = members.iter().map(Id::as_str).collect();
     let tier_id = Id::new(name.clone()).map_err(|_| invalid("tier"))?;
-    match crate::settings::service::save_workspace_value(tx, ctx, key, json!(ids), expected)? {
+    match crate::services::settings::save_workspace_value(tx, ctx, key, json!(ids), expected)? {
         Ok(Some(revision)) => Ok(applied(&tier_id, revision)),
         Ok(None) => Ok(unchanged(&tier_id, expected)),
         Err((code, kind)) => Err(refuse(code, kind, Some(&tier_id))),
@@ -296,6 +308,20 @@ pub(super) fn configure_decision_model(
         }
     }
     let saved = tx.router().put_decision_model(&next, expected)?;
+    routing::adopt(
+        tx,
+        actor,
+        &saved.id,
+        current
+            .as_ref()
+            .map(routing::decision_revision)
+            .transpose()?,
+        routing::decision_revision(&saved)?,
+        "DecisionModelConfigured",
+    )?;
+    if let Some(prior) = &current {
+        crate::services::evals::router_rollback::decision(tx, prior, &saved)?;
+    }
     tx.router().clear_cooldown(&saved.id)?;
     event(
         tx,

@@ -4,7 +4,7 @@ use super::{PackageService, conflict, not_found, policy};
 use crate::context::InvocationContext;
 use crate::operations::addons::ReadContentInput;
 use crate::ports::Preparation;
-use crate::ports::packages::Inspection;
+use crate::ports::packages::{InspectedContribution, InspectedFile, Inspection, PackageFileError};
 use crate::ports::storage::{
     ArtifactScope, PackageRegistryRead, StorageError, StoredPackageVersion, WriteTransaction,
 };
@@ -16,6 +16,7 @@ use crate::services::artifacts::host::HostArtifactPublication;
 use crate::services::artifacts::{StagedFile, version_ref};
 use crate::services::kernel::Failure;
 use serde_json::json;
+use std::collections::BTreeSet;
 
 const MAX_CONTENT: u64 = 1024 * 1024;
 
@@ -48,6 +49,41 @@ fn current(
 }
 
 impl PackageService {
+    /// Verified manifests for static suites in the committed workspace package set. Older
+    /// compact installations predate this contribution kind.
+    pub(crate) fn suite_manifests(
+        &self,
+        packages: &dyn PackageRegistryRead,
+    ) -> Result<Vec<Inspection>, StorageError> {
+        Ok(self
+            .registry(packages)?
+            .into_values()
+            .filter(|(record, _)| record.installed && record.enabled)
+            .filter_map(|(_, version)| version)
+            .filter(|version| version.phase == crate::ports::storage::VersionPhase::Installed)
+            .filter(|version| {
+                version.inspection["contributions"]
+                    .as_array()
+                    .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "EvalSuite"))
+            })
+            .filter_map(|version| policy::inspection(&version))
+            .collect())
+    }
+
+    pub(crate) fn read_suite_file(
+        &self,
+        inspection: &Inspection,
+        file: &InspectedFile,
+        limit: u64,
+    ) -> Result<Vec<u8>, PackageFileError> {
+        self.files.read_verified(
+            &inspection.package_id,
+            &inspection.manifest_digest,
+            file,
+            limit,
+        )
+    }
+
     pub(super) fn prepare_content(
         &self,
         ctx: &InvocationContext,
@@ -182,12 +218,52 @@ fn content(inspection: &Inspection, id: &Label) -> Option<(Label, ArtifactRef)> 
     let declaration = inspection
         .contributions
         .iter()
-        .find(|entry| entry.kind == "Content" && entry.id == id.0)
-        .and_then(|entry| entry.verified_descriptor())?;
+        .find(|entry| entry.id == id.0)?;
+    content_reference(declaration)
+}
+
+fn content_reference(contribution: &InspectedContribution) -> Option<(Label, ArtifactRef)> {
+    if contribution.kind != "Content" {
+        return None;
+    }
+    let declaration = contribution.verified_descriptor()?;
     let kind = declaration["contentKind"].as_str()?;
     if !matches!(kind, "Skill" | "Role" | "Prompt") {
         return None;
     }
     let artifact = serde_json::from_value(declaration["artifact"].clone()).ok()?;
     Some((BoundedText(kind.to_owned()), artifact))
+}
+
+/// Files a package already uses as Help, schemas, or the signed fallback for a Content
+/// contribution. Suite assets must not double as those parts of the measured subject.
+pub(crate) fn subject_files(inspection: &Inspection) -> BTreeSet<&str> {
+    let contents: Vec<_> = inspection
+        .contributions
+        .iter()
+        .filter_map(content_reference)
+        .map(|(_, artifact)| artifact)
+        .collect();
+    let identities: BTreeSet<_> = contents
+        .iter()
+        .map(|reference| {
+            (
+                reference.sha256.as_str(),
+                reference.byte_length.get() as u64,
+            )
+        })
+        .collect();
+    inspection
+        .files
+        .iter()
+        .filter(|file| identities.contains(&(file.sha256.as_str(), file.byte_length)))
+        .map(|file| file.path.as_str())
+        .chain(
+            inspection
+                .schema_assets
+                .iter()
+                .map(|asset| asset.path.as_str()),
+        )
+        .chain(std::iter::once(inspection.help_file.as_str()))
+        .collect()
 }

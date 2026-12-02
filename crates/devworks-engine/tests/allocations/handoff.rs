@@ -785,7 +785,7 @@ fn destination_capacity_and_budget_are_rechecked_before_a_transferred_workers_ne
     use devworks_core::services::runs::{HoldSubject, clear_blocker, raise_blocker};
     let m = MovedWorker::new();
     let limit = read(&*m.f.store, |s| {
-        devworks_core::settings::service::max_subagents(
+        devworks_core::services::settings::max_subagents(
             s.configuration(),
             &ProjectId(id("project")),
         )

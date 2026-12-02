@@ -26,15 +26,7 @@
 //! * harness-enforced policies are not values: every write to them is refused, and instruction
 //!   text is typed text that cannot carry tool grants or policy;
 //! * credential-typed settings accept only host-minted secret-store references
-//!   ([`super::validate::is_secret_ref`]).
-use super::catalog::{Adoption, AgentRole, catalog, descriptor};
-use super::model::{
-    self, AdoptedRevisions, Layer, NAMESPACE, Plan, body, chain, current_chain, current_layer,
-    layer_at, plan, restore_assignments,
-};
-#[cfg(any(test, feature = "test-support"))]
-use super::model::{effective_values, layers_at};
-use super::validate::{Issue, codes};
+//!   ([`crate::settings::validate::is_secret_ref`]).
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::fingerprint::sha256_hex;
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
@@ -55,6 +47,15 @@ use crate::protocol::{
     CorrelationId, DomainErrorCode, DomainFault, EventId, Id, ProjectId, RetryAdvice, Revision,
     RevisionDimension,
 };
+pub use crate::settings::catalog::PrincipalRoles;
+use crate::settings::catalog::{Adoption, AgentRole, catalog, descriptor};
+use crate::settings::model::{
+    self, AdoptedRevisions, Layer, NAMESPACE, Plan, body, chain, current_chain, current_layer,
+    layer_at, plan, restore_assignments,
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::settings::model::{effective_values, layers_at};
+use crate::settings::validate::{Issue, codes};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -74,15 +75,6 @@ pub const OPERATIONS: [&str; 4] = [
     "settings.save_revision",
     "settings.explain_source",
 ];
-
-/// Host-resolved role of an agent invocation (from its assignment/session records), never from
-/// request fields. The production implementation is [`crate::authority::HostRoles`] (the
-/// principal's current host binding); role enforcement for every operation happens earlier in
-/// [`crate::authority::HostAuthority`]. Settings only needs to know whether the principal is a
-/// read-only role; `None` means the role is unresolved and every settings write fails closed.
-pub trait PrincipalRoles: Send + Sync {
-    fn role(&self, ctx: &InvocationContext) -> Option<AgentRole>;
-}
 
 /// Runtime availability of a directory, kept separate from its configured value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +213,7 @@ fn plan_for_write(
         else {
             continue;
         };
-        if !super::validate::is_secret_ref(reference) {
+        if !crate::settings::validate::is_secret_ref(reference) {
             continue;
         }
         let handle = Id::new(reference).map_err(|_| StorageError::ScopeDenied)?;
@@ -259,8 +251,28 @@ fn commit(
     origin: Value,
 ) -> Result<ConfigRevision, StorageError> {
     let scope = &current.scope;
+    if origin["kind"] != "RoleInstruction" {
+        use crate::services::evals::adoption::{self, Reader};
+        for change in adoption::settings::changes(tx.configuration(), current, plan)? {
+            let mut evidence = adoption::evaluate(&mut Reader::Write(tx), scope, &change)?;
+            evidence["owner"] = json!("settings");
+            if let Some(routes) =
+                crate::services::evals::treatment::tier_change(tx.router(), current, plan, &change)?
+            {
+                evidence["derivedRoutes"] = routes;
+            }
+            adoption::adopted(
+                tx,
+                ctx.principal(),
+                scope,
+                &change,
+                evidence,
+                origin["kind"].as_str().unwrap_or("SettingsSaved"),
+            )?;
+        }
+    }
     let doc = body(plan, ctx.principal(), tx.now_ms(), origin.clone());
-    super::secrets::retain(tx, &doc)?;
+    crate::settings::secrets::retain(tx, &doc)?;
     let saved = tx.configuration().append_revision(
         scope,
         NAMESPACE,
@@ -268,6 +280,7 @@ fn commit(
         model::BODY_SCHEMA_VERSION,
         doc,
     )?;
+    crate::services::evals::adoption::settings_changed(tx, scope, plan, saved.revision)?;
     let changes: Vec<Value> = plan
         .changed
         .iter()
@@ -528,11 +541,11 @@ pub fn mirror_role_instructions(
 /// credential in an index URL, a token pasted into role instructions) cannot be shown both safely
 /// and in full, so the proposal is refused rather than shown redacted or cut. A secret belongs in
 /// a secret reference (`{"secretRef": "dwsecret-…"}`), which is not itself a secret and is kept.
-/// The validator's [`NON_SECRET_CREDENTIAL_FIELDS`](super::validate::NON_SECRET_CREDENTIAL_FIELDS)
+/// The validator's [`NON_SECRET_CREDENTIAL_FIELDS`](crate::settings::validate::NON_SECRET_CREDENTIAL_FIELDS)
 /// skip the secret-field-name rule (their names mention a credential, their values do not hold
 /// one), but their text is still checked for credential shapes.
 fn reviewable_entries(entries: &[SettingAssignment]) -> Result<(), Failure> {
-    use super::validate::{NON_SECRET_CREDENTIAL_FIELDS, is_secret_ref};
+    use crate::settings::validate::{NON_SECRET_CREDENTIAL_FIELDS, is_secret_ref};
     /// The entries with known non-secret metadata and secret references blanked for the
     /// name-based pass; the blanked metadata texts are returned for the shape check.
     fn masked(value: &Value, texts: &mut Vec<String>) -> Value {
@@ -675,13 +688,22 @@ fn stage(
     planned: &Plan,
 ) -> Result<ProposalRecord, StorageError> {
     let id = tx.new_id(IdKind::Operation);
-    let doc = proposal_body(
+    let mut doc = proposal_body(
         entries,
         planned,
         provenance(ctx),
         &[ctx.principal().0.as_str().to_owned()],
     );
-    super::secrets::retain(tx, &doc)?;
+    if let Some(review) = crate::services::evals::adoption::settings::plan_review(
+        &mut crate::services::evals::adoption::Reader::Write(tx),
+        current,
+        planned,
+        ctx.principal_kind() == PrincipalKind::Human,
+        None,
+    )? {
+        doc["evaluation"] = review;
+    }
+    crate::settings::secrets::retain(tx, &doc)?;
     let record = tx.configuration().stage(NewProposal {
         id: id.clone(),
         scope: current.scope.clone(),
@@ -702,6 +724,16 @@ fn stage(
             "keys": record.body["keys"],
             "contentDigest": record.body["contentDigest"],
         }),
+    )?;
+    crate::services::evals::runs::queue_proposal(
+        tx,
+        crate::services::evals::runs::ProposalSourceKind::Settings,
+        &record.id,
+        record.revision,
+        record.body["contentDigest"].as_str().unwrap_or_default(),
+        ctx.project_id(),
+        ctx.assignment_id(),
+        &record.body["evaluation"],
     )?;
     crate::kernel::notice::notify_approval(
         tx,
@@ -766,6 +798,16 @@ pub fn approve_proposal(
     id: &Id,
     expected_revision: i64,
 ) -> Result<ProposalRecord, Failure> {
+    approve_reviewed(tx, ctx, id, expected_revision, None, None).map(|(proposal, _)| proposal)
+}
+pub(crate) fn approve_reviewed(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    id: &Id,
+    expected_revision: i64,
+    decision: Option<&crate::operations::approvals::RecordHumanDecisionInput>,
+    artifacts: Option<&crate::services::artifacts::ArtifactService>,
+) -> Result<(ProposalRecord, Option<Value>), Failure> {
     require_human(tx, ctx)?;
     let p = pending(tx, id, expected_revision)?;
     let approver = ctx.principal().0.as_str();
@@ -781,6 +823,26 @@ pub fn approve_proposal(
     let blocking: Vec<&Issue> = planned.blocking().collect();
     if !blocking.is_empty() {
         return Err(plan_refusal(&blocking, &p.scope).into());
+    }
+    let human = tx.actors().actor_kind(&p.author)? == Some(PrincipalKind::Human);
+    let eval = crate::services::evals::adoption::settings::plan_review(
+        &mut crate::services::evals::adoption::Reader::Write(tx),
+        &current,
+        &planned,
+        human,
+        Some(crate::services::evals::adoption::ManagedReview {
+            viewer: ctx,
+            proposal: &p.id,
+            artifacts,
+        }),
+    )?;
+    if let Some(review) = &eval
+        && !decision.is_some_and(|i| {
+            ctx.human_decision_matches(i)
+                && crate::services::evals::adoption::accepts(review, &i.rationale.0)
+        })
+    {
+        return Err(denied("review_exact_eval_comparison"));
     }
     let saved = commit(
         tx,
@@ -806,7 +868,7 @@ pub fn approve_proposal(
         "SettingsProposalApproved",
         json!({"scope": p.scope.key(), "appliedRevision": saved.revision, "contentDigest": p.body["contentDigest"]}),
     )?;
-    Ok(decided)
+    Ok((decided, eval))
 }
 
 /// Rejects a pending proposal; the current configuration stays effective.
@@ -868,8 +930,18 @@ pub fn reconcile_proposal(
     if !authors.contains(&reconciler) {
         authors.push(reconciler);
     }
-    let doc = proposal_body(&entries, &planned, p.body["provenance"].clone(), &authors);
-    super::secrets::retain(tx, &doc)?;
+    let mut doc = proposal_body(&entries, &planned, p.body["provenance"].clone(), &authors);
+    let human = tx.actors().actor_kind(&p.author)? == Some(PrincipalKind::Human);
+    if let Some(review) = crate::services::evals::adoption::settings::plan_review(
+        &mut crate::services::evals::adoption::Reader::Write(tx),
+        &current,
+        &planned,
+        human,
+        None,
+    )? {
+        doc["evaluation"] = review;
+    }
+    crate::settings::secrets::retain(tx, &doc)?;
     let reconciled = tx.configuration().update_proposal(
         id,
         p.revision,
@@ -1174,7 +1246,7 @@ impl SettingsService {
             let Some(d) = descriptor(&a.key.0) else {
                 continue;
             };
-            if let (super::catalog::ValueKind::Directory, Some(path)) =
+            if let (crate::settings::catalog::ValueKind::Directory, Some(path)) =
                 (d.kind, a.value.value.0.as_str())
                 && !issues.iter().any(|i| i.path == d.key && i.blocking)
             {

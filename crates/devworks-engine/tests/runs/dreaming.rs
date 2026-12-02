@@ -1086,7 +1086,7 @@ fn source_proof_requires_the_final_native_page_of_the_selected_capture() {
         let setting = serde_json::from_value(json!({"key":"repositories.baseDirectory",
             "value":{"schema":descriptor.schema_ref(),"value":parent.display().to_string()}}))
         .unwrap();
-        devworks_core::settings::service::apply_human_assignments(
+        devworks_core::services::settings::apply_human_assignments(
             tx,
             &settings_actor,
             &ConfigScope::Workspace,
@@ -1135,6 +1135,523 @@ fn source_proof_requires_the_final_native_page_of_the_selected_capture() {
         let ended = settled(&fx, &scope, 1).await;
         assert_eq!(ended.phase, DreamPhase::Completed, "{ended:?}");
         assert_eq!(wire.script.lock().unwrap().bytes, large.as_bytes());
+        app.shutdown().await;
+    });
+}
+
+#[path = "../common/rubric_calibration.rs"]
+mod rubric_calibration;
+
+struct DraftWire {
+    claim: Mutex<Option<Id>>,
+    round: AtomicUsize,
+    materials: Mutex<Vec<Value>>,
+    judgments: AtomicUsize,
+}
+
+impl StreamingHttp for DraftWire {
+    fn open(
+        &self,
+        request: &HttpRequest,
+        _: &StreamLimits,
+        _: &Cancellation,
+    ) -> Result<Box<dyn HttpStream>, TransportError> {
+        let request: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        if request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["content"]
+                    .as_str()
+                    .or_else(|| message["content"][0]["text"].as_str())
+                    .is_some_and(|text| text.contains("Apply the rubric to the anonymous outputs"))
+            })
+        {
+            self.judgments.fetch_add(1, Ordering::SeqCst);
+            let ballot =
+                vec![json!({"verdict":"pass","reason":"The fixture reports completion."}); 2];
+            return Ok(source_stream(
+                json!({"content":json!(ballot).to_string()}),
+                "stop",
+            ));
+        }
+        if let Some(material) = request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| {
+                let body = message["content"]
+                    .as_str()
+                    .or_else(|| message["content"][0]["text"].as_str())?;
+                let decoded: Value = serde_json::from_str(body).ok()?;
+                decoded.get("reviewMaterial").cloned()
+            })
+            .next()
+        {
+            self.materials.lock().unwrap().push(material);
+            return Ok(source_stream(
+                json!({"content":json!({"answer":"release reviewed"}).to_string()}),
+                "stop",
+            ));
+        }
+        let claim = self.claim.lock().unwrap().clone().unwrap();
+        Ok(match self.round.fetch_add(1, Ordering::SeqCst) {
+            0 => source_stream(
+                json!({"tool_calls":[source_call("dream_read",&json!({"id":claim,"detail":"full"}), &request)]}),
+                "tool_calls",
+            ),
+            1 => {
+                let calls: Vec<_> = ["skill_draft","hook_draft","test_draft"].into_iter().enumerate().map(|(index,kind)| {
+                    let args = json!({"action":kind,"target":claim,"expected_version":1,"draft":format!("Proposed {kind}"),
+                        "rationale":"Recurred after this rule was served.","prevalence":"Two occurrences","evidence":[{"kind":"entry","id":claim}]});
+                    json!({"index":index,"id":kind,"type":"function","function":{"name":"dream_propose","arguments":args.to_string()}})
+                }).collect();
+                source_stream(json!({"tool_calls":calls}), "tool_calls")
+            }
+            _ => source_stream(
+                json!({"content":"Submitted the drafts for review."}),
+                "stop",
+            ),
+        })
+    }
+}
+
+#[test]
+fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_authorize_them() {
+    let _case = native_runtime_case();
+    let fx = Fx::new();
+    seed_paid_model(&fx);
+    let wire = Arc::new(DraftWire {
+        claim: Mutex::new(None),
+        round: AtomicUsize::default(),
+        materials: Default::default(),
+        judgments: AtomicUsize::default(),
+    });
+    let mut ports = dream_ports(&fx, wire.clone());
+    ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
+    let scope = KnowledgeScope::Project(ProjectId(id("project-a")));
+    fx.tx({
+        let scope = scope.clone();
+        move |_, tx| {
+            tx.dreaming()?.set_dream_policy(
+                &scope,
+                1,
+                &DreamPolicy {
+                    model_id: Some(id("watch-model")),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        }
+    });
+    runtime().block_on(async {
+        let app = Arc::new(boot(ports).await.unwrap());
+        let seed = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":2,"requestKey":fx.key(),
+            "body":{"kind":"knowledge.record","scope":{"kind":"Project","projectId":"project-a"},"batch":{
+                "entities":[{"clientId":"host","label":"Host","entityType":"Machine","aliases":[]}],
+                "claims":[{"kind":"Lesson","subjectId":"host","predicate":"requires","confidence":0.9,
+                    "evidenceIds":[],"tags":[],"value":"Review the release notes.",
+                    "lesson":{"source":"Prompt","quotedWords":"Review the release notes.","applicability":{"activities":["implementing"],"paths":[],"tools":[],"repositoryIds":[]}}}],"evidence":[]}}});
+        let seed = applied(&app.command(&fx.user, "knowledge.record", seed.to_string().as_bytes()).unwrap());
+        let claim = id(seed["claimIds"][0].as_str().unwrap());
+        *wire.claim.lock().unwrap() = Some(claim.clone());
+        let session_request = json!({"mode":"Command","protocol":PROTOCOL,"requestKey":fx.key(),
+            "body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":"project-a"},"title":"Rule delivery"}});
+        let session = applied(&app.command(&fx.user,"sessions.start",session_request.to_string().as_bytes()).unwrap());
+        let session = id(session["id"].as_str().unwrap());
+        fx.tx({let claim=claim.clone(); move |_,tx| {
+            let mut event = tx.knowledge().knowledge_lesson_events(&claim,1)?.pop().unwrap();
+            tx.knowledge().record_knowledge_delivery(&session,&claim,1,event.at_ms)?;
+            event.session_id = Some(session);
+            event.at_ms += 1;
+            event.event_key = "Prompt|served-rule-recurred".into();
+            event.source_ref = Some("served-rule-recurred".into());
+            tx.knowledge().add_knowledge_lesson_event(&event)?;
+            Ok(())
+        }});
+        run(&app,&fx,"project-a",2);
+        let run = within("draft proposals from recurring rule",async { loop {
+            if let Some(run)=read(&*fx.store,|s|s.dreaming()?.dream_runs(&scope,None,1)).into_iter().next().filter(|r|r.phase.ended()) { break run; }
+            tokio::task::yield_now().await;
+        }}).await;
+        let actions=read(&*fx.store,|s|s.dreaming()?.dream_actions(&run.id,None,20));
+        let proposals:Vec<_>=actions.iter().filter_map(|a|a.action["result"]["proposalId"].as_str().map(id)).collect();
+        assert_eq!(proposals.len(),3,"{:?} {:?} {actions:?}",run.phase,run.report);
+        for (n,id) in proposals.iter().enumerate() {
+            let saved = read(&*fx.store, |s| s.decisions().approval(id)).unwrap();
+            assert_eq!(saved.state,"Pending");
+            if n == 2 {
+                let candidate=read(&*fx.store,|r|devworks_core::services::dreaming::evaluation_candidate(r,&fx.user,id));
+                let rubric = serde_json::from_value(json!({"id":"quality","revision":"1","rule_reference":"release task",
+                    "measurement":"Proxy","instructions":"Require the release completion answer.",
+                    "judge":{"model":"watch-model","max_tokens":256,"temperature":null,"votes":3}})).unwrap();
+                let judge = fx.user.clone().with_lineage(Some(ProjectId(super::id("project-a"))), None, None);
+                let configuration = rubric_calibration::calibrate_pair(&app, &judge, &rubric, "release reviewed").await;
+                let suite=seed_authoring_suite(&app,&fx,candidate.change.subject.clone(),rubric,configuration);
+                let git=devworks_core::services::process::executables::PathExecutables::from_settings(fx.store.clone()).lookup("git").unwrap();
+                let executor=app.trial_executor(git.canonical,Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles)).unwrap();
+                let prepared=read(&*fx.store,|r|devworks_core::services::dreaming::evaluation_candidate(r,&fx.user,id)).preparation;
+                let request=devworks_engine::trials::native::DreamingComparison{
+                    project:ProjectId(super::id("project-a")),proposal:id.clone(),subject:claim.clone(),suite,model:super::id("watch-model"),repetitions:1,max_tokens:64,max_pairs:2,expected_preparation:prepared,judge_approval:None
+                };
+                let mut over_budget=request.clone();
+                over_budget.max_pairs=1;
+                assert!(executor.compare_dreaming(app.clone(),&fx.user,over_budget,Default::default()).await.is_err());
+                let mut stale_request=request.clone();
+                stale_request.expected_preparation=candidate.preparation.clone();
+                assert!(executor.compare_dreaming(app.clone(),&fx.user,stale_request,Default::default()).await.is_err());
+                use devworks_engine::evals::rubric::{DirectEvaluation, DirectJudgeApproval};
+                use devworks_core::protocol::provider::Digest;
+                let DirectEvaluation::Estimate(estimate) = executor
+                    .compare_dreaming(app.clone(), &fx.user, request.clone(), Default::default())
+                    .await.unwrap()
+                else { panic!("rubric comparison must show a cost estimate before spending"); };
+                assert_eq!(estimate.expected_trials.get(), 4);
+                assert_eq!(estimate.expected_votes.get(), 6);
+                assert!(estimate.monetary_complete);
+                let total = estimate.estimated_micro_usd.unwrap().get();
+                assert_eq!(total, 1536);
+                let mut stale_quote = request.clone();
+                stale_quote.judge_approval = Some(DirectJudgeApproval {
+                    fingerprint: Digest::try_from("0".repeat(64)).unwrap(), limit_micro_usd: total,
+                });
+                let DirectEvaluation::Estimate(current) = executor
+                    .compare_dreaming(app.clone(), &fx.user, stale_quote, Default::default()).await.unwrap()
+                else { panic!("an outdated quote must refresh before spending"); };
+                assert_eq!(current.fingerprint, estimate.fingerprint);
+                assert!(wire.materials.lock().unwrap().is_empty());
+                assert_eq!(wire.judgments.load(Ordering::SeqCst), 3, "only calibration may have spent");
+                let mut limited = request.clone();
+                limited.judge_approval = Some(DirectJudgeApproval {
+                    fingerprint: estimate.fingerprint.clone(), limit_micro_usd: total / 6,
+                });
+                let pause = executor
+                    .compare_dreaming(app.clone(), &fx.user, limited, Default::default()).await.unwrap_err();
+                assert!(pause.to_string().contains("paused at the spending limit"), "{pause:?}");
+                assert_eq!(wire.judgments.load(Ordering::SeqCst), 4, "only the first vote can reserve its cost");
+                let mut request = request;
+                request.judge_approval = Some(DirectJudgeApproval {
+                    fingerprint: estimate.fingerprint, limit_micro_usd: total,
+                });
+                for _ in 0..2 {
+                    let result = executor
+                        .compare_dreaming(app.clone(), &fx.user, request.clone(), Default::default())
+                        .await.unwrap();
+                    assert!(matches!(result, DirectEvaluation::Complete(())));
+                }
+                assert_eq!(wire.judgments.load(Ordering::SeqCst), 9, "calibration and two exact pairs are judged once each");
+                let inspect=json!({"mode":"Query","protocol":PROTOCOL,"queryId":"inspection-after-trial","schemaRevision":3,"body":{"kind":"approvals.inspect","proposalId":id}});
+                let DomainQueryReply::Result{result,..}=app.query(&fx.user,"approvals.inspect",inspect.to_string().as_bytes()).unwrap() else {panic!("approval inspection")};
+                let measured=serde_json::to_value(result).unwrap();
+                let measured=&measured["value"]["reviewedContent"]["evaluation"]["subjects"][0];
+                let comparison=&measured["suites"][0]["comparison"];
+                let key=format!("dreaming/comparison/{}",comparison["evidenceDigest"].as_str().unwrap());
+                let links=read(&*fx.store,|s|s.evals().eval_evidence(&request.project,id,&key)).unwrap();
+                for (field,arm) in [("baselineRun",false),("candidateRun",true)] {
+                    let run_id=super::id(links[0][field].as_str().unwrap());
+                    let receipt=read(&*fx.store,|s|devworks_core::services::evals::trial::load_receipt(s.evals(),&request.project,&run_id)).unwrap();
+                    assert!(receipt.unavailable.is_none(),"native trial unavailable: {:?}, steps {:?}",receipt.unavailable, receipt.steps);
+                    assert_eq!(receipt.passed,Some(true));
+                    let witness=read(&*fx.store,|s|s.evals().eval_evidence(&request.project,&run_id,"trial/dreaming-source")).unwrap();
+                    assert_eq!(witness["run"],json!(candidate.run));
+                    assert_eq!(witness["action"],json!(candidate.action_id));
+                    assert_eq!(witness["artifact"],json!(candidate.artifact));
+                    assert_eq!(witness["proposal"],json!(id));
+                    assert_eq!(witness["proposalRevision"],candidate.proposal_revision);
+                    assert_eq!(witness["candidate"],arm);
+                    assert_eq!(witness["preparation"],request.expected_preparation);
+                    assert_eq!(witness["materialDigest"].as_str().unwrap().len(),64);
+                }
+                let material=wire.materials.lock().unwrap();
+                assert_eq!(material.len(),4,"{material:?}");
+                assert_eq!(material[0]["effectiveRules"][0]["value"],"Review the release notes.");
+                assert_eq!(material[1]["effectiveRules"],material[0]["effectiveRules"]);
+                assert!(material[0]["proposedChange"].is_null());
+                assert!(material[1]["proposedChange"]["draft"].as_str().unwrap().starts_with("Proposed "));
+                drop(material);
+                assert_eq!(comparison["label"],"inconclusive","{measured}");
+                let metric=&comparison["metrics"][0];
+                assert_eq!(metric["baselineRuns"],2,"{metric}");
+                assert_eq!(metric["candidateRuns"],2);
+                assert_eq!(metric["baselineRate"],1.0);
+                assert_eq!(metric["candidateRate"],1.0);
+                let rubric = &comparison["metrics"][1];
+                assert_eq!(rubric["metric"], "quality");
+                assert_eq!(rubric["label"], "inconclusive");
+                assert_eq!(rubric["baselineCoverage"]["graded"], "2");
+                assert_eq!(rubric["candidateCoverage"]["graded"], "2");
+                assert_eq!(read(&*fx.store,|s|s.decisions().approval(id)).unwrap().state,"Pending");
+                fx.tx(|_, tx| {
+                    tx.configuration().append_revision(&ConfigScope::Workspace, "eval.routing.inputs", 1, 1, json!({"changed":true}))?;
+                    Ok(())
+                });
+            }
+            let inspect = json!({"mode":"Query","protocol":PROTOCOL,"queryId":"inspect-draft","schemaRevision":3,
+                "body":{"kind":"approvals.inspect","proposalId":id}});
+            let reply = app.query(&fx.user,"approvals.inspect",inspect.to_string().as_bytes()).unwrap();
+            let DomainQueryReply::Result {result,..}=reply else { panic!("native approval inspection: {reply:?}") };
+            let view = serde_json::to_value(result).unwrap();
+            let evaluation=&view["value"]["reviewedContent"]["evaluation"];
+            assert_eq!(saved.payload["evaluation"] == *evaluation, n != 2);
+            let previous = devworks_core::services::evals::adoption::decision_reason(&saved.payload["evaluation"], "Review and retain this draft", true).unwrap();
+            assert_eq!(evaluation["overrideRequired"],true);
+            let material=read(&*fx.store, |s| devworks_core::services::dreaming::evaluation_candidate(s,&fx.user,id));
+            assert_eq!(material.change.source_id,claim);
+            assert_eq!(json!(material.artifact),evaluation["subjects"][0]["draft"]["artifact"]);
+            assert_eq!(material.preparation,evaluation["subjects"][0]["preparation"]);
+            assert_eq!(material.baseline_snapshot["lesson"]["ruleState"],"Effective");
+            let reason=devworks_core::services::evals::adoption::decision_reason(evaluation,"Review and retain this draft",true).unwrap();
+            let ingress=devworks_core::context::HostIngress::new(&*fx.store);
+            let mut decisions = vec![("Plain approval", false)];
+            if n == 2 { decisions.push((previous.as_str(), false)); }
+            decisions.push((reason.as_str(), true));
+            for (text,pass) in decisions {
+                let (op,ctx,body)=if n==0 {
+                    let mut body=json!({"proposalId":id,"expectedRevision":"1","decision":"Approve","rationale":text});
+                    let input=serde_json::from_value(body.clone()).unwrap();
+                    let ctx=ingress.dreaming_review_context(&fx.user,&input).unwrap();
+                    body["kind"]=json!("dreaming.review");
+                    ("dreaming.review",ctx,body)
+                } else {
+                    let mut body=json!({"proposalId":id,"expectedRevision":"1","contentDigest":saved.content_digest,"decision":"Approve","rationale":text});
+                    let input=serde_json::from_value(body.clone()).unwrap();
+                    let ctx=ingress.human_decision_context(&fx.user,&input).unwrap();
+                    body["kind"]=json!("approvals.record_human_decision");
+                    ("approvals.record_human_decision",ctx,body)
+                };
+                let request=json!({"protocol":PROTOCOL,"mode":"Command","requestKey":fx.key(),"body":body});
+                let result=app.command(&ctx,op,request.to_string().as_bytes()).unwrap();
+                let after=read(&*fx.store,|r|r.decisions().approval(id)).unwrap();
+                assert_eq!(after.state,if pass {"Approved"} else {"Pending"},"{op} {n} {result:?}");
+                if pass {
+                    let audit=read(&*fx.store,|s|s.decisions().human_decision(devworks_core::ports::storage::ApprovalSource::Generic,id)).unwrap();
+                    assert!(audit.reviewed_snapshot.to_string().contains(evaluation["binding"].as_str().unwrap()));
+                }
+            }
+        }
+        assert_eq!(read(&*fx.store,|s|s.knowledge().knowledge_claim(&claim)).unwrap().revision,1);
+        app.shutdown().await;
+    });
+}
+
+fn seed_authoring_suite(
+    app: &devworks_engine::Runtime,
+    fx: &Fx,
+    subject: devworks_core::protocol::records::EvalSubjectRef,
+    rubric: devworks_core::services::evals::rubric::Rubric,
+    configuration: devworks_core::protocol::provider::Digest,
+) -> Id {
+    use devworks_core::ports::storage::{
+        ArtifactScope, InstructionKind, InstructionOrigin, InstructionRevisionState,
+        StoredInstructionItem, StoredInstructionRevision,
+    };
+    use devworks_core::services::artifacts::{host::HostArtifactPublication, version_ref};
+    use devworks_engine::trials::{FrozenTrial, TrialCase};
+    let project = ProjectId(id("project-a"));
+    let artifacts = app.artifacts().clone();
+    let staged_rubric = artifacts
+        .stage_host_bytes(
+            &*fx.store,
+            &serde_json::to_vec(&rubric).unwrap(),
+            json!({"kind":"rubric"}),
+        )
+        .unwrap()
+        .unwrap();
+    let mut cases = Vec::new();
+    for (path, task) in [
+        (
+            "cases/release.json",
+            "Review the release notes for this frozen task.",
+        ),
+        (
+            "cases/rollout.json",
+            "Review the rollout checklist for this release.",
+        ),
+    ] {
+        let case:TrialCase=serde_json::from_value(json!({"source":"release run","capturedAtMs":10,"task":task,"files":{},"readOnly":true,"checksPass":true,"reviewApproved":true,"grade":{"expectedAnswer":"release reviewed"}})).unwrap();
+        let staged = artifacts
+            .stage_host_bytes(
+                &*fx.store,
+                &serde_json::to_vec(&case).unwrap(),
+                json!({"kind":"frozen-suite-case"}),
+            )
+            .unwrap()
+            .unwrap();
+        cases.push((path, FrozenTrial::freeze(case).unwrap(), staged));
+    }
+    fx.tx(move|_,tx|{
+        let owner=tx.store().host_actor.clone();
+        let mut projects=serde_json::Map::new();
+        let mut resources=Vec::new();
+        for (path,frozen,staged) in cases {
+            let file=version_ref(&artifacts.commit_host_bytes_in_scope(tx,&staged,HostArtifactPublication{
+                title:"Frozen release task",media_type:"application/json",
+                provenance:json!({"kind":devworks_core::services::artifacts::derivation::DerivedKind::Instruction.as_str(),"instructionId":"release-authoring","path":path}),
+                scope:ArtifactScope::Workspace,owner:owner.clone()})?);
+            projects.insert(path.into(),json!({"project":project,"caseIdentity":frozen.case_identity(),"snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),"checkId":"completion","scorerDigest":frozen.measurement_digest(&id("completion"))}));
+            resources.push(json!({"path":path,"sha256":file.sha256,"artifact":file}));
+        }
+        let rubric = version_ref(&artifacts.commit_host_bytes_in_scope(tx, &staged_rubric, HostArtifactPublication {
+            title:"Release rubric",media_type:"application/json",
+            provenance:json!({"kind":devworks_core::services::artifacts::derivation::DerivedKind::Instruction.as_str(),"instructionId":"release-authoring","path":"rubrics/quality.json"}),
+            scope:ArtifactScope::Workspace,owner:owner.clone(),
+        })?);
+        resources.push(json!({"path":"rubrics/quality.json","sha256":rubric.sha256,"artifact":rubric}));
+        let mut item=StoredInstructionItem{
+            id:id("release-authoring"),kind:InstructionKind::Suite,name:"Release authoring".into(),scope:ConfigScope::Workspace,
+            origin:InstructionOrigin::Harness,root_path:Some("evals".into()),source_path:Some("evals/release".into()),latest_revision:0,active_revision:None,enabled:true,
+            materialized_digest:None,observed_digest:None,present:true,version:1,created_at_ms:0,updated_at_ms:0,confined_project:None};
+        tx.instructions().insert_instruction_item(&item)?;
+        let parsed=json!({"description":null,"comparison":{"targetMetric":"completion","metrics":[{"checkId":"completion","direction":"higher_is_better",
+            "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.1,"minimumSample":2,"minimumCoverage":1.0,"provisional":false},
+            {"checkId":"quality","source":{"kind":"calibrated_rubric","configuration":configuration},"direction":"higher_is_better",
+             "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.1,"minimumSample":2,"minimumCoverage":1.0,"provisional":false}],
+            "caseProjects":projects},
+            "measures":[subject],"checks":[{"id":"completion","ruleRef":"release task","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"release"}}],"exceptions":[]});
+        let revision=StoredInstructionRevision{instruction_id:item.id.clone(),revision:1,content:json!({}),content_digest:devworks_core::fingerprint::canonical_digest(&parsed).unwrap(),
+            state:InstructionRevisionState::Approved,author:owner,origin:json!({"suite":parsed}),resources:json!(resources),
+            applicability:vec![],approval_id:None,created_at_ms:0,decided_at_ms:Some(0),confined_project:None};
+        tx.instructions().insert_instruction_revision(&revision)?;
+        item.active_revision=Some(1);item.latest_revision=1;item.version=2;
+        tx.instructions().update_instruction_item(&item)?;
+        Ok(item.id)
+    })
+}
+
+struct MutationWire {
+    targets: Mutex<Vec<Id>>,
+    entity: Mutex<Option<Id>>,
+    round: AtomicUsize,
+}
+impl StreamingHttp for MutationWire {
+    fn open(
+        &self,
+        _: &HttpRequest,
+        _: &StreamLimits,
+        _: &Cancellation,
+    ) -> Result<Box<dyn HttpStream>, TransportError> {
+        let targets = self.targets.lock().unwrap();
+        let round = self.round.fetch_add(1, Ordering::SeqCst);
+        let (tool,args)=match round{
+            0=>("dream_read",targets.iter().map(|id|json!({"id":id,"detail":"full"})).collect::<Vec<_>>()),
+            1=>("dream_propose",["retract","supersede","merge"].into_iter().enumerate().map(|(i,kind)|{
+                let mut args=json!({"action":kind,"target":targets[i],"expected_version":2,"rationale":"Changed release policy.","prevalence":"Two releases","evidence":[{"kind":"entry","id":targets[i]}]});
+                if i==1 {args["replacement"]=json!({"kind":"Fact","subjectId":self.entity.lock().unwrap().clone().unwrap(),"predicate":"requires","confidence":0.95,"evidenceIds":[],"tags":[],"value":"Follow the revised release checklist."});}
+                if i==2 {args["other"]=json!(targets[3]);args["other_expected_version"]=json!(1);args["evidence"].as_array_mut().unwrap().push(json!({"kind":"entry","id":targets[3]}));}
+                args
+            }).collect()),
+            _=>return Ok(source_stream(json!({"content":"Submitted actions for review."}),"stop"))
+        };
+        let calls=args.iter().enumerate().map(|(i,args)|json!({"index":i,"id":format!("m-{round}-{i}"),"type":"function","function":{"name":tool,"arguments":args.to_string()}})).collect::<Vec<_>>();
+        Ok(source_stream(json!({"tool_calls":calls}), "tool_calls"))
+    }
+}
+
+#[test]
+fn effective_rule_retraction_supersession_and_merge_require_the_exact_decisions_review() {
+    let _case = native_runtime_case();
+    let fx = Fx::new();
+    seed_local_route(&fx);
+    let wire = Arc::new(MutationWire {
+        targets: Default::default(),
+        entity: Default::default(),
+        round: Default::default(),
+    });
+    let ports = dream_ports(&fx, wire.clone());
+    let scope = KnowledgeScope::Project(ProjectId(id("project-a")));
+    fx.tx({
+        let scope = scope.clone();
+        move |_, tx| {
+            tx.dreaming()?.set_dream_policy(
+                &scope,
+                1,
+                &DreamPolicy {
+                    model_id: Some(id("watch-model")),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        }
+    });
+    runtime().block_on(async{
+        let app=boot(ports).await.unwrap();
+        let scope_wire=json!({"kind":"Project","projectId":"project-a"});
+        let cmds=|op:&str,body:Value|{
+            let frame=json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":2,"requestKey":fx.key(),"body":body});
+            applied(&app.command(&fx.user,op,frame.to_string().as_bytes()).unwrap())
+        };
+        let claims=(0..4).map(|i|json!({"kind":"Lesson","subjectId":"host","predicate":"requires","confidence":0.9,"evidenceIds":[],"tags":[],"value":format!("Release rule {i}"),"lesson":{"source":"Agent","sourceRef":format!("agent-note-{i}"),"applicability":{"activities":["implementing"],"paths":[],"tools":[],"repositoryIds":[]}}})).collect::<Vec<_>>();
+        let saved=cmds("knowledge.record",json!({"kind":"knowledge.record","scope":scope_wire,"batch":{"entities":[{"clientId":"host","label":"Host","entityType":"Machine","aliases":[]}],"claims":claims,"evidence":[]}}));
+        let targets=saved["claimIds"].as_array().unwrap().iter().map(|v|id(v.as_str().unwrap())).collect::<Vec<_>>();
+        *wire.entity.lock().unwrap()=Some(read(&*fx.store,|r|r.knowledge().knowledge_claim(&targets[0])).unwrap().subject_id);
+        *wire.targets.lock().unwrap()=targets.clone();
+        // Two distinct events were below the threshold when the last claim revision was
+        // written. Lowering the scope threshold serves it without a new claim revision.
+        let mut recurrence=claims[0].clone();
+        recurrence["lesson"]["sameAs"]=json!(targets[0]);
+        recurrence["lesson"]["sourceRef"]=json!("second-release-event");
+        cmds("knowledge.record",json!({"kind":"knowledge.record","scope":scope_wire,"batch":{"entities":[],"claims":[recurrence],"evidence":[]}}));
+        fx.tx(|_,tx|{
+            use devworks_core::settings::{catalog::descriptor,model};
+            let scope=ConfigScope::Workspace;
+            let key=devworks_core::services::knowledge::THRESHOLD_KEY;
+            let current=model::current_layer(tx.configuration(),&scope)?;
+            let assignment=serde_json::from_value(json!({"key":key,"value":{"schema":descriptor(key).unwrap().schema_ref(),"value":2}})).unwrap();
+            let plan=model::plan(&current,&[assignment]);
+            let body=model::body(&plan,&ActorId(id("user-a")),tx.now_ms(),json!({"kind":"test"}));
+            tx.configuration().append_revision(&scope,model::NAMESPACE,current.revision,model::BODY_SCHEMA_VERSION,body)?;
+            Ok(())
+        });
+        assert_eq!(read(&*fx.store,|r|r.knowledge().knowledge_history_at(&targets[0],2)).unwrap().snapshot["lesson"]["ruleState"],"Candidate");
+        for target in &targets[1..3]{
+            cmds("knowledge.promote",json!({"kind":"knowledge.promote","destination":scope_wire,"claimId":target,"expectedRevision":"1"}));
+        }
+        run(&app,&fx,"project-a",2);
+        let run=within("explicit changes to effective lessons",async{loop{
+            if let Some(run)=read(&*fx.store,|s|s.dreaming()?.dream_runs(&scope,None,1)).into_iter().find(|r|r.phase.ended()){break run}
+            tokio::task::yield_now().await;
+        }}).await;
+        let actions=read(&*fx.store,|s|s.dreaming()?.dream_actions(&run.id,None,30));
+        let proposals=actions.iter().filter_map(|a|a.action["result"]["proposalId"].as_str().map(id)).collect::<Vec<_>>();
+        assert_eq!(proposals.len(),3,"{actions:?}");
+        for proposal in proposals{
+            let row=read(&*fx.store,|s|s.decisions().approval(&proposal)).unwrap();
+            let inspected=json!({"mode":"Query","protocol":PROTOCOL,"queryId":"review-mutation","schemaRevision":3,"body":{"kind":"approvals.inspect","proposalId":proposal}});
+            let DomainQueryReply::Result{result,..}=app.query(&fx.user,"approvals.inspect",inspected.to_string().as_bytes()).unwrap() else {panic!("native approval inspect")};
+            let view=serde_json::to_value(result).unwrap();
+            let evaluation=&view["value"]["reviewedContent"]["evaluation"];
+            let source=read(&*fx.store,|r|devworks_core::services::dreaming::evaluation_candidate(r,&fx.user,&proposal));
+            let merge=row.target_id==targets[2];
+            assert_eq!(source.effective_rules.len(),1);
+            if merge{
+                assert_eq!(source.prospective_rules[0]["claim"],json!(targets[3]));
+            } else {
+                assert!(source.prospective_rules.is_empty());
+            }
+            assert_eq!(evaluation["overrideRequired"],true,"{view}");
+            assert_eq!(evaluation["subjects"].as_array().unwrap().len(),if merge{2}else{1});
+            let reason=devworks_core::services::evals::adoption::decision_reason(evaluation,"Accept the release change",true).unwrap();
+            for (text,approved) in [("ordinary rationale",false),(reason.as_str(),true)]{
+                let mut body=json!({"proposalId":proposal,"expectedRevision":"1","contentDigest":row.content_digest,"decision":"Approve","rationale":text});
+                let input=serde_json::from_value(body.clone()).unwrap();
+                let ctx=devworks_core::context::HostIngress::new(&*fx.store).human_decision_context(&fx.user,&input).unwrap();
+                body["kind"]=json!("approvals.record_human_decision");
+                let frame=json!({"mode":"Command","protocol":PROTOCOL,"requestKey":fx.key(),"body":body});
+                let result=app.command(&ctx,"approvals.record_human_decision",frame.to_string().as_bytes()).unwrap();
+                let claim=read(&*fx.store,|s|s.knowledge().knowledge_claim(&row.target_id)).unwrap();
+                let expected=if !approved {"Active"}else if row.target_id==targets[0]{"Retracted"}else{"Superseded"};
+                assert_eq!(claim.lifecycle,expected,"{result:?}");
+                if approved && row.target_id==targets[1]{
+                    let new=read(&*fx.store,|s|s.knowledge().knowledge_claim(claim.body.superseded_by.as_ref().unwrap())).unwrap();
+                    assert_eq!(new.body.value.as_deref(),Some("Follow the revised release checklist."));
+                }
+                if approved && merge{
+                    let new=read(&*fx.store,|s|s.knowledge().knowledge_claim(&targets[3])).unwrap();
+                    assert_eq!(new.lesson.unwrap().rule_state,"Effective");
+                }
+            }
+        }
         app.shutdown().await;
     });
 }

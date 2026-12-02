@@ -10,6 +10,7 @@ use devworks_core::{
     },
     services::{
         artifacts::{ArtifactService, version_ref},
+        evals::skill_delivery::{self, RecordedSkillRead},
         sessions::{
             transcript::{BatchOutcome, SessionBatch, SessionWriter},
             turn::{self, TurnAssembler},
@@ -59,9 +60,11 @@ const MAX_DELEGATE_CALLS_PER_TURN: usize = 16;
 
 enum ArtifactKind {
     Evidence,
+    ToolArguments(Option<RecordedSkillRead>),
     NativeContinuation,
     CompactionSummary,
     SampledText,
+    ManagedTurn,
     DocumentVision,
     Dreaming,
 }
@@ -79,6 +82,8 @@ pub struct ProviderSink {
     context: InvocationContext,
     prepared: PreparedRequest,
     detached: Detached,
+    managed: Option<super::managed_turn::ManagedFrames>,
+    private_route_health: bool,
     assembler: TurnAssembler,
     /// Private content slots use provider item/sub-block positions, independently of when
     /// completion evidence becomes releasable. No placeholder enters the transcript.
@@ -130,6 +135,8 @@ impl ProviderSink {
             context,
             prepared,
             detached: Detached::No,
+            managed: None,
+            private_route_health: false,
             assembler: TurnAssembler::positioned(),
             content: BTreeMap::new(),
             content_bytes: 0,
@@ -163,6 +170,15 @@ impl ProviderSink {
         self
     }
     /// Text for an MCP sampling request: an artifact only, with no transcript or live preview.
+    pub(crate) fn with_private_route_health(mut self, managed: bool) -> Self {
+        self.private_route_health = managed;
+        self
+    }
+    pub(crate) fn with_managed_turn(mut self) -> Self {
+        self.detached = Detached::SampledText;
+        self.managed = Some(Default::default());
+        self
+    }
     pub(crate) fn with_sampled_text(mut self) -> Self {
         self.detached = Detached::SampledText;
         self
@@ -326,6 +342,10 @@ impl ProviderSink {
         let attempt = attempt.clone();
         let epoch = self.prepared.identity.binding.context_epoch.get();
         let binding = self.prepared.identity.binding.clone();
+        let mut turn_boundary = self
+            .last_sequence
+            .is_none()
+            .then(|| self.prepared.evaluation_sources.clone());
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &attempt)?;
             validate_binding(tx, &binding)?;
@@ -352,7 +372,14 @@ impl ProviderSink {
                     chunk.to_vec(),
                     || tx.new_id(IdKind::TranscriptEntry),
                 );
-                match SessionWriter::append_in(tx, &context, &SessionBatch::entries(batch))? {
+                let mut batch = SessionBatch::entries(batch);
+                if let Some(effective) = turn_boundary.take() {
+                    batch.context_sources = devworks_core::services::evals::production::boundary(
+                        effective,
+                        tx.running_image(),
+                    );
+                }
+                match SessionWriter::append_in(tx, &context, &batch)? {
                     BatchOutcome::Accepted(_) | BatchOutcome::Replayed(_) => {}
                     BatchOutcome::Refused(_) => return Err(StorageError::ScopeDenied),
                 }
@@ -391,14 +418,19 @@ impl ProviderSink {
                     .ok_or(StorageError::ScopeDenied)
             })
             .transpose()?;
+        let skill_read = match &kind {
+            ArtifactKind::ToolArguments(observed) => observed.clone(),
+            _ => None,
+        };
         let artifact_kind = match kind {
-            ArtifactKind::Evidence => "ProviderEvidence",
+            ArtifactKind::Evidence | ArtifactKind::ToolArguments(_) => "ProviderEvidence",
             ArtifactKind::NativeContinuation => {
                 devworks_core::services::artifacts::derivation::DerivedKind::ProviderNativeContinuation
                     .as_str()
             }
             ArtifactKind::CompactionSummary => "ProviderCompactionSummary",
             ArtifactKind::SampledText => "ProviderSampledText",
+            ArtifactKind::ManagedTurn=>"ManagedTrialProviderTurn",
             ArtifactKind::Dreaming => "DreamingProviderResult",
             ArtifactKind::DocumentVision =>
                 devworks_core::kernel::derivation::DerivedKind::DocumentVisionOutput.as_str(),
@@ -434,6 +466,7 @@ impl ProviderSink {
                     "sessionId": attempt.session_id,
                     "sourceContext": source_context,
                     "workId": attempt.work_id,
+                    (skill_delivery::SKILL_READ_FIELD): skill_read,
                     "dispatch": accounting::snapshot(&attempt)?.dispatch
                 });
                 if let Some(((run, generation), settings_witness)) = vision {
@@ -481,7 +514,7 @@ impl ProviderSink {
         call: DecodedToolCall,
         fence: &WriteFence,
     ) -> Result<(), StorageError> {
-        if !matches!(self.detached, Detached::No | Detached::Dreaming) {
+        if !matches!(self.detached, Detached::No | Detached::Dreaming) && self.managed.is_none() {
             return Err(invalid("detached generation cannot emit tool calls"));
         }
         let tool = self
@@ -500,12 +533,21 @@ impl ProviderSink {
             }
             self.delegate_calls += 1;
         }
+        let position = self.position(call.ordinal, call.content_position.unwrap_or(0), 2);
+        if let Some(frames) = &mut self.managed {
+            return frames.call(position, tool, call);
+        }
+        let skill_read = if skill_delivery::is_skill_read(tool.capability_id.as_str()) {
+            skill_delivery::decode_skill_read(call.arguments_raw.as_bytes())
+        } else {
+            None
+        };
         let arguments = self.artifact(
             attempt,
             call.arguments_raw.as_bytes(),
             "Provider tool arguments",
             "application/json",
-            ArtifactKind::Evidence,
+            ArtifactKind::ToolArguments(skill_read),
             fence,
         )?;
         let bytes =
@@ -518,7 +560,6 @@ impl ProviderSink {
             ArtifactKind::Evidence,
             fence,
         )?;
-        let position = self.position(call.ordinal, call.content_position.unwrap_or(0), 2);
         self.stage_content(
             position,
             ProviderBody::ToolCallComplete {
@@ -723,6 +764,20 @@ impl OwnedInferenceSink for ProviderSink {
                 }
                 let position = self.position(block_index, content_index, 1);
                 for chunk in turn::chunks(&text) {
+                    if let Some(frames) = &mut self.managed {
+                        let block_index = Counter::new(
+                            i64::try_from(block_index).map_err(|_| invalid("block index"))?,
+                        )
+                        .map_err(invalid)?;
+                        frames.add(
+                            position,
+                            super::managed_turn::ManagedFrame::Text {
+                                block_index,
+                                text: chunk.to_string(),
+                            },
+                        )?;
+                        continue;
+                    }
                     self.stage_content(
                         position,
                         ProviderBody::TextDelta {
@@ -785,6 +840,19 @@ impl OwnedInferenceSink for ProviderSink {
                     }),
                     fence,
                 )?;
+                if let (Some(item), Some(ordinal)) =
+                    (&observation.continuation, observation.ordinal)
+                {
+                    let pos = self.position(ordinal, observation.content_position.unwrap_or(0), 0);
+                    if let Some(frames) = &mut self.managed {
+                        frames.add(
+                            pos,
+                            super::managed_turn::ManagedFrame::NativeContinuation {
+                                item: item.clone(),
+                            },
+                        )?;
+                    }
+                }
                 if let Some(value) = observation
                     .continuation
                     .filter(|_| self.detached == Detached::No)
@@ -914,22 +982,52 @@ impl OwnedInferenceSink for ProviderSink {
         let context = self.context.clone();
         let current = attempt.clone();
         let store = self.store.clone();
+        let eval_context =
+            if self.detached == Detached::No && (200..300).contains(&self.http_status) {
+                self.prepared.recorded_context.clone()
+            } else {
+                None
+            };
+        let skill_eligibility = if self.detached == Detached::No {
+            self.prepared.skill_eligibility.clone()
+        } else {
+            None
+        };
+        let role = if eval_context.is_none() && skill_eligibility.is_none() {
+            None
+        } else if context.workspace_reply().is_some() {
+            Some(
+                devworks_core::protocol::Id::new(
+                    devworks_core::settings::catalog::AgentRole::WorkspaceCoordinator.as_str(),
+                )
+                .expect("workspace coordinator ID"),
+            )
+        } else {
+            // Admission already bound this role to the caller's authority revision.
+            skill_delivery::provider_role(&current.role)
+        };
+        let eval_revisions = self.prepared.recorded_revisions.clone();
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &current)?;
             let event = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
-                id: event,
-                actor: current.actor_id,
-                project_id: current.project_id,
-                root_id: current.execution_root_id,
-                operation_id: Some(current.operation_id),
-                aggregate_kind: "provider_result".into(),
+                id: event.clone(),
+                actor: current.actor_id.clone(),
+                project_id: current.project_id.clone(),
+                root_id: current.execution_root_id.clone(),
+                operation_id: Some(current.operation_id.clone()),
+                aggregate_kind: skill_delivery::PROVIDER_RESULT_AGGREGATE.into(),
                 aggregate_id: current.attempt_id.as_str().into(),
                 aggregate_revision: 1,
-                kind: "ProviderResultRecorded".into(),
+                kind: skill_delivery::PROVIDER_RESULT_KIND.into(),
                 payload: json!({
                     "outcome": result.outcome.map(|o| o.label()),
                     "attemptId": result.attempt_id,
+                    "sessionId": current.session_id,
+                    "evalRole": role,
+                    (skill_delivery::CONTEXT_FIELD): eval_context,
+                    (skill_delivery::ELIGIBILITY_FIELD): skill_eligibility,
+                    (skill_delivery::REVISIONS_FIELD): eval_revisions,
                     "binding": result.binding,
                     "turnStartSequence": result.turn_start_sequence,
                     "sourceContext": result.source_context,
@@ -940,6 +1038,23 @@ impl OwnedInferenceSink for ProviderSink {
                     "retryAtMs": result.retry_at_ms
                 }),
             })?;
+            if let Some(session) = current.session_id
+                && (eval_context.is_some() || skill_eligibility.is_some())
+            {
+                let observation = EventId(tx.new_id(IdKind::Event));
+                tx.history().append(NewEvent {
+                    id: observation,
+                    actor: current.actor_id,
+                    project_id: current.project_id,
+                    root_id: current.execution_root_id,
+                    operation_id: Some(current.operation_id),
+                    aggregate_kind: skill_delivery::EVAL_SESSION_AGGREGATE.into(),
+                    aggregate_id: session.as_str().into(),
+                    aggregate_revision: 1,
+                    kind: skill_delivery::NATIVE_CONTEXT_KIND.into(),
+                    payload: json!({"providerResultId":event,"attemptId":current.attempt_id}),
+                })?;
+            }
             Ok(())
         })
     }
@@ -953,7 +1068,8 @@ impl ProviderSink {
         fence: &WriteFence,
     ) -> Result<(), StorageError> {
         if let Some(access) = self.access.as_ref().filter(|a| {
-            !self.entitlement_refused
+            !self.private_route_health
+                && !self.entitlement_refused
                 && matches!(self.http_status, 401 | 403)
                 && !(self.http_status == 401 && a.oauth)
         }) {
@@ -979,22 +1095,24 @@ impl ProviderSink {
         {
             let reset = self.limit.reset_at_ms.or(self.retry_at);
             if let Some(until_ms) = reset {
-                let store = self.store.clone();
-                let current = attempt.clone();
-                let context = self.context.clone();
-                fence.write(store.as_ref(), move |tx| {
-                    validate(tx, &context, &current)?;
-                    if until_ms > tx.now_ms() {
-                        let now = tx.now_ms();
-                        tx.router().record_cooldown(&StoredCooldown {
-                            model_id: current.catalog_model_id,
-                            until_ms,
-                            reason: "RateLimited".into(),
-                            observed_at_ms: now,
-                        })?;
-                    }
-                    Ok(())
-                })?;
+                if !self.private_route_health {
+                    let store = self.store.clone();
+                    let current = attempt.clone();
+                    let context = self.context.clone();
+                    fence.write(store.as_ref(), move |tx| {
+                        validate(tx, &context, &current)?;
+                        if until_ms > tx.now_ms() {
+                            let now = tx.now_ms();
+                            tx.router().record_cooldown(&StoredCooldown {
+                                model_id: current.catalog_model_id,
+                                until_ms,
+                                reason: "RateLimited".into(),
+                                observed_at_ms: now,
+                            })?;
+                        }
+                        Ok(())
+                    })?;
+                }
                 self.result.locked().retry_at_ms = Some(until_ms);
             }
         }
@@ -1151,6 +1269,23 @@ impl ProviderSink {
             } else {
                 self.result.locked().outcome = Some(outcome);
             }
+            return Ok(());
+        }
+        if let Some(frames) = self.managed.take() {
+            if matches!(outcome, AttemptEnd::Completed | AttemptEnd::ToolCallsReady) {
+                let bytes = serde_json::to_vec(&frames.finish())
+                    .map_err(|_| invalid("managed provider turn encoding"))?;
+                let artifact = self.artifact(
+                    attempt,
+                    &bytes,
+                    "Managed trial provider turn",
+                    super::managed_turn::MEDIA_TYPE,
+                    ArtifactKind::ManagedTurn,
+                    fence,
+                )?;
+                self.result.locked().result_artifact = Some(artifact);
+            }
+            self.result.locked().outcome = Some(outcome);
             return Ok(());
         }
         if self.detached == Detached::Dreaming {

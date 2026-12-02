@@ -263,6 +263,35 @@ impl ReleaseSource for NativeReleaseSource {
         Ok(staged)
     }
 
+    fn trial_entrypoint(
+        &self,
+        expected: &StagedRelease,
+    ) -> Result<Box<dyn Read + Send>, ReleaseError> {
+        let stage = self.open_stage(expected)?;
+        let manifest = &expected.manifest;
+        let entry = manifest.entrypoint();
+        let mut reader = stage
+            .open_member(ARCHIVE, manifest.archive.bytes)
+            .map_err(storage)?
+            .reader;
+        for item in &manifest.files {
+            if item.path == entry.path {
+                // The artifact publisher verifies the signed size and SHA-256 of this open stream.
+                return Ok(Box::new(reader.take(item.content.bytes)));
+            }
+            if io::copy(
+                &mut reader.by_ref().take(item.content.bytes),
+                &mut io::sink(),
+            )
+            .map_err(|_| rejected("The staged archive could not be read."))?
+                != item.content.bytes
+            {
+                return Err(rejected("The staged archive is incomplete."));
+            }
+        }
+        Err(rejected("The signed staged executable is unavailable."))
+    }
+
     fn retain(&self, keep: &[&str]) {
         let Ok(root) =
             ArchiveDirectory::open(&self.root, None).and_then(|profile| profile.child(STAGING))
@@ -563,6 +592,7 @@ mod tests {
                 executable: true,
             }],
             destructive_migration: false,
+            human_author: None,
         };
         let encoded = serde_json::to_vec(&manifest).unwrap();
         let signature = key.sign(&encoded).to_bytes();
@@ -576,6 +606,30 @@ mod tests {
             .is_err()
         );
         assert!(verify_manifest(&[b' '; 4], &signature, &source.trust).is_err());
+        let mut attributed = manifest.clone();
+        let author = serde_json::from_value(
+            serde_json::json!({"store":"fixture-store","actor":"fixture-human"}),
+        )
+        .unwrap();
+        attributed.human_author = Some(author);
+        let release = Release {
+            id: manifest.release_id,
+            tag: manifest.tag.clone(),
+            prerelease: false,
+            assets: vec![],
+        };
+        assert!(attributed.check(&release, target).is_err());
+        attributed.format = 2;
+        attributed.check(&release, target).unwrap();
+        let attributed_bytes = serde_json::to_vec(&attributed).unwrap();
+        assert!(verify_manifest(&attributed_bytes, &signature, &source.trust).is_err());
+        let signed_attribution = key.sign(&attributed_bytes).to_bytes();
+        assert_eq!(
+            verify_manifest(&attributed_bytes, &signed_attribution, &source.trust)
+                .unwrap()
+                .manifest,
+            attributed
+        );
         let cancel = Cancellation::default();
         let root = source.staging().unwrap();
         let directory = root.create_folder("pending-fixture").unwrap();
