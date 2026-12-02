@@ -10,6 +10,7 @@
 //! rewritten except the session row's lifecycle/append bookkeeping and a call's response slot,
 //! which is written once.
 use super::{EventRecord, StorageError};
+use crate::protocol::records::HostedAgentSelection;
 use crate::protocol::{ActorId, Id, OperationId, ProjectId, RootId};
 use serde_json::Value;
 
@@ -340,9 +341,29 @@ impl LineageRow {
     }
 }
 
+/// The outcome recorded under the host's logical turn identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostedTurnState {
+    Started,
+    Completed,
+    Refused,
+    Interrupted,
+    Unresolved,
+}
+
 pub trait SessionRead {
+    fn hosted_turn_owner(&self, session: &Id, turn: &Id) -> Result<Option<String>, StorageError>;
+    fn hosted_turn_state(
+        &self,
+        session: &Id,
+        turn: &Id,
+    ) -> Result<Option<HostedTurnState>, StorageError>;
+    fn hosted_session_has_history(&self, session: &Id) -> Result<bool, StorageError>;
+    fn latest_hosted_turn(&self, session: &Id) -> Result<Option<HostedTurnState>, StorageError>;
     fn work_root(&self, root: &RootId) -> Result<Option<WorkRoot>, StorageError>;
     fn session(&self, id: &Id) -> Result<Option<StoredSession>, StorageError>;
+    /// The explicit external agent bound at creation. Legacy and native sessions have none.
+    fn hosted_agent(&self, session: &Id) -> Result<Option<HostedAgentSelection>, StorageError>;
     /// Immutable repository IDs captured when the session was created, in ID order.
     fn session_repository_scope(&self, id: &Id) -> Result<Vec<Id>, StorageError>;
     /// Last authenticated session activity, including an empty inbox poll.
@@ -514,10 +535,34 @@ pub trait SessionRead {
 }
 
 pub trait SessionRepository: SessionRead {
+    fn start_hosted_turn(
+        &mut self,
+        session: &Id,
+        turn: &Id,
+        owner_digest: &str,
+    ) -> Result<(), StorageError>;
+    fn settle_hosted_turn(
+        &mut self,
+        session: &Id,
+        turn: &Id,
+        state: HostedTurnState,
+    ) -> Result<(), StorageError>;
+    fn append_hosted_event(
+        &mut self,
+        session: &Id,
+        turn: &Id,
+        event: &Value,
+    ) -> Result<(), StorageError>;
     /// Advances the durable activity clock without changing transcript or authority revisions.
     fn touch_session_activity(&mut self, id: &Id, at_ms: i64) -> Result<(), StorageError>;
     /// Inserts the session and its conversation. The project, root and actors must exist.
     fn insert_session(&mut self, session: &StoredSession) -> Result<(), StorageError>;
+    /// Sets the initial hosted agent once on an open project session before its first entry.
+    fn bind_hosted_agent(
+        &mut self,
+        session: &Id,
+        selection: &HostedAgentSelection,
+    ) -> Result<(), StorageError>;
     /// Replaces the mutable columns (title, epoch, revision, close, append bookkeeping). The
     /// identity, lineage, creator and creation time never change.
     fn update_session(&mut self, session: &StoredSession) -> Result<(), StorageError>;

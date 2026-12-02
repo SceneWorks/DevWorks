@@ -1495,6 +1495,7 @@ fn message_delivery_replays_after_reopen_and_rejects_cross_project_links() {
         )),
     );
     let foreign_task = ops::DelegateInput {
+        hosted_agent: None,
         root_id: RootId(id("root-a")),
         expected_control_revision: Revision::new(1).unwrap(),
         task_ids: BoundedList(vec![id("root-c")]),
@@ -1520,6 +1521,7 @@ fn message_delivery_replays_after_reopen_and_rejects_cross_project_links() {
         "another issue in the project is outside this root"
     );
     let request = ops::DelegateInput {
+        hosted_agent: None,
         root_id: RootId(id("root-a")),
         expected_control_revision: Revision::new(1).unwrap(),
         task_ids: BoundedList(vec![]),

@@ -1438,6 +1438,22 @@ impl Check for AgentSummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum HostedAgentSelection {
+    ClaudeCode { model: Id },
+}
+impl Check for HostedAgentSelection {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::ClaudeCode { model } => {
+                model.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentRecord {
     pub assignment_id: AssignmentId,

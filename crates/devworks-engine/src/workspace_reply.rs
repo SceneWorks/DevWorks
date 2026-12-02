@@ -48,16 +48,24 @@ pub(crate) fn status(
             .session(session_id)?
             .ok_or(StorageError::ScopeDenied)?;
         if ctx.principal_kind() != PrincipalKind::Human
-            || ctx.project_id().is_some()
+            || ctx
+                .project_id()
+                .is_some_and(|p| session.project_id.as_ref() != Some(p))
             || ctx.root_id().is_some()
             || ctx.session_id().is_some_and(|id| id != session_id)
             || ctx.principal() != &session.created_by
             || session.root_id.is_some()
-            || session.project_id.is_some()
+            || session.project_id.is_some() && read.sessions().hosted_agent(session_id)?.is_none()
         {
             return Err(StorageError::ScopeDenied);
         }
         use WorkspaceReplyStatus::*;
+        if session.project_id.is_some()
+            && read.sessions().latest_hosted_turn(session_id)?
+                == Some(devworks_core::ports::storage::HostedTurnState::Unresolved)
+        {
+            return Ok(Some(NeedsReconciliation));
+        }
         let partition = session_id.as_str();
         if let Some(entry) = read.queue().partition_head(CONSUMER, partition)? {
             return Ok(match entry.state {
@@ -332,6 +340,11 @@ async fn settle_from_evidence(
             saved,
         ));
     }
+    if operation.payload["hostedProject"].is_string() {
+        let intent: ReplyIntent =
+            serde_json::from_value(operation.payload.clone()).map_err(invalid)?;
+        return crate::hosted_agent::recover_chat(engine, &intent, &operation.id).await;
+    }
     let Some(prepared) = prepared_turn(attempt)? else {
         return Ok(EffectResult::NotApplied(
             "No provider request was prepared.".into(),
@@ -430,6 +443,15 @@ async fn run(
         }
         _ => return EffectResult::Failed("Invalid workspace reply operation.".into()),
     };
+    if intent.hosted_project.is_some() {
+        return match crate::hosted_agent::chat(engine, &intent, &operation, stopping).await {
+            Ok(EffectResult::Completed(value)) => {
+                settled(engine, &operation.id, attempt_no, value).await
+            }
+            Ok(result) => result,
+            Err(error) => EffectResult::Unknown(error.to_string()),
+        };
+    }
     let ctx = match invocation(engine.store().as_ref(), &intent, &operation.id) {
         Ok(ctx) => ctx,
         Err(error) => return EffectResult::Failed(error.to_string()),

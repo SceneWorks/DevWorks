@@ -1,0 +1,271 @@
+use super::*;
+use devworks_core::protocol::records::HostedAgentSelection;
+use devworks_core::services::sessions::hosted::{HostedAgentCatalog, HostedAgentPurpose};
+use devworks_engine::hosted_agent::{
+    HostedAgentConnector, HostedEvent, HostedTurn, HostedTurnEnd, HostedTurnFuture,
+};
+
+#[derive(Debug)]
+struct Call {
+    session: String,
+    message: String,
+    resumed: bool,
+    delegated: bool,
+    prompt: String,
+}
+
+#[derive(Debug, Default)]
+struct ScriptedAgent {
+    calls: Mutex<Vec<Call>>,
+    lose_process: bool,
+}
+impl HostedAgentCatalog for ScriptedAgent {
+    fn offers(&self, project: &ProjectId, _: HostedAgentPurpose) -> Vec<HostedAgentSelection> {
+        if project.0.as_str() == "project-a" {
+            vec![HostedAgentSelection::ClaudeCode {
+                model: id("fixture-claude"),
+            }]
+        } else {
+            vec![]
+        }
+    }
+}
+impl HostedAgentConnector for ScriptedAgent {
+    fn run(
+        &self,
+        ctx: InvocationContext,
+        turn: HostedTurn,
+        _: tokio::sync::watch::Receiver<bool>,
+    ) -> HostedTurnFuture {
+        assert_eq!(ctx.project_id(), Some(&ProjectId(id("project-a"))));
+        self.calls.lock().unwrap().push(Call {
+            session: turn.native_session_id,
+            message: turn.native_message_id,
+            resumed: turn.resume,
+            delegated: ctx.assignment_id().is_some(),
+            prompt: turn.prompt,
+        });
+        let lose_process = self.lose_process;
+        Box::pin(async move {
+            turn.events
+                .record(HostedEvent::TextDelta("Scoped reply".into()))
+                .await
+                .unwrap();
+            if lose_process {
+                return HostedTurnEnd::Unresolved("Native process outcome is unknown.".into());
+            }
+            if ctx.assignment_id().is_some() {
+                HostedTurnEnd::Completed("The scoped assignment is verified.".into())
+            } else {
+                HostedTurnEnd::Completed("Scoped reply".into())
+            }
+        })
+    }
+}
+
+#[test]
+fn hosted_agent_project_chat_uses_saved_inputs_and_resumes_without_duplicate_dispatch() {
+    let _case = native_runtime_case();
+    let f = Fx::new();
+    let agent = Arc::new(ScriptedAgent::default());
+    let mut ports =
+        workspace_reply::workspace_ports(&f, Arc::new(AgentWire(Arc::new(AtomicUsize::new(0)))));
+    ports.config.providers = None;
+    ports.config.hosted_agents = Some(agent.clone());
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let start = |project: &str| {
+            json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":42,
+            "requestKey":format!("open-{project}"),"body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":project},"title":"Claude project chat",
+            "hostedAgent":{"kind":"ClaudeCode","model":"fixture-claude"}}})
+        };
+        let rejected = app.command(&f.user, "sessions.start", start("project-b").to_string().as_bytes()).unwrap();
+        assert!(matches!(rejected,CommandReply::Recorded{receipt,..} if matches!(receipt.decision,DomainDecision::Refused{ref fault} if fault.code==DomainErrorCode::UnsupportedCapability)));
+        let session = applied(&app.command(&f.user, "sessions.start", start("project-a").to_string().as_bytes()).unwrap());
+        let session = id(session["id"].as_str().unwrap());
+        for (n, text) in ["First question", "Second question"].into_iter().enumerate() {
+            let revision = read(&*f.store, |r| r.sessions().session(&session)).unwrap().revision;
+            let message = json!({"protocol":PROTOCOL,"schemaRevision":33,"requestKey":format!("hosted-chat-{n}"),"sessionId":session,
+              "expectedSessionRevision":revision.to_string(),"content":[{"kind":"Text","text":text}]})
+            .to_string();
+            applied(&app.command(&f.user, "sessions.append_message", message.as_bytes()).unwrap());
+            workspace_reply::wait_for_replies(&f, n + 1).await;
+            assert!(replayed(&app.command(&f.user, "sessions.append_message", message.as_bytes()).unwrap()));
+        }
+        let entries = read(&*f.store, |r| r.sessions().entries(&session, 0, 20));
+        assert_eq!(entries.iter().filter(|e| e.body["visibleText"] == "Scoped reply").count(), 2);
+        {
+            let calls = agent.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].session, calls[1].session);
+            assert_ne!(calls[0].message, calls[1].message);
+            assert!(!calls[0].resumed && calls[1].resumed);
+            assert!(!calls[0].delegated && !calls[1].delegated);
+            assert_eq!(calls[0].prompt, "First question");
+            assert_eq!(calls[1].prompt, "Second question");
+        }
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn hosted_agent_unknown_process_outcome_preserves_evidence_and_blocks_another_prompt() {
+    let _case = native_runtime_case();
+    let f = Fx::new();
+    let agent = Arc::new(ScriptedAgent {
+        lose_process: true,
+        ..Default::default()
+    });
+    let mut ports =
+        workspace_reply::workspace_ports(&f, Arc::new(AgentWire(Arc::new(AtomicUsize::new(0)))));
+    ports.config.providers = None;
+    ports.config.hosted_agents = Some(agent.clone());
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let open = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":42,"requestKey":"uncertain-host","body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":"project-a"},"title":"Hosted","hostedAgent":{"kind":"ClaudeCode","model":"fixture-claude"}}});
+        let session = applied(&app.command(&f.user, "sessions.start", open.to_string().as_bytes()).unwrap());
+        let session = id(session["id"].as_str().unwrap());
+        let message = |key: &str, revision: i64| json!({"protocol":PROTOCOL,"schemaRevision":33,"requestKey":key,"sessionId":session,"expectedSessionRevision":revision.to_string(),"content":[{"kind":"Text","text":"Inspect the task"}]}).to_string();
+        applied(&app.command(&f.user, "sessions.append_message", message("lost", 1).as_bytes()).unwrap());
+        within("hosted process hold", async {
+            while app.workspace_reply_status(&f.user, &session).unwrap() != Some(devworks_engine::WorkspaceReplyStatus::NeedsReconciliation) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        let revision = read(&*f.store, |r| r.sessions().session(&session)).unwrap().revision;
+        let retry = app.command(&f.user, "sessions.append_message", message("second", revision).as_bytes()).unwrap();
+        assert!(matches!(retry,CommandReply::Recorded{receipt,..} if matches!(receipt.decision,DomainDecision::Refused{ref fault} if fault.code==DomainErrorCode::Conflict)));
+        let db = rusqlite::Connection::open(f.h.root.join("workspace.sqlite")).unwrap();
+        let evidence: (String, i64) = db
+            .query_row("SELECT state,(SELECT COUNT(*) FROM hosted_agent_events e WHERE e.session_id=t.session_id AND e.turn_id=t.turn_id) FROM hosted_agent_turns t WHERE session_id=?1", [session.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(evidence, ("Unresolved".into(), 1));
+        assert_eq!(agent.calls.lock().unwrap().len(), 1);
+        app.shutdown().await;
+    });
+}
+
+/// A native Auto coordinator emits the regular selected agents.delegate tool and consumes
+/// its child watcher. The controlled connector only replaces the external runtime.
+struct DelegatingWire {
+    store: Arc<dyn ApplicationStore>,
+    auto: auto_routing::AutoWire,
+    delegated: std::sync::atomic::AtomicBool,
+    resumed: std::sync::atomic::AtomicBool,
+}
+impl StreamingHttp for DelegatingWire {
+    fn open(
+        &self,
+        request: &HttpRequest,
+        limits: &StreamLimits,
+        cancel: &Cancellation,
+    ) -> Result<Box<dyn HttpStream>, TransportError> {
+        let payload: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        if !matches!(
+            payload["model"].as_str(),
+            Some("fixture-model" | "same-tier-backup-upstream")
+        ) {
+            return self.auto.open(request, limits, cancel);
+        }
+        let content = payload.to_string();
+        if content.contains("The scoped assignment is verified.") {
+            self.resumed.store(true, Ordering::SeqCst);
+        }
+        let delegate = payload["tools"].as_array().and_then(|tools| {
+            tools.iter().find_map(|tool| {
+                tool["function"]["name"]
+                    .as_str()
+                    .filter(|n| n.contains("delegate"))
+            })
+        });
+        if let Some(name) = delegate
+            && !self.delegated.swap(true, Ordering::SeqCst)
+        {
+            let revision = read(&*self.store, |r| r.runs().root_control(&rid("root-i")))
+                .unwrap()
+                .revision;
+            let args = json!({"rootId":"root-i","expectedControlRevision":revision.to_string(),"taskIds":[],"roleId":"worker",
+                "instruction":"Verify the complete scoped issue.","hostedAgent":{"kind":"ClaudeCode","model":"fixture-claude"}});
+            let event = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"hosted-child","type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":null}]});
+            let wire = format!(
+                "data: {event}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            return Ok(Box::new(AgentStream {
+                head: ResponseHead {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                },
+                body: Some(wire.into_bytes()),
+            }));
+        }
+        self.auto.open(request, limits, cancel)
+    }
+}
+
+#[test]
+fn hosted_agent_native_auto_delegates_whole_issue_and_resumes_from_child_watcher() {
+    let _case = native_runtime_case();
+    let f = Fx::new();
+    auto_routing::seed_auto(&f, true);
+    let agent = Arc::new(ScriptedAgent::default());
+    let wire = Arc::new(DelegatingWire {
+        store: f.store.clone(),
+        auto: Default::default(),
+        delegated: false.into(),
+        resumed: false.into(),
+    });
+    let mut ports = workspace_reply::workspace_ports(&f, wire.clone());
+    ports.config.hosted_agents = Some(agent.clone());
+    ports.config.process_tools = Some(devworks_engine::runtime::ProcessToolComposition {
+        bindings: devworks_core::services::process::tools::ToolBindings::new([], []).unwrap(),
+        filesystem: Arc::new(NativeFilesystem::new()),
+        protected_roots: ProtectedRoots::new(vec![], vec![], None),
+        secrets: Arc::new(devworks_core::ports::secrets::SessionSecrets::new()),
+    });
+    ports.config.watch_interval = Duration::from_millis(40);
+    runtime().block_on(async {
+        let app = Arc::new(boot(ports).await.unwrap());
+        app.runs().install_launcher(Arc::new(AgentLauncher::new(f.store.clone(), f.h.ids.clone(), app.agents().clone(), Arc::new(NativeAgentTurnExecutor::new(&app))))).unwrap();
+        applied(
+            &app.command(
+                &f.user,
+                "runs.start",
+                json!({"protocol":PROTOCOL,"requestKey":"start-hosted-parent",
+            "command":{"kind":"runs.start","rootId":"root-i","expectedWorkRevision":"1","expectedControlRevision":"1"}})
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap(),
+        );
+        let root = rid("root-i");
+        let timeout = tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let ended = read(&*f.store, |r| r.runs().activations(&ActivationFilter::Root(root.clone()), None, 5));
+                if let Some(a) = ended.first().filter(|a| a.outcome.is_some()) {
+                    break a.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let finished = timeout.unwrap_or_else(|_| panic!("hosted root did not finish; calls={:?}", agent.calls.lock().unwrap()));
+        assert_eq!(finished.outcome, Some(ActivationOutcome::Completed), "{finished:?}");
+        assert!(wire.resumed.load(Ordering::SeqCst), "native coordinator did not receive the watch result");
+        let assignments = read(&*f.store, |r| devworks_core::services::runs::root_assignments(r.runs(), &root, false));
+        let child = assignments.iter().find(|a| a.purpose == AssignmentPurpose::Child).unwrap();
+        assert_eq!(child.work_id, root);
+        assert_eq!(child.state, AssignmentState::Completed);
+        assert!(child.parent_id.is_some());
+        let transcript = read(&*f.store, |r| r.sessions().entries(&child.session_id, 0, 10));
+        assert_eq!(transcript.iter().filter(|e| e.body["visibleText"] == "The scoped assignment is verified.").count(), 1);
+        {
+            let calls = agent.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].delegated && calls[0].prompt.contains("Verify the complete scoped issue."));
+        }
+        app.shutdown().await;
+    });
+}

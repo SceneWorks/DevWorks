@@ -21,6 +21,8 @@ pub struct ReplyIntent {
     pub creator_id: ActorId,
     pub user_entry_id: Id,
     pub user_sequence: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_project: Option<crate::protocol::ProjectId>,
     pub context_epoch: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<ConversationRoutePreference>,
@@ -85,6 +87,7 @@ pub(super) fn record(
             creator_id: session.created_by.clone(),
             user_entry_id: entry_id,
             user_sequence: sequence,
+            hosted_project: session.project_id.clone(),
             context_epoch: session.context_epoch,
             route,
             watcher_source: None,
@@ -131,6 +134,7 @@ pub(crate) fn record_watcher(
             context_epoch: session.context_epoch,
             route: None,
             watcher_source: Some(source),
+            hosted_project: None,
         },
     )?;
     Ok(())

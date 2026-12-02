@@ -114,8 +114,10 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// recorded project. The calibration index adds no ownership edge.
 /// Migration 87 indexes recorded reports and suite execution intents by project, suite and time.
 /// Both report tables and the operation journal retain their existing row ownership and purge policy.
+/// Migration 88 binds the external agent on its project session and adds turn and event rows
+/// owned by that session. Purge removes this evidence before its session.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "01b017b0694ae0d905addd4f05ffe7ceb686d85eb19829aed9e88908eee707f0";
+    "ea7708f3aa3c9f89359982e090d78cac6b4f09933bac5048891ea8d3465cd8d8";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

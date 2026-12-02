@@ -7,6 +7,7 @@ use super::conn::db;
 use super::repos::{EVENT_COLUMNS, Snapshot, Unit, event_of, event_row};
 use super::support::{corrupt, id_of, invalid};
 use devworks_core::ports::storage::*;
+use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{ActorId, Id, OperationId, ProjectId, RootId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -1051,6 +1052,20 @@ fn decisions_before(
         .collect()
 }
 
+fn hosted_state(raw: Option<String>) -> Result<Option<HostedTurnState>, StorageError> {
+    raw.map(|s| {
+        Ok(match s.as_str() {
+            "Started" => HostedTurnState::Started,
+            "Completed" => HostedTurnState::Completed,
+            "Refused" => HostedTurnState::Refused,
+            "Interrupted" => HostedTurnState::Interrupted,
+            "Unresolved" => HostedTurnState::Unresolved,
+            _ => return Err(corrupt("hosted turn state")),
+        })
+    })
+    .transpose()
+}
+
 macro_rules! session_reads {
     ($t:ty) => {
         impl SessionRead for $t {
@@ -1059,6 +1074,38 @@ macro_rules! session_reads {
             }
             fn session(&self, id: &Id) -> Result<Option<StoredSession>, StorageError> {
                 session(self.conn, id)
+            }
+            fn hosted_turn_owner(&self, session: &Id, turn: &Id) -> Result<Option<String>, StorageError> {
+                db(self.conn.query_row(
+                    "SELECT owner_digest FROM hosted_agent_turns WHERE session_id=?1 AND turn_id=?2",
+                    params![session.as_str(), turn.as_str()], |row| row.get(0),
+                ).optional())
+            }
+            fn hosted_turn_state(&self, session: &Id, turn: &Id) -> Result<Option<HostedTurnState>, StorageError> {
+                let state = db(self.conn.query_row(
+                    "SELECT state FROM hosted_agent_turns WHERE session_id=?1 AND turn_id=?2",
+                    params![session.as_str(), turn.as_str()], |row| row.get(0),
+                ).optional())?;
+                hosted_state(state)
+            }
+            fn hosted_session_has_history(&self, session: &Id) -> Result<bool, StorageError> {
+                db(self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hosted_agent_turns WHERE session_id=?1 AND state IN ('Completed','Interrupted'))",
+                    [session.as_str()], |row| row.get(0),
+                ))
+            }
+            fn latest_hosted_turn(&self, session: &Id) -> Result<Option<HostedTurnState>, StorageError> {
+                let state = db(self.conn.query_row(
+                    "SELECT state FROM hosted_agent_turns WHERE session_id=?1 ORDER BY rowid DESC LIMIT 1",
+                    [session.as_str()], |row| row.get(0),
+                ).optional())?;
+                hosted_state(state)
+            }
+            fn hosted_agent(&self, session: &Id) -> Result<Option<HostedAgentSelection>, StorageError> {
+                let raw: Option<String> = db(self.conn.query_row(
+                    "SELECT hosted_agent_json FROM sessions WHERE id=?1", [session.as_str()], |row| row.get(0),
+                ).optional())?.ok_or(StorageError::ScopeDenied)?;
+                raw.map(|value| serde_json::from_str(&value).map_err(|_| corrupt("hosted agent binding"))).transpose()
             }
             fn session_repository_scope(&self, id: &Id) -> Result<Vec<Id>, StorageError> {
                 let raw: Option<String> = db(self.conn.query_row(
@@ -1374,6 +1421,98 @@ fn json_text(v: &Value) -> String {
 }
 
 impl SessionRepository for Unit<'_> {
+    fn start_hosted_turn(
+        &mut self,
+        session: &Id,
+        turn: &Id,
+        owner_digest: &str,
+    ) -> Result<(), StorageError> {
+        let changed = db(self.conn.execute(
+            "INSERT INTO hosted_agent_turns(session_id,turn_id,state,owner_digest) SELECT id,?2,'Started',?3 FROM sessions
+             WHERE id=?1 AND hosted_agent_json IS NOT NULL AND closed_at IS NULL",
+            params![session.as_str(),turn.as_str(),owner_digest],
+        ))?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(StorageError::ScopeDenied)
+        }
+    }
+    fn settle_hosted_turn(
+        &mut self,
+        session: &Id,
+        turn: &Id,
+        state: HostedTurnState,
+    ) -> Result<(), StorageError> {
+        let state = match state {
+            HostedTurnState::Started => return Err(invalid("hosted terminal state")),
+            HostedTurnState::Completed => "Completed",
+            HostedTurnState::Refused => "Refused",
+            HostedTurnState::Interrupted => "Interrupted",
+            HostedTurnState::Unresolved => "Unresolved",
+        };
+        let changed = db(self.conn.execute(
+            "UPDATE hosted_agent_turns SET state=?3 WHERE session_id=?1 AND turn_id=?2 AND state='Started'",
+            params![session.as_str(),turn.as_str(),state],
+        ))?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(StorageError::ScopeDenied)
+        }
+    }
+    fn append_hosted_event(
+        &mut self,
+        session: &Id,
+        turn: &Id,
+        event: &Value,
+    ) -> Result<(), StorageError> {
+        let raw = event.to_string();
+        if raw.len() > 65536 {
+            return Err(invalid("hosted event exceeds its bound"));
+        }
+        let bytes = i64::try_from(raw.len()).map_err(|_| invalid("hosted event bounds"))?;
+        let accepted = db(self.conn.execute(
+            "UPDATE hosted_agent_turns SET recorded_bytes=recorded_bytes+?3
+             WHERE session_id=?1 AND turn_id=?2 AND state='Started' AND recorded_bytes+?3<=4194304",
+            params![session.as_str(), turn.as_str(), bytes],
+        ))?;
+        if accepted != 1 {
+            return Err(invalid(
+                "hosted turn is settled or its evidence bound was reached",
+            ));
+        }
+        let changed = db(self.conn.execute(
+            "INSERT INTO hosted_agent_events(session_id,turn_id,ordinal,event_json)
+             SELECT session_id,turn_id,1+coalesce((SELECT MAX(ordinal) FROM hosted_agent_events
+               WHERE session_id=?1 AND turn_id=?2),0),?3 FROM hosted_agent_turns
+             WHERE session_id=?1 AND turn_id=?2 AND state='Started'",
+            params![session.as_str(), turn.as_str(), raw],
+        ))?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(StorageError::ScopeDenied)
+        }
+    }
+
+    fn bind_hosted_agent(
+        &mut self,
+        session: &Id,
+        selection: &HostedAgentSelection,
+    ) -> Result<(), StorageError> {
+        let raw = serde_json::to_string(selection).map_err(|_| invalid("hosted agent binding"))?;
+        let changed = db(self.conn.execute(
+            "UPDATE sessions SET hosted_agent_json=?2 WHERE id=?1 AND hosted_agent_json IS NULL
+             AND project_id IS NOT NULL AND closed_at IS NULL AND next_seq=1 AND revision=1",
+            params![session.as_str(), raw],
+        ))?;
+        if changed != 1 {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(())
+    }
+
     fn insert_session(&mut self, s: &StoredSession) -> Result<(), StorageError> {
         text("session title", &s.title, 4096)?;
         if s.revision <= 0 || s.next_sequence <= 0 || s.context_epoch < 0 {

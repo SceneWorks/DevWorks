@@ -933,6 +933,7 @@ pub fn start_local(
                         tx,
                         coordinator_ctx.as_ref().ok_or(StorageError::ScopeDenied)?,
                         &crate::operations::agents::DelegateInput {
+                            hosted_agent: None,
                             root_id: root_id.clone(),
                             expected_control_revision: Revision::new(control.revision)
                                 .map_err(|_| invalid())?,
@@ -1036,6 +1037,7 @@ pub fn start_local(
                     tx,
                     &coordinator_ctx,
                     &crate::operations::agents::DelegateInput {
+                        hosted_agent: None,
                         root_id: root_id.clone(),
                         expected_control_revision: Revision::new(control.revision)
                             .map_err(|_| invalid())?,

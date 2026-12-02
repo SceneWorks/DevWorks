@@ -222,6 +222,9 @@ pub struct CorePorts<'a> {
     pub runs: &'a RunComposition,
     pub knowledge: &'a KnowledgeComposition,
     pub application: &'a ApplicationComposition,
+    pub assignment_watchers: bool,
+    pub hosted_agents:
+        Option<Arc<dyn devworks_core::services::sessions::hosted::HostedAgentCatalog>>,
     pub web: Option<&'a WebPortsFactory>,
     pub packages: Option<&'a crate::PackageComposition>,
 }
@@ -239,6 +242,8 @@ impl CoreServices {
             runs: r,
             knowledge: k,
             application: app,
+            assignment_watchers,
+            hosted_agents,
             web,
             packages,
         } = ports;
@@ -300,8 +305,9 @@ impl CoreServices {
         let artifacts = Arc::new(artifacts);
         // The host's screen-context notices publish their text through the one artifact service.
         let sessions = app.sessions.as_ref().map(|p| {
-            let service =
-                SessionService::new(ids.clone(), store.clone()).with_artifacts(artifacts.clone());
+            let service = SessionService::new(ids.clone(), store.clone())
+                .with_artifacts(artifacts.clone())
+                .with_hosted_agents(hosted_agents.clone());
             Arc::new(match &p.coordinator {
                 Some(coordinator) => service.with_coordinator(coordinator.clone()),
                 None => service,
@@ -337,7 +343,9 @@ impl CoreServices {
                 .with_summaries(store.clone(), artifacts.clone()),
         );
         let agents = Arc::new(
-            AgentService::new(ids.clone(), control.clone()).with_monotonic_clock(clock.clone()),
+            AgentService::new(ids.clone(), control.clone())
+                .with_monotonic_clock(clock.clone())
+                .with_hosted_agents(hosted_agents.filter(|_| assignment_watchers)),
         );
         // The shared web tools: fetched pages become artifacts and every search and fetch is
         // recorded through the one diagnostics service.
@@ -437,6 +445,8 @@ impl CoreServices {
             runs: &RunComposition::default(),
             knowledge: &KnowledgeComposition::default(),
             application: &ApplicationComposition::default(),
+            hosted_agents: None,
+            assignment_watchers: false,
             web: None,
             packages: None,
         })

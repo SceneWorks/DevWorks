@@ -4,6 +4,8 @@
 //! deterministic with barriers on the single write owner; no inference, network or sleeps used
 //! as synchronization. Process trees are a scripted fake host (no OS processes).
 mod common;
+#[path = "runs/hosted_agent.rs"]
+mod hosted_agent_tests;
 #[path = "runs/managed_effects.rs"]
 mod managed_effects;
 #[path = "runs/managed_profiles.rs"]
@@ -1240,6 +1242,7 @@ fn host_materializes_one_issue_coordinator_for_a_running_activation() {
         "an agent cannot list the project's agents"
     );
     let request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-i"),
         expected_control_revision: Revision::new(fx.control("root-i").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![]),
@@ -1410,6 +1413,7 @@ fn host_materializes_one_issue_coordinator_for_a_running_activation() {
             }))
     );
     let request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-i"),
         expected_control_revision: Revision::new(fx.control("root-i").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![id("root-i")]),
@@ -1547,6 +1551,7 @@ fn host_materializes_one_issue_coordinator_for_a_running_activation() {
         )
         .with_activation(activation.id.clone(), epoch);
     let request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-i"),
         expected_control_revision: Revision::new(fx.control("root-i").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![]),
@@ -2479,6 +2484,7 @@ fn agent_launcher_runs_a_ready_child_under_the_same_activation() {
         )
         .with_activation(activation.id.clone(), epoch);
     let request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-i"),
         expected_control_revision: Revision::new(fx.control("root-i").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![]),
@@ -2590,6 +2596,7 @@ fn a_membership_fenced_child_exit_does_not_fail_its_source_activation() {
         )
         .with_activation(activation.id.clone(), epoch);
     let request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-f"),
         expected_control_revision: Revision::new(fx.control("root-f").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![id("task-f1")]),
@@ -2726,6 +2733,7 @@ fn feature_delegate_binds_all_tasks_and_constrains_nested_scope() {
         )
         .with_activation(activation.id.clone(), epoch);
     let request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-f"),
         expected_control_revision: Revision::new(fx.control("root-f").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![id("task-f1"), id("task-f2")]),
@@ -2804,6 +2812,7 @@ fn feature_delegate_binds_all_tasks_and_constrains_nested_scope() {
         )
         .with_activation(activation.id.clone(), epoch);
     let sibling_request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-f"),
         expected_control_revision: Revision::new(fx.control("root-f").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![id("task-f3")]),
@@ -3200,6 +3209,7 @@ fn bound_agent_gateway_refuses_sibling_work_and_run_controls() {
     ));
 
     let delegate = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-f"),
         expected_control_revision: Revision::new(fx.control("root-f").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![id("task-f1")]),
@@ -3518,6 +3528,7 @@ fn feature_coordinator_orders_and_blocks_only_its_own_work() {
 
     // A delegated Worker does neither.
     let delegate = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: rid("root-f"),
         expected_control_revision: Revision::new(fx.control("root-f").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(vec![id("task-f1")]),
@@ -3682,6 +3693,7 @@ impl AgentTurnExecutor for DelegatingCoordinator {
                 let revision =
                     devworks_core::services::runs::control_of(tx.runs(), &root_id)?.revision;
                 let request = devworks_core::operations::agents::DelegateInput {
+                    hosted_agent: None,
                     root_id,
                     expected_control_revision: Revision::new(revision).unwrap(),
                     task_ids: devworks_core::protocol::support::BoundedList(vec![]),

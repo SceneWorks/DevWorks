@@ -524,6 +524,7 @@ pub fn session_start(backend: &dyn Backend, title: &str) -> Vec<u8> {
         Negotiate::pinned(2, "the workspace start needs session activity timestamps"),
         || {
             Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
+                hosted_agent: None,
                 scope: DataScope::Workspace,
                 root_id: None,
                 title: frame::text(title)?,
