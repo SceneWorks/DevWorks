@@ -132,12 +132,40 @@ fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
 #[test]
 fn vendor_end_turn_after_denial_cannot_complete_an_auto_child() {
     assert!(matches!(
-        turn_end(TurnStop::EndTurn, "Reply".into(), true),
+        turn_end(
+            TurnStop::EndTurn,
+            "Reply".into(),
+            HostedAgentPurpose::Delegation,
+            true
+        ),
         HostedTurnEnd::Denied(_)
     ));
     assert!(
-        matches!(turn_end(TurnStop::EndTurn, "Reply".into(), false), HostedTurnEnd::Completed(text) if text == "Reply")
+        matches!(turn_end(TurnStop::EndTurn, "Reply".into(), HostedAgentPurpose::Chat, false), HostedTurnEnd::Completed(text) if text == "Reply")
     );
+}
+
+#[test]
+fn vendor_end_turn_without_prose_completes_chat_but_not_a_delegated_task() {
+    for response in ["", "   "] {
+        assert!(
+            matches!(turn_end(TurnStop::EndTurn, response.into(), HostedAgentPurpose::Chat, false),
+            HostedTurnEnd::Completed(text) if text == "Antigravity completed the turn without a text reply.")
+        );
+        assert!(matches!(
+            turn_end(
+                TurnStop::EndTurn,
+                response.into(),
+                HostedAgentPurpose::Delegation,
+                false
+            ),
+            HostedTurnEnd::Unresolved(_)
+        ));
+    }
+    assert!(quota_fault(&RuntimeFault::TurnInterrupted {
+        cause: Box::new(RuntimeFault::QuotaLimited)
+    }));
+    assert!(!quota_fault(&RuntimeFault::SubscriptionUnverified));
 }
 
 #[test]

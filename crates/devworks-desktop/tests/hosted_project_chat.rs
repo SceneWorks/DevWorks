@@ -5,7 +5,9 @@ mod common;
 use common::*;
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{Id, ProjectId};
-use devworks_core::services::sessions::hosted::{HostedAgentCatalog, HostedAgentPurpose};
+use devworks_core::services::sessions::hosted::{
+    HostedAgentCatalog, HostedAgentPurpose, HostedChatAttachmentCapabilities,
+};
 use devworks_desktop::backend::Backend;
 use devworks_desktop::chat::{ATTACH_LABEL, HOSTED_COMPOSER_LABEL, SEND_LABEL};
 use devworks_desktop::host::Engine;
@@ -435,6 +437,18 @@ impl HostedAgentCatalog for AntigravityChat {
             Vec::new()
         }
     }
+    fn chat_attachment_capabilities(
+        &self,
+        _project: &ProjectId,
+        _selection: &HostedAgentSelection,
+        _session: &Id,
+        _retained: Option<&devworks_core::ports::storage::StoredHostedNativeSession>,
+    ) -> HostedChatAttachmentCapabilities {
+        HostedChatAttachmentCapabilities {
+            image: false,
+            embedded_context: true,
+        }
+    }
 }
 
 impl HostedAgentConnector for AntigravityChat {
@@ -586,6 +600,35 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
     assert!(
         matches!(ops::appended(backend.command("sessions.append_message", &invalid)),
         Err(ops::Failure::Refused(fault)) if fault.code == devworks_core::protocol::DomainErrorCode::PermissionDenied)
+    );
+    let image_bytes = b"image fixture bytes";
+    let image_path = root.file("unsupported.png", image_bytes);
+    let image_ticket = backend.mint_project_upload(&project, &image_path).unwrap();
+    let image = ops::saved_artifact(backend.command(
+        "artifacts.save",
+        &ops::save_project_artifact(
+            backend.as_ref(),
+            project.0.as_str(),
+            image_ticket.as_str(),
+            "unsupported.png",
+            "image/png",
+            &devworks_core::fingerprint::sha256_hex(image_bytes),
+            image_bytes.len() as u64,
+        ),
+    ))
+    .unwrap();
+    let state = backend.hosted_chat_state(&selected.id).unwrap().unwrap();
+    assert!(state.attachment_capabilities.embedded_context && !state.attachment_capabilities.image);
+    let unsupported = ops::append_message(
+        backend.as_ref(),
+        selected.id.as_str(),
+        selected.revision.get(),
+        "Inspect the image",
+        &[image.artifact],
+    );
+    assert!(
+        matches!(ops::appended(backend.command("sessions.append_message", &unsupported)),
+        Err(ops::Failure::Refused(fault)) if fault.code == devworks_core::protocol::DomainErrorCode::UnsupportedCapability)
     );
     let scheduled = ops::append_message(
         backend.as_ref(),

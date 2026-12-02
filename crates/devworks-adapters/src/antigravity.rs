@@ -329,6 +329,17 @@ impl AntigravitySession {
     pub fn info(&self) -> SessionInfo {
         self.state.borrow().clone()
     }
+    pub fn attachment_capabilities(
+        &self,
+    ) -> devworks_core::services::sessions::hosted::HostedChatAttachmentCapabilities {
+        use devworks_core::services::sessions::hosted::HostedChatAttachmentCapabilities;
+        let state = self.state.borrow();
+        let prompt = &state.capabilities["promptCapabilities"];
+        HostedChatAttachmentCapabilities {
+            image: prompt["image"] == true,
+            embedded_context: prompt["embeddedContext"] == true,
+        }
+    }
     pub fn retained(&self) -> Option<&RetainedSession> {
         self.retained.as_ref()
     }

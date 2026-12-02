@@ -94,8 +94,25 @@ pub fn chat_attachment_format(media: &str) -> Option<HostedAttachmentFormat> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostedChatAttachmentCapabilities {
+    pub image: bool,
+    pub embedded_context: bool,
+}
+
+impl HostedChatAttachmentCapabilities {
+    pub fn supports(self, media_type: &str) -> bool {
+        match chat_attachment_format(media_type) {
+            Some(HostedAttachmentFormat::Image) => self.image,
+            Some(HostedAttachmentFormat::EmbeddedText) => self.embedded_context,
+            None => false,
+        }
+    }
+}
+
 pub fn accepts_chat_attachments<'a>(
     selection: &HostedAgentSelection,
+    capabilities: HostedChatAttachmentCapabilities,
     attachments: impl IntoIterator<Item = &'a ArtifactRef>,
 ) -> bool {
     let mut total = 0_u64;
@@ -104,7 +121,7 @@ pub fn accepts_chat_attachments<'a>(
         i < 4
             && total <= MAX_CHAT_ATTACHMENT_BYTES
             && matches!(selection, HostedAgentSelection::Antigravity { .. })
-            && chat_attachment_format(&reference.media_type).is_some()
+            && capabilities.supports(&reference.media_type)
     })
 }
 
@@ -150,6 +167,16 @@ pub trait HostedAgentCatalog: Send + Sync {
         _retained: &StoredHostedNativeSession,
     ) -> bool {
         false
+    }
+
+    fn chat_attachment_capabilities(
+        &self,
+        _project: &ProjectId,
+        _selection: &HostedAgentSelection,
+        _session: &Id,
+        _retained: Option<&StoredHostedNativeSession>,
+    ) -> HostedChatAttachmentCapabilities {
+        HostedChatAttachmentCapabilities::default()
     }
 
     fn chat_commands(

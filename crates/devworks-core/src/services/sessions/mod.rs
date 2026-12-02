@@ -741,7 +741,23 @@ impl SessionService {
                 crate::protocol::provider::UserContent::Attachment { artifact } => Some(artifact),
                 _ => None,
             });
-            if !hosted::accepts_chat_attachments(&selection, attachments.clone()) {
+            let retained = tx.sessions().hosted_native_session(&session.id)?;
+            let attachment_capabilities =
+                self.hosted
+                    .as_deref()
+                    .map_or_else(Default::default, |catalog| {
+                        catalog.chat_attachment_capabilities(
+                            project,
+                            &selection,
+                            &session.id,
+                            retained.as_ref(),
+                        )
+                    });
+            if !hosted::accepts_chat_attachments(
+                &selection,
+                attachment_capabilities,
+                attachments.clone(),
+            ) {
                 return Err(Refusal::new(
                     DomainErrorCode::UnsupportedCapability,
                     "hosted_chat_attachment",
@@ -769,7 +785,7 @@ impl SessionService {
                 .into());
             }
             if matches!(selection, HostedAgentSelection::Antigravity { .. })
-                && let Some(retained) = tx.sessions().hosted_native_session(&session.id)?
+                && let Some(retained) = retained
                 && !self
                     .hosted
                     .as_deref()

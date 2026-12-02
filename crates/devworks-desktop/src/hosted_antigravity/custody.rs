@@ -178,6 +178,24 @@ impl ChatCustody {
         self.entries.locked().clear();
     }
 
+    pub(super) fn attachment_capabilities(
+        &self,
+        project: &ProjectId,
+        id: &Id,
+        retained: &StoredHostedNativeSession,
+    ) -> super::HostedChatAttachmentCapabilities {
+        self.entries
+            .locked()
+            .get(id)
+            .filter(|entry| {
+                entry.current(Instant::now())
+                    && &entry.chat.project == project
+                    && &entry.chat.binding == retained
+            })
+            .map(|entry| entry.chat.child.session.attachment_capabilities())
+            .unwrap_or_default()
+    }
+
     pub(super) fn can_continue(
         &self,
         project: &ProjectId,

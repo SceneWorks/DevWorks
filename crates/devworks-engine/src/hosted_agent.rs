@@ -24,7 +24,9 @@ use devworks_core::services::approvals::hosted_permission;
 use devworks_core::services::runs::substrate::{ActivationFailure, Admission, DispatchRequest};
 use devworks_core::services::runs::{ControlService, Target, root_assignments};
 use devworks_core::services::sessions::{
-    hosted::{HostedAgentCatalog, HostedAgentPurpose, require_offer},
+    hosted::{
+        HostedAgentCatalog, HostedAgentPurpose, HostedChatAttachmentCapabilities, require_offer,
+    },
     transcript::{AppendPath, BatchOutcome, SessionBatch, SessionWriter, append_session_batch},
     turn::batch_of,
 };
@@ -113,6 +115,7 @@ impl HostedPrompt {
         &self,
         engine: &TurnEngine,
         selection: &HostedAgentSelection,
+        capabilities: HostedChatAttachmentCapabilities,
     ) -> Result<Vec<HostedPromptAttachment>, &'static str> {
         use devworks_core::services::sessions::hosted::{
             MAX_CHAT_ATTACHMENT_BYTES, accepts_chat_attachments,
@@ -120,7 +123,7 @@ impl HostedPrompt {
         if self.attachments.is_empty() {
             return Ok(Vec::new());
         }
-        if !accepts_chat_attachments(selection, &self.attachments) {
+        if !accepts_chat_attachments(selection, capabilities, &self.attachments) {
             return Err("The selected project agent cannot accept these attachments.");
         }
         let uploader = self
@@ -137,6 +140,12 @@ impl HostedPrompt {
                     let (bytes, _) = artifacts
                         .read_exact(&*store, &uploader, &reference, MAX_CHAT_ATTACHMENT_BYTES)
                         .map_err(|_| "The exact project attachment is no longer available.")?;
+                    if devworks_core::services::sessions::hosted::chat_attachment_format(&reference.media_type)
+                        == Some(devworks_core::services::sessions::hosted::HostedAttachmentFormat::EmbeddedText)
+                        && std::str::from_utf8(&bytes).is_err()
+                    {
+                        return Err("An attached text file is not UTF-8.");
+                    }
                     Ok(HostedPromptAttachment { reference, bytes })
                 })
                 .collect()
@@ -526,8 +535,22 @@ async fn drive(
                 .hosted_agents
                 .as_ref()
                 .expect("admission used this connector");
-            let attachments = prompt.exact_attachments(engine, &selection).await;
-            match attachments {
+            let attachment_capabilities =
+                owner
+                    .ctx
+                    .project_id()
+                    .map_or_else(Default::default, |project| {
+                        connector.chat_attachment_capabilities(
+                            project,
+                            &selection,
+                            owner.session(),
+                            retained.as_ref(),
+                        )
+                    });
+            match prompt
+                .exact_attachments(engine, &selection, attachment_capabilities)
+                .await
+            {
                 Ok(attachments) => {
                     let turn = HostedTurn {
                         native_session_id: native_uuid(
@@ -617,6 +640,21 @@ async fn drive(
             HostedTurnEnd::Completed(_) if cancelled => {
                 HostedTurnEnd::Unresolved("Completion arrived after stop.".into())
             }
+            HostedTurnEnd::Completed(text) if text.trim().is_empty() || text.len() > 65536 => {
+                HostedTurnEnd::Unresolved(
+                    "The hosted runtime did not supply a bounded result to verify.".into(),
+                )
+            }
+            HostedTurnEnd::Completed(_)
+                if matches!(
+                    tx.sessions().hosted_agent(&session.id)?,
+                    Some(HostedAgentSelection::Antigravity { .. })
+                ) && tx.sessions().hosted_native_session(&session.id)?.is_none() =>
+            {
+                HostedTurnEnd::Unresolved(
+                    "Antigravity completed without a retained native session.".into(),
+                )
+            }
             HostedTurnEnd::Refused(detail) | HostedTurnEnd::Denied(detail) if cancelled => {
                 HostedTurnEnd::Interrupted(detail)
             }
@@ -624,20 +662,6 @@ async fn drive(
         };
         let state = match &end {
             HostedTurnEnd::Completed(text) => {
-                if matches!(
-                    tx.sessions().hosted_agent(&session.id)?,
-                    Some(HostedAgentSelection::Antigravity { .. })
-                ) && tx.sessions().hosted_native_session(&session.id)?.is_none()
-                {
-                    return Err(invalid(
-                        "Antigravity completed without a retained native session",
-                    ));
-                }
-                if text.trim().is_empty() || text.len() > 65536 {
-                    return Err(invalid(
-                        "hosted result exceeds transcript bounds or has no text",
-                    ));
-                }
                 if let Some(admission) = &owner.admission {
                     use devworks_core::services::runs::substrate::{ResultAcceptance, ResultClaim};
                     let (activation, epoch) =

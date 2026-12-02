@@ -22,7 +22,7 @@ use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::approvals::hosted_permission;
 use devworks_core::services::process::{LaunchPolicy, ProcessSupervisor};
 use devworks_core::services::sessions::hosted::{
-    HostedAgentCatalog, HostedAgentPurpose, require_offer,
+    HostedAgentCatalog, HostedAgentPurpose, HostedChatAttachmentCapabilities, require_offer,
 };
 use devworks_engine::hosted_agent::{
     HostedAgentConnector, HostedEvent, HostedPermissionDecision, HostedSteering, HostedTurn,
@@ -123,6 +123,22 @@ impl HostedAgentCatalog for AntigravityConnector {
         retained: &StoredHostedNativeSession,
     ) -> bool {
         self.custody.can_continue(project, session, retained)
+    }
+
+    fn chat_attachment_capabilities(
+        &self,
+        project: &ProjectId,
+        selection: &HostedAgentSelection,
+        session: &Id,
+        retained: Option<&StoredHostedNativeSession>,
+    ) -> HostedChatAttachmentCapabilities {
+        if let Some(retained) = retained {
+            self.custody
+                .attachment_capabilities(project, session, retained)
+        } else {
+            self.policy
+                .chat_attachment_capabilities(project, selection, session, None)
+        }
     }
 
     fn chat_commands(&self, project: &ProjectId, selection: &HostedAgentSelection) -> Vec<String> {
@@ -396,9 +412,8 @@ impl Driver {
         };
         let path = grant.worktree.clone();
         let deadline = grant.deadline;
-        self.owner.begin_turn(self.stop.clone(), deadline);
-        let mut child = match saved {
-            Some(chat) => {
+        let (mut child, content) = match saved {
+            Some(mut chat) => {
                 if Some(&chat.project) != self.context.project_id()
                     || self.turn.retained_native_session.as_ref() != Some(&chat.binding)
                     || chat.selection != self.turn.selection
@@ -409,6 +424,24 @@ impl Driver {
                 {
                     return self.close_child(chat.child.session, fresh_chat()).await;
                 }
+                let content = match prompt_content(
+                    &self.turn,
+                    chat.child.session.attachment_capabilities(),
+                ) {
+                    Ok(content) => content,
+                    Err(reason) => {
+                        if self.stop_requested() {
+                            return self.close_child(chat.child.session, stopped()).await;
+                        }
+                        let Some(id) = self.context.session_id() else {
+                            return self.close_child(chat.child.session, fresh_chat()).await;
+                        };
+                        chat.last_stop = self.stop.clone();
+                        custody.retain(id.clone(), chat);
+                        return HostedTurnEnd::Refused(reason.into());
+                    }
+                };
+                self.owner.begin_turn(self.stop.clone(), deadline);
                 // Drain updates received while no durable turn owned the session. The ACP
                 // runner rejects callbacks while it has no active native prompt.
                 let mut child = chat.child;
@@ -425,12 +458,25 @@ impl Driver {
                 if let Err(end) = record {
                     return self.close_child(child.session, end).await;
                 }
-                child
+                (child, content)
             }
-            None => match self.open_child(supervisor, grant).await {
-                Ok(child) => child,
-                Err(end) => return end,
-            },
+            None => {
+                self.owner.begin_turn(self.stop.clone(), deadline);
+                let child = match self.open_child(supervisor, grant).await {
+                    Ok(child) => child,
+                    Err(end) => return end,
+                };
+                let content =
+                    match prompt_content(&self.turn, child.session.attachment_capabilities()) {
+                        Ok(content) => content,
+                        Err(reason) => {
+                            return self
+                                .close_child(child.session, HostedTurnEnd::Refused(reason.into()))
+                                .await;
+                        }
+                    };
+                (child, content)
+            }
         };
         let active = ActiveTurn {
             driver: self,
@@ -449,7 +495,13 @@ impl Driver {
         };
         let mut pending = BTreeMap::new();
         let end = active
-            .dispatch(&child.session, &mut child.feed, &mut pending, &custody)
+            .dispatch(
+                &child.session,
+                content,
+                &mut child.feed,
+                &mut pending,
+                &custody,
+            )
             .await;
         if let HostedTurnEnd::Completed(answer) = &end
             && !answer.trim().is_empty()
@@ -758,6 +810,7 @@ impl ActiveTurn<'_> {
     async fn dispatch(
         &self,
         session: &AntigravitySession,
+        content: Vec<Value>,
         feed: &mut mpsc::Receiver<SessionEvent>,
         pending: &mut BTreeMap<String, Pending>,
         custody: &Arc<ChatCustody>,
@@ -786,9 +839,10 @@ impl ActiveTurn<'_> {
             Err(reason) => return HostedTurnEnd::Refused(reason.into()),
             Ok(None) => {}
         }
-        let content = match prompt_content(&self.driver.turn, &session.info().capabilities) {
-            Ok(content) => content,
-            Err(reason) => return HostedTurnEnd::Refused(reason.into()),
+        let purpose = if self.driver.context.assignment_id().is_some() {
+            HostedAgentPurpose::Delegation
+        } else {
+            HostedAgentPurpose::Chat
         };
         let mut steering_slot = if self.driver.context.assignment_id().is_none()
             && let (Some(project), Some(id)) = (
@@ -825,9 +879,18 @@ impl ActiveTurn<'_> {
                 }
                 result = &mut prompt, if original_end.is_none() => {
                     let mut end = match result {
-                        Ok(result) => turn_end(result.stop, std::mem::take(&mut response), human_denied && self.driver.context.assignment_id().is_some()),
+                        Ok(result) => turn_end(result.stop, std::mem::take(&mut response), purpose, human_denied),
                         Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => stopped(),
-                        Err(fault) => ambiguous(fault),
+                        Err(fault) => {
+                            if purpose == HostedAgentPurpose::Chat && quota_fault(&fault)
+                                && let Err(end) = self.driver.record(HostedEvent::RateLimit {
+                                    status: Some("quota_limited".into()), overage_status: None, overage: None,
+                                }).await
+                            {
+                                return end;
+                            }
+                            ambiguous(fault)
+                        }
                     };
                     if let Some(slot) = steering_slot.take()
                         && slot.finish()
@@ -1243,7 +1306,10 @@ fn view_update(update: &Value, worktree: &Path) -> Option<Value> {
     }.filter(|view| view.to_string().len() <= 60 * 1024)
 }
 
-fn prompt_content(turn: &HostedTurn, caps: &Value) -> Result<Vec<Value>, &'static str> {
+fn prompt_content(
+    turn: &HostedTurn,
+    capabilities: HostedChatAttachmentCapabilities,
+) -> Result<Vec<Value>, &'static str> {
     use base64::Engine as _;
     use devworks_core::services::sessions::hosted::{
         HostedAttachmentFormat, chat_attachment_format,
@@ -1255,13 +1321,11 @@ fn prompt_content(turn: &HostedTurn, caps: &Value) -> Result<Vec<Value>, &'stati
     for attachment in &turn.attachments {
         let mime = &attachment.reference.media_type;
         let chunk = match chat_attachment_format(mime) {
-            Some(HostedAttachmentFormat::Image) if caps["promptCapabilities"]["image"] == true => {
+            Some(HostedAttachmentFormat::Image) if capabilities.image => {
                 let bytes = base64::engine::general_purpose::STANDARD.encode(&attachment.bytes);
                 json!({"type":"image","mimeType":mime,"data":bytes})
             }
-            Some(HostedAttachmentFormat::EmbeddedText)
-                if caps["promptCapabilities"]["embeddedContext"] == true =>
-            {
+            Some(HostedAttachmentFormat::EmbeddedText) if capabilities.embedded_context => {
                 let text = std::str::from_utf8(&attachment.bytes)
                     .map_err(|_| "An attached text file is not UTF-8.")?;
                 let uri = format!(
@@ -1299,11 +1363,30 @@ async fn select_option(
     }
 }
 
-fn turn_end(reason: TurnStop, response: String, denied_assignment: bool) -> HostedTurnEnd {
+fn quota_fault(fault: &RuntimeFault) -> bool {
+    match fault {
+        RuntimeFault::QuotaLimited => true,
+        RuntimeFault::TurnInterrupted { cause }
+        | RuntimeFault::StopUnverified { cause: Some(cause) } => quota_fault(cause),
+        _ => false,
+    }
+}
+
+fn turn_end(
+    reason: TurnStop,
+    response: String,
+    purpose: HostedAgentPurpose,
+    human_denied: bool,
+) -> HostedTurnEnd {
     match reason {
-        TurnStop::EndTurn if denied_assignment => HostedTurnEnd::Denied(
+        TurnStop::EndTurn if human_denied && purpose == HostedAgentPurpose::Delegation => HostedTurnEnd::Denied(
             "The Antigravity child stopped after a human denied a tool request. Its assigned worktree is available to inspect.".into(),
         ),
+        TurnStop::EndTurn if response.len() > 65536 => HostedTurnEnd::Unresolved("The Antigravity reply exceeded the history limit.".into()),
+        TurnStop::EndTurn if response.trim().is_empty() => match purpose {
+            HostedAgentPurpose::Chat => HostedTurnEnd::Completed("Antigravity completed the turn without a text reply.".into()),
+            HostedAgentPurpose::Delegation => HostedTurnEnd::Unresolved("Antigravity reported completion without a task result to verify.".into()),
+        },
         TurnStop::EndTurn => HostedTurnEnd::Completed(response),
         TurnStop::Cancelled => stopped(),
         TurnStop::Refusal => HostedTurnEnd::Unresolved("Antigravity refused the dispatched turn.".into()),

@@ -1135,7 +1135,8 @@ macro_rules! session_reads {
                          SELECT turn_id FROM hosted_agent_turns WHERE session_id=?1
                          ORDER BY rowid DESC LIMIT 1
                      ) AND (json_type(event_json,'$.SessionUpdate')='object'
-                            OR json_type(event_json,'$.Permission')='object')
+                            OR json_type(event_json,'$.Permission')='object'
+                            OR json_extract(event_json,'$.RateLimit.status')='quota_limited')
                      ORDER BY ordinal DESC LIMIT 32",
                 ))?;
                 let rows = db(query.query_map([session.as_str()], |row| row.get::<_, String>(0)))?;

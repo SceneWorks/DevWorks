@@ -27,6 +27,7 @@ struct ProjectOffer {
     worktree: StoredGitWorktree,
     models: Vec<HostedAgentSelection>,
     commands: Vec<String>,
+    attachment_capabilities: HostedChatAttachmentCapabilities,
 }
 
 impl NativeAntigravityHost {
@@ -84,16 +85,17 @@ impl NativeAntigravityHost {
             Ok(session) => {
                 let result = discover_models(&session, &tree).await;
                 let commands = hosted_session_commands(&session).await;
+                let attachment_capabilities = session.attachment_capabilities();
                 session
                     .close()
                     .await
                     .and(result)
-                    .map(|models| (models, commands))
+                    .map(|models| (models, commands, attachment_capabilities))
             }
             Err(fault) => Err(fault),
         };
         feed_task.abort();
-        let (models, commands) = result?;
+        let (models, commands, attachment_capabilities) = result?;
         if !same_checkout(&tree, &self.read_tree(project, worktree)?) {
             return Err(RuntimeFault::StaleScope);
         }
@@ -103,6 +105,7 @@ impl NativeAntigravityHost {
                 worktree: tree,
                 models: models.clone(),
                 commands,
+                attachment_capabilities,
             },
         );
         Ok(models)
@@ -141,6 +144,18 @@ impl HostedAgentCatalog for NativeAntigravityHost {
         purpose: HostedAgentPurpose,
     ) -> Vec<HostedAgentSelection> {
         project_offers(&self.projects.locked(), project, purpose)
+    }
+
+    fn chat_attachment_capabilities(
+        &self,
+        project: &ProjectId,
+        selection: &HostedAgentSelection,
+        _session: &Id,
+        _retained: Option<&StoredHostedNativeSession>,
+    ) -> HostedChatAttachmentCapabilities {
+        chat_offer(&self.projects.locked(), project, selection)
+            .map(|offer| offer.attachment_capabilities)
+            .unwrap_or_default()
     }
 
     fn chat_commands(&self, project: &ProjectId, selection: &HostedAgentSelection) -> Vec<String> {
@@ -425,6 +440,7 @@ mod tests {
             worktree,
             models,
             commands: Vec::new(),
+            attachment_capabilities: HostedChatAttachmentCapabilities::default(),
         }
     }
 

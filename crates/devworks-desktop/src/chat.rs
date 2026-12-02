@@ -578,6 +578,17 @@ impl Chat {
             && (!self.may_be_hosted(id) || matches!(self.hosted_states.get(id), Some(Ok(None))))
     }
 
+    pub(crate) fn attachment_allowed(&self, media_type: &str) -> bool {
+        self.native_routing()
+            || self
+                .selected
+                .as_deref()
+                .and_then(|id| self.hosted_state(id))
+                .is_some_and(|state| {
+                    state.available && state.attachment_capabilities.supports(media_type)
+                })
+    }
+
     pub(crate) fn attachments_allowed(&self) -> bool {
         self.native_routing()
             || self
@@ -586,7 +597,8 @@ impl Chat {
                 .and_then(|id| self.hosted_state(id))
                 .is_some_and(|state| {
                     state.available
-                        && matches!(state.selection, HostedAgentSelection::Antigravity { .. })
+                        && (state.attachment_capabilities.image
+                            || state.attachment_capabilities.embedded_context)
                 })
     }
 
@@ -683,7 +695,7 @@ impl Chat {
             return match state.status {
                 Some(NeedsReconciliation) => Some((
                     Tone::Attention,
-                    "The project agent reply needs reconciliation before this conversation can continue.",
+                    state.outcome_detail.as_deref().unwrap_or("The project agent reply needs reconciliation before this conversation can continue."),
                 )),
                 _ if state.stop_requested => {
                     Some((Tone::Neutral, "Stopping the project agent reply."))
@@ -1388,6 +1400,16 @@ fn composer(
         .and_then(|id| chat.hosted_state(id))
     {
         hosted_activity(ui, &state.activity);
+        if steer.is_none()
+            && matches!(
+                state.status,
+                Some(devworks_engine::WorkspaceReplyStatus::Running)
+            )
+            && matches!(state.selection, HostedAgentSelection::Antigravity { .. })
+            && !state.stop_requested
+        {
+            widgets::caption(ui, "Steering is unavailable for this Antigravity reply.");
+        }
     }
     let stop = chat
         .selected

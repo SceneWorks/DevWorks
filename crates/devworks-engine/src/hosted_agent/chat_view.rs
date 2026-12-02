@@ -9,7 +9,7 @@ use devworks_core::ports::storage::{
 use devworks_core::protocol::records::{HostedAgentSelection, SessionRecord};
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::sessions::{
-    hosted::{HostedAgentPurpose, require_offer},
+    hosted::{HostedAgentPurpose, HostedChatAttachmentCapabilities, require_offer},
     session_record,
     workspace_reply::CONSUMER,
 };
@@ -24,6 +24,7 @@ pub struct ChatState {
     pub available: bool,
     pub fresh_session_required: bool,
     pub activity: Vec<serde_json::Value>,
+    pub attachment_capabilities: HostedChatAttachmentCapabilities,
     pub commands: Vec<String>,
     pub status: Option<crate::WorkspaceReplyStatus>,
     pub outcome_detail: Option<String>,
@@ -155,16 +156,22 @@ impl Runtime {
                 .is_some_and(|p| p.lifecycle == ACTIVE);
             let head = read.queue().partition_head(CONSUMER, id.as_str())?;
             let catalog = self.turn_engine().hosted_agents.as_deref();
+            let retained = read.sessions().hosted_native_session(&session.id)?;
+            let attachment_capabilities = catalog.map_or_else(Default::default, |connector| {
+                connector.chat_attachment_capabilities(
+                    project,
+                    &selection,
+                    &session.id,
+                    retained.as_ref(),
+                )
+            });
             let fresh_session_required = !head.as_ref().is_some_and(reply_outstanding)
                 && matches!(selection, HostedAgentSelection::Antigravity { .. })
-                && read
-                    .sessions()
-                    .hosted_native_session(&session.id)?
-                    .is_some_and(|retained| {
-                        !catalog.is_some_and(|connector| {
-                            connector.can_continue(project, &session.id, &retained)
-                        })
-                    });
+                && retained.as_ref().is_some_and(|retained| {
+                    !catalog.is_some_and(|connector| {
+                        connector.can_continue(project, &session.id, retained)
+                    })
+                });
             let available = active
                 && !session.closed()
                 && !fresh_session_required
@@ -178,8 +185,19 @@ impl Runtime {
             let stop_requested = head
                 .as_ref()
                 .is_some_and(|entry| entry.cancel_requested && reply_outstanding(entry));
-            let (status, outcome_detail) =
+            let (status, mut outcome_detail) =
                 crate::workspace_reply::status_detail_in(read, &session, head.as_ref())?;
+            let activity = read.sessions().recent_hosted_activity(&session.id)?;
+            if matches!(
+                status,
+                Some(crate::WorkspaceReplyStatus::NeedsReconciliation)
+            ) && matches!(selection, HostedAgentSelection::Antigravity { .. })
+                && activity
+                    .iter()
+                    .any(|event| event["RateLimit"]["status"] == "quota_limited")
+            {
+                outcome_detail = Some("Antigravity reported a Google AI quota limit. Check your quota and wait for it to reset. The reply stays on hold until its effects are reconciled.".into());
+            }
             let stop = match head.as_ref() {
                 Some(entry)
                     if active
@@ -226,7 +244,8 @@ impl Runtime {
                 selection,
                 available,
                 fresh_session_required,
-                activity: read.sessions().recent_hosted_activity(&session.id)?,
+                activity,
+                attachment_capabilities,
                 commands,
                 status,
                 outcome_detail,

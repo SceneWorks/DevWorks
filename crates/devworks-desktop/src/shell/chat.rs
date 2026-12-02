@@ -1234,12 +1234,13 @@ impl ChatCtl<'_, '_> {
         if hosted.is_some_and(|state| {
             !devworks_core::services::sessions::hosted::accepts_chat_attachments(
                 &state.selection,
+                state.attachment_capabilities,
                 &refs,
             )
         }) {
             self.chat.notice = Some((
                 Tone::Attention,
-                "Attach up to four PNG, JPEG, or UTF-8 text files totaling 384 KiB.".into(),
+                "The active session must support every attachment. Attach up to four supported files totaling 384 KiB.".into(),
             ));
             return;
         }
@@ -1333,13 +1334,10 @@ impl ChatCtl<'_, '_> {
                 .unwrap_or("attachment")
                 .to_owned();
             let media = attachments::media_type(&path).to_owned();
-            if !self.chat.native_routing()
-                && devworks_core::services::sessions::hosted::chat_attachment_format(&media)
-                    .is_none()
-            {
+            if !self.chat.attachment_allowed(&media) {
                 self.chat.notice = Some((
                     Tone::Attention,
-                    "Antigravity accepts PNG, JPEG, and UTF-8 text attachments.".into(),
+                    "The active Antigravity session did not offer support for this attachment type.".into(),
                 ));
                 if owned {
                     self.remove_owned(Some(&path));
@@ -1384,10 +1382,14 @@ impl ChatCtl<'_, '_> {
     /// as a task. The image is in the draft it was pasted into from the start (`Pasting`, which
     /// holds that draft's Send), so it stays with that draft wherever the draft goes.
     fn attach_pasted_image(&mut self, image: &egui::ColorImage) {
-        if self.online().is_err()
-            || self.chat.input_block().is_some()
-            || !self.chat.attachments_allowed()
-        {
+        if self.online().is_err() || self.chat.input_block().is_some() {
+            return;
+        }
+        if !self.chat.attachment_allowed("image/png") {
+            self.chat.notice = Some((
+                Tone::Attention,
+                "The active session did not offer support for images.".into(),
+            ));
             return;
         }
         let session = self.chat.selected.clone();
