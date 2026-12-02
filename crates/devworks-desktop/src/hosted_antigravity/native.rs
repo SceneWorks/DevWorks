@@ -158,7 +158,12 @@ impl QualifiedAntigravityHost for NativeAntigravityHost {
             .get(project)
             .cloned()
             .ok_or(RuntimeFault::UnsupportedCapability)?;
-        if !offer.models.contains(&turn.selection) {
+        if !matches!(turn.selection, HostedAgentSelection::Antigravity { .. })
+            || !offer.models.iter().any(|candidate| {
+                candidate.model() == turn.selection.model()
+                    && candidate.thinking() == turn.selection.thinking()
+            })
+        {
             return Err(RuntimeFault::UnsupportedCapability);
         }
         let tree = read_snapshot(&*self.store, &ReadOptions::default(), |read| {

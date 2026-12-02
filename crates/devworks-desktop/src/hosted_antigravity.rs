@@ -491,7 +491,7 @@ impl ActiveTurn<'_> {
         loop {
             tokio::select! {
                 biased;
-                _ = stop.wait_for(|requested| *requested) => return stopped(),
+                () = async { let _ = stop.wait_for(|requested| *requested).await; } => return stopped(),
                 _ = tokio::time::sleep_until(self.deadline.into()) => return stopped(),
                 event = feed.recv() => {
                     let event = match event {
