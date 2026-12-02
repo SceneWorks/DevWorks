@@ -365,7 +365,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2576), 2576);
+    assert_eq!(run("domain-fixtures.json", 2581), 2581);
 }
 
 #[test]
@@ -489,7 +489,8 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-485 adds canonical revision 34 for imports and maintenance, revision 35 for
     // repository documentation, and operation-specific installer compatibility bindings.
     // DW-F13 completes 883 exact operation, mode and schema revision admissions.
-    assert_eq!(admitted.len(), 883);
+    // DW-556 adds router.connections revision 4 and router.configure revision 5.
+    assert_eq!(admitted.len(), 885);
 }
 
 #[test]

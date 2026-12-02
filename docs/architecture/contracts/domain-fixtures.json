@@ -18030,5 +18030,40 @@
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"workspace.approve_install\",\"updateId\":\"id-a\",\"expectedRevision\":\"1\",\"binaryDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"proposalId\":\"id-a\",\"evaluationReason\":\"Override eval digest\\nReviewed signed binary against observed baseline.\"},\"schemaRevision\":40}",
     "typedValid": true,
     "schemaValid": true
+  },
+  {
+    "id": "r4-input-router.connections",
+    "entry": "domain-request.r4",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"router.connections\",\"page\":{\"limit\":20}},\"schemaRevision\":4}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r4-result-connections-removal-preview",
+    "entry": "operation-result.r4",
+    "raw": "{\"kind\":\"router.connections\",\"value\":{\"items\":[{\"id\":\"conn-a\",\"revision\":\"1\",\"name\":\"fixture\",\"profile\":\"OpenAiResponses\",\"state\":\"Enabled\",\"subscriptionRiskAccepted\":false,\"removalPreview\":{\"discoveredModelCount\":\"11\",\"protectedModelCount\":\"0\",\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r3-result-connections-removal-preview",
+    "entry": "operation-result.r3",
+    "raw": "{\"kind\":\"router.connections\",\"value\":{\"items\":[{\"id\":\"conn-a\",\"revision\":\"1\",\"name\":\"fixture\",\"profile\":\"OpenAiResponses\",\"state\":\"Enabled\",\"subscriptionRiskAccepted\":false,\"removalPreview\":{\"discoveredModelCount\":\"11\",\"protectedModelCount\":\"0\",\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}],\"hasMore\":false}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "r5-input-configure-confirmed-removal",
+    "entry": "domain-request.r5",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"router.configure\",\"action\":{\"kind\":\"RemoveConnectionWithDiscoveredModels\",\"connectionId\":\"conn-a\",\"expectedRevision\":\"1\",\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"schemaRevision\":5}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r4-configure-confirmed-removal",
+    "entry": "domain-request.r4",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"router.configure\",\"action\":{\"kind\":\"RemoveConnectionWithDiscoveredModels\",\"connectionId\":\"conn-a\",\"expectedRevision\":\"1\",\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"schemaRevision\":4}",
+    "typedValid": false,
+    "schemaValid": false
   }
 ]
