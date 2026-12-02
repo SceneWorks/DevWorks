@@ -111,6 +111,38 @@ fn scripted(
 }
 
 #[tokio::test]
+async fn native_chat_requests_questions_in_ordinary_text() {
+    let (mut wire, agent) = scripted(vec![json!({"result":advertised()})]);
+    wire.initialize_with_forms(false, false).await.unwrap();
+    let requests = agent.await.unwrap();
+    assert_eq!(
+        requests[0]["params"]["clientCapabilities"],
+        json!({"session":{"configOptions":{"boolean":{}}}})
+    );
+}
+
+#[test]
+fn hosted_command_updates_exclude_background_commands_and_honor_withdrawal() {
+    let mut info = SessionInfo::new("s".into(), "1".into(), json!({}), &json!({})).unwrap();
+    assert!(info.hosted_commands.is_none());
+    info.apply_update(
+        &json!({"sessionUpdate":"available_commands_update", "availableCommands":[
+            {"name":"plan"}, {"name":"schedule"}, {"name":"plan"}, {"name":"grill-me"}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(
+        info.hosted_commands.as_ref().unwrap(),
+        &["plan", "grill-me"]
+    );
+    info.apply_update(
+        &json!({"sessionUpdate":"available_commands_update", "availableCommands":[]}),
+    )
+    .unwrap();
+    assert!(info.hosted_commands.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn negotiates_only_personal_login_and_opens_the_selected_worktree() {
     let (mut wire, agent) = scripted(vec![
         json!({"result":advertised()}),
