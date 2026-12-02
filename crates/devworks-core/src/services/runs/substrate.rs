@@ -917,7 +917,7 @@ impl ControlService {
             let allowance = if plan_review {
                 PLAN_REVIEW_SLOTS
             } else {
-                crate::settings::service::max_subagents(tx.configuration(), &root.project_id)?
+                crate::services::settings::max_subagents(tx.configuration(), &root.project_id)?
             };
             let total_limit = allowance.max(256);
             let outstanding_limit = allowance.saturating_mul(2).min(total_limit);
@@ -1077,7 +1077,7 @@ impl ControlService {
                 let limit = if plan_review {
                     PLAN_REVIEW_SLOTS
                 } else {
-                    crate::settings::service::max_subagents(tx.configuration(), &root.project_id)?
+                    crate::services::settings::max_subagents(tx.configuration(), &root.project_id)?
                 };
                 let occupied = root_assignments(tx.runs(), &root.id, true)?
                     .into_iter()

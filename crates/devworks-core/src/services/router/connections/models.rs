@@ -207,7 +207,7 @@ pub(super) fn configure_tier(
     }
     let ids: Vec<&str> = members.iter().map(Id::as_str).collect();
     let tier_id = Id::new(name.clone()).map_err(|_| invalid("tier"))?;
-    match crate::settings::service::save_workspace_value(tx, ctx, key, json!(ids), expected)? {
+    match crate::services::settings::save_workspace_value(tx, ctx, key, json!(ids), expected)? {
         Ok(Some(revision)) => Ok(applied(&tier_id, revision)),
         Ok(None) => Ok(unchanged(&tier_id, expected)),
         Err((code, kind)) => Err(refuse(code, kind, Some(&tier_id))),

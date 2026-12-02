@@ -288,7 +288,7 @@ impl ReviewService {
                     && matches!(source.state, ReviewObservationState::Completed)
             })
             .ok_or_else(invalid)?;
-        let settings = crate::settings::service::review_settings(
+        let settings = crate::services::settings::review_settings(
             tx.configuration(),
             &root.project_id,
             &proof.repository_id,

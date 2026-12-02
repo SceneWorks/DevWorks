@@ -627,7 +627,7 @@ impl InstructionService {
         item.updated_at_ms = now;
         tx.instructions().update_instruction_item(&item)?;
         if human && let (InstructionKind::Role, Some(role)) = (kind, role) {
-            crate::settings::service::mirror_role_instructions(
+            crate::services::settings::mirror_role_instructions(
                 tx,
                 ctx,
                 &item.scope,
@@ -1239,7 +1239,7 @@ impl InstructionService {
                     Some(&item.id),
                 ));
             }
-            crate::settings::service::mirror_role_instructions(
+            crate::services::settings::mirror_role_instructions(
                 tx,
                 ctx,
                 &item.scope,
@@ -1711,10 +1711,10 @@ pub(crate) fn activation_result(
     })
 }
 
-fn settings_failure(f: crate::settings::service::Failure) -> Failure {
+fn settings_failure(f: crate::services::settings::Failure) -> Failure {
     match f {
-        crate::settings::service::Failure::Storage(e) => Failure::Storage(e),
-        crate::settings::service::Failure::Refused(r) => {
+        crate::services::settings::Failure::Storage(e) => Failure::Storage(e),
+        crate::services::settings::Failure::Refused(r) => {
             Refusal::new(r.code, r.target_kind, r.target_id).into()
         }
     }

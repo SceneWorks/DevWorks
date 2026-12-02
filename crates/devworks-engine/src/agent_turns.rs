@@ -1859,7 +1859,7 @@ pub(crate) fn compaction_due(
                 .ok_or(StorageError::ScopeDenied)?;
             Ok((
                 model.context_tokens,
-                devworks_core::settings::service::compaction_threshold_percent(
+                devworks_core::services::settings::compaction_threshold_percent(
                     read.configuration(),
                 )?,
             ))

@@ -81,12 +81,12 @@ impl TurnSource {
     fn role_instructions(
         &self,
         read: &dyn ReadSnapshot,
-    ) -> Result<devworks_core::settings::service::EffectiveInstructions, StorageError> {
+    ) -> Result<devworks_core::services::settings::EffectiveInstructions, StorageError> {
         let (role, project) = match self {
             Self::Workspace(_) => (AgentRole::WorkspaceCoordinator, None),
             Self::Job(job) => (job.role, job.project.as_ref()),
         };
-        devworks_core::settings::service::role_instructions(read.configuration(), role, project)
+        devworks_core::services::settings::role_instructions(read.configuration(), role, project)
             .map_err(|_| StorageError::ScopeDenied)
     }
 

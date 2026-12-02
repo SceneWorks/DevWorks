@@ -140,8 +140,8 @@ impl AuthorizedPair {
             repository: stage.product.clone(),
             project,
             subject: update.change.source_id.clone(),
-            operating_system: std::env::consts::OS.into(),
-            architecture: std::env::consts::ARCH.into(),
+            operating_system: crate::ports::build_trials::HOST_OS.into(),
+            architecture: crate::ports::build_trials::HOST_ARCH.into(),
             worker_protocol: 1,
             public_cases: Vec::new(),
             baseline: pin(installed_length, old.clone(), update.baseline_build.clone()),
@@ -176,8 +176,8 @@ impl AuthorizedPair {
         if pair.schema != "devworks-build-trial-pair/v1"
             || pair.repository != "SceneWorks/DevWorks"
             || pair.subject.as_str() != "devworks-app"
-            || pair.operating_system != std::env::consts::OS
-            || pair.architecture != std::env::consts::ARCH
+            || pair.operating_system != crate::ports::build_trials::HOST_OS
+            || pair.architecture != crate::ports::build_trials::HOST_ARCH
             || pair.worker_protocol != 1
             || pair.baseline.revision.content == pair.candidate.revision.content
             || !Self::valid_image(&pair.baseline)

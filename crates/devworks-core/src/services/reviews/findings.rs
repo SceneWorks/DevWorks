@@ -363,7 +363,7 @@ fn verified_final_fix(
     let Some((last_review, last_round)) = last else {
         return Ok(false);
     };
-    let settings = crate::settings::service::review_settings(
+    let settings = crate::services::settings::review_settings(
         tx.configuration(),
         &finding.project_id,
         repository,
@@ -430,8 +430,11 @@ fn verified_thread_reply(
     else {
         return Ok(false);
     };
-    let settings =
-        crate::settings::service::review_settings(tx.configuration(), &row.project_id, repository)?;
+    let settings = crate::services::settings::review_settings(
+        tx.configuration(),
+        &row.project_id,
+        repository,
+    )?;
     let stage = match barrier.kind {
         crate::protocol::data::DeliveryKind::Feature => super::policy::ReviewStage::FinalFeature,
         crate::protocol::data::DeliveryKind::StandaloneIssue => {

@@ -452,7 +452,7 @@ async fn confirm_observed(fx: &Fx, app: &Runtime, user: &InvocationContext) {
 fn setting(store: &dyn ApplicationStore, role: AgentRole) -> String {
     read(store, |s| {
         Ok(
-            devworks_core::settings::service::role_instructions(s.configuration(), role, None)
+            devworks_core::services::settings::role_instructions(s.configuration(), role, None)
                 .map(|e| e.text)
                 .unwrap(),
         )
@@ -2250,7 +2250,7 @@ fn role_saves_adopt_at_once_and_agent_role_edits_need_approval() {
             "NotFound"
         );
         let prior_settings = read(&*fx.store, |snapshot| {
-            Ok(devworks_core::settings::service::role_instructions(snapshot.configuration(), AgentRole::Worker, None)
+            Ok(devworks_core::services::settings::role_instructions(snapshot.configuration(), AgentRole::Worker, None)
                 .unwrap()
                 .revisions.workspace)
         });
@@ -2310,7 +2310,7 @@ fn role_saves_adopt_at_once_and_agent_role_edits_need_approval() {
         // A setting saved elsewhere is observed as a new approved revision.
         let (ctx, store) = (user.clone(), fx.store.clone());
         write(&*store, move |tx| {
-            devworks_core::settings::service::mirror_role_instructions(tx, &ctx, &ConfigScope::Workspace, AgentRole::Worker, "Edited in Settings.", json!({"kind":"Saved"}))
+            devworks_core::services::settings::mirror_role_instructions(tx, &ctx, &ConfigScope::Workspace, AgentRole::Worker, "Edited in Settings.", json!({"kind":"Saved"}))
                 .map(|_| ())
                 .map_err(|e| StorageError::InvalidRecord(format!("{e:?}")))
         })
@@ -2336,7 +2336,7 @@ fn role_saves_adopt_at_once_and_agent_role_edits_need_approval() {
                 archive_epoch: 0,
                 archive_stop_pending: false,
             })?;
-            devworks_core::settings::service::mirror_role_instructions(tx, &ctx, &ConfigScope::Project(p), AgentRole::Worker, "Project worker rules.", json!({"kind":"Saved"}))
+            devworks_core::services::settings::mirror_role_instructions(tx, &ctx, &ConfigScope::Project(p), AgentRole::Worker, "Project worker rules.", json!({"kind":"Saved"}))
                 .map(|_| ())
                 .map_err(|e| StorageError::InvalidRecord(format!("{e:?}")))
         })
@@ -2580,7 +2580,7 @@ fn eval_rollback_reaches_the_native_owners_of_first_skills_and_inherited_role_ov
 
         let inherited=setting(&*fx.store,AgentRole::Worker);
         let worker=draft("roles",in_project("project-a"),"worker","Project-specific worker instructions.");
-        let role = || read(&*fx.store,|read|devworks_core::settings::service::role_instructions(read.configuration(),AgentRole::Worker,Some(&p)).map_err(|e|StorageError::InvalidRecord(format!("{e:?}"))));
+        let role = || read(&*fx.store,|read|devworks_core::services::settings::role_instructions(read.configuration(),AgentRole::Worker,Some(&p)).map_err(|e|StorageError::InvalidRecord(format!("{e:?}"))));
         assert_eq!(role().text,"Project-specific worker instructions.");
         assert_eq!(apply(&worker),"settings.save_revision");
         assert_eq!(role().text,inherited);

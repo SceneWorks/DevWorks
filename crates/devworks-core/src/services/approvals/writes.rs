@@ -29,7 +29,7 @@ impl ApprovalService {
                 if model::hash(&serde_json::to_value(entries).unwrap()) != i.content_digest.0 {
                     return Err(invalid("content_digest"));
                 }
-                let p = crate::settings::service::stage_proposal(
+                let p = crate::services::settings::stage_proposal(
                     tx,
                     ctx,
                     self.roles.as_ref(),
@@ -179,7 +179,7 @@ impl ApprovalService {
             let mut before = model::settings(&p, current, true)?;
             check_review(&before, i)?;
             let (changed, evaluation) = if approve {
-                crate::settings::service::approve_reviewed(
+                crate::services::settings::approve_reviewed(
                     tx,
                     ctx,
                     id,
@@ -198,7 +198,7 @@ impl ApprovalService {
                     self.artifacts.as_deref(),
                 )?;
                 (
-                    crate::settings::service::reject_proposal(tx, ctx, id, expected)
+                    crate::services::settings::reject_proposal(tx, ctx, id, expected)
                         .map_err(settings_failure)?,
                     evaluation,
                 )
@@ -633,11 +633,11 @@ fn find_finding(v: &Value, id: &Id) -> Option<Value> {
     }
 }
 
-fn settings_failure(f: crate::settings::service::Failure) -> Failure {
+fn settings_failure(f: crate::services::settings::Failure) -> Failure {
     match f {
-        crate::settings::service::Failure::Storage(e) => Failure::Storage(e),
+        crate::services::settings::Failure::Storage(e) => Failure::Storage(e),
         // The approval names its own blockers; the settings write's holds are not carried.
-        crate::settings::service::Failure::Refused(r) => {
+        crate::services::settings::Failure::Refused(r) => {
             Failure::Refused(crate::services::failure::Refusal {
                 blockers: Vec::new(),
                 ..r

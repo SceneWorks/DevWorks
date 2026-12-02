@@ -2,7 +2,7 @@
 //! currently usable (SET-08 health reporting). The result is advisory: it never changes the
 //! configured value, and the only thing it writes is a uniquely named probe file it removes
 //! again at once.
-use devworks_core::settings::service::{PathHealth, PathProbe};
+use devworks_core::services::settings::{PathHealth, PathProbe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 

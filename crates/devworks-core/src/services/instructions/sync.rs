@@ -640,14 +640,14 @@ impl InstructionService {
             let id = role_item_id(role, &scope);
             let item = existing.get(id.as_str());
             let text = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-                crate::settings::service::role_instructions(
+                crate::services::settings::role_instructions(
                     read.configuration(),
                     role,
                     scope.project_id(),
                 )
                 .map_err(|f| match f {
-                    crate::settings::service::Failure::Storage(e) => e,
-                    crate::settings::service::Failure::Refused(_) => {
+                    crate::services::settings::Failure::Storage(e) => e,
+                    crate::services::settings::Failure::Refused(_) => {
                         StorageError::InvalidRecord("role instructions".into())
                     }
                 })

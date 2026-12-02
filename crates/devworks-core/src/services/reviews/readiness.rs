@@ -163,7 +163,7 @@ impl ReviewService {
                     out.blocker_ids.0.push(entry.repository_id.clone());
                     continue;
                 };
-                let settings = crate::settings::service::review_settings(
+                let settings = crate::services::settings::review_settings(
                     snapshot.configuration(),
                     &root.project_id,
                     &entry.repository_id,

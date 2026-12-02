@@ -1086,7 +1086,7 @@ fn source_proof_requires_the_final_native_page_of_the_selected_capture() {
         let setting = serde_json::from_value(json!({"key":"repositories.baseDirectory",
             "value":{"schema":descriptor.schema_ref(),"value":parent.display().to_string()}}))
         .unwrap();
-        devworks_core::settings::service::apply_human_assignments(
+        devworks_core::services::settings::apply_human_assignments(
             tx,
             &settings_actor,
             &ConfigScope::Workspace,

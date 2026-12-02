@@ -11,6 +11,7 @@ pub mod materialize;
 pub mod meter;
 pub mod openrouter;
 pub mod profiles;
+pub mod recording;
 pub mod sse;
 pub mod systemone;
 use crate::protocol::provider::{EndpointProfile, NativeBinding, QualifiedId, SchemaRef};
@@ -78,12 +79,12 @@ pub struct PreparedRequest {
     pub tools: Vec<PreparedTool>,
     pub embedding_dimensions: Option<u32>,
     /// Content-free projection of the validated instructions carried by this generation request.
-    pub recorded_context: Option<crate::services::evals::skill_delivery::RecordedProviderContext>,
+    pub recorded_context: Option<recording::RecordedProviderContext>,
     /// The native guard independently qualifies the skill revisions allowed for this request.
-    pub skill_eligibility: Option<crate::services::evals::skill_delivery::SkillEligibility>,
+    pub skill_eligibility: Option<recording::SkillEligibility>,
     /// Exact native revision witnesses captured alongside the admitted generation.
-    pub recorded_revisions: Option<crate::services::evals::skill_delivery::RecordedNativeRevisions>,
-    pub evaluation_sources: Option<Vec<crate::services::sessions::transcript::ContextSourceInput>>,
+    pub recorded_revisions: Option<recording::RecordedNativeRevisions>,
+    pub evaluation_sources: Option<Vec<recording::ContextSourceInput>>,
     /// Stable per-session affinity for provider-specific send-time headers.
     pub session_key: Option<String>,
     /// Every exact source read, for the host's final current-visibility/metadata fence.

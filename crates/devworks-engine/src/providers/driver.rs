@@ -1501,7 +1501,7 @@ impl NativeProviders {
                         provider_role(&attempt.role).and_then(|id| AgentRole::parse(id.as_str()))
                     };
                     let Some(role) = role else { return Ok(None) };
-                    let effective = devworks_core::settings::service::role_instructions(
+                    let effective = devworks_core::services::settings::role_instructions(
                         read.configuration(),
                         role,
                         attempt.project_id.as_ref(),

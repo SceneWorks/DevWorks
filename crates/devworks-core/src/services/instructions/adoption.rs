@@ -378,7 +378,8 @@ impl super::InstructionService {
     ) -> Result<TrialInstruction, StorageError> {
         use crate::ports::storage::{InstructionKind, ReadOptions, read_snapshot};
         use crate::services::evals::adoption::{Reader, instructions};
-        use crate::settings::{catalog::AgentRole, service::role_instructions};
+        use crate::services::settings::role_instructions;
+        use crate::settings::catalog::AgentRole;
         let (item, target, role, skill) =
             read_snapshot(&*self.store, &ReadOptions::default(), |read| {
                 if ctx.principal_kind() != crate::context::PrincipalKind::Human

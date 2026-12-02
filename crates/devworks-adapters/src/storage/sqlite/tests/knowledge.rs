@@ -5328,7 +5328,7 @@ fn review_candidates_are_id_bounded_before_ranking_and_reverse_conflicts_are_vis
 #[test]
 fn approval_review_queue_is_informational_scoped_and_retains_bounded_open_challenges() {
     struct Roles;
-    impl devworks_core::settings::service::PrincipalRoles for Roles {
+    impl devworks_core::services::settings::PrincipalRoles for Roles {
         fn role(&self, _: &InvocationContext) -> Option<AgentRole> {
             None
         }
@@ -5465,7 +5465,7 @@ fn approval_review_queue_is_informational_scoped_and_retains_bounded_open_challe
 #[test]
 fn approval_review_queue_cursor_expires_on_challenge_and_recurrence_changes() {
     struct Roles;
-    impl devworks_core::settings::service::PrincipalRoles for Roles {
+    impl devworks_core::services::settings::PrincipalRoles for Roles {
         fn role(&self, _: &InvocationContext) -> Option<AgentRole> {
             None
         }

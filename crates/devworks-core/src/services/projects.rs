@@ -726,7 +726,7 @@ impl ProjectService {
             // The project's access profile is its `safety.accessProfile` setting: one writer
             // (the settings seam, human only) and one history.
             let entry = access_assignment(a)?;
-            let wrote = crate::settings::service::apply_human_assignments(
+            let wrote = crate::services::settings::apply_human_assignments(
                 tx,
                 ctx,
                 &ConfigScope::Project(before.id.clone()),
@@ -1047,9 +1047,9 @@ fn access_assignment(a: &AccessMode) -> Result<SettingAssignment, Failure> {
     }))
     .map_err(|_| refuse(DomainErrorCode::InvalidArgument, "access_mode", None))
 }
-fn settings_failure(f: crate::settings::service::Failure) -> Failure {
+fn settings_failure(f: crate::services::settings::Failure) -> Failure {
     match f {
-        crate::settings::service::Failure::Refused(r) => {
+        crate::services::settings::Failure::Refused(r) => {
             // A non-human principal never changes the access profile.
             let kind = if r.code == DomainErrorCode::PermissionDenied {
                 "access_mode"
@@ -1063,7 +1063,7 @@ fn settings_failure(f: crate::settings::service::Failure) -> Failure {
             }
             .into()
         }
-        crate::settings::service::Failure::Storage(e) => Failure::Storage(e),
+        crate::services::settings::Failure::Storage(e) => Failure::Storage(e),
     }
 }
 

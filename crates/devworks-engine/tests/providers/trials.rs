@@ -370,10 +370,8 @@ fn check_effective_role_baseline(
         records::{SchemaValue, SettingAssignment},
         support::{BoundedText, DynamicJson},
     };
-    use devworks_core::settings::{
-        catalog::{AgentRole, descriptor},
-        service::apply_human_assignments,
-    };
+    use devworks_core::services::settings::apply_human_assignments;
+    use devworks_core::settings::catalog::{AgentRole, descriptor};
     let role = AgentRole::Worker;
     let save = |text: &'static str| {
         let owner = owner.clone();
@@ -491,11 +489,8 @@ async fn check_tier_proposal(
         support::{BoundedText, DynamicJson},
     };
     use devworks_core::services::evals::adoption::settings::trial_value;
-    use devworks_core::settings::{
-        catalog::descriptor,
-        model::current_layer,
-        service::{apply_human_assignments, stage_proposal},
-    };
+    use devworks_core::services::settings::{apply_human_assignments, stage_proposal};
+    use devworks_core::settings::{catalog::descriptor, model::current_layer};
     const KEY: &str = "routing.tierHigh.members";
     let writer = owner.clone();
     let roles = devworks_core::authority::service::HostRoles {

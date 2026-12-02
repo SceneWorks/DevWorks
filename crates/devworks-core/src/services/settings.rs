@@ -26,15 +26,7 @@
 //! * harness-enforced policies are not values: every write to them is refused, and instruction
 //!   text is typed text that cannot carry tool grants or policy;
 //! * credential-typed settings accept only host-minted secret-store references
-//!   ([`super::validate::is_secret_ref`]).
-use super::catalog::{Adoption, AgentRole, catalog, descriptor};
-use super::model::{
-    self, AdoptedRevisions, Layer, NAMESPACE, Plan, body, chain, current_chain, current_layer,
-    layer_at, plan, restore_assignments,
-};
-#[cfg(any(test, feature = "test-support"))]
-use super::model::{effective_values, layers_at};
-use super::validate::{Issue, codes};
+//!   ([`crate::settings::validate::is_secret_ref`]).
 use crate::context::{InvocationContext, PrincipalKind};
 use crate::fingerprint::sha256_hex;
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
@@ -55,6 +47,15 @@ use crate::protocol::{
     CorrelationId, DomainErrorCode, DomainFault, EventId, Id, ProjectId, RetryAdvice, Revision,
     RevisionDimension,
 };
+pub use crate::settings::catalog::PrincipalRoles;
+use crate::settings::catalog::{Adoption, AgentRole, catalog, descriptor};
+use crate::settings::model::{
+    self, AdoptedRevisions, Layer, NAMESPACE, Plan, body, chain, current_chain, current_layer,
+    layer_at, plan, restore_assignments,
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::settings::model::{effective_values, layers_at};
+use crate::settings::validate::{Issue, codes};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -74,15 +75,6 @@ pub const OPERATIONS: [&str; 4] = [
     "settings.save_revision",
     "settings.explain_source",
 ];
-
-/// Host-resolved role of an agent invocation (from its assignment/session records), never from
-/// request fields. The production implementation is [`crate::authority::HostRoles`] (the
-/// principal's current host binding); role enforcement for every operation happens earlier in
-/// [`crate::authority::HostAuthority`]. Settings only needs to know whether the principal is a
-/// read-only role; `None` means the role is unresolved and every settings write fails closed.
-pub trait PrincipalRoles: Send + Sync {
-    fn role(&self, ctx: &InvocationContext) -> Option<AgentRole>;
-}
 
 /// Runtime availability of a directory, kept separate from its configured value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +213,7 @@ fn plan_for_write(
         else {
             continue;
         };
-        if !super::validate::is_secret_ref(reference) {
+        if !crate::settings::validate::is_secret_ref(reference) {
             continue;
         }
         let handle = Id::new(reference).map_err(|_| StorageError::ScopeDenied)?;
@@ -280,7 +272,7 @@ fn commit(
         }
     }
     let doc = body(plan, ctx.principal(), tx.now_ms(), origin.clone());
-    super::secrets::retain(tx, &doc)?;
+    crate::settings::secrets::retain(tx, &doc)?;
     let saved = tx.configuration().append_revision(
         scope,
         NAMESPACE,
@@ -549,11 +541,11 @@ pub fn mirror_role_instructions(
 /// credential in an index URL, a token pasted into role instructions) cannot be shown both safely
 /// and in full, so the proposal is refused rather than shown redacted or cut. A secret belongs in
 /// a secret reference (`{"secretRef": "dwsecret-…"}`), which is not itself a secret and is kept.
-/// The validator's [`NON_SECRET_CREDENTIAL_FIELDS`](super::validate::NON_SECRET_CREDENTIAL_FIELDS)
+/// The validator's [`NON_SECRET_CREDENTIAL_FIELDS`](crate::settings::validate::NON_SECRET_CREDENTIAL_FIELDS)
 /// skip the secret-field-name rule (their names mention a credential, their values do not hold
 /// one), but their text is still checked for credential shapes.
 fn reviewable_entries(entries: &[SettingAssignment]) -> Result<(), Failure> {
-    use super::validate::{NON_SECRET_CREDENTIAL_FIELDS, is_secret_ref};
+    use crate::settings::validate::{NON_SECRET_CREDENTIAL_FIELDS, is_secret_ref};
     /// The entries with known non-secret metadata and secret references blanked for the
     /// name-based pass; the blanked metadata texts are returned for the shape check.
     fn masked(value: &Value, texts: &mut Vec<String>) -> Value {
@@ -711,7 +703,7 @@ fn stage(
     )? {
         doc["evaluation"] = review;
     }
-    super::secrets::retain(tx, &doc)?;
+    crate::settings::secrets::retain(tx, &doc)?;
     let record = tx.configuration().stage(NewProposal {
         id: id.clone(),
         scope: current.scope.clone(),
@@ -949,7 +941,7 @@ pub fn reconcile_proposal(
     )? {
         doc["evaluation"] = review;
     }
-    super::secrets::retain(tx, &doc)?;
+    crate::settings::secrets::retain(tx, &doc)?;
     let reconciled = tx.configuration().update_proposal(
         id,
         p.revision,
@@ -1254,7 +1246,7 @@ impl SettingsService {
             let Some(d) = descriptor(&a.key.0) else {
                 continue;
             };
-            if let (super::catalog::ValueKind::Directory, Some(path)) =
+            if let (crate::settings::catalog::ValueKind::Directory, Some(path)) =
                 (d.kind, a.value.value.0.as_str())
                 && !issues.iter().any(|i| i.path == d.key && i.blocking)
             {

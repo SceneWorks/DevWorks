@@ -16,9 +16,9 @@ use devworks_core::protocol::{
     RetryAdvice, Revision, RevisionDimension,
 };
 use devworks_core::services::UseCases;
+use devworks_core::services::settings::{self as svc, PathHealth, PathProbe, PrincipalRoles};
 use devworks_core::settings::catalog::{AgentRole, descriptor};
 use devworks_core::settings::model::AdoptedRevisions;
-use devworks_core::settings::service::{self as svc, PathHealth, PathProbe, PrincipalRoles};
 use devworks_core::settings::view::{SettingsView, Status};
 use rusqlite::params;
 use serde_json::{Value, json};

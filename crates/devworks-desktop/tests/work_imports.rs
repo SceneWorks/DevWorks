@@ -574,7 +574,7 @@ fn historical_code_location_resolves_only_against_an_explicit_native_index() {
             &**engine.host().runtime().store(),
             WriteOptions::fixture(),
             move |tx| {
-                devworks_core::settings::service::apply_human_assignments(
+                devworks_core::services::settings::apply_human_assignments(
                     tx,
                     &user,
                     &ConfigScope::Workspace,

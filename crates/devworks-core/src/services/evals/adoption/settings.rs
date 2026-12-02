@@ -174,7 +174,7 @@ fn resolve_trial_value(
     if current.revision != p.base_revision {
         return Err(StorageError::ViewUnavailable);
     }
-    let plan = model::plan(&current, &crate::settings::service::proposal_entries(&p)?);
+    let plan = model::plan(&current, &crate::services::settings::proposal_entries(&p)?);
     let change = changes(read, &current, &plan)?
         .into_iter()
         .find(|c| match &c.subject.kind {
@@ -202,7 +202,7 @@ pub(crate) fn review_for(
     artifacts: Option<&crate::services::artifacts::ArtifactService>,
 ) -> Result<Option<Value>, StorageError> {
     let current = model::current_layer(read.config(), &p.scope)?;
-    let entries = crate::settings::service::proposal_entries(p)?;
+    let entries = crate::services::settings::proposal_entries(p)?;
     let plan = model::plan(&current, &entries);
     plan_review(
         read,

@@ -2263,7 +2263,7 @@ fn agent_first_context_publishes_the_assignment_brief_and_recovers_exactly() {
             assignment_context.project_id.clone(),
         );
         fx.tx(move |_, tx| {
-            devworks_core::settings::service::mirror_role_instructions(
+            devworks_core::services::settings::mirror_role_instructions(
                 tx,
                 &editor,
                 &role_scope,
@@ -3319,7 +3319,7 @@ fn bound_agent_gateway_refuses_sibling_work_and_run_controls() {
     // Omitted-family settings calls still need the assignment fence. A moved Worker cannot
     // retain project-wide read authority while its old provider turn settles.
     let settings = UseCases::new().with_settings(Arc::new(
-        devworks_core::settings::service::SettingsService {
+        devworks_core::services::settings::SettingsService {
             roles: Arc::new(devworks_core::authority::HostRoles {
                 store: fx.store.clone(),
             }),

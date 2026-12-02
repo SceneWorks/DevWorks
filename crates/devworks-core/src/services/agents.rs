@@ -573,14 +573,14 @@ impl AgentService {
                 return Err(denied("assignment").into());
             }
         } else {
-            let instructions = crate::settings::service::role_instructions(
+            let instructions = crate::services::settings::role_instructions(
                 tx.configuration(),
                 role,
                 Some(&root.project_id),
             )
             .map_err(|error| match error {
-                crate::settings::service::Failure::Storage(error) => Failure::Storage(error),
-                crate::settings::service::Failure::Refused(refusal) => {
+                crate::services::settings::Failure::Storage(error) => Failure::Storage(error),
+                crate::services::settings::Failure::Refused(refusal) => {
                     Refusal::new(refusal.code, refusal.target_kind, refusal.target_id).into()
                 }
             })?;
@@ -1115,20 +1115,20 @@ impl AgentService {
         let (role_instructions, role_revisions) = if plan_review {
             (
                 String::new(),
-                crate::settings::service::current_revisions(
+                crate::services::settings::current_revisions(
                     tx.configuration(),
                     Some(&root.project_id),
                 )?,
             )
         } else {
-            let instructions = crate::settings::service::role_instructions(
+            let instructions = crate::services::settings::role_instructions(
                 tx.configuration(),
                 role,
                 Some(&root.project_id),
             )
             .map_err(|error| match error {
-                crate::settings::service::Failure::Storage(error) => Failure::Storage(error),
-                crate::settings::service::Failure::Refused(refusal) => {
+                crate::services::settings::Failure::Storage(error) => Failure::Storage(error),
+                crate::services::settings::Failure::Refused(refusal) => {
                     Refusal::new(refusal.code, refusal.target_kind, refusal.target_id).into()
                 }
             })?;

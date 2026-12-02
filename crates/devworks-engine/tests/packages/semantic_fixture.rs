@@ -144,7 +144,7 @@ pub(super) fn configure(app: &App, package: &str) {
     .unwrap();
     let user = app.user.clone();
     write(&*app.store, move |tx| {
-        devworks_core::settings::service::apply_human_assignments(
+        devworks_core::services::settings::apply_human_assignments(
             tx,
             &user,
             &ConfigScope::Workspace,

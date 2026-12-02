@@ -5,11 +5,11 @@ use devworks_core::ports::storage::ConfigScope;
 use devworks_core::protocol::records::{SettingEntry, ValidationReport};
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::registry::{self, Mode};
+use devworks_core::services::settings::OPERATIONS;
 use devworks_core::settings::catalog::{
     AgentRole, Category, NOT_YET_ACTIVE, NOT_YET_ACTIVE_PREFIX, ScopeKind, ValueKind, WritePolicy,
     catalog, descriptor,
 };
-use devworks_core::settings::service::OPERATIONS;
 use devworks_core::settings::validate::{
     SECRET_REF_PREFIX, check_directory, check_value, codes, looks_like_credential, mint_secret_ref,
 };

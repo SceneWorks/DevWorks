@@ -1227,3 +1227,12 @@ pub const WEB_FETCH_PRIVATE_KEY: &str = "web.fetchAllowPrivateNetwork";
 pub fn descriptor(key: &str) -> Option<&'static SettingDescriptor> {
     catalog().iter().find(|d| d.key == key)
 }
+
+/// Host-resolved role of an agent invocation (from its assignment/session records), never from
+/// request fields. The production implementation is [`crate::authority::HostRoles`] (the
+/// principal's current host binding); role enforcement for every operation happens earlier in
+/// [`crate::authority::HostAuthority`]. Settings only needs to know whether the principal is a
+/// read-only role; `None` means the role is unresolved and every settings write fails closed.
+pub trait PrincipalRoles: Send + Sync {
+    fn role(&self, ctx: &crate::context::InvocationContext) -> Option<AgentRole>;
+}

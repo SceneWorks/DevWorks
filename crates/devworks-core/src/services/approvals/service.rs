@@ -12,12 +12,12 @@ use crate::protocol::data::DataScope;
 use crate::protocol::records::{ApprovalContent, ApprovalViewRecord};
 use crate::protocol::results::{DomainDecision, OperationResult};
 use crate::protocol::{CorrelationId, DomainErrorCode, DomainFault, Id};
+use crate::services::settings::PrincipalRoles;
 use crate::services::{
     UseCases,
     cursor::{self, CursorBinding},
     kernel::{Failure, Refusal, not_found, project_visible, query_fault, rev},
 };
-use crate::settings::service::PrincipalRoles;
 use serde_json::Value;
 use std::sync::Arc;
 pub const OPERATIONS: [&str; 5] = [

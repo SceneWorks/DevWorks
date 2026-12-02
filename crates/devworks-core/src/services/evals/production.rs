@@ -11,8 +11,9 @@ use crate::{
     services::{
         instructions::role_item_id,
         sessions::transcript::{ContextSourceInput, SourceDisposition},
+        settings::role_instructions,
     },
-    settings::{catalog::AgentRole, service::role_instructions},
+    settings::catalog::AgentRole,
 };
 
 pub fn route_digest(

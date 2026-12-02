@@ -54,7 +54,7 @@ fn profile_fixture() -> (
     f.tx({
         let host=host.clone();
         move |_,tx|{
-            devworks_core::settings::service::mirror_role_instructions(tx,&host,&ConfigScope::Project(ProjectId(id("project-a"))),AgentRole::Worker,"Inspect the invoice and answer precisely.",json!({"fixture":true})).unwrap();
+            devworks_core::services::settings::mirror_role_instructions(tx,&host,&ConfigScope::Project(ProjectId(id("project-a"))),AgentRole::Worker,"Inspect the invoice and answer precisely.",json!({"fixture":true})).unwrap();
             let key="routing.managedAuto";
             tx.configuration().stage(NewProposal{id:id("managed-change"),scope:ConfigScope::Workspace,namespace:"settings".into(),base_revision:1,author:ActorId(id("agent-a")),
                 body:json!({"entries":[{"key":key,"value":{"schema":devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref(),"value":true}}]})})?;

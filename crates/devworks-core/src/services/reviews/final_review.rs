@@ -327,7 +327,7 @@ impl ReviewService {
                 ));
             }
             crate::services::work::check_artifact(tx, ctx, &work.project_id, &entry.evidence)?;
-            let settings = crate::settings::service::review_settings(
+            let settings = crate::services::settings::review_settings(
                 tx.configuration(),
                 &work.project_id,
                 &entry.repository_id,

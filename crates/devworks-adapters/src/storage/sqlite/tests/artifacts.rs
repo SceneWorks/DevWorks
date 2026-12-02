@@ -43,8 +43,8 @@ use devworks_core::services::artifacts::{
     StageRequest, StagedFile, Staging, version_ref, versions_digest,
 };
 use devworks_core::services::projects::managed_files::ManagedFileCustody;
+use devworks_core::services::settings::SettingsService;
 use devworks_core::settings::catalog::{AgentRole, descriptor};
-use devworks_core::settings::service::SettingsService;
 use devworks_test_support::{FaultFiles, FileOp};
 use serde_json::{Value, json};
 use std::collections::HashMap;

@@ -140,7 +140,7 @@ impl ReviewService {
                 }) else {
                     return Err(StorageError::ScopeDenied);
                 };
-                let policy = crate::settings::service::review_settings(
+                let policy = crate::services::settings::review_settings(
                     tx.configuration(),
                     &current.project_id,
                     &repository,

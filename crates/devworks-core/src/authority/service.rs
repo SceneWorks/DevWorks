@@ -24,7 +24,7 @@ use crate::protocol::records::BrowserLocation;
 use crate::protocol::{ActorId, EventId, Id, ProjectId, RootId, Subject};
 use crate::registry::{self, AssignmentScope, Mode};
 use crate::settings::catalog::AgentRole;
-use crate::settings::service::PrincipalRoles;
+use crate::settings::catalog::PrincipalRoles;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -1639,7 +1639,7 @@ pub fn mint_resume_grant(
 pub(crate) fn project_restart_grant(
     tx: &mut dyn WriteTransaction,
     host: &InvocationContext,
-    authorization: &crate::services::evals::managed_profile::restart::AuthorizedRestart,
+    authorization: &super::managed_restart::AuthorizedRestart,
 ) -> Result<GrantRecord, AdminError> {
     require_kind(tx, host, &[PrincipalKind::Host])?;
     let request = authorization.target();

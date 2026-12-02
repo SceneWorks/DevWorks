@@ -4,6 +4,10 @@ use crate::ports::storage::Cancellation;
 use crate::protocol::provider::Digest;
 use std::{future::Future, pin::Pin};
 
+/// The native build identity is fixed at compile time.
+pub(crate) const HOST_OS: &str = std::env::consts::OS;
+pub(crate) const HOST_ARCH: &str = std::env::consts::ARCH;
+
 pub type BoundaryReply<'a, T> = Pin<Box<dyn Future<Output = Result<T, &'static str>> + Send + 'a>>;
 
 pub trait ConfinedProcess: Send {

@@ -2,6 +2,7 @@
 //! or convention version selected by the scoped tool dispatcher. Tool output cannot author
 //! these history receipts.
 use super::{adoption::knowledge, comparison::SubjectRevision};
+use crate::providers::recording::call_binding;
 use crate::{
     fingerprint::{canonical_digest, sha256_hex},
     ports::storage::*,
@@ -20,10 +21,6 @@ pub struct LoadedRevision {
     pub category: String,
     pub id: Id,
     pub revision: SubjectRevision,
-}
-pub(super) fn call_binding(call: &str, args: &crate::protocol::provider::ArtifactRef) -> String {
-    canonical_digest(&json!(["native-tool-call-arguments", call, args]))
-        .expect("native tool binding")
 }
 pub fn event_id(session: &Id, call: &str, digest: &str) -> EventId {
     EventId(

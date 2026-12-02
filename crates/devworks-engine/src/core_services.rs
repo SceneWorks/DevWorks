@@ -41,8 +41,8 @@ use devworks_core::services::router::connections::profiles::AuthEndpoints;
 use devworks_core::services::runs::scope::ExecutionScope;
 use devworks_core::services::runs::{ControlConfig, ControlService};
 use devworks_core::services::sessions::SessionService;
+use devworks_core::services::settings::{PathProbe, PrincipalRoles, SettingsService};
 use devworks_core::services::web::{WebPorts, WebService};
-use devworks_core::settings::service::{PathProbe, PrincipalRoles, SettingsService};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -498,7 +498,7 @@ pub(crate) fn owned_operation(use_cases: &UseCases) -> Option<(&'static str, &'s
         ("agents", &AGENT_OPERATIONS),
         ("web", &web::OPERATIONS),
         ("packages", &packages::OPERATIONS),
-        ("settings", &devworks_core::settings::service::OPERATIONS),
+        ("settings", &devworks_core::services::settings::OPERATIONS),
         ("sessions", &sessions::OPERATIONS),
         ("history", &history::OPERATIONS),
         ("router", &router::OPERATIONS),

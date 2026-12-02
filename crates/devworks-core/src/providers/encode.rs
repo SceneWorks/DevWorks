@@ -101,11 +101,8 @@ pub fn prepare(
             let mut context: ProviderContext = serde_json::from_slice(&bytes)
                 .map_err(|_| ProviderError::InvalidInput("provider_context"))?;
             context.validate()?;
-            recorded_context = Some(
-                crate::services::evals::skill_delivery::RecordedProviderContext::from_material(
-                    &context,
-                ),
-            );
+            recorded_context =
+                Some(crate::providers::recording::RecordedProviderContext::from_material(&context));
             required_betas = context
                 .parameters
                 .anthropic_betas

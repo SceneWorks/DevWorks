@@ -75,7 +75,7 @@ fn sources_discovery_indexing_and_status_through_the_shared_commands() {
         &**engine.host().runtime().store(),
         WriteOptions::fixture(),
         move |tx| {
-            devworks_core::settings::service::apply_human_assignments(
+            devworks_core::services::settings::apply_human_assignments(
                 tx,
                 &user,
                 &ConfigScope::Workspace,

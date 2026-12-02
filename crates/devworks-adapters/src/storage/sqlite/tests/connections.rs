@@ -295,7 +295,7 @@ impl Cx {
         ));
         let cases = UseCases::new()
             .with_settings(Arc::new(
-                devworks_core::settings::service::SettingsService {
+                devworks_core::services::settings::SettingsService {
                     roles: Arc::new(devworks_core::authority::HostRoles {
                         store: store.clone(),
                     }),
@@ -537,9 +537,9 @@ impl Cx {
 }
 
 struct NoPaths;
-impl devworks_core::settings::service::PathProbe for NoPaths {
-    fn probe(&self, _: &str) -> devworks_core::settings::service::PathHealth {
-        devworks_core::settings::service::PathHealth::Missing
+impl devworks_core::services::settings::PathProbe for NoPaths {
+    fn probe(&self, _: &str) -> devworks_core::services::settings::PathHealth {
+        devworks_core::services::settings::PathHealth::Missing
     }
 }
 
@@ -3780,7 +3780,7 @@ fn settings_secret_replacement_keeps_every_retained_rollback_target_beyond_one_h
             .configuration()
             .current(&ConfigScope::Workspace, "settings")?
             .unwrap();
-        let rolled = devworks_core::settings::service::rollback(
+        let rolled = devworks_core::services::settings::rollback(
             tx,
             &user,
             &ConfigScope::Workspace,
@@ -3896,7 +3896,7 @@ fn settings_secret_pending_and_decided_proposals_hold_values_but_reconciled_away
     let user = cx.user();
     let role_store = cx.store.clone();
     let proposal = cx.write(move |tx| {
-        devworks_core::settings::service::stage_proposal(
+        devworks_core::services::settings::stage_proposal(
             tx,
             &user,
             &devworks_core::authority::HostRoles { store: role_store },
@@ -3924,7 +3924,7 @@ fn settings_secret_pending_and_decided_proposals_hold_values_but_reconciled_away
     let proposal_id = proposal.id.clone();
     let user = cx.user();
     cx.write(move |tx| {
-        devworks_core::settings::service::reconcile_proposal(
+        devworks_core::services::settings::reconcile_proposal(
             tx,
             &user,
             &proposal_id,
@@ -3944,7 +3944,7 @@ fn settings_secret_pending_and_decided_proposals_hold_values_but_reconciled_away
     let proposal_id = proposal.id;
     let user = cx.user();
     cx.write(move |tx| {
-        devworks_core::settings::service::reject_proposal(tx, &user, &proposal_id, 2)
+        devworks_core::services::settings::reject_proposal(tx, &user, &proposal_id, 2)
             .map_err(|e| StorageError::InvalidRecord(format!("{e:?}")))
     });
     cx.advance(2 * 60 * 60 * 1000);

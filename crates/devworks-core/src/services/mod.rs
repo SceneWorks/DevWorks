@@ -51,6 +51,7 @@ pub mod router;
 pub mod runs;
 pub mod schemas;
 pub mod sessions;
+pub mod settings;
 pub mod update;
 pub mod usage;
 pub mod watch;
@@ -67,7 +68,6 @@ use crate::protocol::results::DomainDecision;
 use crate::protocol::support::BoundedList;
 use crate::protocol::{CommandReply, CorrelationId, DomainErrorCode, DomainFault, RetryAdvice};
 use crate::registry::{self, Mode};
-use crate::settings;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -224,8 +224,8 @@ impl UseCases {
     }
 
     /// Registers the settings family (`ConfigurationService`).
-    pub fn with_settings(mut self, service: Arc<settings::service::SettingsService>) -> Self {
-        for op in settings::service::OPERATIONS {
+    pub fn with_settings(mut self, service: Arc<settings::SettingsService>) -> Self {
+        for op in settings::OPERATIONS {
             self.register(op, Some(service.clone()), Some(service.clone()));
         }
         self

@@ -2,7 +2,8 @@ use super::*;
 use crate::protocol::records::{ApprovalViewRecord, EvalSubjectKind};
 use crate::protocol::support::{BoundedText, DynamicJson};
 use crate::services::instructions::{adoption::effective_skills_in, skill_name_key};
-use crate::settings::{catalog::AgentRole, service::EffectiveInstructions};
+use crate::services::settings::EffectiveInstructions;
+use crate::settings::catalog::AgentRole;
 
 pub(crate) fn effective_skill(
     read: &dyn InstructionRead,
@@ -88,11 +89,11 @@ pub(crate) fn effective_role(
 > {
     let role = AgentRole::parse(&item.name).ok_or(StorageError::ViewUnavailable)?;
     let effective =
-        crate::settings::service::role_instructions(read.config(), role, item.scope.project_id())
+        crate::services::settings::role_instructions(read.config(), role, item.scope.project_id())
             .map_err(|failure| match failure {
-            crate::settings::service::Failure::Storage(error) => error,
-            crate::settings::service::Failure::Refused(_) => StorageError::ViewUnavailable,
-        })?;
+                crate::services::settings::Failure::Storage(error) => error,
+                crate::services::settings::Failure::Refused(_) => StorageError::ViewUnavailable,
+            })?;
     let text = crate::fingerprint::sha256_hex(effective.text.as_bytes());
     let source_scope = ConfigScope::from(&effective.source.source_scope);
     let source_id = crate::services::instructions::role_item_id(role, &source_scope);

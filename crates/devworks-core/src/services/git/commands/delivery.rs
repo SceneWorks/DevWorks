@@ -685,7 +685,7 @@ impl GitService {
                         &row.repo,
                     )));
                 }
-                let setting = crate::settings::service::delivery_auto_merge(
+                let setting = crate::services::settings::delivery_auto_merge(
                     snapshot.configuration(),
                     &delivery.project,
                     &row.repo,

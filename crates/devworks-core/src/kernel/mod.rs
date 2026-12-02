@@ -10,6 +10,7 @@ pub mod failure;
 pub(crate) mod graph_request;
 pub mod graph_view;
 pub mod index_config;
+pub mod managed_profile;
 pub(crate) mod mcp_inbound;
 pub mod notice;
 pub mod project_visibility;

@@ -774,7 +774,7 @@ pub fn start_local(
     let set_role =
         |tx: &mut dyn WriteTransaction, role: AgentRole, text: &str| -> Result<(), StorageError> {
             if role != AgentRole::PlanReviewer {
-                crate::settings::service::mirror_role_instructions(
+                crate::services::settings::mirror_role_instructions(
                 tx,
                 host,
                 &ConfigScope::Project(project.clone()),
@@ -783,7 +783,7 @@ pub fn start_local(
                 serde_json::json!({"kind":"RoleInstruction","source":"FrozenManagedAssignment"}),
             )
             .map_err(|e| match e {
-                crate::settings::service::Failure::Storage(e) => e,
+                crate::services::settings::Failure::Storage(e) => e,
                 _ => StorageError::ScopeDenied,
             })?;
             }

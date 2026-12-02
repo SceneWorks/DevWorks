@@ -163,7 +163,7 @@ fn base_directory(store: &Arc<dyn ApplicationStore>, ctx: &InvocationContext, di
     .unwrap();
     let ctx = ctx.clone();
     write(&**store, move |tx| {
-        devworks_core::settings::service::apply_human_assignments(
+        devworks_core::services::settings::apply_human_assignments(
             tx,
             &ctx,
             &ConfigScope::Workspace,
