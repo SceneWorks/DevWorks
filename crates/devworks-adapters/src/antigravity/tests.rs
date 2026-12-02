@@ -12,6 +12,7 @@ struct Authority {
     unverified_cache: AtomicBool,
     holds_saved_session: bool,
     funding: Mutex<Option<SubscriptionAccess>>,
+    revoke_on_funding_check: bool,
 }
 impl SessionAuthority for Authority {
     fn current_generation(&self) -> Option<String> {
@@ -27,9 +28,14 @@ impl SessionAuthority for Authority {
         !self.unverified_cache.load(Ordering::SeqCst)
             && self.current_generation().as_deref() == Some(generation)
     }
-    fn subscription_access(&self, generation: &str, _session_id: &str) -> SubscriptionAccess {
-        if self.current_generation().as_deref() != Some(generation) {
+    fn subscription_access(&self, generation: &str, session_id: &str) -> SubscriptionAccess {
+        if self.current_generation().as_deref() != Some(generation)
+            || !matches!(session_id, "s" | "fixture-session")
+        {
             return SubscriptionAccess::Unverified;
+        }
+        if self.revoke_on_funding_check {
+            self.revoked.store(true, Ordering::SeqCst);
         }
         self.funding
             .lock()
@@ -435,6 +441,32 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":%s}}\n' "$id" '{result}'
         );
     }
     scoped.close().await.unwrap();
+
+    let models = json!({"availableModels":[{"modelId":"gemini-allowed"}]});
+    let scoped = scoped_open(
+        bind(&format!(
+            "{}{}",
+            step("initialize", "", advertised()),
+            step("session/new", "", json!({"sessionId":"s","models":models}))
+        )),
+        SessionOpen::default(),
+        Arc::new(Authority {
+            revoke_on_funding_check: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            scoped.prompt(vec![json!({"type":"text","text":"must stay local"})]),
+        )
+        .await
+        .unwrap(),
+        Err(RuntimeFault::StaleScope)
+    );
+    assert_eq!(scoped.close().await, Err(RuntimeFault::StaleScope));
     // A syntactically valid handle passed by an unrelated owner cannot reopen
     // history, even with the identical cwd, provider version and account label.
     let blocked = scoped_open(
@@ -586,14 +618,15 @@ exit 19
     assert!(supervisor.owned().is_empty());
 
     script.push_str(&step("initialize", "", cap));
-    let models = json!({"availableModels":[{"modelId":"gemini-allowed"}]});
     script.push_str(&step("session/new","",json!({"sessionId":"s","models":models,"configOptions":[
         {"id":"model","category":"model","type":"select","options":[{"value":"gemini-allowed"}],"currentValue":"gemini-allowed"}
     ]})));
     script.push_str(&step(
         "session/set_config_option",
         "",
-        json!({"configOptions":[]}),
+        json!({"configOptions":[
+            {"id":"model","type":"select","options":[{"value":"gemini-allowed"}],"currentValue":"gemini-allowed"}
+        ]}),
     ));
     let activity = r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture chunk"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"edit-1"},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow once"}]}}'
@@ -606,7 +639,10 @@ case "$answer" in *'"optionId":"yes"'*) ;; *) exit 6 ;; esac"#;
     ));
     script.push_str(&step("session/close", "", json!({})));
     script.push_str("read -r end\n");
-    let session = open(launch(&script)).await.unwrap();
+    let owner = Arc::new(Authority::default());
+    let session = scoped_open(launch(&script), SessionOpen::default(), owner.clone())
+        .await
+        .unwrap();
     assert_eq!(session.retained().unwrap().id(), "s");
     assert_eq!(
         session
@@ -618,7 +654,14 @@ case "$answer" in *'"optionId":"yes"'*) ;; *) exit 6 ;; esac"#;
         .set_option("model".into(), json!("gemini-allowed"))
         .await
         .unwrap();
-    assert!(session.info().config_options.is_empty());
+    *owner.funding.lock().unwrap() = Some(SubscriptionAccess::QuotaLimited);
+    assert_eq!(
+        session
+            .prompt(vec![json!({"type":"text","text":"blocked before wire"})])
+            .await,
+        Err(RuntimeFault::QuotaLimited)
+    );
+    *owner.funding.lock().unwrap() = Some(SubscriptionAccess::VerifiedPaidPlan);
     let (result,())=tokio::time::timeout(Duration::from_secs(8),async {
         tokio::join!(session.prompt(vec![json!({"type":"text","text":"fixture"})]),async {
             assert!(matches!(receiver.recv().await,Some(SessionEvent::Update(u)) if u["content"]["text"]=="fixture chunk"));
@@ -744,6 +787,30 @@ exit 19
         Err(RuntimeFault::Disconnected)
     ));
     assert!(supervisor.owned().is_empty());
+}
+
+#[test]
+fn a_withdrawn_model_selector_does_not_fall_back_to_an_old_model_list() {
+    let mut info = SessionInfo::new(
+        "s".into(),
+        "1".into(),
+        json!({}),
+        &json!({
+            "models":{"availableModels":[{"modelId":"gemini-a"}]},
+            "configOptions":[{"id":"model","category":"model","type":"select",
+                              "options":[{"value":"gemini-a"}]}]
+        }),
+    )
+    .unwrap();
+    assert!(info.reports_models());
+    info.apply_update(&json!({
+        "sessionUpdate":"config_option_update",
+        "configOptions":[{"id":"model","category":"model","type":"select","options":[]}]
+    }))
+    .unwrap();
+    assert!(!info.reports_models());
+    info.update_config_options(vec![]);
+    assert!(!info.reports_models());
 }
 
 #[tokio::test]

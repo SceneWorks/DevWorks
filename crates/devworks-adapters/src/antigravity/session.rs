@@ -97,6 +97,7 @@ pub struct SessionInfo {
     pub config_options: Vec<Value>,
     pub modes: Option<Value>,
     pub models: Option<Value>,
+    has_model_selector: bool,
 }
 impl SessionInfo {
     pub(super) fn new(
@@ -121,6 +122,7 @@ impl SessionInfo {
             runtime_version,
             personal_access: PersonalAccess::UnreportedCache,
             capabilities,
+            has_model_selector: options.iter().any(is_model_selector),
             config_options: options,
             modes: result.get("modes").filter(|v| !v.is_null()).cloned(),
             models: result.get("models").filter(|v| !v.is_null()).cloned(),
@@ -139,10 +141,12 @@ impl SessionInfo {
     pub(super) fn apply_update(&mut self, update: &Value) -> Result<(), RuntimeFault> {
         match update["sessionUpdate"].as_str() {
             Some("config_option_update") => {
-                self.config_options = update["configOptions"]
-                    .as_array()
-                    .cloned()
-                    .ok_or(RuntimeFault::InvalidFrame)?
+                self.update_config_options(
+                    update["configOptions"]
+                        .as_array()
+                        .cloned()
+                        .ok_or(RuntimeFault::InvalidFrame)?,
+                );
             }
             Some("current_mode_update") => {
                 let mode = update["currentModeId"]
@@ -185,29 +189,40 @@ impl SessionInfo {
     }
 
     pub(super) fn reports_models(&self) -> bool {
-        self.models
-            .as_ref()
-            .and_then(|models| models["availableModels"].as_array())
-            .is_some_and(|models| {
-                models
-                    .iter()
-                    .any(|model| model["modelId"].as_str().is_some_and(identifier))
-            })
-            || self.config_options.iter().any(|option| {
-                option["category"] == "model"
-                    && option["type"] == "select"
-                    && option["options"].as_array().is_some_and(|choices| {
-                        let valid =
-                            |choice: &Value| choice["value"].as_str().is_some_and(identifier);
-                        choices.iter().any(|choice| {
-                            valid(choice)
-                                || choice["options"]
-                                    .as_array()
-                                    .is_some_and(|group| group.iter().any(valid))
-                        })
+        if !self.has_model_selector {
+            return self
+                .models
+                .as_ref()
+                .and_then(|models| models["availableModels"].as_array())
+                .is_some_and(|models| {
+                    models
+                        .iter()
+                        .any(|model| model["modelId"].as_str().is_some_and(identifier))
+                });
+        }
+        self.config_options.iter().any(|option| {
+            is_model_selector(option)
+                && option["type"] == "select"
+                && option["options"].as_array().is_some_and(|choices| {
+                    let valid = |choice: &Value| choice["value"].as_str().is_some_and(identifier);
+                    choices.iter().any(|choice| {
+                        valid(choice)
+                            || choice["options"]
+                                .as_array()
+                                .is_some_and(|group| group.iter().any(valid))
                     })
-            })
+                })
+        })
     }
+
+    pub(super) fn update_config_options(&mut self, options: Vec<Value>) {
+        self.has_model_selector |= options.iter().any(is_model_selector);
+        self.config_options = options;
+    }
+}
+
+fn is_model_selector(option: &Value) -> bool {
+    option["id"] == "model" || option["category"] == "model"
 }
 
 impl RetainedSession {

@@ -309,6 +309,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     return Ok(());
                 }
                 let params = json!({"sessionId":session_id,"prompt":content});
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                if !self.current() {
+                    let _ = reply.send(Err(RuntimeFault::StaleScope));
+                    return Err(RuntimeFault::StaleScope);
+                }
                 let id = match self.wire.request("session/prompt", params).await {
                     Ok(id) => id,
                     Err(RuntimeFault::InvalidInput) => {
@@ -543,10 +550,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                         .cloned()
                         .ok_or(RuntimeFault::InvalidFrame)
                 });
-                let _ = reply
-                    .send(changed.map(|options| {
-                        self.info.send_modify(|info| info.config_options = options)
-                    }));
+                let _ = reply.send(changed.map(|options| {
+                    self.info
+                        .send_modify(|info| info.update_config_options(options))
+                }));
             }
             Pending::Mode(mode, reply, _) => {
                 let _ = reply.send(result.map(|_| {
@@ -762,6 +769,13 @@ mod tests {
         fn resume_binding(&self) -> Option<String> {
             None
         }
+        fn subscription_access(&self, generation: &str, session_id: &str) -> SubscriptionAccess {
+            if generation == "generation" && session_id == "s" {
+                SubscriptionAccess::VerifiedPaidPlan
+            } else {
+                SubscriptionAccess::Unverified
+            }
+        }
         fn consume_human_decision(
             &self,
             receipt: &Id,
@@ -775,6 +789,18 @@ mod tests {
         }
     }
 
+    fn personal_session() -> SessionInfo {
+        let mut info = SessionInfo::new(
+            "s".into(),
+            "1".into(),
+            json!({}),
+            &json!({"models":{"availableModels":[{"modelId":"gemini-fixture"}]}}),
+        )
+        .unwrap();
+        info.personal_access = PersonalAccess::ExplicitPersonalSignIn;
+        info
+    }
+
     #[tokio::test]
     async fn stream_tool_approval_must_match_ticket_choice_and_current_human_receipt() {
         let (client, server) = tokio::io::duplex(8192);
@@ -782,10 +808,7 @@ mod tests {
         let (sr, _sw) = tokio::io::split(server);
         let mut lines = BufReader::new(sr).lines();
         let (events, mut feed) = mpsc::channel(8);
-        let (info, _) = watch::channel(SessionInfo {
-            personal_access: PersonalAccess::ExplicitPersonalSignIn,
-            ..SessionInfo::new("s".into(), "1".into(), json!({}), &json!({})).unwrap()
-        });
+        let (info, _) = watch::channel(personal_session());
         let mut d = Driver::new(
             Wire::new(cr, cw),
             info,
@@ -801,7 +824,12 @@ mod tests {
         ))
         .await
         .unwrap();
-        let sent: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sent: Value = serde_json::from_str(&sent).unwrap();
         d.frame(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}}})).await.unwrap();
         assert!(
             matches!(feed.recv().await,Some(SessionEvent::Update(v)) if v["content"]["text"]=="reply")
@@ -903,10 +931,7 @@ mod tests {
         let (sr, _) = tokio::io::split(server);
         let mut lines = BufReader::new(sr).lines();
         let (events, mut feed) = mpsc::channel(8);
-        let (info, _) = watch::channel(SessionInfo {
-            personal_access: PersonalAccess::ExplicitPersonalSignIn,
-            ..SessionInfo::new("s".into(), "1".into(), json!({}), &json!({})).unwrap()
-        });
+        let (info, _) = watch::channel(personal_session());
         let mut d = Driver::new(
             Wire::new(cr, cw),
             info,
@@ -922,7 +947,12 @@ mod tests {
         ))
         .await
         .unwrap();
-        let sent: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sent: Value = serde_json::from_str(&sent).unwrap();
         d.frame(json!({"jsonrpc":"2.0","id":75,"method":"elicitation/create","params":{"sessionId":"s","mode":"form","message":"Choose a name","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}})).await.unwrap();
         let Some(SessionEvent::Decision(p)) = feed.recv().await else {
             panic!("missing form")

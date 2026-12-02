@@ -243,26 +243,34 @@ class DeniedConnect(socketserver.StreamRequestHandler):
             pass
 
 
-def network_controls(root, app):
-    # Both variants see the same denying proxy. No request is forwarded, and
-    # the receipt never records headers or unrecognized destination names.
+def proxy_case(root, app, case, outbound):
     with DeniedProxy() as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         proxy = f"http://127.0.0.1:{server.server_address[1]}"
         try:
-            no_client = test_scope(root, app, "no_client_proxy", True, True,
-                                   outbound=False, proxy=proxy)
-            no_client_connects = server.connects
-            client = test_scope(root, app, "client_proxy_denied", True, True, proxy=proxy)
-            if no_client_connects or not server.provider_connects:
-                raise ValueError("Unexpected native proxy reachability")
+            state = test_scope(root, app, case, True, True, outbound=outbound, proxy=proxy)
         finally:
             server.shutdown()
             worker.join(timeout=2)
-        return {"no_client_proxy": no_client, "client_proxy_denied": client,
-                "connects_without_client": no_client_connects,
-                "provider_connects_with_client": server.provider_connects}
+        # The child and worker are settled. Handle requests queued at shutdown
+        # before taking this listener's final count.
+        for _ in range(16):
+            if not select.select([server.socket], [], [], 0)[0]:
+                return state, server.connects, server.provider_connects
+            server.handle_request()
+        raise ValueError("Proxy queue did not settle")
+
+
+def network_controls(root, app):
+    # The two runs use separate denying listeners. The receipt never records
+    # plaintext headers or unrecognized destination names.
+    no_client, no_client_connects, _ = proxy_case(root, app, "no_client_proxy", False)
+    client, _, approved = proxy_case(root, app, "client_proxy_denied", True)
+    if no_client_connects or not approved:
+        raise ValueError("Unexpected native proxy reachability")
+    return {"no_client_proxy": no_client, "client_proxy_denied": client,
+            "connects_without_client": no_client_connects, "provider_connects_with_client": approved}
 
 
 def main():
