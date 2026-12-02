@@ -546,6 +546,7 @@ impl Worker {
             cases.push(MeasurementCase {
                 path: case.path,
                 id: case_id,
+                check: case.check,
                 frozen: case.frozen,
                 origin: if &case.origin == project {
                     CaseOrigin::Motivating
