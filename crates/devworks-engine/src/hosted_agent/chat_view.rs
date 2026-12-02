@@ -1,0 +1,288 @@
+//! Native-only readback and exact cancellation for human-owned hosted project Chat.
+use crate::providers::live::LiveTurn;
+use crate::runtime::Runtime;
+use devworks_core::context::{InvocationContext, PrincipalKind};
+use devworks_core::ports::storage::{
+    ACTIVE, HostedTurnState, QueueEntry, QueueState, ReadSnapshot, SessionPosition, SessionScope,
+    StorageError, StoreInfo, StoredSession, WriteOptions, read_snapshot, run_write,
+};
+use devworks_core::protocol::records::{HostedAgentSelection, SessionRecord};
+use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::services::sessions::{
+    hosted::{HostedAgentPurpose, require_offer},
+    session_record,
+    workspace_reply::CONSUMER,
+};
+
+pub struct ChatPage {
+    pub sessions: Vec<SessionRecord>,
+    pub next: Option<SessionPosition>,
+}
+
+pub struct ChatState {
+    pub selection: HostedAgentSelection,
+    pub available: bool,
+    pub status: Option<crate::WorkspaceReplyStatus>,
+    pub stop_requested: bool,
+    pub stop: Option<ChatStop>,
+}
+
+/// Identifies the exact outstanding reply. A late click cannot cancel a later message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatStop {
+    session: Id,
+    delivery: Id,
+}
+impl ChatStop {
+    pub fn session(&self) -> &Id {
+        &self.session
+    }
+}
+
+fn human(info: &StoreInfo, ctx: &InvocationContext) -> Result<(), StorageError> {
+    if ctx.store_id() != &info.store_id
+        || ctx.restore_epoch().get() != info.restore_epoch
+        || ctx.principal_kind() != PrincipalKind::Human
+        || ctx.root_id().is_some()
+        || ctx.assignment_id().is_some()
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
+}
+
+fn owner(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    id: &Id,
+) -> Result<Option<(StoredSession, HostedAgentSelection)>, StorageError> {
+    let session = read
+        .sessions()
+        .session(id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    if session.root_id.is_some() || session.project_id.is_none() {
+        return Ok(None);
+    }
+    let Some(selection) = read.sessions().hosted_agent(id)? else {
+        return Ok(None);
+    };
+    if ctx.principal() != &session.created_by
+        || ctx
+            .project_id()
+            .is_some_and(|p| Some(p) != session.project_id.as_ref())
+        || ctx.session_id().is_some_and(|s| s != id)
+        || read.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Human)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(Some((session, selection)))
+}
+
+fn reply_outstanding(entry: &QueueEntry) -> bool {
+    matches!(entry.state, QueueState::Ready | QueueState::Claimed)
+}
+
+impl Runtime {
+    pub fn hosted_chat_history(
+        &self,
+        ctx: &InvocationContext,
+        project: &ProjectId,
+        after: Option<&SessionPosition>,
+    ) -> Result<ChatPage, StorageError> {
+        const PAGE: u16 = 25;
+        let store = &**self.store();
+        human(&store.info(), ctx)?;
+        if ctx.session_id().is_some() || ctx.project_id().is_some_and(|p| p != project) {
+            return Err(StorageError::ScopeDenied);
+        }
+        read_snapshot(store, &Default::default(), |read| {
+            if read.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Human)
+                || !read
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == ACTIVE)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let sessions = read.sessions();
+            let scope = SessionScope::HostedChat(project.clone(), ctx.principal().clone());
+            let mut rows = sessions.sessions(&scope, None, after, PAGE + 1)?;
+            let next = if rows.len() > usize::from(PAGE) {
+                rows.pop();
+                rows.last().map(|session| SessionPosition {
+                    created_at_ms: session.created_at_ms,
+                    id: session.id.clone(),
+                })
+            } else {
+                None
+            };
+            let sessions = rows
+                .into_iter()
+                .map(|session| {
+                    Ok(session_record(
+                        &session,
+                        sessions.last_entry_at_ms(&session.id)?,
+                    ))
+                })
+                .collect::<Result<_, StorageError>>()?;
+            Ok(ChatPage { sessions, next })
+        })
+    }
+
+    pub fn hosted_chat_state(
+        &self,
+        ctx: &InvocationContext,
+        id: &Id,
+    ) -> Result<Option<ChatState>, StorageError> {
+        let store = &**self.store();
+        human(&store.info(), ctx)?;
+        read_snapshot(store, &Default::default(), |read| {
+            let Some((session, selection)) = owner(read, ctx, id)? else {
+                return Ok(None);
+            };
+            let project = session
+                .project_id
+                .as_ref()
+                .ok_or(StorageError::ScopeDenied)?;
+            let active = read
+                .projects()
+                .project(project)?
+                .is_some_and(|p| p.lifecycle == ACTIVE);
+            let available = active
+                && !session.closed()
+                && require_offer(
+                    self.turn_engine().hosted_agents.as_deref().map(|h| h as _),
+                    project,
+                    HostedAgentPurpose::Chat,
+                    &selection,
+                )
+                .is_ok();
+            let head = read.queue().partition_head(CONSUMER, id.as_str())?;
+            let stop_requested = head
+                .as_ref()
+                .is_some_and(|entry| entry.cancel_requested && reply_outstanding(entry));
+            let status = crate::workspace_reply::status_in(read, &session, head.as_ref())?;
+            let stop = match head {
+                Some(entry)
+                    if active
+                        && !session.closed()
+                        && reply_outstanding(&entry)
+                        && !entry.cancel_requested
+                        && cancellable(read.sessions(), &entry, id)? =>
+                {
+                    Some(ChatStop {
+                        session: session.id,
+                        delivery: entry.id,
+                    })
+                }
+                _ => None,
+            };
+            Ok(Some(ChatState {
+                selection,
+                available,
+                status,
+                stop_requested,
+                stop,
+            }))
+        })
+    }
+
+    /// The outer option identifies hosted sessions, including those without a current preview.
+    pub fn hosted_chat_preview(
+        &self,
+        ctx: &InvocationContext,
+        id: &Id,
+    ) -> Result<Option<Option<LiveTurn>>, StorageError> {
+        let store = &**self.store();
+        human(&store.info(), ctx)?;
+        read_snapshot(store, &Default::default(), |read| {
+            let Some((session, _)) = owner(read, ctx, id)? else {
+                return Ok(None);
+            };
+            let project = session
+                .project_id
+                .as_ref()
+                .ok_or(StorageError::ScopeDenied)?;
+            if session.closed()
+                || !read
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == ACTIVE)
+            {
+                return Ok(Some(None));
+            }
+            let mut preview = self
+                .turn_engine()
+                .hosted_chat_text
+                .snapshot(id)
+                .filter(|turn| turn.context_epoch == session.context_epoch);
+            if let Some(turn) = &preview
+                && turn.finalized_through.is_none()
+                && !super::chat::live_reply_current(read.queue(), id, &turn.attempt_id.0)?
+            {
+                preview = None;
+            }
+            Ok(Some(preview))
+        })
+    }
+
+    pub fn stop_hosted_chat(
+        &self,
+        ctx: &InvocationContext,
+        stop: &ChatStop,
+    ) -> Result<(), StorageError> {
+        let store = &**self.store();
+        human(&store.info(), ctx)?;
+        let (ctx, stop) = (ctx.clone(), stop.clone());
+        run_write(store, WriteOptions::host_state(), move |tx| {
+            human(tx.store(), &ctx)?;
+            let session = tx
+                .sessions()
+                .session(&stop.session)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let project = session
+                .project_id
+                .as_ref()
+                .ok_or(StorageError::ScopeDenied)?;
+            if session.closed()
+                || session.root_id.is_some()
+                || session.created_by != *ctx.principal()
+                || ctx.project_id().is_some_and(|p| p != project)
+                || ctx.session_id().is_some_and(|s| s != &session.id)
+                || tx.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Human)
+                || tx.sessions().hosted_agent(&session.id)?.is_none()
+                || !tx
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == ACTIVE)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let entry = tx
+                .queue()
+                .partition_head(CONSUMER, session.id.as_str())?
+                .filter(|entry| entry.id == stop.delivery && reply_outstanding(entry))
+                .ok_or(StorageError::ScopeDenied)?;
+            if !cancellable(tx.sessions(), &entry, &session.id)? {
+                return Err(StorageError::ScopeDenied);
+            }
+            tx.queue().cancel(&entry.id)?;
+            Ok(())
+        })
+    }
+}
+
+fn cancellable(
+    sessions: &dyn devworks_core::ports::storage::SessionRead,
+    entry: &QueueEntry,
+    id: &Id,
+) -> Result<bool, StorageError> {
+    let operation = entry
+        .operation_id
+        .as_ref()
+        .ok_or(StorageError::ScopeDenied)?;
+    Ok(matches!(
+        sessions.hosted_turn_state(id, &operation.0)?,
+        None | Some(HostedTurnState::Started)
+    ))
+}

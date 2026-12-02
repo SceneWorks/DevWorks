@@ -499,6 +499,7 @@ fn a_delegated_worker_classifies_its_own_first_assignment_with_project_attributi
         let child = {
             let agents = agents.clone();
             let input = devworks_core::operations::agents::DelegateInput {
+                hosted_agent: None,
                 root_id: rid("root-i"),
                 expected_control_revision: Revision::new(f.control("root-i").revision).unwrap(),
                 task_ids: devworks_core::protocol::support::BoundedList(Vec::new()),

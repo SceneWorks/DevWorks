@@ -216,6 +216,12 @@ pub trait DecisionRead {
         limit: u16,
     ) -> Result<Vec<StoredNotification>, StorageError>;
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostedPermissionClose {
+    Consumed,
+    Withdrawn,
+}
+
 pub trait DecisionRepository: DecisionRead {
     /// Claims only an eligible notification of the current host-bound Human audience.
     fn claim_os_notification_delivery(
@@ -243,6 +249,12 @@ pub trait DecisionRepository: DecisionRead {
         approval: &StoredApproval,
         expected: Option<i64>,
     ) -> Result<(), StorageError>;
+    /// Claims a hosted request's sole final disposition without changing its human review.
+    fn close_hosted_permission(
+        &mut self,
+        approval: &Id,
+        disposition: HostedPermissionClose,
+    ) -> Result<bool, StorageError>;
     fn insert_human_decision(&mut self, decision: &StoredHumanDecision)
     -> Result<(), StorageError>;
     fn put_approval_resume(

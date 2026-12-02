@@ -583,6 +583,23 @@ impl DecisionRepository for Unit<'_> {
         }
         Ok(())
     }
+    fn close_hosted_permission(
+        &mut self,
+        approval: &Id,
+        disposition: HostedPermissionClose,
+    ) -> Result<bool, StorageError> {
+        use devworks_core::services::approvals::hosted_permission::OPERATION;
+        let (state, only_approved) = match disposition {
+            HostedPermissionClose::Consumed => ("Consumed", true),
+            HostedPermissionClose::Withdrawn => ("Withdrawn", false),
+        };
+        Ok(db(self.conn.execute(
+            "UPDATE decision_approvals SET hosted_permission_closed=?1
+             WHERE id=?2 AND operation_kind=?3 AND hosted_permission_closed IS NULL
+               AND (state='Approved' OR (?4=0 AND state='Pending'))",
+            params![state, approval.as_str(), OPERATION, only_approved],
+        ))? == 1)
+    }
     fn insert_human_decision(&mut self, a: &StoredHumanDecision) -> Result<(), StorageError> {
         if a.reviewed_proposal_revision < 1
             || a.at_ms < 0

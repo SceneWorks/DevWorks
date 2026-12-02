@@ -434,7 +434,16 @@ pub(super) fn partition(
         {
             continue;
         }
-        let owned = event_project.as_deref() == Some(project.0.as_str());
+        // A desktop user's ingress can be workspace-scoped. The native candidate selector
+        // binds this exact command event to its hosted reply operation and project session.
+        let hosted_reply = event_project.is_none()
+            && op == "sessions.append_message"
+            && operation.is_some()
+            && candidates.contains_key(&(
+                devworks_core::ports::storage::ProjectRecordKind::Events,
+                super::guard::key_digest(&serde_json::to_string(&[sequence]).expect("event key"))?,
+            ));
+        let owned = event_project.as_deref() == Some(project.0.as_str()) || hosted_reply;
         if !owned && !creator_snapshot(receipt, &op, project) {
             continue;
         }

@@ -241,6 +241,19 @@ fn plan_for_write(
     Ok(planned)
 }
 
+fn enables_hosted_delegation(plan: &Plan) -> bool {
+    crate::settings::catalog::HOSTED_DELEGATION_KEYS
+        .iter()
+        .any(|key| {
+            plan.changed.iter().any(|change| change.key == *key)
+                && plan
+                    .values
+                    .get(*key)
+                    .and_then(|value| value["value"].as_bool())
+                    == Some(true)
+        })
+}
+
 /// Appends the planned revision and its `SettingsRevisionSaved` history (with each changed
 /// key's adoption boundary, which the engine consumes at safe steps).
 fn commit(
@@ -251,6 +264,12 @@ fn commit(
     origin: Value,
 ) -> Result<ConfigRevision, StorageError> {
     let scope = &current.scope;
+    if enables_hosted_delegation(plan)
+        && !matches!(scope, ConfigScope::Project(project) if
+            ctx.hosted_delegation_scope_matches(project, current.revision))
+    {
+        return Err(StorageError::ScopeDenied);
+    }
     if origin["kind"] != "RoleInstruction" {
         use crate::services::evals::adoption::{self, Reader};
         for change in adoption::settings::changes(tx.configuration(), current, plan)? {
@@ -435,6 +454,9 @@ fn save(
     let blocking: Vec<&Issue> = planned.blocking().collect();
     if !blocking.is_empty() {
         return Err(plan_refusal(&blocking, &scope).into());
+    }
+    if enables_hosted_delegation(&planned) && !ctx.hosted_delegation_save_matches(input) {
+        return Err(denied("native_hosted_delegation_confirmation"));
     }
     let keys: Vec<&str> = input
         .entries
@@ -1421,6 +1443,21 @@ pub fn effective_setting(
     key: &str,
 ) -> Result<SettingEntry, Failure> {
     Ok(effective_entries(read, scope, &[key])?.remove(0))
+}
+
+pub(super) fn hosted_delegation(
+    read: &dyn ConfigurationRead,
+    project: &ProjectId,
+    key: &str,
+) -> Result<bool, Failure> {
+    Ok(
+        effective_entries(read, &ConfigScope::Project(project.clone()), &[key])?
+            .remove(0)
+            .value
+            .value
+            .0
+            == Value::Bool(true),
+    )
 }
 
 /// Snapshot of the repository's effective Auto-Merge setting and its scope revisions.

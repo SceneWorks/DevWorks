@@ -340,6 +340,8 @@ impl std::fmt::Debug for StartupAdmission {
 
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    /// A desktop-owned connector which qualifies the local executable and each project.
+    pub hosted_agents: Option<Arc<dyn crate::hosted_agent::HostedAgentConnector>>,
     pub managed_profiles:
         Option<Arc<dyn devworks_core::services::evals::managed_profile::ProfileStores>>,
     pub managed_worker: Option<Arc<crate::trials::build::BundledManagedWorker>>,
@@ -438,6 +440,7 @@ impl RuntimeConfig {
             desktop: None,
             managed_profiles: None,
             managed_worker: None,
+            hosted_agents: None,
             dispatcher: DispatcherConfig::new(owner),
             purge: None,
             workspace_archives: None,
@@ -1344,8 +1347,9 @@ async fn build(composition: Composition, core: CoreServices) -> Result<Engine, B
     } else {
         use_cases
     };
-    let workspace_replies = workspace_replies_enabled
-        .then(|| Arc::new(crate::workspace_reply::WorkspaceReplies::default()));
+    let workspace_replies = (workspace_replies_enabled
+        || (application.sessions.is_some() && config.hosted_agents.is_some()))
+    .then(|| Arc::new(crate::workspace_reply::WorkspaceReplies::default()));
     if let Some(worker) = &workspace_replies {
         consumers.push(worker.consumer());
     }
@@ -1943,6 +1947,10 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         runs: &composition.runs,
         knowledge: &composition.knowledge,
         application: &composition.application,
+        assignment_watchers: composition.config.process_tools.is_some(),
+        hosted_agents: composition.config.hosted_agents.clone().map(|host| {
+            host as Arc<dyn devworks_core::services::sessions::hosted::HostedAgentCatalog>
+        }),
         web: composition.web.as_ref(),
         packages: composition.packages.as_ref(),
     });
@@ -2246,6 +2254,8 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         indexing: index_supervisor.clone(),
         admitter: admitter.clone(),
         commits: turn_commits,
+        hosted_agents: config.hosted_agents.clone(),
+        hosted_chat_text: Default::default(),
     });
     if let Some(worker) = &workspace_replies {
         worker.bind(&turn);
@@ -3006,6 +3016,44 @@ impl Runtime {
         self.managed_assignments.as_ref()
     }
 
+    /// Models the configured external agent offers for this person's selected project chat.
+    pub fn hosted_chat_models(
+        &self,
+        ctx: &InvocationContext,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, StorageError> {
+        let store = self.turn.store();
+        let info = store.info();
+        if ctx.store_id() != &info.store_id
+            || ctx.restore_epoch().get() != info.restore_epoch
+            || ctx.principal_kind() != devworks_core::context::PrincipalKind::Human
+            || ctx.project_id().is_some_and(|p| p != project)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        devworks_core::ports::storage::read_snapshot(&**store, &Default::default(), |r| {
+            if r.actors().actor_kind(ctx.principal())? != Some(ctx.principal_kind())
+                || !r
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == devworks_core::ports::storage::ACTIVE)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(())
+        })?;
+        Ok(self
+            .turn
+            .hosted_agents
+            .as_ref()
+            .map(|h| {
+                h.offers(
+                    project,
+                    devworks_core::services::sessions::hosted::HostedAgentPurpose::Chat,
+                )
+            })
+            .unwrap_or_default())
+    }
     /// The handles agent turns run on.
     pub fn turn_engine(&self) -> &crate::turn_engine::TurnEngine {
         &self.turn
@@ -3667,6 +3715,34 @@ impl Runtime {
             ) = decoded.input
             && let Some(bound) = devworks_core::context::HostIngress::new(&*self.store)
                 .project_purge_context(ctx, &input)
+        {
+            return self.command(&bound, OPERATION, frame);
+        }
+        self.command(ctx, OPERATION, frame)
+    }
+
+    /// Only the native project settings save can confirm enabling a hosted agent for
+    /// delegation. The gateway still checks the usual project authority.
+    pub fn confirm_hosted_delegation_received(
+        &self,
+        ctx: &InvocationContext,
+        frame: &[u8],
+        received: ControlEpoch,
+    ) -> CommandOutcome {
+        const OPERATION: &str = "settings.save_revision";
+        if self.control_quiet_since(received)
+            && let Ok(decoded) = devworks_core::admission::decode(
+                devworks_core::admission::Selection {
+                    operation: OPERATION,
+                    mode: devworks_core::registry::Mode::Command,
+                },
+                frame,
+            )
+            && let devworks_core::operations::OperationInput::Settings(
+                devworks_core::operations::settings::Input::SaveRevision(input),
+            ) = decoded.input
+            && let Some(bound) = devworks_core::context::HostIngress::new(&*self.store)
+                .hosted_delegation_context(ctx, &input)
         {
             return self.command(&bound, OPERATION, frame);
         }

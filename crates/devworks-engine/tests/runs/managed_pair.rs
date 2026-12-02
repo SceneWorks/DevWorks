@@ -578,6 +578,7 @@ async fn qualify(directory: &Path, worker: bool, automatic: Option<AutomaticCase
                         tx,
                         &agent,
                         &devworks_core::operations::agents::DelegateInput {
+                            hosted_agent: None,
                             root_id: rid("root-i"),
                             expected_control_revision: Revision::new(control.revision).unwrap(),
                             task_ids: BoundedList(vec![id("root-i")]),

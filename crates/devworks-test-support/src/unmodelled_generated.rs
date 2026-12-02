@@ -37,6 +37,7 @@ use devworks_core::protocol::Revision;
 use devworks_core::protocol::RootId;
 use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::DocumentTransferState;
+use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::records::IndexRunRecord;
 use devworks_core::protocol::records::SchemaObject;
 use devworks_core::protocol::records::SchemaRelation;
@@ -877,6 +878,13 @@ impl DecisionRepository for Unmodelled {
         unmodelled()
     }
     fn put_approval(&mut self, _: &StoredApproval, _: Option<i64>) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn close_hosted_permission(
+        &mut self,
+        _: &Id,
+        _: HostedPermissionClose,
+    ) -> Result<bool, StorageError> {
         unmodelled()
     }
     fn insert_human_decision(&mut self, _: &StoredHumanDecision) -> Result<(), StorageError> {
@@ -4045,10 +4053,34 @@ impl SchemaRepository for Unmodelled {
     }
 }
 impl SessionRead for Unmodelled {
+    fn hosted_native_session(
+        &self,
+        _: &Id,
+    ) -> Result<Option<StoredHostedNativeSession>, StorageError> {
+        unmodelled()
+    }
+    fn hosted_turn_process(&self, _: &Id, _: &Id) -> Result<Option<Id>, StorageError> {
+        unmodelled()
+    }
+    fn hosted_turn_owner(&self, _: &Id, _: &Id) -> Result<Option<String>, StorageError> {
+        unmodelled()
+    }
+    fn hosted_turn_state(&self, _: &Id, _: &Id) -> Result<Option<HostedTurnState>, StorageError> {
+        unmodelled()
+    }
+    fn hosted_session_has_history(&self, _: &Id) -> Result<bool, StorageError> {
+        unmodelled()
+    }
+    fn latest_hosted_turn(&self, _: &Id) -> Result<Option<HostedTurnState>, StorageError> {
+        unmodelled()
+    }
     fn work_root(&self, _: &RootId) -> Result<Option<WorkRoot>, StorageError> {
         Ok(None)
     }
     fn session(&self, _: &Id) -> Result<Option<StoredSession>, StorageError> {
+        unmodelled()
+    }
+    fn hosted_agent(&self, _: &Id) -> Result<Option<HostedAgentSelection>, StorageError> {
         unmodelled()
     }
     fn session_repository_scope(&self, _: &Id) -> Result<Vec<Id>, StorageError> {
@@ -4218,10 +4250,35 @@ impl SessionRead for Unmodelled {
     }
 }
 impl SessionRepository for Unmodelled {
+    fn bind_hosted_native_session(
+        &mut self,
+        _: &Id,
+        _: &Id,
+        _: &StoredHostedNativeSession,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn start_hosted_turn(&mut self, _: &Id, _: &Id, _: &str) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn settle_hosted_turn(
+        &mut self,
+        _: &Id,
+        _: &Id,
+        _: HostedTurnState,
+    ) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn append_hosted_event(&mut self, _: &Id, _: &Id, _: &Value) -> Result<(), StorageError> {
+        unmodelled()
+    }
     fn touch_session_activity(&mut self, _: &Id, _: i64) -> Result<(), StorageError> {
         unmodelled()
     }
     fn insert_session(&mut self, _: &StoredSession) -> Result<(), StorageError> {
+        unmodelled()
+    }
+    fn bind_hosted_agent(&mut self, _: &Id, _: &HostedAgentSelection) -> Result<(), StorageError> {
         unmodelled()
     }
     fn update_session(&mut self, _: &StoredSession) -> Result<(), StorageError> {
