@@ -2,8 +2,8 @@ use super::*;
 use crate::process::stdio::OwnedStdio;
 use devworks_core::framing::MAX_FRAME_BYTES;
 use devworks_core::protocol::Id;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
 #[derive(Default)]
@@ -11,6 +11,7 @@ struct Authority {
     revoked: AtomicBool,
     unverified_cache: AtomicBool,
     holds_saved_session: bool,
+    funding: Mutex<Option<SubscriptionAccess>>,
 }
 impl SessionAuthority for Authority {
     fn current_generation(&self) -> Option<String> {
@@ -25,6 +26,15 @@ impl SessionAuthority for Authority {
     fn has_verified_personal_cache(&self, generation: &str) -> bool {
         !self.unverified_cache.load(Ordering::SeqCst)
             && self.current_generation().as_deref() == Some(generation)
+    }
+    fn subscription_access(&self, generation: &str, _session_id: &str) -> SubscriptionAccess {
+        if self.current_generation().as_deref() != Some(generation) {
+            return SubscriptionAccess::Unverified;
+        }
+        self.funding
+            .lock()
+            .unwrap()
+            .unwrap_or(SubscriptionAccess::VerifiedPaidPlan)
     }
     fn consume_personal_sign_in(&self, receipt: &Id, generation: &str) -> bool {
         receipt.as_str() == "human-sign-in"
@@ -396,6 +406,35 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":%s}}\n' "$id" '{result}'
     );
     assert!(selected.retained().is_none());
     selected.close().await.unwrap();
+
+    let owner = Arc::new(Authority::default());
+    let scoped = scoped_open(bind(&handshake), SessionOpen::default(), owner.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        scoped.info().personal_access,
+        PersonalAccess::VerifiedPersonalCache
+    );
+    for (funding, error) in [
+        (
+            SubscriptionAccess::Unverified,
+            RuntimeFault::SubscriptionUnverified,
+        ),
+        (SubscriptionAccess::QuotaLimited, RuntimeFault::QuotaLimited),
+        (
+            SubscriptionAccess::VerifiedPaidPlan,
+            RuntimeFault::ModelsUnavailable,
+        ),
+    ] {
+        *owner.funding.lock().unwrap() = Some(funding);
+        assert_eq!(
+            scoped
+                .prompt(vec![json!({"type":"text","text":"fixture"})])
+                .await,
+            Err(error)
+        );
+    }
+    scoped.close().await.unwrap();
     // A syntactically valid handle passed by an unrelated owner cannot reopen
     // history, even with the identical cwd, provider version and account label.
     let blocked = scoped_open(
@@ -547,8 +586,9 @@ exit 19
     assert!(supervisor.owned().is_empty());
 
     script.push_str(&step("initialize", "", cap));
-    script.push_str(&step("session/new","",json!({"sessionId":"s","configOptions":[
-        {"id":"model","type":"select","options":[{"value":"gemini-allowed"}],"currentValue":"gemini-allowed"}
+    let models = json!({"availableModels":[{"modelId":"gemini-allowed"}]});
+    script.push_str(&step("session/new","",json!({"sessionId":"s","models":models,"configOptions":[
+        {"id":"model","category":"model","type":"select","options":[{"value":"gemini-allowed"}],"currentValue":"gemini-allowed"}
     ]})));
     script.push_str(&step(
         "session/set_config_option",
@@ -591,7 +631,11 @@ case "$answer" in *'"optionId":"yes"'*) ;; *) exit 6 ;; esac"#;
     assert!(supervisor.owned().is_empty());
 
     let mut interrupted_script = step("initialize", "", advertised());
-    interrupted_script.push_str(&step("session/new", "", json!({"sessionId":"s"})));
+    interrupted_script.push_str(&step(
+        "session/new",
+        "",
+        json!({"sessionId":"s","models":models}),
+    ));
     interrupted_script.push_str(r#"read -r prompt || exit 2
 sleep 60 &
 printf '%s\n' '{"jsonrpc":"2.0","id":"pending","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"work"},"options":[{"optionId":"once","kind":"allow_once","name":"Allow"}]}}'

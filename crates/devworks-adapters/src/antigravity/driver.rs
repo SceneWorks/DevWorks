@@ -290,7 +290,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     let _ = reply.send(Err(RuntimeFault::InvalidInput));
                     return Ok(());
                 }
-                let params = json!({"sessionId":self.session_id(),"prompt":content});
+                let session_id = self.session_id();
+                let funding_fault = match self
+                    .authority
+                    .subscription_access(&self.generation, &session_id)
+                {
+                    SubscriptionAccess::QuotaLimited => Some(RuntimeFault::QuotaLimited),
+                    SubscriptionAccess::Unverified => Some(RuntimeFault::SubscriptionUnverified),
+                    SubscriptionAccess::VerifiedPaidPlan
+                        if !self.info.borrow().reports_models() =>
+                    {
+                        Some(RuntimeFault::ModelsUnavailable)
+                    }
+                    SubscriptionAccess::VerifiedPaidPlan => None,
+                };
+                if let Some(fault) = funding_fault {
+                    let _ = reply.send(Err(fault));
+                    return Ok(());
+                }
+                let params = json!({"sessionId":session_id,"prompt":content});
                 let id = match self.wire.request("session/prompt", params).await {
                     Ok(id) => id,
                     Err(RuntimeFault::InvalidInput) => {

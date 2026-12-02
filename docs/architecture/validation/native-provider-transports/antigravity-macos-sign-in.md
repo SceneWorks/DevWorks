@@ -16,12 +16,16 @@ The probe stages one copy of the installed CLI, matches its release digest, and 
 | Omit read access to the Antigravity installation-ID file | ACP initializes. Session creation fails when the language server attempts to open its installation ID. |
 | Omit the network server entitlement | ACP initializes. The language server's bind to `127.0.0.1:0` is denied. |
 | Restore native home lookup, grant read access to the installation-ID file and enable the network server entitlement | The unmodified CLI uses the existing native sign-in, creates a session with model options, and acknowledges its close. |
+| Keep the network server entitlement, remove the client entitlement and point to a denying loopback proxy | The signed CLI initialized and opened and closed a session without models. The proxy observed zero CONNECT requests. A separate run reported that the local proxy connection was denied by the OS. |
+| Restore the network client entitlement with the same denying proxy | The proxy received eight CONNECTs for an allowed Google authority. The signed CLI opened and closed a session without models. The proxy forwarded no requests and the CLI performed no inference. |
 
 App Sandbox sets the helper's home to its container. The helper restores the account's native home from the OS user record before spawning the CLI. This leaves filesystem authority with App Sandbox. The only native Antigravity file granted by entitlement is `.gemini/antigravity-cli/installation_id` relative to that user's home. The probe doesn't copy credentials or read their contents. [Apple sandbox file access](https://developer.apple.com/documentation/security/accessing-files-from-the-macos-app-sandbox) · [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp#authentication)
 
 ## DevWorks adapter and network policy
 
 The ACP adapter accepts stdio, worktree and the session authority from the same sealed launch. Native subprocess fixtures cover streaming, option selection, human decisions, cached session custody, stale approvals, cancellation and close. Revocation during session creation retains the possibility that the vendor already created a session.
+
+The owner must verify the current personal paid plan before the adapter submits a prompt. A cached personal identity and a successful ACP open can coexist with unknown plan access, a quota limit or a missing model list. The adapter gives each state an explicit refusal. The official `agy usage --json` command returned usage metadata for the existing unconfined native account, without a structured paid-plan field in the reported response. The qualification probes made no model request.
 
 The host-owned loopback proxy accepts only CONNECT requests for the exact configured Google endpoints on port 443 and refuses any DNS answer that includes a nonpublic address. Closing the proxy closes active tunnels. Its checks constrain the requested CONNECT name and the resolved peer. The proxy passes TLS through, so these checks do not establish the service in the encrypted request on a shared front end.
 

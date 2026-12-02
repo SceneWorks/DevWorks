@@ -11,9 +11,11 @@ import select
 import selectors
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -23,6 +25,11 @@ SHA256 = "3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d"
 GOOGLE_SIGNER = '=anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"'
 INSTALLATION_ID = "/.gemini/antigravity-cli/installation_id"  # dev-host: allow-path home-relative App Sandbox entitlement syntax
 FRAME_LIMIT = 1024 * 1024
+PROVIDER_AUTHORITIES = {
+    b"daily-cloudcode-pa.googleapis.com:443",
+    b"cloudcode-pa.googleapis.com:443",
+    b"oauth2.googleapis.com:443",
+}
 
 
 class CleanupUnverified(RuntimeError):
@@ -110,9 +117,10 @@ class Client:
         raise TimeoutError("ACP response expired")
 
 
-def sign(root, bundle, identity_file, listener):
-    entitlements = {"com.apple.security.app-sandbox": True,
-                    "com.apple.security.network.client": True}
+def sign(root, bundle, identity_file, listener, outbound):
+    entitlements = {"com.apple.security.app-sandbox": True}
+    if outbound:
+        entitlements["com.apple.security.network.client"] = True
     if listener:
         entitlements["com.apple.security.network.server"] = True
     if identity_file:
@@ -165,14 +173,16 @@ def stop_process(process):
         raise ValueError("The sandboxed helper did not exit cleanly")
 
 
-def test_scope(root, app, case, identity_file, listener):
+def test_scope(root, app, case, identity_file, listener, outbound=True, proxy=None):
     bundle, executable, binary, builder = app
     workspace = root / case
     workspace.mkdir()
     (workspace / "outside-link").symlink_to("../outside")
-    sign(root, bundle, identity_file, listener)
+    sign(root, bundle, identity_file, listener, outbound)
     bookmark = checked_run([builder, "bookmark", workspace]).stdout
     environment = {"PATH": os.defpath, "TERM": "dumb", "TMPDIR": str(workspace)}
+    if proxy:
+        environment.update(HTTPS_PROXY=proxy, HTTP_PROXY=proxy, NO_PROXY="127.0.0.1,localhost,::1")
     with tempfile.TemporaryFile(dir=root) as grant:
         grant.write(bookmark)
         grant.seek(0)
@@ -199,15 +209,60 @@ def test_scope(root, app, case, identity_file, listener):
             if error and error.get("code") == -32000:
                 return "native_sign_in_required"
             session = result["sessionId"]
-            if not session or not any(o.get("category") == "model" for o in result["configOptions"]):
-                raise ValueError("Authenticated session did not return model options")
+            if not session:
+                raise ValueError("Authenticated session did not return an ID")
+            models = any(o.get("category") == "model" and o.get("options")
+                         for o in result.get("configOptions", []))
+            models = models or bool((result.get("models") or {}).get("availableModels"))
             closed = client.response("session/close", {"sessionId": session})
             if "result" not in closed:
                 raise ValueError("Session close did not acknowledge")
-            return "cached_sign_in_and_close"
+            return "cached_sign_in_and_close" if models else "session_without_models"
         finally:
             client.reader.close()
             stop_process(process)
+
+
+class DeniedProxy(socketserver.TCPServer):
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), DeniedConnect)
+        self.connects = 0
+        self.provider_connects = 0
+
+
+class DeniedConnect(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(1)
+        try:
+            method, authority, _ = self.rfile.readline(2049).split()
+            if method == b"CONNECT":
+                self.server.connects += 1
+                self.server.provider_connects += authority in PROVIDER_AUTHORITIES
+            self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except (OSError, ValueError):
+            pass
+
+
+def network_controls(root, app):
+    # Both variants see the same denying proxy. No request is forwarded, and
+    # the receipt never records headers or unrecognized destination names.
+    with DeniedProxy() as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        proxy = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            no_client = test_scope(root, app, "no_client_proxy", True, True,
+                                   outbound=False, proxy=proxy)
+            no_client_connects = server.connects
+            client = test_scope(root, app, "client_proxy_denied", True, True, proxy=proxy)
+            if no_client_connects or not server.provider_connects:
+                raise ValueError("Unexpected native proxy reachability")
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)
+        return {"no_client_proxy": no_client, "client_proxy_denied": client,
+                "connects_without_client": no_client_connects,
+                "provider_connects_with_client": server.provider_connects}
 
 
 def main():
@@ -226,12 +281,16 @@ def main():
             ]
             report = {name: test_scope(root, app, name, identity, listener)
                       for name, identity, listener, _ in cases}
+            report.update(network_controls(root, app))
+            expected_network = {"no_client_proxy": "session_without_models",
+                                "client_proxy_denied": "session_without_models"}
     except CleanupUnverified:
         sys.exit("Antigravity sandbox probe could not verify process-group cleanup.")
     except (OSError, ValueError, KeyError, AttributeError, TimeoutError, subprocess.SubprocessError):
         sys.exit("Antigravity sandbox probe failed. Provider output was discarded.")
     print(json.dumps(report, indent=2))
-    if any(report[name] != expected for name, _, _, expected in cases):
+    if (any(report[name] != expected for name, _, _, expected in cases)
+            or any(report[name] != expected for name, expected in expected_network.items())):
         sys.exit("The native controls or cached sign-in did not match.")
 
 

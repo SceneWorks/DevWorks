@@ -23,6 +23,12 @@ pub trait SessionAuthority: Send + Sync {
     fn has_verified_personal_cache(&self, _generation: &str) -> bool {
         false
     }
+    /// The owner rechecks paid entitlement using provider evidence for this
+    /// account and active session. Opening a session or listing models is not
+    /// evidence of paid funding. The runtime handles the account's credit policy.
+    fn subscription_access(&self, _generation: &str, _session_id: &str) -> SubscriptionAccess {
+        SubscriptionAccess::Unverified
+    }
     /// Consume a human-initiated sign-in action scoped to this generation.
     fn consume_personal_sign_in(&self, _receipt: &Id, _generation: &str) -> bool {
         false
@@ -51,6 +57,13 @@ pub enum PersonalAccess {
     UnreportedCache,
     VerifiedPersonalCache,
     ExplicitPersonalSignIn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubscriptionAccess {
+    VerifiedPaidPlan,
+    QuotaLimited,
+    Unverified,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,6 +182,31 @@ impl SessionInfo {
             }
             _ => false,
         }
+    }
+
+    pub(super) fn reports_models(&self) -> bool {
+        self.models
+            .as_ref()
+            .and_then(|models| models["availableModels"].as_array())
+            .is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model["modelId"].as_str().is_some_and(identifier))
+            })
+            || self.config_options.iter().any(|option| {
+                option["category"] == "model"
+                    && option["type"] == "select"
+                    && option["options"].as_array().is_some_and(|choices| {
+                        let valid =
+                            |choice: &Value| choice["value"].as_str().is_some_and(identifier);
+                        choices.iter().any(|choice| {
+                            valid(choice)
+                                || choice["options"]
+                                    .as_array()
+                                    .is_some_and(|group| group.iter().any(valid))
+                        })
+                    })
+            })
     }
 }
 

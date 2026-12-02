@@ -24,6 +24,8 @@ pub enum RuntimeFault {
     PersonalLoginUnavailable,
     SignedOut,
     PersonalAccountUnverified,
+    SubscriptionUnverified,
+    ModelsUnavailable,
     QuotaLimited,
     ResourceUnavailable,
     ProviderError(i64),
@@ -90,6 +92,12 @@ impl RuntimeFault {
             }
             Self::PersonalAccountUnverified => {
                 "The native cache did not establish a personal Google account. Use Antigravity personal sign-in to enable prompts."
+            }
+            Self::SubscriptionUnverified => {
+                "Check paid-plan access in Antigravity. This session has no verified subscription funding."
+            }
+            Self::ModelsUnavailable => {
+                "Antigravity did not report any available models. Check its connection and account quota."
             }
             Self::SignedOut => "Sign in with a personal Google account through Antigravity.",
             Self::QuotaLimited => {
