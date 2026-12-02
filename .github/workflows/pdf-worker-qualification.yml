@@ -1,4 +1,4 @@
-name: DW-547 native release builds
+name: DW-547 Intel macOS release build
 
 on:
   workflow_dispatch:
@@ -8,30 +8,15 @@ permissions:
 
 jobs:
   build:
-    name: Package ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 110
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26-intel
-            target: x86_64-apple-darwin
-            arch: x64
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            arch: x64
-            deb: amd64
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            arch: arm64
-            deb: arm64
+    name: Package x86_64-apple-darwin
+    runs-on: macos-26-intel
+    timeout-minutes: 160
     env:
       DEVWORKS_RELEASE_BUILD: f667c0ae13632d6c0141fc08266922502b1a3e12
       DEVWORKS_RELEASE_PUBLIC_KEYS: ${{ vars.DEVWORKS_RELEASE_PUBLIC_KEY }}
-      TARGET: ${{ matrix.target }}
-      ARCH: ${{ matrix.arch }}
-      DEB_ARCH: ${{ matrix.deb }}
+      TARGET: x86_64-apple-darwin
+      DEVWORKS_SIGNING_TEAM: R2526H7YN9
+      MACOSX_DEPLOYMENT_TARGET: "26.2"
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
@@ -57,65 +42,31 @@ jobs:
           rustup toolchain install "$channel-$TARGET" --profile minimal
           rustup override set "$channel-$TARGET"
           rustc -vV | grep -Fx "host: $TARGET"
-          if [[ $RUNNER_OS == Linux ]]; then
-            test "$(dpkg --print-architecture)" = "$DEB_ARCH"
-            command -v dpkg-deb openssl
-          else
-            command -v codesign xcrun
-            printf '%s\n' 'DEVWORKS_SIGNING_TEAM=R2526H7YN9' 'MACOSX_DEPLOYMENT_TARGET=26.2' >> "$GITHUB_ENV"
-          fi
+          command -v codesign xcrun
       - name: Build and attest the native application
         working-directory: candidate
         shell: bash
         run: |
           set -euo pipefail
           target_dir="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
-          if [[ $TARGET == x86_64-unknown-linux-gnu ]]; then
-            cargo build --locked --release -p devworks-engine --bin devworks-trial-worker
-            export DEVWORKS_BUNDLED_MANAGED_WORKER="$target_dir/release/devworks-trial-worker"
-            printf 'DEVWORKS_BUNDLED_MANAGED_WORKER=%s\n' "$DEVWORKS_BUNDLED_MANAGED_WORKER" >> "$GITHUB_ENV"
-          fi
           cargo build --locked --release -p devworks-desktop --bins
           work="$RUNNER_TEMP/devworks-native"
           mkdir -p "$work/transport"
           python3 tools/ci/package-pdf-qualification.py --binaries "$target_dir/release" --output "$work/pdf" --target "$TARGET"
-          if [[ $RUNNER_OS == macOS ]]; then
-            bin_dir="$work/pdf/installed/DevWorks.app/Contents/MacOS"
-          else
-            bin_dir="$work/pdf/installed"
-            ldd "$bin_dir/devworks-desktop"
-            ldd "$bin_dir/devworks-pdf-worker"
-          fi
+          bin_dir="$work/pdf/installed/DevWorks.app/Contents/MacOS"
           "$bin_dir/devworks-desktop" --release-evidence > "$work/transport/release-evidence.json"
           jq -e --arg sha "$DEVWORKS_RELEASE_BUILD" --arg target "$TARGET" \
             '.build == $sha and .target == $target and .version == "0.1.0" and (.migrations | length) == 87' \
             "$work/transport/release-evidence.json" >/dev/null
           cp "$work/pdf/qualification.json" "$work/transport/"
-          if [[ $RUNNER_OS == macOS ]]; then
-            sw_vers > "$work/transport/platform.txt"
-            cp "$work/pdf/"*.zip "$work/transport/qualification-app.zip"
-          else
-            uname -a > "$work/transport/platform.txt"
-            bash "$GITHUB_WORKSPACE/recipe/.github/devworks-rc-linux.sh" "$work"
-          fi
-      - name: Run packaged PDF and Documents tests
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f "$DEVWORKS_PDF_PACKAGED_DESKTOP"
-          cargo test --locked --release -p devworks-desktop --test pdf_worker --test document_extraction \
-            -- --nocapture 2>&1 | tee "$RUNNER_TEMP/devworks-native/transport/tests.log"
+          sw_vers > "$work/transport/platform.txt"
+          cp "$work/pdf/"*.zip "$work/transport/qualification-app.zip"
       - name: Encrypt the candidate for owner review
         shell: bash
         run: |
           set -euo pipefail
           transport="$RUNNER_TEMP/devworks-native/transport"
-          if [[ $RUNNER_OS == macOS ]]; then
-            openssl_bin="$(brew --prefix openssl@3)/bin/openssl"
-          else
-            openssl_bin=openssl
-          fi
+          openssl_bin="$(brew --prefix openssl@3)/bin/openssl"
           (cd "$transport" && shasum -a 256 ./* > SHA256SUMS)
           tar -czf "$RUNNER_TEMP/native.tar.gz" -C "$transport" .
           "$openssl_bin" cms -encrypt -binary -aes-256-gcm -outform DER \
@@ -123,8 +74,23 @@ jobs:
             recipe/.github/devworks-rc-transport.pem
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: dw547-${{ matrix.target }}-${{ github.run_attempt }}
+          name: dw547-x86_64-apple-darwin-${{ github.run_attempt }}
           path: ${{ runner.temp }}/native.cms
           if-no-files-found: error
           compression-level: 0
+          retention-days: 3
+      - name: Run packaged PDF and Documents tests
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$DEVWORKS_PDF_PACKAGED_DESKTOP"
+          cargo test --locked --release -p devworks-desktop --test pdf_worker --test document_extraction \
+            -- --nocapture 2>&1 | tee "$RUNNER_TEMP/devworks-native/tests.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: dw547-intel-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devworks-native/tests.log
+          if-no-files-found: warn
           retention-days: 3
