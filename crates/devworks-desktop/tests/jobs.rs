@@ -1200,8 +1200,15 @@ fn a_failed_delivery_is_listed_retried_and_dismissed_from_the_deliveries_view() 
     click(&mut h, Role::Button, "Dismiss…");
     assert!(has_text(&h, "It is never delivered again"));
     click(&mut h, Role::Button, "Keep");
+    assert!(!has_text(&h, "It is never delivered again"));
     assert_eq!(seeded_entry(&engine, &delivery).state, QueueState::Failed);
-    click(&mut h, Role::Button, "Dismiss…");
+
+    // Use the row's accessibility action to reopen the dialog without
+    // relying on pointer hit testing.
+    let dismiss = h.get_by_role_and_label(Role::Button, "Dismiss…");
+    assert!(!dismiss.accesskit_node().is_disabled());
+    dismiss.click_accesskit();
+    settle(&mut h);
     h.get_by_role_and_label(Role::TextInput, "Reason").focus();
     h.step();
     h.get_by_role_and_label(Role::TextInput, "Reason")
