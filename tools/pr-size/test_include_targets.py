@@ -34,6 +34,13 @@ INDIRECT_INCLUDES = {
     'crates/devworks-core/build.rs': ['docs/help/catalog.json', 'docs/help/topics/'],
 }
 
+# Build scripts can supply generated binaries from outside the checkout. Match
+# the exact include expression and verify its build script still emits the path.
+BUILD_OUTPUT_INCLUDES = {
+    ('crates/devworks-desktop/src/build_evaluation.rs',
+     'env!("DEVWORKS_BUNDLED_MANAGED_WORKER")'): 'crates/devworks-desktop/build.rs',
+}
+
 MACRO = re.compile(r'\binclude_(?:str|bytes)!\s*\(')
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 ENV = re.compile(r'\benv!\s*\(\s*"[^"]*"\s*\)')
@@ -93,6 +100,13 @@ def include_targets():
             args = arguments(text, match.end() - 1)
             if 'OUT_DIR' in args:
                 continue  # build output, not a repository file
+            generator = BUILD_OUTPUT_INCLUDES.get((source, args.strip()))
+            if generator is not None:
+                variable = LITERAL.search(args).group(1)
+                with open(os.path.join(ROOT, generator), encoding='utf-8') as script:
+                    if f'cargo:rustc-env={variable}=' not in script.read():
+                        raise AssertionError(f'{generator} does not supply {variable}')
+                continue
             parts = LITERAL.findall(ENV.sub('', args))
             if not parts:
                 unresolved.append(source)
