@@ -256,6 +256,13 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
         }
         let mut ports=composition(&h,store.clone(),vec![]);
         ports.authority=Arc::new(NativeAuthority(store.clone(),h.clock()));
+        // Help publication advances the global commit sequence during the eval review's
+        // read/write fence. Exercise that fence without the unrelated startup publisher.
+        ports.use_cases.register(
+            "help.generate_capability_docs",
+            None,
+            Some(Arc::new(UnusedHelpGeneration)),
+        );
         let app=boot(ports).await.unwrap();
         app.evals().tick().await.unwrap();
         let project=ProjectId(id("project"));
