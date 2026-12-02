@@ -12,7 +12,7 @@ use devworks_core::ports::provider_http::{
 };
 use devworks_core::ports::storage::{
     ActivationFilter, ActivationOutcome, AssignmentPurpose, AssignmentState, Cancellation,
-    DiscoveredModel, StoredConnection, StoredRouteModel,
+    DiscoveredModel, StoredConnection, StoredRouteModel, WatchEventState,
 };
 use devworks_core::ports::storage::{
     ApplicationStore, ApprovalSourceFilter, ConfigScope, GitWorktreeLocation, ProcessPhase,
@@ -104,6 +104,7 @@ impl Fixture {
         let mut config = common::config(&data.0);
         config.providers = wire;
         config.connection_tick = None;
+        config.use_installed_antigravity = true;
         let engine = Engine::start(config).expect("boot the real desktop runtime");
         let app = engine.host().runtime();
         let person = engine.host().user().principal().clone();
@@ -434,7 +435,8 @@ impl StreamingHttp for AutoCoordinator {
             payload["model"], "devworks-auto-fixture",
             "the real child must not route through native inference"
         );
-        if payload.to_string().contains(HANDOFF) {
+        let input = payload.to_string();
+        if input.contains("Hosted result from session") && input.contains(HANDOFF) {
             self.received_handoff.store(true, Ordering::SeqCst);
         }
         let delegate = payload["tools"].as_array().and_then(|tools| {
@@ -656,6 +658,29 @@ fn live_devworks_auto_delegates_an_issue_and_receives_antigravity_handoff() {
                 .is_some_and(|text| text.contains(HANDOFF)))
             .count(),
         1
+    );
+    let parent = assignment
+        .parent_id
+        .as_ref()
+        .expect("native Auto owns hosted child");
+    let parent_session = fixture
+        .read(|s| s.runs().assignment(parent))
+        .unwrap()
+        .session_id;
+    let accepted = fixture.read(|s| {
+        s.watchers()
+            .watch_events(&parent_session, &[WatchEventState::Acknowledged], 32)
+    });
+    assert_eq!(
+        accepted
+            .iter()
+            .filter(|notice| {
+                let detail = notice.payload.to_string();
+                detail.contains("Hosted result from session") && detail.contains(HANDOFF)
+            })
+            .count(),
+        1,
+        "the parent consumed exactly one success handoff"
     );
     assert!(wire.delegated.load(Ordering::SeqCst));
     assert!(wire.received_handoff.load(Ordering::SeqCst));
