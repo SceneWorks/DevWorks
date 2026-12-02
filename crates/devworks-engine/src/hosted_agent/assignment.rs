@@ -2,15 +2,11 @@
 use super::*;
 use crate::runs::LaunchEnd;
 use devworks_core::ports::storage::{
-    ActivationOutcome, ActivationPhase, ActivationPurpose, AssignmentPurpose, AssignmentState,
-    DesiredExecution,
+    ActivationPhase, ActivationPurpose, AssignmentPurpose, AssignmentState, DesiredExecution,
 };
 use devworks_core::protocol::records::AgentRecord;
 use devworks_core::providers::context::ContentBlock;
-use devworks_core::services::runs::{
-    Target,
-    substrate::{ActivationFailure, DispatchRequest},
-};
+use devworks_core::services::runs::{Target, substrate::DispatchRequest};
 
 pub(super) fn current(
     tx: &mut dyn WriteTransaction,
@@ -77,9 +73,12 @@ pub(crate) async fn child(
         return Ok(None);
     };
     let Some(connector) = engine.hosted_agents.clone() else {
-        return Ok(Some(LaunchEnd::Failed(ActivationFailure::Deterministic(
+        return refuse_child(
+            engine,
+            ctx,
             "Hosted agent is unavailable for this assignment.".into(),
-        ))));
+        )
+        .await;
     };
     let prompt = {
         let app = engine.store().clone();
@@ -153,20 +152,5 @@ pub(crate) async fn child(
     })
     .await?;
     let end = drive(engine, owner, prepared, prompt, stop).await;
-    Ok(Some(match end {
-        HostedTurnEnd::Completed(_) => LaunchEnd::Finished {
-            outcome: ActivationOutcome::Completed,
-            detail: None,
-        },
-        HostedTurnEnd::Interrupted(detail) => LaunchEnd::Finished {
-            outcome: ActivationOutcome::Interrupted,
-            detail: Some(detail),
-        },
-        HostedTurnEnd::Unresolved(detail) => {
-            LaunchEnd::Failed(ActivationFailure::ReconciliationRequired(detail))
-        }
-        HostedTurnEnd::Refused(detail) => {
-            LaunchEnd::Failed(ActivationFailure::Deterministic(detail))
-        }
-    }))
+    Ok(Some(child_launch_end(end)))
 }

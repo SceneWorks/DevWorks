@@ -8,18 +8,20 @@ mod chat_view;
 pub use chat_view::{ChatPage, ChatState, ChatStop};
 
 use crate::providers::live::LiveTurns;
+use crate::runs::LaunchEnd;
 use crate::{store, turn_engine::TurnEngine};
 use devworks_core::context::{InvocationContext, PrincipalKind};
 use devworks_core::ports::IdKind;
 use devworks_core::ports::storage::{
-    ApplicationStore, HostedTurnState, StorageError, StoredHostedNativeSession, StoredSession,
-    WriteOptions, WriteTransaction,
+    ActivationOutcome, ActivationPurpose, ApplicationStore, AssignmentState, HostedTurnState,
+    StorageError, StoredHostedNativeSession, StoredSession, WriteOptions, WriteTransaction,
 };
 use devworks_core::protocol::provider::TranscriptBody;
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{AttemptId, Id};
 use devworks_core::services::approvals::hosted_permission;
-use devworks_core::services::runs::substrate::Admission;
+use devworks_core::services::runs::substrate::{ActivationFailure, Admission, DispatchRequest};
+use devworks_core::services::runs::{ControlService, Target, root_assignments};
 use devworks_core::services::sessions::{
     hosted::{HostedAgentCatalog, HostedAgentPurpose, require_offer},
     transcript::{BatchOutcome, SessionBatch, SessionWriter},
@@ -231,6 +233,7 @@ enum Begin {
         resume: bool,
         retained: Option<StoredHostedNativeSession>,
     },
+    Refused(String),
     Replayed,
     Held,
 }
@@ -250,15 +253,6 @@ fn begin(
         .project_id
         .as_ref()
         .ok_or(StorageError::ScopeDenied)?;
-    if purpose == HostedAgentPurpose::Delegation {
-        devworks_core::services::sessions::hosted::require_delegation_enabled(
-            tx.configuration(),
-            project,
-            &selection,
-        )
-        .map_err(|e| e.into_storage())?;
-    }
-    require_offer(Some(catalog), project, purpose, &selection).map_err(|e| e.into_storage())?;
     let digest = owner.permission_turn().owner_digest(&owner.ctx);
     if tx
         .sessions()
@@ -277,6 +271,33 @@ fn begin(
         Some(HostedTurnState::Started | HostedTurnState::Unresolved)
     ) {
         return Ok(Begin::Held);
+    }
+    let offer = || require_offer(Some(catalog), project, purpose, &selection);
+    if purpose == HostedAgentPurpose::Delegation {
+        use devworks_core::services::kernel::Failure;
+        let enabled = devworks_core::services::sessions::hosted::require_delegation_enabled(
+            tx.configuration(),
+            project,
+            &selection,
+        );
+        let refusal = match enabled {
+            Ok(()) => match offer() {
+                Ok(()) => None,
+                Err(Failure::Refused(_)) => {
+                    Some("The selected hosted agent or model is unavailable.")
+                }
+                Err(error) => return Err(error.into_storage()),
+            },
+            Err(Failure::Refused(_)) => Some("Hosted delegation is disabled for this project."),
+            Err(error) => return Err(error.into_storage()),
+        };
+        if let Some(detail) = refusal {
+            tx.sessions()
+                .start_hosted_turn(&session.id, &owner.turn, &digest)?;
+            return Ok(Begin::Refused(detail.into()));
+        }
+    } else {
+        offer().map_err(|error| error.into_storage())?;
     }
     let resume = tx.sessions().hosted_session_has_history(&session.id)?;
     let retained = tx.sessions().hosted_native_session(&session.id)?;
@@ -326,46 +347,48 @@ async fn drive(
     prompt: String,
     stop: watch::Receiver<bool>,
 ) -> HostedTurnEnd {
-    let (selection, resume, retained) = match prepared {
+    let stop_fence = stop.clone();
+    let end = match prepared {
         Begin::Replayed => return HostedTurnEnd::Completed(String::new()),
         Begin::Held => {
             return HostedTurnEnd::Unresolved(
                 "An earlier hosted turn requires reconciliation.".into(),
             );
         }
+        Begin::Refused(detail) => HostedTurnEnd::Refused(detail),
         Begin::Launch {
             selection,
             resume,
             retained,
-        } => (selection, resume, retained),
-    };
-    let connector = engine
-        .hosted_agents
-        .as_ref()
-        .expect("admission used this connector");
-    let turn = HostedTurn {
-        native_session_id: native_uuid("hosted-session", &owner.ctx, owner.session()),
-        native_message_id: native_uuid("hosted-turn", &owner.ctx, &owner.turn),
-        retained_native_session: retained,
-        id: owner.turn.clone(),
-        selection,
-        prompt,
-        resume,
-        events: HostedTurnEvents {
-            store: engine.store().clone(),
-            owner: owner.clone(),
-            live_text: owner
-                .admission
-                .is_none()
-                .then(|| engine.hosted_chat_text.clone()),
-        },
+        } => {
+            let connector = engine
+                .hosted_agents
+                .as_ref()
+                .expect("admission used this connector");
+            let turn = HostedTurn {
+                native_session_id: native_uuid("hosted-session", &owner.ctx, owner.session()),
+                native_message_id: native_uuid("hosted-turn", &owner.ctx, &owner.turn),
+                retained_native_session: retained,
+                id: owner.turn.clone(),
+                selection,
+                prompt,
+                resume,
+                events: HostedTurnEvents {
+                    store: engine.store().clone(),
+                    owner: owner.clone(),
+                    live_text: owner
+                        .admission
+                        .is_none()
+                        .then(|| engine.hosted_chat_text.clone()),
+                },
+            };
+            connector.run(owner.ctx.clone(), turn, stop).await
+        }
     };
     let chat_preview = owner
         .admission
         .is_none()
         .then(|| (owner.session().clone(), AttemptId(owner.turn.clone())));
-    let stop_fence = stop.clone();
-    let end = connector.run(owner.ctx.clone(), turn, stop).await;
     let controls = engine.runs().service().clone();
     let result = store::write(engine.store(), WriteOptions::observed(), move |tx| {
         // A verified stop proves process settlement, but does not establish that the CLI
@@ -396,7 +419,7 @@ async fn drive(
                         HostedTurnEnd::Interrupted(detail),
                     ),
                     HostedTurnEnd::Refused(detail) => {
-                        (HostedTurnState::Refused, HostedTurnEnd::Refused(detail))
+                        (HostedTurnState::Refused, HostedTurnEnd::Interrupted(detail))
                     }
                     _ => (
                         HostedTurnState::Unresolved,
@@ -418,10 +441,12 @@ async fn drive(
         };
         let cancelled = *stop_fence.borrow()
             || (owner.admission.is_none() && stop_requested(tx.queue(), &session.id, &owner.turn)?);
-        let end = if cancelled && matches!(&end, HostedTurnEnd::Completed(_)) {
-            HostedTurnEnd::Unresolved("Completion arrived after stop.".into())
-        } else {
-            end
+        let end = match end {
+            HostedTurnEnd::Completed(_) if cancelled => {
+                HostedTurnEnd::Unresolved("Completion arrived after stop.".into())
+            }
+            HostedTurnEnd::Refused(detail) if cancelled => HostedTurnEnd::Interrupted(detail),
+            end => end,
         };
         let state = match &end {
             HostedTurnEnd::Completed(text) => {
@@ -467,26 +492,19 @@ async fn drive(
                         return Ok((HostedTurnEnd::Unresolved(reason), None));
                     }
                 }
-                let batch = batch_of(
-                    &session.id,
-                    tx.new_id(IdKind::TranscriptBatch),
-                    session.context_epoch,
-                    session.next_sequence,
-                    vec![TranscriptBody::AssistantAttempt {
-                        request_id: owner.turn.clone(),
-                        attempt_id: AttemptId(owner.turn.clone()),
-                        visible_text: text.clone(),
-                        interrupted: false,
-                    }],
-                    || tx.new_id(IdKind::TranscriptEntry),
-                );
-                match SessionWriter::append_in(tx, &owner.ctx, &SessionBatch::entries(batch))? {
-                    BatchOutcome::Accepted(_) => {}
-                    _ => return Err(invalid("hosted transcript append refused")),
+                append_result(tx, &owner, &session, text.clone())?;
+                if owner.admission.is_some() {
+                    settle_assignment(tx, &controls, &owner, AssignmentState::Completed)?;
                 }
                 HostedTurnState::Completed
             }
-            HostedTurnEnd::Refused(_) => HostedTurnState::Refused,
+            HostedTurnEnd::Refused(detail) => {
+                if owner.admission.is_some() {
+                    append_result(tx, &owner, &session, store::bounded(detail))?;
+                    settle_assignment(tx, &controls, &owner, AssignmentState::Failed)?;
+                }
+                HostedTurnState::Refused
+            }
             HostedTurnEnd::Interrupted(_) => HostedTurnState::Interrupted,
             HostedTurnEnd::Unresolved(_) => HostedTurnState::Unresolved,
         };
@@ -507,4 +525,132 @@ async fn drive(
     result.map(|(end, _)| end).unwrap_or_else(|error| {
         HostedTurnEnd::Unresolved(format!("Hosted result needs reconciliation: {error}"))
     })
+}
+
+fn append_result(
+    tx: &mut dyn WriteTransaction,
+    owner: &Owner,
+    session: &StoredSession,
+    text: String,
+) -> Result<(), StorageError> {
+    let batch = batch_of(
+        &session.id,
+        tx.new_id(IdKind::TranscriptBatch),
+        session.context_epoch,
+        session.next_sequence,
+        vec![TranscriptBody::AssistantAttempt {
+            request_id: owner.turn.clone(),
+            attempt_id: AttemptId(owner.turn.clone()),
+            visible_text: text,
+            interrupted: false,
+        }],
+        || tx.new_id(IdKind::TranscriptEntry),
+    );
+    match SessionWriter::append_in(tx, &owner.ctx, &SessionBatch::entries(batch))? {
+        BatchOutcome::Accepted(_) => Ok(()),
+        _ => Err(invalid("hosted transcript append refused")),
+    }
+}
+
+fn settle_assignment(
+    tx: &mut dyn WriteTransaction,
+    controls: &ControlService,
+    owner: &Owner,
+    state: AssignmentState,
+) -> Result<(), StorageError> {
+    // owner.current checked the exact active child and generation in this transaction.
+    let id = owner.ctx.assignment_id().ok_or(StorageError::ScopeDenied)?;
+    let assignment = tx.runs().assignment(id)?.ok_or(StorageError::ScopeDenied)?;
+    if root_assignments(tx.runs(), &assignment.root_id, true)?
+        .iter()
+        .any(|other| other.parent_id.as_ref() == Some(id))
+    {
+        return Err(invalid("a hosted child has live DevWorks descendants"));
+    }
+    let actor = tx.store().host_actor.clone();
+    controls
+        .set_assignment_state(tx, &actor, id, assignment.revision, state, None)?
+        .map_err(|fence| invalid(format!("Hosted child settlement fenced: {fence:?}")))?;
+    Ok(())
+}
+
+fn child_launch_end(end: HostedTurnEnd) -> LaunchEnd {
+    match end {
+        HostedTurnEnd::Completed(_) => LaunchEnd::Finished {
+            outcome: ActivationOutcome::Completed,
+            detail: None,
+        },
+        HostedTurnEnd::Refused(detail) => LaunchEnd::Finished {
+            // The hosted launch settled normally. Its durable assignment and watcher report
+            // failure to the coordinator, which still owns the overall run.
+            outcome: ActivationOutcome::Completed,
+            detail: Some(detail),
+        },
+        HostedTurnEnd::Interrupted(detail) => LaunchEnd::Finished {
+            outcome: ActivationOutcome::Interrupted,
+            detail: Some(detail),
+        },
+        HostedTurnEnd::Unresolved(detail) => {
+            LaunchEnd::Failed(ActivationFailure::ReconciliationRequired(detail))
+        }
+    }
+}
+
+/// Settle a known refusal before rendering a prompt or starting the connector. A durable
+/// intent from an earlier attempt is kept for reconciliation rather than overwritten.
+async fn refuse_child(
+    engine: &TurnEngine,
+    context: &InvocationContext,
+    detail: String,
+) -> Result<Option<LaunchEnd>, StorageError> {
+    let ctx = context.clone();
+    let controls = engine.runs().service().clone();
+    let end = store::write(engine.store(), WriteOptions::host_state(), move |tx| {
+        let assignment = ctx
+            .assignment_id()
+            .ok_or(StorageError::ScopeDenied)?
+            .clone();
+        let root = ctx.root_id().ok_or(StorageError::ScopeDenied)?.clone();
+        let (execution, owner_epoch) = ctx.activation().ok_or(StorageError::ScopeDenied)?;
+        let admission = controls
+            .begin_dispatch(
+                tx,
+                &DispatchRequest {
+                    root,
+                    execution_id: execution.clone(),
+                    owner_epoch,
+                    target: Target::Assignment(assignment.clone()),
+                    purpose: ActivationPurpose::Implementation,
+                },
+            )?
+            .map_err(|fence| invalid(format!("Hosted child refusal fenced: {fence:?}")))?;
+        let owner = Owner {
+            ctx,
+            turn: assignment.0,
+            admission: Some(admission),
+        };
+        let session = owner.current(tx)?;
+        if tx.sessions().hosted_agent(&session.id)?.is_none() {
+            return Err(StorageError::ScopeDenied);
+        }
+        if tx
+            .sessions()
+            .hosted_turn_state(&session.id, &owner.turn)?
+            .is_some()
+        {
+            return Ok(HostedTurnEnd::Unresolved(
+                "An earlier hosted turn requires reconciliation.".into(),
+            ));
+        }
+        let digest = owner.permission_turn().owner_digest(&owner.ctx);
+        tx.sessions()
+            .start_hosted_turn(&session.id, &owner.turn, &digest)?;
+        append_result(tx, &owner, &session, store::bounded(&detail))?;
+        settle_assignment(tx, &controls, &owner, AssignmentState::Failed)?;
+        tx.sessions()
+            .settle_hosted_turn(&session.id, &owner.turn, HostedTurnState::Refused)?;
+        Ok(HostedTurnEnd::Refused(detail))
+    })
+    .await?;
+    Ok(Some(child_launch_end(end)))
 }

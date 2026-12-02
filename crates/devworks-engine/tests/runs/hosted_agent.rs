@@ -24,6 +24,7 @@ struct ScriptedAgent {
     second_checkout_qualified: std::sync::atomic::AtomicBool,
     lose_process: bool,
     interrupt_before_prompt: bool,
+    refuse_child: bool,
     finish_child: Option<Arc<tokio::sync::Notify>>,
 }
 impl ScriptedAgent {
@@ -90,9 +91,16 @@ impl HostedAgentConnector for ScriptedAgent {
         let antigravity = self.antigravity;
         let lose_process = self.lose_process;
         let interrupt_before_prompt = self.interrupt_before_prompt;
+        let refuse_child = self.refuse_child;
         Box::pin(async move {
             if interrupt_before_prompt {
                 return HostedTurnEnd::Interrupted("Verified stop before prompt admission.".into());
+            }
+            if refuse_child {
+                if let Some(finish) = finish_child {
+                    finish.notified().await;
+                }
+                return HostedTurnEnd::Refused(REFUSAL.into());
             }
             if antigravity {
                 let binding = json!({"fixture":"same host scope"});
@@ -309,7 +317,7 @@ impl StreamingHttp for DelegatingWire {
             return self.auto.open(request, limits, cancel);
         }
         let content = payload.to_string();
-        if content.contains("The scoped assignment is verified.") {
+        if content.contains("The scoped assignment is verified.") || content.contains(REFUSAL) {
             self.resumed.store(true, Ordering::SeqCst);
         }
         let delegate = payload["tools"].as_array().and_then(|tools| {
@@ -345,21 +353,42 @@ impl StreamingHttp for DelegatingWire {
 
 #[test]
 fn hosted_agent_native_auto_delegates_whole_issue_and_resumes_from_child_watcher() {
-    verify_scoped_native_delegation(false);
+    verify_scoped_native_delegation(false, ChildEnd::Success);
 }
 
 #[test]
 fn hosted_agent_native_auto_delegates_to_antigravity_and_receives_one_handoff() {
-    verify_scoped_native_delegation(true);
+    verify_scoped_native_delegation(true, ChildEnd::Success);
 }
 
-fn verify_scoped_native_delegation(antigravity: bool) {
+const REFUSAL: &str = "Subscription access could not be verified before dispatch.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildEnd {
+    Success,
+    Refusal,
+    SettlementFailure,
+}
+
+#[test]
+fn hosted_agent_preprompt_refusal_reaches_native_parent_as_one_failed_child() {
+    verify_scoped_native_delegation(true, ChildEnd::Refusal);
+}
+
+#[test]
+fn hosted_agent_child_settlement_failure_rolls_back_result_and_keeps_reconciliation_hold() {
+    verify_scoped_native_delegation(true, ChildEnd::SettlementFailure);
+}
+
+fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
+    use devworks_core::ports::storage::{HostedTurnState, WatchEventState};
     let _case = native_runtime_case();
     let f = Fx::new();
     auto_routing::seed_auto(&f, true);
     let finish = Arc::new(tokio::sync::Notify::new());
     let agent = Arc::new(ScriptedAgent {
         antigravity,
+        refuse_child: end == ChildEnd::Refusal,
         finish_child: Some(finish.clone()),
         ..Default::default()
     });
@@ -467,6 +496,15 @@ fn verify_scoped_native_delegation(antigravity: bool) {
                     "taskIds":[],"roleId":"worker","instruction":"Repeat the same scoped issue."}
         });
         let decision = app.command(&parent, "agents.delegate", duplicate.to_string().as_bytes()).unwrap();
+        if end == ChildEnd::SettlementFailure {
+            let db = rusqlite::Connection::open(f.h.root.join("workspace.sqlite")).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            // Simulate the new settlement transaction failing after the result was accepted
+            // and journaled, at the assignment update that previously committed separately.
+            db.execute_batch("CREATE TRIGGER decoded_child_settlement_failure BEFORE UPDATE OF state ON assignments
+                WHEN OLD.parent_id IS NOT NULL AND NEW.state='Completed'
+                BEGIN SELECT RAISE(ABORT, 'fixture interrupted hosted settlement'); END;").unwrap();
+        }
         finish.notify_one();
         assert!(
             matches!(decision, CommandReply::Recorded{ref receipt,..} if
@@ -485,20 +523,38 @@ fn verify_scoped_native_delegation(antigravity: bool) {
         })
         .await;
         let finished = timeout.unwrap_or_else(|_| panic!("hosted root did not finish; calls={:?}", agent.calls.lock().unwrap()));
-        assert_eq!(finished.outcome, Some(ActivationOutcome::Completed), "{finished:?}");
-        assert!(wire.resumed.load(Ordering::SeqCst), "native coordinator did not receive the watch result");
         let assignments = read(&*f.store, |r| devworks_core::services::runs::root_assignments(r.runs(), &root, false));
         let child = assignments.iter().find(|a| a.purpose == AssignmentPurpose::Child).unwrap();
+        let parent = assignments.iter().find(|a| a.purpose == AssignmentPurpose::Primary).unwrap();
+        let transcript = read(&*f.store, |r| r.sessions().entries(&child.session_id, 0, 10));
+        let terminal = read(&*f.store, |r| r.sessions().hosted_turn_state(&child.session_id, &child.id.0));
+        if end == ChildEnd::SettlementFailure {
+            assert_eq!(finished.outcome, Some(ActivationOutcome::Interrupted), "{finished:?}");
+            assert!(f.holds("root-i").iter().any(|hold| hold.cause == HoldCause::Reconciliation));
+            assert_eq!(terminal, Some(HostedTurnState::Started));
+            assert!(transcript.iter().all(|e| e.kind != "AssistantAttempt"));
+            assert!(!wire.resumed.load(Ordering::SeqCst));
+            assert_eq!(agent.calls.lock().unwrap().len(), 1);
+            app.shutdown().await;
+            return;
+        }
+        assert_eq!(finished.outcome, Some(ActivationOutcome::Completed), "{finished:?}");
+        assert!(wire.resumed.load(Ordering::SeqCst), "native coordinator did not receive the watch result");
+        let events = read(&*f.store, |r| r.watchers().watch_events(&parent.session_id,
+            &[WatchEventState::Pending, WatchEventState::Delivered, WatchEventState::Acknowledged], 10));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, WatchEventState::Acknowledged);
         assert_eq!(child.work_id, root);
-        assert_eq!(child.state, AssignmentState::Completed);
+        assert_eq!(child.state, if end == ChildEnd::Refusal { AssignmentState::Failed } else { AssignmentState::Completed });
+        assert_eq!(terminal, Some(if end == ChildEnd::Refusal { HostedTurnState::Refused } else { HostedTurnState::Completed }));
         assert!(child.parent_id.is_some());
         let retained = read(&*f.store, |r| r.sessions().hosted_native_session(&child.session_id));
         assert_eq!(
             retained.as_ref().map(|s| s.session_id.as_str()),
-            antigravity.then_some("agy-assigned-fixture-id")
+            (antigravity && end == ChildEnd::Success).then_some("agy-assigned-fixture-id")
         );
-        let transcript = read(&*f.store, |r| r.sessions().entries(&child.session_id, 0, 10));
-        assert_eq!(transcript.iter().filter(|e| e.body["visibleText"] == "The scoped assignment is verified.").count(), 1);
+        let report = if end == ChildEnd::Refusal { REFUSAL } else { "The scoped assignment is verified." };
+        assert_eq!(transcript.iter().filter(|e| e.body["visibleText"] == report).count(), 1);
         {
             let calls = agent.calls.lock().unwrap();
             assert_eq!(calls.len(), 1);

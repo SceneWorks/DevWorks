@@ -147,8 +147,10 @@ fn assignment_detail(
         child.id.0.as_str(),
         child.revision
     );
-    if child.state == AssignmentState::Completed
-        && tx.sessions().hosted_agent(&child.session_id)?.is_some()
+    if matches!(
+        child.state,
+        AssignmentState::Completed | AssignmentState::Failed
+    ) && tx.sessions().hosted_agent(&child.session_id)?.is_some()
     {
         let session = tx
             .sessions()
@@ -164,8 +166,13 @@ fn assignment_detail(
                 .get("visibleText")
                 .and_then(serde_json::Value::as_str)
         {
+            let outcome = if child.state == AssignmentState::Completed {
+                "result"
+            } else {
+                "refusal"
+            };
             detail.push_str(&format!(
-                " Hosted result from session {}: ",
+                " Hosted {outcome} from session {}: ",
                 session.id.as_str()
             ));
             detail.extend(text.chars().take(1024));

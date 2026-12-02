@@ -174,11 +174,41 @@ impl AgentLauncher {
             }
             let assignment_id = child.assignment_id.clone();
             let current = store::read(&store, move |snapshot| {
-                snapshot.runs().assignment(&assignment_id)
+                use devworks_core::ports::storage::HostedTurnState;
+                let assignment = snapshot.runs().assignment(&assignment_id)?;
+                let terminal = match assignment.as_ref().map(|assignment| assignment.state) {
+                    Some(AssignmentState::Completed) => Some(HostedTurnState::Completed),
+                    Some(AssignmentState::Failed) => Some(HostedTurnState::Refused),
+                    _ => None,
+                };
+                let settled = if let (Some(assignment), Some(terminal)) = (&assignment, terminal) {
+                    snapshot
+                        .sessions()
+                        .hosted_turn_state(&assignment.session_id, &assignment_id.0)?
+                        == Some(terminal)
+                } else {
+                    false
+                };
+                Ok((assignment, settled))
             })
             .await;
             match current {
-                Ok(Some(assignment))
+                Ok((Some(assignment), true))
+                    if assignment.root_id == child.root_id
+                        && assignment.execution_id.as_ref() == Some(&activation_id)
+                        && assignment.generation == generation
+                        && matches!(
+                            &end,
+                            LaunchEnd::Finished {
+                                outcome: ActivationOutcome::Completed,
+                                ..
+                            }
+                        ) =>
+                {
+                    // Hosted outcomes commit their child state with their transcript.
+                    return ChildLaunch::End(end);
+                }
+                Ok((Some(assignment), _))
                     if assignment.root_id == child.root_id
                         && assignment.execution_id.as_ref() == Some(&activation_id)
                         && assignment.generation == generation
