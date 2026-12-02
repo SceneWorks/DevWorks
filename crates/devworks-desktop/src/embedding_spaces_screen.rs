@@ -13,7 +13,6 @@ use eframe::egui::{self, Ui};
 
 #[derive(Default)]
 pub struct EmbeddingSpacesPanel {
-    pub open: bool,
     /// The page of embedding spaces shown: one page object (with the selection it carries) that
     /// each read replaces, so a later page never mixes with an earlier one.
     pub spaces: Paged<EmbeddingSpacePage>,
@@ -94,19 +93,7 @@ impl EmbeddingSpacesPanel {
         idle: bool,
         actions: &mut Vec<ConnectionAction>,
     ) {
-        ui.separator();
-        ui.heading("Embedding spaces");
-        if !self.open {
-            if widgets::secondary_button(ui, "Configure embedding spaces").clicked() {
-                actions.push(ConnectionAction::EmbeddingSetup);
-            }
-            return;
-        }
-        if widgets::secondary_button(ui, "Hide embedding spaces").clicked() {
-            self.open = false;
-            return;
-        }
-
+        widgets::section_title(ui, "Embedding spaces", "");
         ui.label(
             "Choose an exact embedding connection, model and vector shape. Nothing \
             is selected automatically.",

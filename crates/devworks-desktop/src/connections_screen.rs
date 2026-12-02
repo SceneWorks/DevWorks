@@ -1,5 +1,5 @@
-//! Settings → Provider connections (ROUTE-09, ROUTE-10, ROUTE-18, SEC-01; DW-18): the native
-//! controls for Codex and Claude subscriptions, Anthropic/OpenRouter/OpenAI API keys, OpenAI-
+//! Settings → Provider connections, Models, and Embeddings & decisions (ROUTE-09, ROUTE-10,
+//! ROUTE-18, SEC-01; DW-18): the native controls for Codex and Claude subscriptions, Anthropic/OpenRouter/OpenAI API keys, OpenAI-
 //! compatible endpoints (Ollama, LM Studio), embedding and SystemOne endpoints, plus the
 //! conversational catalog's context windows and connection bindings.
 //!
@@ -37,16 +37,28 @@ pub const COST_TIERS: [&str; 6] = ["", "low", "medium", "high", "xhigh", "max"];
 /// The accessible label of the session-only fallback button.
 pub const SESSION_ONLY_LABEL: &str = "Keep credentials for this session only";
 
+/// The part of the panel a Settings page shows. All parts share one set of records and drafts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectionsView {
+    /// The connections, and adding one.
+    Connections,
+    /// The conversational catalog, and adding a model by hand.
+    Models,
+    /// Embedding spaces and SystemOne decision models.
+    Embeddings,
+}
+
 /// What the panel asks the shell to do.
 #[derive(Clone, Debug)]
 pub enum ConnectionAction {
+    /// Show the Models page.
+    ShowModels,
     /// Reload connections and the catalog.
     Reload,
     /// Reads one bounded embedding-space status page.
     EmbeddingSpaces {
         cursor: Option<String>,
     },
-    EmbeddingSetup,
     EmbeddingPrice(String),
     Decide(Box<devworks_core::operations::router::DecideInput>),
     DecisionCompletion(devworks_core::protocol::OperationId),
@@ -289,6 +301,11 @@ pub struct ConnectionsPanel {
     models: BTreeMap<String, ModelEdit>,
     /// The stored values each draft started from (a draft equal to its base is untouched).
     model_bases: BTreeMap<String, ModelEdit>,
+    /// Connections and models whose details the user showed or hid.
+    rows: BTreeMap<String, bool>,
+    /// The kind whose form is open, as an index into [`PROFILES`], and the kind the form's text
+    /// was typed for.
+    adding: Option<usize>,
     add_profile: usize,
     add_name: String,
     add_endpoint: String,
@@ -333,6 +350,69 @@ fn lifecycle_text(l: &str) -> &'static str {
         _ => "Not connected",
     }
 }
+/// The one state a connection's row shows, the most pressing first.
+fn connection_status(r: &ConnectionRecord) -> (&'static str, Tone) {
+    let lifecycle = r.lifecycle.as_ref().map(wire_name).unwrap_or_default();
+    if r.enabled == Some(false) {
+        ("Turned off", Tone::Neutral)
+    } else if lifecycle == "Connected" && r.healthy == Some(false) {
+        ("Test failed", Tone::Bad)
+    } else {
+        (lifecycle_text(&lifecycle), lifecycle_tone(&lifecycle))
+    }
+}
+/// Roughly how long `ms` is, in the largest unit that keeps it above one.
+fn about(ms: i64) -> String {
+    let minutes = (ms + 59_999) / 60_000;
+    let (n, unit) = match minutes {
+        ..120 => (minutes, "minute"),
+        120..2880 => ((minutes + 30) / 60, "hour"),
+        _ => ((minutes + 720) / 1440, "day"),
+    };
+    format!("about {n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+/// `272000` as `272,000`.
+fn grouped(digits: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+/// The kinds of connection, in the order and groups they are offered.
+const KINDS: [(&str, &[&str]); 3] = [
+    (
+        "Add a subscription",
+        &["CodexSubscriptionResponses", "ClaudeSubscriptionMessages"],
+    ),
+    (
+        "Add an API key",
+        &["AnthropicMessages", "OpenAiResponses", "OpenRouterChat"],
+    ),
+    (
+        "Add your own endpoint",
+        &["CompatibleChat", "Embedding", "SystemOne"],
+    ),
+];
+fn kind_caption(profile: &str) -> &'static str {
+    match profile {
+        "CodexSubscriptionResponses" => "Your ChatGPT plan. You sign in with a device code.",
+        "ClaudeSubscriptionMessages" => {
+            "Your Claude plan. Anthropic does not support this for other apps."
+        }
+        "AnthropicMessages" => "Billed separately from a Claude plan.",
+        "OpenAiResponses" => "Billed separately from a ChatGPT plan.",
+        "OpenRouterChat" => "Many providers through one key.",
+        "CompatibleChat" => "Ollama, LM Studio or another compatible server.",
+        "Embedding" => "For search indexes.",
+        "SystemOne" => "For decision models.",
+        _ => "",
+    }
+}
+
 fn ago(now_ms: i64, at: i64) -> String {
     let s = ((now_ms - at) / 1000).max(0);
     match s {
@@ -519,31 +599,22 @@ impl ConnectionsPanel {
             .retain(|k, _| models.iter().any(|m| m.id.as_str() == k));
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, now_ms: i64, actions: &mut Vec<ConnectionAction>) {
-        ui.horizontal(|ui| {
-            if widgets::secondary_button(ui, "Reload").clicked() {
-                actions.push(ConnectionAction::Reload);
-            }
-            if let Some(s) = &self.secret_store {
-                let text = if s.session_only {
-                    format!("Credentials: {} (this session only)", s.name)
-                } else {
-                    format!("Credentials: {}", s.name)
-                };
-                chip(
-                    ui,
-                    text,
-                    if s.session_only {
-                        Tone::Attention
-                    } else {
-                        Tone::Neutral
-                    },
-                );
-            }
-            for (_, b) in &self.busy {
-                chip(ui, format!("{b}…"), Tone::Accent);
-            }
-        });
+    /// Draws one part of the panel in the caller's scroll area, after what concerns all of them:
+    /// work in progress, the last outcome and the secret store.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        view: ConnectionsView,
+        now_ms: i64,
+        actions: &mut Vec<ConnectionAction>,
+    ) {
+        if !self.busy.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (_, b) in &self.busy {
+                    chip(ui, format!("{b}…"), Tone::Accent);
+                }
+            });
+        }
         if let Some((tone, text)) = &self.message {
             chip(ui, text.clone(), *tone);
         }
@@ -573,85 +644,161 @@ impl ConnectionsPanel {
                 Tone::Bad,
             );
         }
-        let mut scroll_actions = Vec::new();
-        egui::ScrollArea::both()
-            .id_salt("connections-scroll")
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                // Keep the page's usual wrapping width while allowing the table to overflow.
-                ui.set_max_width(viewport.width());
-                if !self.connections.loaded {
-                    widgets::caption(ui, "Loading provider connections…");
-                } else if self.connections.items.is_empty() {
-                    widgets::caption(
-                        ui,
-                        "No provider is connected. Add a subscription, an API key or a local \
-                         OpenAI-compatible endpoint below; until then no route is available.",
-                    );
-                }
+        match view {
+            ConnectionsView::Connections => self.connections_ui(ui, now_ms, actions),
+            ConnectionsView::Models => self.catalog_ui(ui, actions),
+            ConnectionsView::Embeddings => {
                 let records = self.connections.items.clone();
-                for r in &records {
-                    self.connection_ui(ui, r, now_ms, &mut scroll_actions);
-                    ui.add_space(10.0);
-                }
-                if self.connections.loaded {
-                    for (id, edit) in &mut self.edits {
-                        if edit.open && !self.connections.items.iter().any(|r| r.id.as_str() == id)
-                        {
-                            ui.push_id(("missing-connection-edit", id), |ui| {
-                                ui.group(|ui| {
-                                    ui.strong("Captured edit for a connection no longer listed");
-                                    ui.label(format!(
-                                        "{} · captured revision {}",
-                                        id, edit.revision
-                                    ));
-                                    ui.label(format!(
-                                        "Name: {} · endpoint: {}",
-                                        edit.name, edit.endpoint
-                                    ));
-                                    if edit.local_free_changed {
-                                        ui.label(format!(
-                                            "Proposed local/free policy: {}",
-                                            if edit.local_free { "On" } else { "Off" }
-                                        ));
-                                    }
-                                    let pending = self.pending_edits.values().find(|p| p.id == *id);
-                                    if let Some(pending) = pending {
-                                        ui.label(format!(
-                                            "Awaiting the original submitted change {}",
-                                            pending
-                                                .request_key
-                                                .as_deref()
-                                                .unwrap_or("being prepared")
-                                        ));
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            pending.is_none(),
-                                            egui::Button::new("Close retained connection draft"),
-                                        )
-                                        .clicked()
-                                    {
-                                        edit.open = false;
-                                    }
-                                });
-                            });
-                        }
-                    }
-                }
-                widgets::divider(ui);
-                self.add_ui(ui, &mut scroll_actions);
                 self.embedding_spaces
-                    .ui(ui, &records, self.busy.is_empty(), &mut scroll_actions);
-                self.decision_models_ui(ui, &records, &mut scroll_actions);
-                self.decision_request_ui(ui, &mut scroll_actions);
-                widgets::divider(ui);
-                self.catalog_ui(ui, &mut scroll_actions);
+                    .ui(ui, &records, self.busy.is_empty(), actions);
+                ui.add_space(16.0);
+                self.decision_models_ui(ui, &records, actions);
+                self.decision_request_ui(ui, actions);
+            }
+        }
+    }
+
+    fn connections_ui(&mut self, ui: &mut Ui, now_ms: i64, actions: &mut Vec<ConnectionAction>) {
+        let stored = match &self.secret_store {
+            Some(s) if s.session_only => {
+                format!("Credentials are kept in {} for this session only.", s.name)
+            }
+            Some(s) => format!(
+                "Credentials are kept in {}, never in the workspace.",
+                s.name
+            ),
+            None => String::new(),
+        };
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| widgets::section_title(ui, "Your connections", &stored));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::secondary_button(ui, "Reload").clicked() {
+                    actions.push(ConnectionAction::Reload);
+                }
             });
-        actions.extend(scroll_actions);
+        });
+        if !self.connections.loaded {
+            widgets::caption(ui, "Loading provider connections…");
+        } else if self.connections.items.is_empty() {
+            widgets::caption(
+                ui,
+                "No provider is connected. Until you add one below, no route is available.",
+            );
+        }
+        let records = self.connections.items.clone();
+        if !records.is_empty() {
+            widgets::row_group(ui, |ui| {
+                for (i, r) in records.iter().enumerate() {
+                    ui.push_id(r.id.as_str(), |ui| {
+                        self.connection_ui(ui, r, i > 0, now_ms, actions);
+                    });
+                }
+            });
+        }
+        if self.connections.loaded {
+            for (id, edit) in &mut self.edits {
+                if edit.open && !self.connections.items.iter().any(|r| r.id.as_str() == id) {
+                    ui.push_id(("missing-connection-edit", id), |ui| {
+                        ui.group(|ui| {
+                            ui.strong("Captured edit for a connection no longer listed");
+                            ui.label(format!("{} · captured revision {}", id, edit.revision));
+                            ui.label(format!("Name: {} · endpoint: {}", edit.name, edit.endpoint));
+                            if edit.local_free_changed {
+                                ui.label(format!(
+                                    "Proposed local/free policy: {}",
+                                    if edit.local_free { "On" } else { "Off" }
+                                ));
+                            }
+                            let pending = self.pending_edits.values().find(|p| p.id == *id);
+                            if let Some(pending) = pending {
+                                ui.label(format!(
+                                    "Awaiting the original submitted change {}",
+                                    pending.request_key.as_deref().unwrap_or("being prepared")
+                                ));
+                            }
+                            if ui
+                                .add_enabled(
+                                    pending.is_none(),
+                                    egui::Button::new("Close retained connection draft"),
+                                )
+                                .clicked()
+                            {
+                                edit.open = false;
+                            }
+                        });
+                    });
+                }
+            }
+        }
+        self.add_ui(ui, actions);
     }
 
     fn connection_ui(
+        &mut self,
+        ui: &mut Ui,
+        r: &ConnectionRecord,
+        divided: bool,
+        now_ms: i64,
+        actions: &mut Vec<ConnectionAction>,
+    ) {
+        let id = r.id.as_str().to_owned();
+        let wire_profile = wire_name(&r.profile);
+        let p = profile(&wire_profile);
+        let gated = p.is_some_and(|p| p.risk_gated) && !r.subscription_risk_accepted;
+        let sign_in_needed = p.is_some_and(|p| p.oauth())
+            && matches!(
+                r.lifecycle.as_ref().map(wire_name).as_deref(),
+                Some("Disconnected" | "ReauthenticationRequired")
+            );
+        // What needs the user is shown without asking; an open editor or sign-in stays visible.
+        let pinned = r.sign_in.is_some() || self.edits.get(&id).is_some_and(|e| e.open);
+        let before = self
+            .rows
+            .get(&id)
+            .copied()
+            .unwrap_or(gated || sign_in_needed || r.healthy == Some(false));
+        let mut open = before;
+        let mut caption = profile_label(&wire_profile).to_owned();
+        if let Some(n) = &r.discovered_model_count {
+            let s = if n.get() == 1 { "" } else { "s" };
+            caption.push_str(&format!(" · {} model{s}", n.get()));
+        }
+        // Embedding and decision models are not in the conversational catalog.
+        let in_catalog = !matches!(wire_profile.as_str(), "Embedding" | "SystemOne");
+        let mut show_models = false;
+        widgets::Row {
+            title: &r.name.0,
+            caption: &caption,
+            divided,
+            pinned,
+        }
+        .show(
+            ui,
+            Some(&mut open),
+            |ui| {
+                if in_catalog && r.discovered_model_count.is_some() {
+                    let b = widgets::secondary_button(ui, "View models");
+                    show_models = b.clicked();
+                    named(
+                        b,
+                        egui::Role::Button,
+                        format!("View models of {}", r.name.0),
+                    );
+                }
+                let (text, tone) = connection_status(r);
+                chip(ui, text, tone);
+            },
+            |ui| self.connection_details_ui(ui, r, now_ms, actions),
+        );
+        if open != before {
+            self.rows.insert(id, open);
+        }
+        if show_models {
+            actions.push(ConnectionAction::ShowModels);
+        }
+    }
+
+    fn connection_details_ui(
         &mut self,
         ui: &mut Ui,
         r: &ConnectionRecord,
@@ -659,194 +806,194 @@ impl ConnectionsPanel {
         actions: &mut Vec<ConnectionAction>,
     ) {
         let id = r.id.as_str().to_owned();
-        let wire_profile = wire_name(&r.profile);
-        let p = profile(&wire_profile);
-        let lifecycle = r.lifecycle.as_ref().map(wire_name).unwrap_or_default();
         let revision = r.revision.get().to_string();
-        ui.group(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&r.name.0).strong());
-                chip(ui, profile_label(&wire_profile), Tone::Neutral);
-                chip(ui, lifecycle_text(&lifecycle), lifecycle_tone(&lifecycle));
-                if let Some(h) = r.healthy {
-                    chip(
-                        ui,
-                        if h { "Test passed" } else { "Test failed" },
-                        if h { Tone::Good } else { Tone::Bad },
-                    );
-                }
-                if p.is_some_and(|p| p.subscription) {
-                    chip(ui, "Subscription billing", Tone::Neutral);
-                } else {
-                    chip(ui, "API billing", Tone::Neutral);
-                }
-                if r.enabled == Some(false) {
-                    chip(ui, "Turned off: not used for routing", Tone::Attention);
-                }
-            });
-            if let Some(e) = &r.endpoint {
-                widgets::caption(ui, format!("Endpoint: {}", e.0));
-            }
-            if let Some(reason) = &r.state_reason {
-                widgets::caption(ui, reason.0.clone());
-            }
-            let mut facts = Vec::new();
-            facts.push(if r.credential_ref.is_some() {
-                format!(
-                    "Credential stored (revision {})",
-                    r.credential_revision.as_ref().map_or(0, |c| c.get())
-                )
+        let p = profile(&wire_name(&r.profile));
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        let mut test = match r.healthy {
+            Some(true) => "Test passed".to_owned(),
+            Some(false) => "Test failed".to_owned(),
+            None => "Not tested yet".to_owned(),
+        };
+        if let Some(t) = &r.checked_at_ms {
+            test.push_str(&format!(" · checked {}", ago(now_ms, t.get())));
+        }
+        facts.push(("Last test", test));
+        let mut credential = if r.credential_ref.is_some() {
+            format!(
+                "Credential stored (revision {})",
+                r.credential_revision.as_ref().map_or(0, |c| c.get())
+            )
+        } else {
+            "No credential stored".into()
+        };
+        if let Some(t) = &r.access_expires_at_ms {
+            credential.push_str(&if t.get() > now_ms {
+                format!(" · access token valid for {}", about(t.get() - now_ms))
             } else {
-                "No credential stored".into()
+                " · access token expired (refreshed at its next use)".into()
             });
-            if let Some(n) = &r.discovered_model_count {
-                facts.push(format!("{} models discovered", n.get()));
+        }
+        facts.push(("Credential", credential));
+        facts.push((
+            "Billing",
+            if p.is_some_and(|p| p.subscription) {
+                "Subscription billing"
+            } else {
+                "API billing"
             }
-            if let Some(t) = &r.checked_at_ms {
-                facts.push(format!("checked {}", ago(now_ms, t.get())));
-            }
-            if let Some(t) = &r.access_expires_at_ms {
-                facts.push(if t.get() > now_ms {
-                    format!(
-                        "access token valid for {} min",
-                        (t.get() - now_ms + 59_999) / 60_000
-                    )
-                } else {
-                    "access token expired (refreshed at its next use)".into()
-                });
-            }
-            widgets::caption(ui, facts.join(" · "));
-            if let Some(ids) = &r.discovered_model_ids {
+            .into(),
+        ));
+        if let Some(e) = &r.endpoint {
+            facts.push(("Endpoint", e.0.clone()));
+        }
+        if let Some(n) = &r.discovered_model_count {
+            let mut models = format!("{} models discovered", n.get());
+            // The other kinds' models are listed on the Models page.
+            if matches!(wire_name(&r.profile).as_str(), "Embedding" | "SystemOne")
+                && let Some(ids) = &r.discovered_model_ids
+            {
                 let names: Vec<&str> = ids.0.iter().map(|t| t.0.as_str()).take(12).collect();
                 if !names.is_empty() {
-                    widgets::caption(
-                        ui,
-                        format!(
-                            "Models: {}{}",
-                            names.join(", "),
-                            if ids.0.len() > names.len() {
-                                ", …"
-                            } else {
-                                ""
-                            }
-                        ),
-                    );
-                }
-            }
-            let Some(p) = p else {
-                return;
-            };
-            // The Claude subscription: the exact notice. Until it is accepted nothing reaches
-            // the provider (sign-in, test, refresh); local edits, turning the connection off,
-            // removing it and deleting its credential stay available.
-            let gated = p.risk_gated && !r.subscription_risk_accepted;
-            if p.risk_gated {
-                self.risk_ui(ui, r, &id, actions);
-            }
-            if !gated && let Some(ch) = &r.sign_in {
-                self.challenge_ui(ui, r, &id, ch, actions);
-            }
-            ui.horizontal_wrapped(|ui| {
-                match p.auth {
-                    Auth::DeviceCode | Auth::AuthorizationCode if !gated && r.sign_in.is_none() => {
-                        let label = if r.credential_ref.is_some() {
-                            "Sign in again"
-                        } else {
-                            "Sign in"
-                        };
-                        if ui.button(label).clicked() {
-                            actions.push(sign_in(
-                                &r.id,
-                                AccountAction::BeginSignIn,
-                                None,
-                                "Starting sign-in",
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-                if !gated && (r.credential_ref.is_some() || !p.needs_credential()) {
-                    if ui.button("Test connection").clicked() {
-                        actions.push(sign_in(
-                            &r.id,
-                            AccountAction::Inspect,
-                            None,
-                            "Testing the connection",
-                        ));
-                    }
-                    if ui.button("Refresh models").clicked() {
-                        actions.push(sign_in(&r.id, AccountAction::Refresh, None, "Refreshing"));
-                    }
-                }
-                if r.credential_ref.is_some() {
-                    let what = if p.oauth() { "Sign out" } else { "Remove key" };
-                    if ui.button(what).clicked() {
-                        actions.push(sign_in(
-                            &r.id,
-                            AccountAction::Disconnect,
-                            None,
-                            "Removing the credential",
-                        ));
-                    }
-                }
-                let e = self.edits.entry(id.clone()).or_default();
-                let awaiting = self.pending_edits.values().any(|pending| pending.id == id);
-                if ui
-                    .add_enabled(
-                        !awaiting,
-                        egui::Button::new(if e.open { "Close editor" } else { "Edit" }),
-                    )
-                    .clicked()
-                {
-                    e.open = !e.open;
-                    if e.open {
-                        e.revision = revision.clone();
-                    }
-                }
-                let enabled = r.enabled != Some(false);
-                if ui
-                    .button(if enabled { "Turn off" } else { "Turn on" })
-                    .clicked()
-                {
-                    let Some(action) = connection_action(
-                        Some((&id, &revision)),
-                        &r.name.0,
-                        p.name,
-                        r.endpoint.as_ref().map_or("", |u| u.0.as_str()),
-                        Some(!enabled),
-                        None,
-                        None,
-                    ) else {
-                        self.message = Some((Tone::Bad, INVALID_CHANGE.into()));
-                        return;
+                    let more = if ids.0.len() > names.len() {
+                        ", …"
+                    } else {
+                        ""
                     };
-                    actions.push(ConnectionAction::Configure {
-                        label: if enabled {
-                            "Turning the connection off".into()
-                        } else {
-                            "Turning the connection on".into()
-                        },
-                        action,
-                        key: None,
-                        code: None,
-                    });
+                    models.push_str(&format!(": {}{more}", names.join(", ")));
                 }
-                if ui.button("Remove connection").clicked() {
-                    actions.push(ConnectionAction::Configure {
-                        label: "Removing the connection".into(),
-                        action: RouterConfigAction::RemoveConnection {
-                            connection_id: r.id.clone(),
-                            expected_revision: r.revision.clone(),
-                        },
-                        key: None,
-                        code: None,
-                    });
+            }
+            facts.push(("Models", models));
+        }
+        egui::Grid::new("facts")
+            .num_columns(2)
+            .min_row_height(0.0)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for (name, value) in facts {
+                    widgets::caption(ui, name);
+                    ui.add(egui::Label::new(RichText::new(value).small()).wrap());
+                    ui.end_row();
                 }
             });
-            if self.edits.get(&id).is_some_and(|e| e.open) {
-                self.editor_ui(ui, r, p, &id, &revision, actions);
+        if r.enabled == Some(false) {
+            widgets::caption(ui, "Turned off: not used for routing.");
+        }
+        if let Some(reason) = &r.state_reason {
+            widgets::caption(ui, reason.0.clone());
+        }
+        let Some(p) = p else {
+            return;
+        };
+        // The Claude subscription: the exact notice. Until it is accepted nothing reaches
+        // the provider (sign-in, test, refresh); local edits, turning the connection off,
+        // removing it and deleting its credential stay available.
+        let gated = p.risk_gated && !r.subscription_risk_accepted;
+        if p.risk_gated {
+            self.risk_ui(ui, r, &id, actions);
+        }
+        if !gated && let Some(ch) = &r.sign_in {
+            self.challenge_ui(ui, r, &id, ch, actions);
+        }
+        ui.horizontal_wrapped(|ui| {
+            match p.auth {
+                Auth::DeviceCode | Auth::AuthorizationCode if !gated && r.sign_in.is_none() => {
+                    let label = if r.credential_ref.is_some() {
+                        "Sign in again"
+                    } else {
+                        "Sign in"
+                    };
+                    if ui.button(label).clicked() {
+                        actions.push(sign_in(
+                            &r.id,
+                            AccountAction::BeginSignIn,
+                            None,
+                            "Starting sign-in",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            if !gated && (r.credential_ref.is_some() || !p.needs_credential()) {
+                if ui.button("Test connection").clicked() {
+                    actions.push(sign_in(
+                        &r.id,
+                        AccountAction::Inspect,
+                        None,
+                        "Testing the connection",
+                    ));
+                }
+                if ui.button("Refresh models").clicked() {
+                    actions.push(sign_in(&r.id, AccountAction::Refresh, None, "Refreshing"));
+                }
+            }
+            if r.credential_ref.is_some() {
+                let what = if p.oauth() { "Sign out" } else { "Remove key" };
+                if ui.button(what).clicked() {
+                    actions.push(sign_in(
+                        &r.id,
+                        AccountAction::Disconnect,
+                        None,
+                        "Removing the credential",
+                    ));
+                }
+            }
+            let e = self.edits.entry(id.clone()).or_default();
+            let awaiting = self.pending_edits.values().any(|pending| pending.id == id);
+            if ui
+                .add_enabled(
+                    !awaiting,
+                    egui::Button::new(if e.open { "Close editor" } else { "Edit" }),
+                )
+                .clicked()
+            {
+                e.open = !e.open;
+                if e.open {
+                    e.revision = revision.clone();
+                }
+            }
+            let enabled = r.enabled != Some(false);
+            if ui
+                .button(if enabled { "Turn off" } else { "Turn on" })
+                .clicked()
+            {
+                let Some(action) = connection_action(
+                    Some((&id, &revision)),
+                    &r.name.0,
+                    p.name,
+                    r.endpoint.as_ref().map_or("", |u| u.0.as_str()),
+                    Some(!enabled),
+                    None,
+                    None,
+                ) else {
+                    self.message = Some((Tone::Bad, INVALID_CHANGE.into()));
+                    return;
+                };
+                actions.push(ConnectionAction::Configure {
+                    label: if enabled {
+                        "Turning the connection off".into()
+                    } else {
+                        "Turning the connection on".into()
+                    },
+                    action,
+                    key: None,
+                    code: None,
+                });
+            }
+            if ui.button("Remove connection").clicked() {
+                actions.push(ConnectionAction::Configure {
+                    label: "Removing the connection".into(),
+                    action: RouterConfigAction::RemoveConnection {
+                        connection_id: r.id.clone(),
+                        expected_revision: r.revision.clone(),
+                    },
+                    key: None,
+                    code: None,
+                });
             }
         });
+        if self.edits.get(&id).is_some_and(|e| e.open) {
+            self.editor_ui(ui, r, p, &id, &revision, actions);
+        }
     }
 
     fn decision_request_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
@@ -881,8 +1028,7 @@ impl ConnectionsPanel {
         connections: &[ConnectionRecord],
         actions: &mut Vec<ConnectionAction>,
     ) {
-        widgets::divider(ui);
-        ui.label(RichText::new("SystemOne decision models").strong());
+        widgets::section_title(ui, "SystemOne decision models", "");
         if let Some(error) = &self.decision_models.error {
             chip(ui, error.clone(), Tone::Bad);
         }
@@ -1308,22 +1454,69 @@ impl ConnectionsPanel {
     }
 
     fn add_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
-        ui.label(RichText::new("Add a connection").strong());
-        let current = PROFILES[self.add_profile.min(PROFILES.len() - 1)];
-        egui::ComboBox::from_label("Kind")
-            .selected_text(current.label)
-            .show_ui(ui, |ui| {
-                for (i, p) in PROFILES.iter().enumerate() {
-                    if ui
-                        .selectable_value(&mut self.add_profile, i, p.label)
-                        .clicked()
-                    {
-                        self.add_endpoint = p.default_endpoint.to_owned();
-                        // A key typed for another kind is never kept behind a hidden field.
-                        self.add_key.clear();
+        // The name of a connection that is now listed is done with.
+        if self.adding.is_none()
+            && self
+                .connections
+                .items
+                .iter()
+                .any(|c| c.name.0 == self.add_name.trim())
+        {
+            self.add_name.clear();
+        }
+        for (title, kinds) in KINDS {
+            ui.add_space(16.0);
+            widgets::section_title(ui, title, "");
+            widgets::row_group(ui, |ui| {
+                for (row, name) in kinds.iter().enumerate() {
+                    let index = PROFILES.iter().position(|p| p.name == *name);
+                    let index = index.expect("every offered kind is a profile");
+                    let chosen = self.adding == Some(index);
+                    let label = PROFILES[index].label;
+                    let mut clicked = false;
+                    widgets::Row {
+                        title: label,
+                        caption: kind_caption(name),
+                        divided: row > 0,
+                        pinned: chosen,
+                    }
+                    .show(
+                        ui,
+                        None,
+                        |ui| {
+                            let (text, what) = if chosen {
+                                ("Cancel", format!("Cancel adding {label}"))
+                            } else {
+                                ("Add", format!("Add {label}"))
+                            };
+                            let b = ui.button(text);
+                            clicked = b.clicked();
+                            named(b, egui::Role::Button, what);
+                        },
+                        |ui| self.add_form_ui(ui, actions),
+                    );
+                    if clicked {
+                        self.choose_kind((!chosen).then_some(index));
                     }
                 }
             });
+        }
+    }
+
+    /// Opens the form of a kind, or closes it. A key typed for another kind, or into a form that
+    /// was closed, is never kept behind a hidden field.
+    fn choose_kind(&mut self, kind: Option<usize>) {
+        self.add_key.clear();
+        self.adding = kind;
+        if let Some(i) = kind
+            && i != self.add_profile
+        {
+            self.add_profile = i;
+            self.add_endpoint = PROFILES[i].default_endpoint.to_owned();
+        }
+    }
+
+    fn add_form_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
         let p = PROFILES[self.add_profile.min(PROFILES.len() - 1)];
         if self.add_endpoint.is_empty() {
             self.add_endpoint = p.default_endpoint.to_owned();
@@ -1356,11 +1549,8 @@ impl ConnectionsPanel {
                  never to API credits.",
             ),
         }
-        ui.checkbox(&mut self.add_local_free, "Local or free new connection");
-        widgets::caption(
-            ui,
-            "Explicit cost classification for this connection; requests remain attributed.",
-        );
+        ui.checkbox(&mut self.add_local_free, "Local or free to use")
+            .on_hover_text("Its requests are recorded without a price.");
         let ready = !self.add_name.trim().is_empty() && !self.add_endpoint.trim().is_empty();
         if ui
             .add_enabled(ready, egui::Button::new(ADD_LABEL))
@@ -1377,27 +1567,265 @@ impl ConnectionsPanel {
                 Some(self.add_local_free),
                 None,
             ) {
-                Some(action) => actions.push(ConnectionAction::Configure {
-                    label: "Adding the connection".into(),
-                    action,
-                    key,
-                    code: None,
-                }),
+                Some(action) => {
+                    actions.push(ConnectionAction::Configure {
+                        label: "Adding the connection".into(),
+                        action,
+                        key,
+                        code: None,
+                    });
+                    self.adding = None;
+                }
                 None => self.message = Some((Tone::Bad, INVALID_CHANGE.into())),
             }
         }
     }
 
+    /// The connection a catalog model is served by: the one it is bound to, else any connection
+    /// of its kind. `None` when there is none.
+    fn serving(&self, m: &RouteCatalogModel) -> Option<String> {
+        let items = &self.connections.items;
+        if let Some(id) = &m.connection_id {
+            return items.iter().find(|c| &c.id == id).map(|c| c.name.0.clone());
+        }
+        let wire = wire_name(&m.endpoint_profile);
+        let mut same = items.iter().filter(|c| wire_name(&c.profile) == wire);
+        match (same.next(), same.next()) {
+            (Some(one), None) => Some(one.name.0.clone()),
+            (Some(_), Some(_)) => Some(format!("Any {} connection", profile_label(&wire))),
+            (None, _) => None,
+        }
+    }
+
     fn catalog_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
-        ui.label(RichText::new("Models").strong());
-        widgets::caption(
-            ui,
-            "Context windows and the connection that serves each model. An unknown window never \
-             satisfies a context requirement; discovery fills it when the provider reports one.",
-        );
         if let Some(e) = &self.catalog.error {
             chip(ui, e.clone(), Tone::Bad);
         }
+        if !self.catalog.loaded && self.catalog.items.is_empty() {
+            widgets::caption(ui, "Loading models…");
+        }
+        let catalog = self.catalog.items.clone();
+        let current = |m: &RouteCatalogModel| -> Vec<String> {
+            let ids = m.resolves_to_model_ids.iter().flat_map(|ids| &ids.0);
+            ids.map(|id| {
+                catalog
+                    .iter()
+                    .find(|m| &m.id == id)
+                    .map_or_else(|| id.as_str().to_owned(), |m| m.display_name.0.clone())
+            })
+            .collect()
+        };
+        // A model the provider refuses to list, or that no connection serves, cannot be used.
+        // One whose inventory is not confirmed yet still can.
+        let mut latest = Vec::new();
+        let mut served: Vec<(String, Vec<&RouteCatalogModel>)> = Vec::new();
+        let mut waiting = Vec::new();
+        for m in &catalog {
+            if crate::routing::is_latest(m) {
+                let names = current(m);
+                if names.is_empty() {
+                    waiting.push(m);
+                } else {
+                    latest.push((m, names));
+                }
+                continue;
+            }
+            match self.serving(m).filter(|_| m.available != Some(false)) {
+                Some(name) => match served.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, models)) => models.push(m),
+                    None => served.push((name, vec![m])),
+                },
+                None => waiting.push(m),
+            }
+        }
+        if !latest.is_empty() {
+            widgets::section_title(
+                ui,
+                "Latest versions",
+                "Use these in tiers and you never have to update them.",
+            );
+            widgets::row_group(ui, |ui| {
+                for (i, (m, names)) in latest.iter().enumerate() {
+                    widgets::Row {
+                        title: &m.display_name.0,
+                        caption: &format!("Current: {}", names.join(", ")),
+                        divided: i > 0,
+                        pinned: false,
+                    }
+                    .show(ui, None, |_| {}, |_| {});
+                }
+            });
+        }
+        for (name, models) in &served {
+            ui.add_space(16.0);
+            widgets::section_title(ui, &format!("From {name}"), "");
+            self.model_rows_ui(ui, models, actions);
+        }
+        if !waiting.is_empty() {
+            ui.add_space(16.0);
+            // An edit is never folded away.
+            let edited = waiting.iter().any(|m| self.model_edited(m.id.as_str()));
+            egui::CollapsingHeader::new(format!("Not available yet · {}", waiting.len()))
+                .id_salt("waiting-models")
+                .open(edited.then_some(true))
+                .show(ui, |ui| {
+                    widgets::caption(
+                        ui,
+                        "No connection offers these now. Adding one for their provider does.",
+                    );
+                    self.model_rows_ui(ui, &waiting, actions);
+                });
+        }
+        ui.add_space(16.0);
+        egui::CollapsingHeader::new("Add a model by hand")
+            .id_salt("custom-model")
+            .show(ui, |ui| self.new_model_ui(ui, actions));
+    }
+
+    fn model_edited(&self, key: &str) -> bool {
+        match (self.models.get(key), self.model_bases.get(key)) {
+            (Some(draft), Some(base)) => draft != base,
+            _ => false,
+        }
+    }
+
+    fn model_rows_ui(
+        &mut self,
+        ui: &mut Ui,
+        models: &[&RouteCatalogModel],
+        actions: &mut Vec<ConnectionAction>,
+    ) {
+        widgets::row_group(ui, |ui| {
+            for (i, m) in models.iter().enumerate() {
+                ui.push_id(m.id.as_str(), |ui| self.model_ui(ui, m, i > 0, actions));
+            }
+        });
+    }
+
+    fn model_ui(
+        &mut self,
+        ui: &mut Ui,
+        m: &RouteCatalogModel,
+        divided: bool,
+        actions: &mut Vec<ConnectionAction>,
+    ) {
+        let key = m.id.as_str().to_owned();
+        let name = m.display_name.0.clone();
+        let alias = crate::routing::is_latest(m);
+        let mut caption = Vec::new();
+        if alias {
+            caption.push("No current version".to_owned());
+        } else {
+            if m.upstream_model_id.0 != name {
+                caption.push(m.upstream_model_id.0.clone());
+            }
+            caption.push(match &m.context_tokens {
+                Some(n) => format!("{} tokens of context", grouped(&n.0)),
+                None => "context size unknown".into(),
+            });
+        }
+        if m.available != Some(true) {
+            caption.push(match &m.availability_reason {
+                Some(why) => crate::routing::reason(&why.0).to_owned(),
+                None => "not confirmed by the provider yet".into(),
+            });
+        }
+        let caption = caption.join(" · ");
+        if alias {
+            widgets::Row {
+                title: &name,
+                caption: &caption,
+                divided,
+                pinned: false,
+            }
+            .show(ui, None, |_| {}, |_| {});
+            return;
+        }
+        let edited = self.model_edited(&key);
+        let wire = wire_name(&m.endpoint_profile);
+        let connections: Vec<(String, String)> = self
+            .connections
+            .items
+            .iter()
+            .filter(|r| wire_name(&r.profile) == wire)
+            .map(|r| (r.id.as_str().to_owned(), r.name.0.clone()))
+            .collect();
+        let before = self.rows.get(&key).copied().unwrap_or(false);
+        let mut open = before;
+        let mut draft = self.models.get(&key).cloned().unwrap_or_default();
+        let mut enabled = draft.enabled;
+        let (mut save, mut discard) = (false, false);
+        widgets::Row {
+            title: &name,
+            caption: &caption,
+            divided,
+            pinned: false,
+        }
+        .show(
+            ui,
+            Some(&mut open),
+            |ui| {
+                let r = ui.checkbox(&mut enabled, "");
+                named(r, egui::Role::CheckBox, format!("{name} enabled"));
+                if edited {
+                    let b = ui.button("Save").on_hover_text(format!("Save {name}"));
+                    save = b.clicked();
+                    let b = widgets::secondary_button(ui, "Discard");
+                    discard = b.clicked();
+                    named(b, egui::Role::Button, format!("Discard changes to {name}"));
+                }
+            },
+            |ui| {
+                field(
+                    ui,
+                    "Context tokens",
+                    &format!("{name} context tokens"),
+                    &mut draft.context,
+                    false,
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Connection");
+                    let any = format!("Any {} connection", profile_label(&wire));
+                    let selected = connections
+                        .iter()
+                        .find(|(id, _)| *id == draft.connection)
+                        .map_or(any.clone(), |(_, n)| n.clone());
+                    let r = egui::ComboBox::from_id_salt(("bind", &key))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut draft.connection, String::new(), any);
+                            for (id, n) in &connections {
+                                ui.selectable_value(&mut draft.connection, id.clone(), n);
+                            }
+                        })
+                        .response;
+                    named(r, egui::Role::ComboBox, format!("{name} connection"));
+                });
+                widgets::caption(ui, format!("Upstream model: {}", m.upstream_model_id.0));
+            },
+        );
+        if open != before {
+            self.rows.insert(key.clone(), open);
+        }
+        draft.enabled = enabled;
+        if save {
+            match model_action(m, &draft) {
+                Ok(action) => actions.push(ConnectionAction::Configure {
+                    label: format!("Saving {name}"),
+                    action,
+                    key: None,
+                    code: None,
+                }),
+                Err(why) => self.message = Some((Tone::Bad, why)),
+            }
+        }
+        if discard && let Some(base) = self.model_bases.get(&key) {
+            draft = base.clone();
+        }
+        self.models.insert(key, draft);
+    }
+
+    fn new_model_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
         let connections: Vec<(String, String, String)> = self
             .connections
             .items
@@ -1410,110 +1838,6 @@ impl ConnectionsPanel {
                 )
             })
             .collect();
-        let catalog = self.catalog.items.clone();
-        let model_width = (ui.clip_rect().width() * 0.35).clamp(260.0, 400.0);
-        egui::Grid::new("catalog-grid")
-            .striped(true)
-            .show(ui, |ui| {
-                ui.label("Model");
-                ui.label("Upstream");
-                ui.label("Enabled");
-                ui.label("Context tokens");
-                ui.label("Connection");
-                ui.label("");
-                ui.end_row();
-                for m in &catalog {
-                    let key = m.id.as_str().to_owned();
-                    let e = self.models.entry(key.clone()).or_default();
-                    let name = m.display_name.0.clone();
-                    ui.vertical(|ui| {
-                        ui.set_width(model_width);
-                        ui.label(&name);
-                        let state = match m.available {
-                            Some(true) => "In provider inventory",
-                            Some(false) => "Not in provider inventory",
-                            None => "Inventory not confirmed",
-                        };
-                        widgets::caption(ui, state);
-                        if let Some(why) = &m.availability_reason {
-                            widgets::caption(ui, crate::routing::reason(&why.0));
-                        }
-                        if let Some(ids) = &m.resolves_to_model_ids {
-                            let names: Vec<_> = ids
-                                .0
-                                .iter()
-                                .map(|id| {
-                                    catalog.iter().find(|m| &m.id == id).map_or_else(
-                                        || id.as_str().to_owned(),
-                                        |m| m.display_name.0.clone(),
-                                    )
-                                })
-                                .collect();
-                            widgets::caption(
-                                ui,
-                                if names.is_empty() {
-                                    "No current version".into()
-                                } else {
-                                    format!("Current: {}", names.join(", "))
-                                },
-                            );
-                        }
-                    });
-                    if crate::routing::is_latest(m) {
-                        ui.label("Latest available version");
-                        ui.label("Managed");
-                        ui.label("From current versions");
-                        ui.label("From current versions");
-                        ui.label("");
-                        ui.end_row();
-                        continue;
-                    }
-                    ui.label(&m.upstream_model_id.0);
-                    let r = ui.checkbox(&mut e.enabled, "");
-                    named(r, egui::Role::CheckBox, format!("{name} enabled"));
-                    let r = ui.add(egui::TextEdit::singleline(&mut e.context).desired_width(90.0));
-                    named(r, egui::Role::TextInput, format!("{name} context tokens"));
-                    let profile_wire = wire_name(&m.endpoint_profile);
-                    let selected = connections
-                        .iter()
-                        .find(|(id, _, _)| *id == e.connection)
-                        .map_or("Any of its profile".to_owned(), |(_, n, _)| n.clone());
-                    let r = egui::ComboBox::from_id_salt(("bind", &key))
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut e.connection,
-                                String::new(),
-                                "Any of its profile",
-                            );
-                            for (id, name, p) in &connections {
-                                if *p == profile_wire {
-                                    ui.selectable_value(&mut e.connection, id.clone(), name);
-                                }
-                            }
-                        })
-                        .response;
-                    named(r, egui::Role::ComboBox, format!("{name} connection"));
-                    if ui
-                        .button("Save")
-                        .on_hover_text(format!("Save {name}"))
-                        .clicked()
-                    {
-                        match model_action(m, e) {
-                            Ok(action) => actions.push(ConnectionAction::Configure {
-                                label: format!("Saving {}", m.display_name.0),
-                                action,
-                                key: None,
-                                code: None,
-                            }),
-                            Err(why) => self.message = Some((Tone::Bad, why)),
-                        }
-                    }
-                    ui.end_row();
-                }
-            });
-        ui.add_space(8.0);
-        ui.label(RichText::new("Add a custom model").strong());
         let n = &mut self.new_model;
         field(ui, "ID", "New model ID", &mut n.id, false);
         field(ui, "Name", "New model name", &mut n.name, false);

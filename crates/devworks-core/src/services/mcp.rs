@@ -2626,7 +2626,7 @@ fn connection_failure(
         (McpRemoteFault::UnavailableRuntime, Some(executable)) => format!(
             "Connection failed: the executable `{executable}` is not available on this \
              computer. Install its runtime, make it available on PATH and list it under \
-             Process executables in Agent tools settings, then reconnect."
+             Process executables in Access & safety settings, then reconnect."
         ),
         _ => format!("Connection failed: {fault:?}"),
     }

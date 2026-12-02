@@ -90,7 +90,7 @@ fn sources_discovery_indexing_and_status_through_the_shared_commands() {
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
     settle(&mut h);
     // Settings › General shows the indexing sources; a new exclusion is saved as a revision.
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     settle(&mut h);
     step_until(&mut h, "the sources form", |s| {
         s.projects.indexing.sources.is_some()

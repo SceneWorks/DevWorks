@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use devworks_core::protocol::provider::{TranscriptBody, UserContent};
-use devworks_core::settings::catalog::{Category, descriptor};
+use devworks_core::settings::catalog::descriptor;
 use devworks_desktop::backend::Backend;
 use devworks_desktop::chat::{ATTACH_LABEL, COMPOSER_LABEL, SEND_LABEL};
 use devworks_desktop::frame::fixture::command_input;
@@ -240,7 +240,7 @@ fn every_route_has_its_integrated_header_subviews_inner_sidebar_and_honest_state
         settle(&mut h);
         let screen = r.screen();
         let title = match r {
-            Route::Settings => "All settings",
+            Route::Settings => Page::General.title(),
             _ => screen.title,
         };
         let heading = h
@@ -446,11 +446,9 @@ fn home_chat_has_current_first_history_second_and_new_chat_in_the_header() {
     // Coordinator instructions are inspectable in Settings (UI-05).
     click(&mut h, Role::Button, "Coordinator instructions");
     assert_eq!(h.state().route(), Route::Settings);
-    assert_eq!(h.state().settings.category, Some(Category::Instructions));
-    assert!(
-        h.query_by_role_and_label(Role::TextInput, "Workspace coordinator instructions")
-            .is_some()
-    );
+    assert_eq!(h.state().settings.page, Page::Roles);
+    assert!(has_text(&h, "Roles and skills"));
+    assert!(has_text(&h, "Workspace coordinator"));
 }
 
 #[test]
@@ -1327,14 +1325,19 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
     let mut h = harness(shell(&engine, &root, script), 1440.0, 900.0);
     settle(&mut h);
     click_nav(&mut h, "Settings");
-    for c in Category::ALL {
+    assert_eq!(h.state().settings.page, Page::General);
+    for page in Page::ALL {
         assert!(
-            h.query_by_role_and_label(Role::Button, c.label()).is_some(),
-            "{c:?}"
+            h.query_by_role_and_label(Role::Button, &page.menu_label())
+                .is_some(),
+            "{page:?}"
         );
     }
+    for group in ["Models", "Agents", "Code", "Data"] {
+        assert!(has_text(&h, group), "{group}");
+    }
     assert!(has_text(&h, "Workspace") && has_text(&h, "Revision 1"));
-    // Search narrows across categories.
+    // Search covers every page.
     type_into(&mut h, "Search settings", "base directory");
     settle(&mut h);
     let key = "repositories.baseDirectory";
@@ -1428,19 +1431,19 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
         "keep-awake shows runtime health"
     );
 
-    // Role instructions (SET-03) are editable; roles and skills have their own surface.
+    // Role instructions (SET-03) are edited with the skills, in one place.
     h.get_by_role_and_label(Role::TextInput, "Search settings")
         .focus();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.key_press(Key::Backspace);
     settle(&mut h);
-    click(&mut h, Role::Button, "Role instructions");
+    open_settings(&mut h, Page::Roles);
     for role in [
         "Workspace coordinator instructions",
         "Code review agent instructions",
     ] {
         assert!(
-            h.query_by_role_and_label(Role::TextInput, role).is_some(),
+            h.query_by_role_and_label(Role::TextInput, role).is_none(),
             "{role}"
         );
     }
@@ -1468,7 +1471,7 @@ fn view_state_is_restored_after_a_restart_and_preserved_across_navigation() {
         settle(&mut h);
         click(&mut h, Role::Button, "New Chat");
         type_into(&mut h, COMPOSER_LABEL, "unsent");
-        click_nav(&mut h, "Settings");
+        open_settings(&mut h, Page::Repositories);
         click(
             &mut h,
             Role::Button,
@@ -1509,9 +1512,58 @@ fn view_state_is_restored_after_a_restart_and_preserved_across_navigation() {
         "the selected conversation and its draft are restored"
     );
     click_nav(&mut h, "Settings");
+    assert_eq!(h.state().settings.page, Page::Repositories);
     assert!(
         has_text(&h, "1 unsaved change"),
         "unsaved settings survive a restart"
+    );
+}
+
+/// What an earlier version remembered: a category, and a draft in a role's text box.
+#[test]
+fn settings_remembered_by_an_earlier_version_open_the_page_that_holds_them() {
+    use devworks_desktop::memory::SettingsMemory;
+    let root = Root::new("restore-category");
+    let engine = start(&root);
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+    let remembered = |category: serde_json::Value| -> SettingsMemory {
+        serde_json::from_value(json!({"category": category, "query": "", "drafts": {
+            "roles.worker.instructions": "Drafted before the update."}}))
+        .unwrap()
+    };
+    for (category, page) in [
+        (json!(null), Page::General),
+        (json!("Agent tools"), Page::Tools),
+        (json!("Containers"), Page::Repositories),
+        (json!("Notifications & power"), Page::General),
+        (json!("A category this version never had"), Page::General),
+        (json!("Role instructions"), Page::Roles),
+    ] {
+        h.state_mut()
+            .settings
+            .restore(&remembered(category.clone()));
+        assert_eq!(h.state().settings.page, page, "{category}");
+    }
+    settle(&mut h);
+    click_nav(&mut h, "Settings");
+    assert!(has_text(&h, "1 unsaved change"));
+    let label = "Implementation agent instructions";
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, label)
+            .value()
+            .as_deref(),
+        Some("Drafted before the update."),
+        "a role draft never hides behind the save bar"
+    );
+    click(&mut h, Role::Button, &format!("Discard change to {label}"));
+    assert!(
+        h.query_by_role_and_label(Role::TextInput, label).is_none(),
+        "the role is edited in the Roles and skills panel again"
+    );
+    let memory = h.state().settings.memory();
+    assert_eq!(
+        (memory.page.as_deref(), memory.category),
+        (Some("roles"), None)
     );
 }
 
@@ -1521,16 +1573,16 @@ fn scroll_positions_are_kept_across_navigation() {
     let engine = start(&root);
     let mut h = harness(shell(&engine, &root, Script::default()), 1200.0, 700.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    let before = h.state().scroll_offset("settings-items").unwrap_or(0.0);
-    h.get_by_role_and_label(Role::Label, "Context compaction threshold (%)")
+    open_settings(&mut h, Page::Storage);
+    let before = h.state().scroll_offset("settings-storage").unwrap_or(0.0);
+    h.get_by_role_and_label(Role::Label, "Artifact retention")
         .scroll_to_me();
     settle(&mut h);
-    let scrolled = h.state().scroll_offset("settings-items").unwrap();
+    let scrolled = h.state().scroll_offset("settings-storage").unwrap();
     assert!(scrolled > before + 100.0, "{before} -> {scrolled}");
     click_nav(&mut h, "Usage & costs");
     click_nav(&mut h, "Settings");
-    let back = h.state().scroll_offset("settings-items").unwrap();
+    let back = h.state().scroll_offset("settings-storage").unwrap();
     assert!((back - scrolled).abs() < 1.0, "{scrolled} -> {back}");
 }
 

@@ -273,6 +273,112 @@ pub fn divider(ui: &mut Ui) {
     ui.add_space(1.0);
 }
 
+/// The title of a part of a page, with an optional line under it.
+pub fn section_title(ui: &mut Ui, title: &str, note: &str) {
+    ui.label(RichText::new(title).size(15.0).color(theme::TEXT));
+    if !note.is_empty() {
+        caption(ui, note);
+    }
+}
+
+/// The bordered surface [`row`]s stand in. Returns what `rows` returns.
+pub fn row_group<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::BG)
+        .stroke(theme::soft_line())
+        .corner_radius(theme::radius())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            rows(ui)
+        })
+        .inner
+}
+
+/// One thing in a [`row_group`]: its title and a line under it, with `controls` on the right and
+/// `details` below while `open` is true. `None` is a row without details. The arrow flips `open`
+/// and is named for `title`; a row whose details must stay visible passes `pinned`.
+pub struct Row<'a> {
+    pub title: &'a str,
+    pub caption: &'a str,
+    /// Draws a divider above the row (every row but the first).
+    pub divided: bool,
+    pub pinned: bool,
+}
+impl Row<'_> {
+    pub fn show(
+        self,
+        ui: &mut Ui,
+        open: Option<&mut bool>,
+        controls: impl FnOnce(&mut Ui),
+        details: impl FnOnce(&mut Ui),
+    ) {
+        if self.divided {
+            divider(ui);
+        }
+        let shown = open.as_deref().copied().unwrap_or(false) || self.pinned;
+        egui::Frame::new()
+            .inner_margin(theme::margin(14, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                egui::Sides::new().shrink_left().wrap().show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new(self.title).color(theme::TEXT));
+                            if !self.caption.is_empty() {
+                                caption(ui, self.caption);
+                            }
+                        });
+                    },
+                    |ui| {
+                        if let Some(open) = open
+                            && disclosure(ui, shown, !self.pinned, self.title).clicked()
+                        {
+                            *open = !shown;
+                        }
+                        controls(ui);
+                    },
+                );
+                if shown {
+                    ui.add_space(2.0);
+                    details(ui);
+                }
+            });
+    }
+}
+
+/// The arrow that shows or hides the details of `title`.
+pub fn disclosure(ui: &mut Ui, open: bool, enabled: bool, title: &str) -> egui::Response {
+    let size = egui::Vec2::splat(ui.spacing().interact_size.y);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let name = format!("Details of {title}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |n| n.set_expanded(open));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            theme::radius(),
+            Stroke::new(1.5, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon = response.clone().with_new_rect(egui::Rect::from_center_size(
+        rect.center(),
+        egui::Vec2::splat(ui.spacing().icon_width_inner + 4.0),
+    ));
+    egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+    response
+}
+
 /// Subview tabs: selectable buttons in a row, reachable with Tab and named for screen readers.
 pub fn tab_row(ui: &mut Ui, owner: &str, labels: &[&str], selected: &mut usize) {
     ui.horizontal_wrapped(|ui| {

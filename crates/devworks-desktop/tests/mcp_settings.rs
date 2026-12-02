@@ -7,7 +7,6 @@ use devworks_core::ports::storage::{
 };
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::mcp::credential_references;
-use devworks_core::settings::catalog::Category;
 use devworks_desktop::host::Engine;
 use eframe::egui::accesskit::Role;
 use egui_kittest::{
@@ -34,8 +33,7 @@ fn settings_adds_and_lists_an_outgoing_mcp_server() {
     let engine = Engine::start(configuration).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     type_into(&mut h, "MCP server name", "Read server");
     type_into(&mut h, "MCP HTTPS endpoint", "https://mcp.example.test/mcp");
@@ -99,8 +97,7 @@ fn settings_can_select_and_configure_a_project_scoped_server() {
     .unwrap();
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     assert!(
         h.state()
@@ -162,8 +159,7 @@ fn settings_sampling_toggle_saves_the_selection_then_reconnects() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     type_into(&mut h, "MCP server name", "Sampling server");
     // A closed loopback port: the reconnect fails locally without leaving this machine.
@@ -259,8 +255,7 @@ fn settings_shows_a_saved_server_renames_it_in_place_and_removes_its_token() {
     let engine = Engine::start(configuration).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     type_into(&mut h, "MCP server name", "Read server");
     type_into(&mut h, "MCP HTTPS endpoint", "https://mcp.example.test/mcp");
@@ -352,8 +347,7 @@ fn settings_disables_enables_and_removes_a_server_and_deletes_its_token() {
     let engine = Engine::start(configuration).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     type_into(&mut h, "MCP server name", "Lifecycle server");
     // A closed loopback port: connecting fails locally without leaving this machine.
@@ -469,8 +463,7 @@ fn settings_opens_a_servers_resources_and_prompts_as_untrusted_content() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 2400.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     type_into(&mut h, "MCP server name", "Notes server");
     type_into(&mut h, "MCP HTTPS endpoint", "http://127.0.0.1:9/mcp");
@@ -646,8 +639,7 @@ fn settings_shows_tool_annotations_and_saves_a_read_only_classification() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     type_into(&mut h, "MCP server name", "Records server");
     type_into(&mut h, "MCP HTTPS endpoint", "http://127.0.0.1:9/mcp");
@@ -725,8 +717,7 @@ fn settings_names_a_stdio_servers_missing_runtime_before_connecting() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     type_into(&mut h, "MCP server name", "Local server");
     click(
@@ -777,8 +768,7 @@ fn settings_registers_an_incoming_client_with_no_grants() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
 
     type_into(&mut h, "New client name", "Read-only external client");

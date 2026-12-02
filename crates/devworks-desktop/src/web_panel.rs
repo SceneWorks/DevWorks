@@ -1,4 +1,4 @@
-//! The web search and fetch section of Settings > Agent tools (DW-51): the configured search
+//! The web search and fetch section of Settings > Tools & web (DW-51): the configured search
 //! provider and fetch policy at a glance, a fetch and a search run through the same `web.fetch`
 //! and `web.search` use cases agents call (as the user), their results with provenance and
 //! trust, and the recent web activity record (`workspace.logs` of the `web` components). The

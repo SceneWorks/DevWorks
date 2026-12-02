@@ -337,7 +337,7 @@ pub static SCREENS: [Screen; 22] = [
         inner_sidebar: None,
         summary_strip: &[],
         pending: None,
-        link: Some(("Add-ons", Route::AddOns)),
+        link: None,
         owner: ScreenId::Settings,
     },
     Screen {

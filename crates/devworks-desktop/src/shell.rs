@@ -601,7 +601,7 @@ impl Shell {
             )
         });
     }
-    /// Opens Settings on the embedding setup of Provider connections.
+    /// Opens Settings on Embeddings & decisions.
     pub(crate) fn open_embedding_setup(&mut self) {
         self.navigate(Route::Settings);
         self.with_typed(|s: &mut SettingsScreen, cx| s.show_embedding_setup(cx));

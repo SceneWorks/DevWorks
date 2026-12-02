@@ -298,8 +298,7 @@ fn native_embedding_setup_is_navigation_only_and_retains_convention_scope_and_so
         .clone();
     click(&mut h, Role::Button, "Embedding setup");
     assert_eq!(h.state().route(), Route::Settings);
-    assert!(h.state().settings.show_connections);
-    assert!(h.state().settings.connections.embedding_spaces.open);
+    assert_eq!(h.state().settings.page, Page::Embeddings);
     assert!(
         h.query_by_role_and_label(Role::TextInput, "Embedding space name")
             .is_some()

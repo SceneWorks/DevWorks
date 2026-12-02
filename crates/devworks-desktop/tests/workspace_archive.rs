@@ -880,7 +880,7 @@ fn active_migration_has_an_exact_no_change_receipt_and_native_settings_entry() {
 
     let mut h = harness(shell(&app, &root, Script::default()), 1320.0, 1050.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Storage);
     click(&mut h, Role::Button, "Workspace backup and restore");
     assert!(has_text(&h, "Verify current migration ledger"));
     assert!(has_text(&h, "Choose backup to restore"));

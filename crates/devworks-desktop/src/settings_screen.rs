@@ -1,5 +1,6 @@
-//! The categorized Settings screen (SET-01/02, SET-07/08, the SET-03..06 surfaces the settings
-//! service supports today) rendered from core's toolkit-independent [`SettingsView`]. Values come
+//! The Settings screen (SET-01/02, SET-07/08, the SET-03..06 surfaces the settings service
+//! supports today): the pages of [`pages`], with their settings rendered from core's
+//! toolkit-independent [`SettingsView`] and the panels other modules draw. Values come
 //! from `settings.read_effective` / `.explain_source`; local checks reuse core validation through
 //! the view; saving submits the view's exact `settings.save_revision` input. Configured values,
 //! drafts, validation and runtime health are kept apart.
@@ -19,9 +20,11 @@ use devworks_core::settings::catalog::{
 };
 use devworks_core::settings::view::{Health, Item, SettingsView, Source, Status};
 use eframe::egui::{self, RichText, Ui};
+use pages::{Entry, Page, Panel};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod archives;
+pub mod pages;
 pub(crate) mod retention;
 mod secrets;
 
@@ -44,7 +47,7 @@ pub struct SettingsScreen {
     /// the save's follow-up read arrives were edited meanwhile and stay unsaved.
     pub submitted: BTreeMap<String, Value>,
     pub message: Option<(Tone, String)>,
-    pub category: Option<Category>,
+    pub page: Page,
     pub query: String,
     pub(crate) retention: retention::Panel,
     pub(crate) archives: archives::Panel,
@@ -58,9 +61,7 @@ pub struct SettingsScreen {
     pub(crate) secret_intake: Option<String>,
     /// Settings → Provider connections (DW-18).
     pub connections: ConnectionsPanel,
-    /// The provider-connections topic is selected instead of a settings category.
-    pub show_connections: bool,
-    /// The web search and fetch section of Agent tools.
+    /// The web search and fetch section of Tools & web.
     pub web: WebPanel,
     pub mcp: McpPanel,
     pub github_account: Option<GithubAccountState>,
@@ -109,37 +110,49 @@ pub enum SettingsAction {
     Explain(String),
     ChooseDirectory(String),
     OpenAddOns,
-    /// Scheduled jobs (schedules and their controls, JOB-01).
-    OpenJobs,
     OpenNotifications,
     OpenImports,
     OpenUpdates,
     OpenRetention,
     OpenWorkspaceArchives,
-    /// The provider-connections topic was opened (load connections and the catalog).
+    /// A page showing provider records was opened (load connections and the catalog).
     OpenConnections,
     OpenHelp(String),
     Connection(ConnectionAction),
-    /// A web search, fetch or activity load from the Agent tools section.
+    /// A web search, fetch or activity load from Tools & web.
     Web(WebAction),
     Mcp(McpAction),
     IncomingMcp(crate::mcp_inbound_panel::Action),
 }
 
 impl SettingsScreen {
-    /// Uses the same category IDs the shared settings catalog exposes to Help.
+    /// The local Help topic of the page shown.
     pub fn help_topic(&self) -> &'static str {
-        if self.show_connections {
-            "settings-connections"
-        } else {
-            self.category.map_or("settings", Category::help_id)
+        self.page.help_id()
+    }
+    /// Shows `page`, leaving a search.
+    pub fn show(&mut self, page: Page) {
+        self.page = page;
+        self.set_query(String::new());
+    }
+    fn set_query(&mut self, query: String) {
+        self.query = query;
+        if let Some(v) = &mut self.view {
+            v.set_query(&self.query);
         }
     }
     pub fn restore(&mut self, m: &SettingsMemory) {
-        self.category = m
-            .category
+        // An earlier version remembered the label of a category.
+        let category = || {
+            let label = m.category.as_deref()?;
+            Category::ALL.into_iter().find(|c| c.label() == label)
+        };
+        self.page = m
+            .page
             .as_deref()
-            .and_then(|l| Category::ALL.into_iter().find(|c| c.label() == l));
+            .and_then(Page::from_id)
+            .or_else(|| category().map(Page::of_category))
+            .unwrap_or_default();
         self.query = m.query.clone();
         self.restored = m.drafts.clone();
         self.retention
@@ -155,7 +168,8 @@ impl SettingsScreen {
             None => self.restored.clone(),
         };
         SettingsMemory {
-            category: self.category.map(|c| c.label().to_owned()),
+            page: Some(self.page.id().to_owned()),
+            category: None,
             query: self.query.clone(),
             drafts,
             retention_preview: self.retention.preview_id(),
@@ -212,7 +226,6 @@ impl SettingsScreen {
         self.buffers.clear();
         if let Some(view) = &mut self.view {
             view.set_query(&self.query);
-            view.set_category(self.category);
         }
     }
 
@@ -234,9 +247,8 @@ impl SettingsScreen {
             .collect()
     }
 
-    /// The whole screen: categories and search on the left, the selected category on the right.
-    /// `host` draws the sections other screens own, in the same scrolled list: the repository
-    /// indexing sources after the General settings, and Roles and skills.
+    /// The whole screen: search and the page menu on the left, the page on the right. `host`
+    /// draws the sections other screens own, in the same scrolled page.
     pub fn ui(
         &mut self,
         ui: &mut Ui,
@@ -253,53 +265,17 @@ impl SettingsScreen {
             full.max,
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            widgets::secondary_pane(ui, "Settings topics", |ui| self.nav(ui, actions));
+            widgets::secondary_pane(ui, "Settings pages", |ui| self.nav(ui, actions));
         });
-        if self.show_connections {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-                let mut st = (&mut *self, &mut *actions);
-                widgets::pane(
-                    ui,
-                    widgets::Header {
-                        title: "Provider connections",
-                        summary: "Subscriptions, API keys and compatible endpoints the router \
-                                  uses. Credentials are kept in the OS secret store, never in \
-                                  the workspace.",
-                        tabs: &[],
-                        tab: 0,
-                    },
-                    &mut st,
-                    |ui, st| {
-                        if widgets::secondary_button(ui, "Help for Provider connections").clicked()
-                        {
-                            st.1.push(SettingsAction::OpenHelp(st.0.help_topic().into()));
-                        }
-                    },
-                    |ui, st, _| {
-                        if let Err(reason) = online {
-                            widgets::state_block(
-                                ui,
-                                &ViewState::Offline {
-                                    reason: reason.to_owned(),
-                                },
-                            );
-                            return;
-                        }
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as i64);
-                        let mut out = Vec::new();
-                        st.0.connections.ui(ui, now, &mut out);
-                        st.1.extend(out.into_iter().map(SettingsAction::Connection));
-                    },
-                );
-            });
-            ui.allocate_rect(full, egui::Sense::hover());
-            return;
-        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-            let title = self.category.map_or("All settings", Category::label);
-            let summary = "Workspace scope · configured values, effective values and runtime health are shown separately.";
+            let searching = self.searching();
+            let found;
+            let (title, summary) = if searching {
+                found = format!("Results for “{}”", self.query.trim());
+                (found.as_str(), "Settings on every page.")
+            } else {
+                (self.page.title(), self.page.summary())
+            };
             let mut st = (&mut *self, &mut *actions);
             widgets::pane(
                 ui,
@@ -311,15 +287,15 @@ impl SettingsScreen {
                 },
                 &mut st,
                 |ui, st| {
-                    let label = format!("Help for {}", st.0.category.map_or("All settings", Category::label));
-                    if widgets::secondary_button(ui, &label).clicked() {
-                        st.1.push(SettingsAction::OpenHelp(st.0.help_topic().into()));
-                    }
-                    if widgets::secondary_button(ui, "Add-ons").clicked() {
-                        st.1.push(SettingsAction::OpenAddOns);
-                    }
-                    if widgets::secondary_button(ui, "Scheduled jobs").clicked() {
-                        st.1.push(SettingsAction::OpenJobs);
+                    if searching {
+                        if widgets::secondary_button(ui, "Clear search").clicked() {
+                            st.0.set_query(String::new());
+                        }
+                    } else {
+                        let label = format!("Help for {}", st.0.page.title());
+                        if widgets::secondary_button(ui, &label).clicked() {
+                            st.1.push(SettingsAction::OpenHelp(st.0.help_topic().into()));
+                        }
                     }
                 },
                 |ui, st, _| st.0.body(ui, online, st.1, host),
@@ -328,65 +304,77 @@ impl SettingsScreen {
         ui.allocate_rect(full, egui::Sense::hover());
     }
 
-    fn nav(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        if ui
-            .selectable_label(self.show_connections, "Provider connections")
-            .clicked()
-            && !self.show_connections
-        {
-            self.show_connections = true;
-            actions.push(SettingsAction::OpenConnections);
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// How many settings match the search, by page in menu order.
+    fn matches(&self) -> BTreeMap<Page, Vec<&'static str>> {
+        let mut out: BTreeMap<Page, Vec<&'static str>> = BTreeMap::new();
+        for item in self.view.iter().flat_map(SettingsView::visible) {
+            let key = item.descriptor.key;
+            if let Some(page) = Page::of_setting(key) {
+                out.entry(page).or_default().push(key);
+            }
         }
-        ui.add_space(4.0);
+        out
+    }
+
+    fn nav(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
+        let mut query = self.query.clone();
         let r = ui.add(
-            egui::TextEdit::singleline(&mut self.query)
+            egui::TextEdit::singleline(&mut query)
                 .hint_text("Search settings")
                 .desired_width(f32::INFINITY),
         );
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search settings"));
-        if r.changed()
-            && let Some(v) = &mut self.view
-        {
-            v.set_query(&self.query);
+        if r.changed() {
+            self.set_query(query);
         }
         ui.add_space(6.0);
-        let counts: Vec<(Category, usize)> = self
-            .view
-            .as_ref()
-            .map(SettingsView::categories)
-            .unwrap_or_default();
+        let searching = self.searching();
+        let matches = self.matches();
         let mut pick = None;
-        if ui
-            .selectable_label(
-                !self.show_connections && self.category.is_none(),
-                "All settings",
-            )
-            .clicked()
-        {
-            pick = Some(None);
-        }
-        for c in Category::ALL {
-            let n = counts.iter().find(|(k, _)| *k == c).map(|(_, n)| *n);
-            // A search hides categories with no match; without one every category is listed.
-            if !self.query.trim().is_empty() && n.is_none() && self.view.is_some() {
-                continue;
-            }
-            let text = match n {
-                Some(n) if !self.query.trim().is_empty() => format!("{} · {n}", c.label()),
-                _ => c.label().to_owned(),
-            };
-            if ui
-                .selectable_label(!self.show_connections && self.category == Some(c), text)
-                .clicked()
-            {
-                pick = Some(Some(c));
-            }
-        }
-        if let Some(c) = pick {
-            self.show_connections = false;
-            self.category = c;
-            if let Some(v) = &mut self.view {
-                v.set_category(c);
+        egui::ScrollArea::vertical()
+            .id_salt("settings-menu")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut group = "";
+                for page in Page::ALL {
+                    let n = matches.get(&page).map_or(0, Vec::len);
+                    // A search hides pages with no match; without one every page is listed.
+                    if searching && n == 0 && self.view.is_some() {
+                        continue;
+                    }
+                    if page.group() != group {
+                        group = page.group();
+                        ui.add_space(8.0);
+                        widgets::caption(ui, group);
+                    }
+                    let text = if searching && n > 0 {
+                        format!("{} · {n}", page.title())
+                    } else {
+                        page.title().to_owned()
+                    };
+                    let selected = !searching && self.page == page;
+                    let r = ui.add_sized(
+                        [ui.available_width(), ui.spacing().interact_size.y],
+                        egui::Button::selectable(selected, text).right_text(""),
+                    );
+                    r.widget_info(|| {
+                        let name = page.menu_label();
+                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, name)
+                    });
+                    if r.clicked() {
+                        pick = Some(page);
+                    }
+                }
+            });
+        if let Some(page) = pick {
+            let loaded = self.page.router().is_some() && !searching;
+            self.show(page);
+            if page.router().is_some() && !loaded {
+                actions.push(SettingsAction::OpenConnections);
             }
         }
     }
@@ -407,121 +395,215 @@ impl SettingsScreen {
             );
             return;
         }
-        if let Some(e) = &self.error {
-            let state = if self.view.is_some() {
-                ViewState::Stale {
-                    what: "settings".into(),
-                }
-            } else {
-                ViewState::Failed {
-                    what: "settings".into(),
-                    error: e.clone(),
-                }
-            };
-            if widgets::state_block(ui, &state) == widgets::StateAction::Retry {
-                actions.push(SettingsAction::Reload);
-            }
-        }
-        if self.view.is_none() {
-            if self.error.is_none() {
-                widgets::state_block(
-                    ui,
-                    &ViewState::Loading {
+        let searching = self.searching();
+        // The pages of provider records do not read the settings.
+        let provider = self.page.router().is_some() && !searching;
+        if !provider {
+            if let Some(e) = &self.error {
+                let state = if self.view.is_some() {
+                    ViewState::Stale {
                         what: "settings".into(),
-                    },
-                );
+                    }
+                } else {
+                    ViewState::Failed {
+                        what: "settings".into(),
+                        error: e.clone(),
+                    }
+                };
+                if widgets::state_block(ui, &state) == widgets::StateAction::Retry {
+                    actions.push(SettingsAction::Reload);
+                }
             }
-            return;
+            if self.view.is_none() {
+                if self.error.is_none() {
+                    widgets::state_block(
+                        ui,
+                        &ViewState::Loading {
+                            what: "settings".into(),
+                        },
+                    );
+                }
+                return;
+            }
+            self.scope_row(ui);
         }
-        self.scope_row(ui);
         if let Some((tone, text)) = &self.message {
             chip(ui, text.clone(), *tone);
         }
         self.conflict(ui);
         self.save_bar(ui, actions);
         ui.add_space(6.0);
-        let keys: Vec<&'static str> = self
-            .view
-            .as_ref()
-            .map(|v| v.visible().iter().map(|i| i.descriptor.key).collect())
-            .unwrap_or_default();
+        let salt = if searching {
+            "settings-search".to_owned()
+        } else {
+            format!("settings-{}", self.page.id())
+        };
         let mut scrolls = std::mem::take(&mut self.scrolls);
-        let out = scrolls.area("settings-items").show(ui, |ui| {
-            if keys.is_empty() {
-                widgets::state_block(
-                    ui,
-                    &ViewState::Empty {
-                        title: "No settings match".into(),
-                        body: "Try another search or category.".into(),
-                    },
-                );
+        let out = scrolls.area(&salt).show(ui, |ui| {
+            // Leaves the scroll bar a margin of its own.
+            ui.set_max_width(ui.available_width() - 14.0);
+            if searching {
+                self.results_ui(ui, actions);
+            } else {
+                self.page_ui(ui, online, actions, host);
             }
-            if self.category == Some(Category::Instructions) || self.category.is_none() {
-                host(ui, HostSection::Instructions(&mut self.instructions));
-            }
-            for key in keys {
-                self.item_ui(ui, key, actions);
-                if key == "containers.preferredRuntime" {
-                    self.container_status_ui(ui, actions);
+        });
+        scrolls.record(&salt, out.state.clamped_offset().y);
+        self.scrolls = scrolls;
+    }
+
+    fn results_ui(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
+        let matches = self.matches();
+        if matches.is_empty() {
+            widgets::state_block(
+                ui,
+                &ViewState::Empty {
+                    title: "No settings match".into(),
+                    body: "Try another word, or clear the search.".into(),
+                },
+            );
+        }
+        for (page, keys) in matches {
+            ui.horizontal(|ui| {
+                widgets::section_title(ui, page.title(), "");
+                let b = widgets::secondary_button(ui, "Go to page");
+                b.widget_info(|| {
+                    let name = format!("Go to {}", page.menu_label());
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+                });
+                if b.clicked() {
+                    self.show(page);
                 }
-                if key == devworks_core::settings::catalog::MANAGED_AUTO_KEY {
-                    use devworks_core::services::router::auto_routing::{RUBRIC, RUBRIC_VERSION};
-                    egui::CollapsingHeader::new(format!(
-                        "DevWorks Auto rubric (version {RUBRIC_VERSION})"
-                    ))
-                    .show(ui, |ui| {
-                        for (tier, description) in RUBRIC {
-                            ui.label(format!("{tier} · {description}"));
-                        }
-                    });
+            });
+            for key in keys {
+                // Role instructions are edited in their own panel only.
+                if pages::ROLE_KEYS.contains(&key) && !self.drafted(key) {
+                    if let Some(d) = devworks_core::settings::catalog::descriptor(key) {
+                        widgets::caption(ui, d.label);
+                    }
+                } else {
+                    self.item_ui(ui, key, actions);
+                    ui.add_space(8.0);
+                }
+            }
+            ui.add_space(12.0);
+        }
+    }
+
+    fn drafted(&self, key: &str) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|v| v.item(key))
+            .is_some_and(Item::is_dirty)
+    }
+
+    fn page_ui(
+        &mut self,
+        ui: &mut Ui,
+        online: Result<(), &str>,
+        actions: &mut Vec<SettingsAction>,
+        host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
+    ) {
+        for (i, section) in self.page.sections().iter().enumerate() {
+            if i > 0 {
+                ui.add_space(12.0);
+            }
+            if !section.title.is_empty() {
+                widgets::section_title(ui, section.title, "");
+                ui.add_space(4.0);
+            }
+            for entry in section.entries {
+                match entry {
+                    Entry::Setting(key) => self.item_ui(ui, key, actions),
+                    Entry::Panel(panel) => self.panel_ui(ui, *panel, online, actions, host),
                 }
                 ui.add_space(8.0);
             }
-            if matches!(self.category, None | Some(Category::General))
-                && self.query.trim().is_empty()
-            {
-                ui.heading("Notifications");
-                if widgets::secondary_button(ui, "Notification preferences").clicked() {
-                    actions.push(SettingsAction::OpenNotifications);
+        }
+    }
+
+    fn panel_ui(
+        &mut self,
+        ui: &mut Ui,
+        panel: Panel,
+        online: Result<(), &str>,
+        actions: &mut Vec<SettingsAction>,
+        host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
+    ) {
+        let mut open = |ui: &mut Ui, label: &str, action: SettingsAction| {
+            if widgets::secondary_button(ui, label).clicked() {
+                actions.push(action);
+            }
+        };
+        match panel {
+            Panel::Updates => open(ui, "App updates", SettingsAction::OpenUpdates),
+            Panel::Notifications => open(
+                ui,
+                "Notification preferences",
+                SettingsAction::OpenNotifications,
+            ),
+            Panel::AddOns => open(ui, "Add-ons", SettingsAction::OpenAddOns),
+            Panel::Imports => open(ui, "Import work history", SettingsAction::OpenImports),
+            Panel::Archives => open(
+                ui,
+                "Workspace backup and restore",
+                SettingsAction::OpenWorkspaceArchives,
+            ),
+            Panel::Retention => open(
+                ui,
+                "Review operational retention",
+                SettingsAction::OpenRetention,
+            ),
+            Panel::Router(view) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                let mut out = Vec::new();
+                self.connections.ui(ui, view, now, &mut out);
+                actions.extend(out.into_iter().map(SettingsAction::Connection));
+            }
+            Panel::AutoRubric => {
+                use devworks_core::services::router::auto_routing::{RUBRIC, RUBRIC_VERSION};
+                egui::CollapsingHeader::new(format!(
+                    "DevWorks Auto rubric (version {RUBRIC_VERSION})"
+                ))
+                .show(ui, |ui| {
+                    for (tier, description) in RUBRIC {
+                        ui.label(format!("{tier} · {description}"));
+                    }
+                });
+            }
+            Panel::RolesAndSkills => {
+                // A draft an earlier version left in a role's text box stays in view until it is
+                // saved or discarded.
+                for key in pages::ROLE_KEYS {
+                    if self.drafted(key) {
+                        self.item_ui(ui, key, actions);
+                        ui.add_space(8.0);
+                    }
                 }
-                if widgets::secondary_button(ui, "Import work history").clicked() {
-                    actions.push(SettingsAction::OpenImports);
-                }
-                if widgets::secondary_button(ui, "App updates").clicked() {
-                    actions.push(SettingsAction::OpenUpdates);
-                }
-                host(ui, HostSection::Indexing);
+                host(ui, HostSection::Instructions(&mut self.instructions));
             }
-            if matches!(self.category, None | Some(Category::Storage))
-                && online.is_ok()
-                && widgets::secondary_button(ui, "Workspace backup and restore").clicked()
-            {
-                actions.push(SettingsAction::OpenWorkspaceArchives);
-            }
-            if matches!(self.category, None | Some(Category::Storage))
-                && self.query.trim().is_empty()
-                && widgets::secondary_button(ui, "Review operational retention").clicked()
-            {
-                actions.push(SettingsAction::OpenRetention);
-            }
-            if self.category == Some(Category::GitHub) {
-                self.github_account_ui(ui, actions);
-            }
-            if self.category == Some(Category::Tools) {
+            Panel::Web => {
                 let settings = self.web_settings();
                 let mut web = Vec::new();
                 self.web.ui(ui, &settings, online, &mut web);
                 actions.extend(web.into_iter().map(SettingsAction::Web));
+            }
+            Panel::McpServers => {
                 let mut mcp = Vec::new();
                 self.mcp.ui(ui, online.is_ok(), &mut mcp);
                 actions.extend(mcp.into_iter().map(SettingsAction::Mcp));
+            }
+            Panel::IncomingMcp => {
                 let mut incoming = Vec::new();
                 self.incoming_mcp.ui(ui, online.is_ok(), &mut incoming);
                 actions.extend(incoming.into_iter().map(SettingsAction::IncomingMcp));
             }
-        });
-        scrolls.record("settings-items", out.state.clamped_offset().y);
-        self.scrolls = scrolls;
+            Panel::Indexing => host(ui, HostSection::Indexing),
+            Panel::ContainerHealth => self.container_status_ui(ui, actions),
+            Panel::GitHubAccount => self.github_account_ui(ui, actions),
+        }
     }
 
     fn github_account_ui(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
@@ -1104,7 +1186,7 @@ fn self_editor(
                     }
                 }
             });
-            ui.label("Package tools use exact capability IDs. Select external MCP tools in the server panel below.");
+            ui.label("Package tools use exact capability IDs. Select external MCP tools in MCP & add-ons settings.");
             let mut remove = None;
             for (key, value) in &mut choices {
                 if key.starts_with("devworks/") {

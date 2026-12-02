@@ -93,7 +93,7 @@ fn setup_qualify_reopen(paid: bool, lose_acks: bool) {
             "pricing does not run a probe"
         );
         click_nav(&mut h, "Settings");
-        // Returning to Settings retains the explicitly opened connection/setup panel.
+        // Settings returns to the page that was open.
         settle(&mut h);
     }
     let lossy = if lose_acks {
@@ -116,9 +116,7 @@ fn setup_qualify_reopen(paid: bool, lose_acks: bool) {
             1100.0,
         );
         settle(&mut h);
-        click_nav(&mut h, "Settings");
-        click(&mut h, Role::Button, "Provider connections");
-        click(&mut h, Role::Button, "Configure embedding spaces");
+        open_settings(&mut h, Page::Embeddings);
         Some(lossy)
     } else {
         None
@@ -173,9 +171,7 @@ fn setup_qualify_reopen(paid: bool, lose_acks: bool) {
                 .operation_id,
             original_operation
         );
-        click_nav(&mut h, "Settings");
-        click(&mut h, Role::Button, "Provider connections");
-        click(&mut h, Role::Button, "Configure embedding spaces");
+        open_settings(&mut h, Page::Embeddings);
     }
 
     let deadline = std::time::Instant::now() + SETTLE_BOUND;

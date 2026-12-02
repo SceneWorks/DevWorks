@@ -186,7 +186,11 @@ pub struct RouteMemory {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsMemory {
-    /// Selected category label (`None`: all categories).
+    /// The page shown last ([`crate::settings_screen::pages::Page::id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// The category an earlier version remembered instead of a page; `None` once a page is.
+    #[serde(default)]
     pub category: Option<String>,
     pub query: String,
     /// Unsaved drafts by setting key; re-applied (and re-validated) once settings load.

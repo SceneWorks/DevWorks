@@ -200,7 +200,7 @@ fn an_unknown_settings_save_is_confirmed_without_a_conflict() {
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy.clone(), &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
@@ -227,7 +227,7 @@ fn an_unconfirmed_settings_save_keeps_saving_until_confirm_outcomes_replays_it()
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy.clone(), &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
@@ -352,7 +352,7 @@ fn a_validation_report_for_older_drafts_is_not_applied_to_newer_ones() {
         900.0,
     );
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     let label = "Repository base directory";
     click(
         &mut h,
@@ -400,7 +400,7 @@ fn a_source_explanation_read_before_a_save_is_explained_again_at_the_new_revisio
         900.0,
     );
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     let label = "Repository base directory";
     click(
         &mut h,
@@ -821,7 +821,7 @@ fn an_unknown_settings_save_survives_close_and_is_confirmed_at_the_next_launch()
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy.clone(), &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
@@ -855,7 +855,7 @@ fn a_replayed_settings_save_answered_before_the_first_read_still_finishes_saving
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy, &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
@@ -1560,7 +1560,7 @@ fn every_route_keeps_its_essential_controls_on_the_minimum_window_at_the_largest
                 assert!(in_content(rect), "@{scale} {r:?}: {label} at {rect:?}");
             }
             let title = match r {
-                Route::Settings => "All settings",
+                Route::Settings => Page::General.title(),
                 _ => r.screen().title,
             };
             let heading = h

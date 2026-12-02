@@ -126,17 +126,16 @@ pub fn create_candidate(
     paid: bool,
 ) {
     settle(h);
-    click_nav(h, "Settings");
-    click(h, Role::Button, "Provider connections");
-    click(h, Role::ComboBox, "Kind");
-    click(h, Role::Button, "Compatible embedding endpoint");
+    open_settings(h, Page::Connections);
+    click(h, Role::Button, "Add Compatible embedding endpoint");
     type_into(h, NEW_NAME_LABEL, "Recorded embeddings");
     if !paid {
-        click(h, Role::CheckBox, "Local or free new connection");
+        click(h, Role::CheckBox, "Local or free to use");
     }
     click(h, Role::Button, ADD_LABEL);
+    click(h, Role::Button, "Details of Recorded embeddings");
     click(h, Role::Button, "Test connection");
-    click(h, Role::Button, "Configure embedding spaces");
+    open_settings(h, Page::Embeddings);
     assert!(http.requests.lock().unwrap().is_empty());
     type_into(h, "Embedding space name", "Recorded space");
     click(h, Role::ComboBox, "Embedding connection");

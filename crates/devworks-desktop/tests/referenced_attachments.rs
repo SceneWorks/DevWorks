@@ -236,7 +236,7 @@ fn discard_all_resets_model_list_editors() {
     let engine = start(&root);
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Tiers);
     let label = descriptor("routing.tierMax.members").unwrap().label;
     let before = h
         .get_by_role_and_label(Role::TextInput, label)

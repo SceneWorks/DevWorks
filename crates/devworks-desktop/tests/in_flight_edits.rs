@@ -125,7 +125,7 @@ fn settings_edits_made_while_a_save_is_pending_stay_unsaved() {
         900.0,
     );
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     let key = "repositories.baseDirectory";
     let label = descriptor(key).unwrap().label;
     let choose = format!("Choose directory for {label}");

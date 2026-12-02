@@ -29,9 +29,9 @@ pub enum SettingsSlot {
     /// Transient native credential intake; no raw value is serialized with this slot.
     SettingsSecret(String),
     SettingsExplain(String),
-    /// A page fetch from Settings > Agent tools.
+    /// A page fetch from Settings > Tools & web.
     WebFetch,
-    /// A search from Settings > Agent tools.
+    /// A search from Settings > Tools & web.
     WebSearch,
     /// The recent web activity record.
     WebActivity,

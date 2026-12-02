@@ -13,7 +13,7 @@ use devworks_core::protocol::records::ConnectionRecord;
 use devworks_core::protocol::records::{EffortName, RouteIntent};
 use devworks_desktop::backend::SecretStoreStatus;
 use devworks_desktop::connections_screen::{
-    ADD_LABEL, ConnectionAction, ConnectionsPanel, NEW_KEY_LABEL, NEW_NAME_LABEL,
+    ADD_LABEL, ConnectionAction, ConnectionsPanel, ConnectionsView, NEW_KEY_LABEL, NEW_NAME_LABEL,
     SESSION_ONLY_LABEL,
 };
 use devworks_desktop::host::Engine;
@@ -75,13 +75,11 @@ fn settings_adds_tests_and_routes_an_api_key_connection_without_exposing_the_key
     let backend = engine.backend();
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1000.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, "Provider connections");
+    open_settings(&mut h, Page::Connections);
     assert!(has_text(&h, "No provider is connected"));
 
     // Choose OpenRouter, name it and type its key.
-    click(&mut h, Role::ComboBox, "Kind");
-    click(&mut h, Role::Button, "OpenRouter");
+    click(&mut h, Role::Button, "Add OpenRouter");
     type_into(&mut h, NEW_NAME_LABEL, "OpenRouter");
     type_into(&mut h, NEW_KEY_LABEL, "sk-or-desktop");
     click(&mut h, Role::Button, ADD_LABEL);
@@ -90,6 +88,17 @@ fn settings_adds_tests_and_routes_an_api_key_connection_without_exposing_the_key
         "{:?}",
         labels(&h, Role::Label)
     );
+    assert!(
+        h.query_by_role_and_label(Role::TextInput, NEW_NAME_LABEL)
+            .is_none(),
+        "the form closes once it is submitted"
+    );
+    // Its actions and facts stand behind the arrow of its row.
+    assert!(
+        h.query_by_role_and_label(Role::Button, "Test connection")
+            .is_none()
+    );
+    click(&mut h, Role::Button, "Details of OpenRouter");
     assert!(has_text(&h, "Credential stored (revision 1)"));
     // The key went to the secret store, not the tree, the frames or the store's rows.
     assert_eq!(secrets.len(), 1);
@@ -188,15 +197,26 @@ fn panel(
     records: Vec<ConnectionRecord>,
     store: Option<SecretStoreStatus>,
 ) -> egui_kittest::Harness<'static, Panel> {
+    panel_of(ConnectionsView::Connections, records, store)
+}
+
+fn panel_of(
+    view: ConnectionsView,
+    records: Vec<ConnectionRecord>,
+    store: Option<SecretStoreStatus>,
+) -> egui_kittest::Harness<'static, Panel> {
     let mut panel = ConnectionsPanel::default();
     panel.loaded(records);
     panel.secret_store = store;
     let mut h = egui_kittest::Harness::builder()
         .with_size(eframe::egui::vec2(1200.0, 1800.0))
         .build_ui_state(
-            |ui, s: &mut Panel| {
+            move |ui, s: &mut Panel| {
                 let mut actions = Vec::new();
-                s.panel.ui(ui, 0, &mut actions);
+                // As Settings draws it: in the page's scroll area.
+                eframe::egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| s.panel.ui(ui, view, 0, &mut actions));
                 s.actions.extend(actions);
             },
             Panel {
@@ -206,6 +226,12 @@ fn panel(
         );
     h.run();
     h
+}
+
+fn show_details(h: &mut egui_kittest::Harness<'_, Panel>, name: &str) {
+    h.get_by_role_and_label(Role::Button, &format!("Details of {name}"))
+        .click();
+    h.run();
 }
 
 fn button(h: &egui_kittest::Harness<'_, Panel>, label: &str) -> bool {
@@ -319,6 +345,7 @@ fn type_in(h: &mut egui_kittest::Harness<'_, Panel>, role: Role, label: &str, te
 
 /// Opens the editor and fills the OpenRouter constraint fields.
 fn edit_constraints(h: &mut egui_kittest::Harness<'_, Panel>, provider: &str) {
+    show_details(h, "OpenRouter");
     h.get_by_role_and_label(Role::Button, "Edit").click();
     h.run();
     type_in(
@@ -351,6 +378,7 @@ fn settings_edits_open_router_constraints_and_turns_a_connection_off() {
     );
     r.enabled = Some(true);
     let mut h = panel(vec![r.clone()], None);
+    show_details(&mut h, "OpenRouter");
     let off = press(&mut h, "Turn off");
     assert_eq!(off["kind"], "Connection");
     assert_eq!(off["enabled"], false);
@@ -385,7 +413,9 @@ fn settings_edits_open_router_constraints_and_turns_a_connection_off() {
 
     // A turned-off connection says so and offers to turn it on.
     r.enabled = Some(false);
-    let h = panel(vec![r], None);
+    let mut h = panel(vec![r], None);
+    assert!(h.query_by_label("Turned off").is_some());
+    show_details(&mut h, "OpenRouter");
     assert!(
         h.query_all_by_label_contains("Turned off: not used for routing")
             .next()
@@ -402,10 +432,16 @@ fn choose(h: &mut egui_kittest::Harness<'_, Panel>, combo: &str, option: &str) {
     h.run();
 }
 
+fn add_kind(h: &mut egui_kittest::Harness<'_, Panel>, kind: &str) {
+    h.get_by_role_and_label(Role::Button, &format!("Add {kind}"))
+        .click();
+    h.run();
+}
+
 #[test]
 fn a_key_hidden_by_another_kind_is_never_sent_to_the_secret_store() {
     let mut h = panel(Vec::new(), None);
-    choose(&mut h, "Kind", "OpenRouter");
+    add_kind(&mut h, "OpenRouter");
     type_in(
         &mut h,
         Role::TextInput,
@@ -413,7 +449,7 @@ fn a_key_hidden_by_another_kind_is_never_sent_to_the_secret_store() {
         "sk-typed-then-hidden",
     );
     // A subscription takes no key: the field is hidden and its text discarded.
-    choose(&mut h, "Kind", "Claude subscription");
+    add_kind(&mut h, "Claude subscription");
     assert!(
         h.query_by_role_and_label(Role::TextInput, NEW_KEY_LABEL)
             .is_none()
@@ -430,15 +466,15 @@ fn a_key_hidden_by_another_kind_is_never_sent_to_the_secret_store() {
     // A key hidden by a kind change and shown again by switching back is gone: it was
     // discarded when it was hidden, not kept for a later submission.
     let mut h = panel(Vec::new(), None);
-    choose(&mut h, "Kind", "OpenRouter");
+    add_kind(&mut h, "OpenRouter");
     type_in(
         &mut h,
         Role::TextInput,
         NEW_KEY_LABEL,
         "sk-hidden-then-shown",
     );
-    choose(&mut h, "Kind", "Codex subscription");
-    choose(&mut h, "Kind", "OpenRouter");
+    add_kind(&mut h, "Codex subscription");
+    add_kind(&mut h, "OpenRouter");
     type_in(&mut h, Role::TextInput, NEW_NAME_LABEL, "x");
     match press_any(&mut h, ADD_LABEL) {
         ConnectionAction::Configure { key, .. } => assert!(key.is_none()),
@@ -453,7 +489,9 @@ fn a_model_binding_hidden_by_another_profile_is_not_sent() {
         "profile": "CompatibleChat", "state": "Enabled", "subscriptionRiskAccepted": false,
         "endpoint": "http://localhost:1234/v1", "lifecycle": "Connected"}),
     );
-    let mut h = panel(vec![lm], None);
+    let mut h = panel_of(ConnectionsView::Models, vec![lm], None);
+    h.get_by_label("Add a model by hand").click();
+    h.run();
     choose(&mut h, "New model profile", "OpenAI-compatible endpoint");
     choose(&mut h, "New model connection", "LM Studio");
     // Another profile: the LM Studio binding is not offered for it, so it is not sent.
@@ -493,6 +531,7 @@ fn an_editor_key_hidden_by_a_profile_change_is_not_sent() {
         "endpoint": "https://api.anthropic.com", "lifecycle": "Connected"}),
     );
     let mut h = panel(vec![api], None);
+    show_details(&mut h, "Mine");
     h.get_by_role_and_label(Role::Button, "Edit").click();
     h.run();
     type_in(&mut h, Role::TextInput, "Mine key", "sk-ant-typed");
@@ -525,10 +564,8 @@ fn an_editor_key_hidden_by_a_profile_change_is_not_sent() {
 }
 
 fn prepare_recovery_connection(h: &mut egui_kittest::Harness<'_, devworks_desktop::shell::Shell>) {
-    click_nav(h, "Settings");
-    click(h, Role::Button, "Provider connections");
-    click(h, Role::ComboBox, "Kind");
-    click(h, Role::Button, "OpenRouter");
+    open_settings(h, Page::Connections);
+    click(h, Role::Button, "Add OpenRouter");
     type_into(h, NEW_NAME_LABEL, "Recoverable provider");
     type_into(h, NEW_KEY_LABEL, "sk-recovery-private");
 }
@@ -637,55 +674,154 @@ fn a_provider_command_held_during_close_is_confirmed_after_relaunch() {
     assert_provider_recovery(&root, real, &frame);
 }
 
-#[test]
-fn settings_keeps_unavailable_versions_inspectable_and_aliases_read_only() {
-    let mut h = panel(Vec::new(), None);
-    let rows = serde_json::from_value(serde_json::json!([
+fn catalog() -> Vec<devworks_core::protocol::records::RouteCatalogModel> {
+    serde_json::from_value(serde_json::json!([
         {"id":"retired-version", "displayName":"Retired version", "endpointProfile":"CompatibleChat", "upstreamModelId":"retired-upstream",
          "enabled":true, "tierMemberships":[], "efforts":[], "imageInput":false, "tools":true, "revision":"1",
          "available":false, "availabilityReason":"NotDiscovered", "contextTokens":"8192"},
         {"id":"astra-latest", "displayName":"Astra Latest", "endpointProfile":"CodexSubscriptionResponses", "upstreamModelId":"astra-latest",
          "enabled":false, "tierMemberships":[], "efforts":[], "imageInput":false, "tools":false, "revision":"1",
-         "latestFamily":"astra", "resolvesToModelIds":[], "availabilityReason":"NoInventory"}
-    ])).unwrap();
-    h.state_mut().panel.catalog_loaded(rows);
+         "latestFamily":"astra", "resolvesToModelIds":[], "availabilityReason":"NoInventory"},
+        {"id":"sol-latest", "displayName":"Sol Latest", "endpointProfile":"CodexSubscriptionResponses", "upstreamModelId":"sol-latest",
+         "enabled":false, "tierMemberships":[], "efforts":[], "imageInput":false, "tools":false, "revision":"1",
+         "latestFamily":"sol", "resolvesToModelIds":["sol-6"], "available":true},
+        {"id":"sol-6", "displayName":"Sol", "endpointProfile":"CompatibleChat", "upstreamModelId":"gpt-6-sol",
+         "enabled":true, "tierMemberships":[], "efforts":[], "imageInput":false, "tools":true, "revision":"3",
+         "available":true, "contextTokens":"272000"},
+        {"id":"local-new", "displayName":"Local new", "endpointProfile":"CompatibleChat", "upstreamModelId":"local-new",
+         "enabled":true, "tierMemberships":[], "efforts":[], "imageInput":false, "tools":true, "revision":"1",
+         "availabilityReason":"NoInventory"},
+        {"id":"opus", "displayName":"Opus", "endpointProfile":"ClaudeSubscriptionMessages", "upstreamModelId":"claude-opus",
+         "enabled":true, "tierMemberships":[], "efforts":[], "imageInput":false, "tools":true, "revision":"1",
+         "availabilityReason":"NoConnection", "contextTokens":"1000000"}
+    ]))
+    .unwrap()
+}
+
+#[test]
+fn models_that_can_be_used_come_first_and_the_others_start_folded() {
+    let lm = record(
+        serde_json::json!({"id": "lmstudio", "revision": "1", "name": "LM Studio",
+        "profile": "CompatibleChat", "state": "Enabled", "subscriptionRiskAccepted": false,
+        "endpoint": "http://localhost:1234/v1", "lifecycle": "Connected"}),
+    );
+    let mut h = panel_of(ConnectionsView::Models, vec![lm], None);
+    h.state_mut().panel.catalog_loaded(catalog());
     h.run();
-    assert!(h.query_by_label("Retired version").is_some());
-    assert!(h.query_by_label("retired-upstream").is_some());
+    let top =
+        |h: &egui_kittest::Harness<'_, Panel>, label: &str| h.get_by_label(label).rect().top();
+    assert!(top(&h, "Latest versions") < top(&h, "Sol Latest"));
+    assert!(top(&h, "Current: Sol") < top(&h, "From LM Studio"));
+    assert!(top(&h, "From LM Studio") < top(&h, "Sol"));
+    assert!(
+        h.query_by_label("gpt-6-sol · 272,000 tokens of context")
+            .is_some()
+    );
+    // Not confirmed by its provider yet, but its connection can still serve it.
+    assert!(top(&h, "Local new") < top(&h, "Not available yet · 3"));
+    for folded in ["Opus", "Astra Latest", "Retired version"] {
+        assert!(h.query_by_label(folded).is_none(), "{folded}");
+    }
+
+    h.get_by_label("Not available yet · 3").click();
+    h.run();
+    for unfolded in ["Opus", "Astra Latest", "Retired version"] {
+        assert!(h.query_by_label(unfolded).is_some(), "{unfolded}");
+    }
+    assert!(
+        h.query_by_label("No current version · waiting for complete provider inventory")
+            .is_some()
+    );
+    // An alias has nothing to edit; an unavailable version keeps its own controls.
+    assert!(
+        h.query_by_role_and_label(Role::Button, "Details of Astra Latest")
+            .is_none()
+    );
+    assert!(
+        h.query_by_role_and_label(Role::CheckBox, "Astra Latest enabled")
+            .is_none()
+    );
+    show_details(&mut h, "Retired version");
+    assert!(
+        h.query_by_label("Upstream model: retired-upstream")
+            .is_some()
+    );
     assert!(
         h.query_by_role_and_label(Role::TextInput, "Retired version context tokens")
             .is_some()
     );
-    assert!(h.query_by_label("Astra Latest").is_some());
-    assert!(
-        h.query_by_role_and_label(Role::TextInput, "Astra Latest context tokens")
-            .is_none()
-    );
-    assert!(h.query_by_label("No current version").is_some());
+}
 
-    let status_height = |h: &egui_kittest::Harness<'_, Panel>| {
-        h.get_by_label("waiting for complete provider inventory")
-            .rect()
-            .height()
-    };
-    let caption_height = h.get_by_label("No current version").rect().height();
-    assert!(
-        status_height(&h) <= caption_height,
-        "status fits on one line"
-    );
+#[test]
+fn a_model_offers_save_only_while_it_is_edited_and_fits_a_narrow_page() {
+    let mut h = panel_of(ConnectionsView::Models, Vec::new(), None);
+    h.state_mut().panel.catalog_loaded(catalog());
+    h.run();
+    h.get_by_label_contains("Not available yet").click();
+    h.run();
+    assert!(!button(&h, "Save"));
+    h.get_by_role_and_label(Role::CheckBox, "Retired version enabled")
+        .click();
+    h.run();
+    assert!(button(&h, "Save"));
+    h.get_by_role_and_label(Role::Button, "Discard changes to Retired version")
+        .click();
+    h.run();
+    assert!(!button(&h, "Save"));
 
+    h.get_by_role_and_label(Role::CheckBox, "Retired version enabled")
+        .click();
+    h.run();
     // The settings pane can be this narrow after navigation and text scaling.
-    let size = eframe::egui::vec2(540.0, 380.0);
+    let size = eframe::egui::vec2(380.0, 380.0);
     h.set_size(size).run();
-    assert!(status_height(&h) <= 2.0 * caption_height);
-    let save = h.get_by_role_and_label(Role::Button, "Save");
-    assert!(save.rect().right() > size.x);
-    assert!(save.rect().bottom() > size.y);
-    save.scroll_to_me();
+    h.get_by_role_and_label(Role::Button, "Save").scroll_to_me();
     h.run();
     let screen = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
-    assert!(screen.contains_rect(h.get_by_role_and_label(Role::Button, "Save").rect()));
-    assert_eq!(press(&mut h, "Save")["model"]["id"], "retired-version");
+    for (role, label) in [
+        (Role::Button, "Save"),
+        (Role::CheckBox, "Retired version enabled"),
+        (Role::Button, "Details of Retired version"),
+    ] {
+        let rect = h.get_by_role_and_label(role, label).rect();
+        assert!(screen.contains_rect(rect), "{label} at {rect:?}");
+    }
+    let saved = press(&mut h, "Save");
+    assert_eq!(saved["model"]["id"], "retired-version");
+    assert_eq!(saved["model"]["enabled"], false);
+}
+
+#[test]
+fn a_connection_that_needs_the_user_shows_its_details_by_itself() {
+    let fine = record(
+        serde_json::json!({"id": "a", "revision": "1", "name": "Fine",
+        "profile": "CodexSubscriptionResponses", "state": "Enabled", "subscriptionRiskAccepted": false,
+        "credentialRef": "h-a", "endpoint": "https://chatgpt.com/backend-api/codex", "lifecycle": "Connected"}),
+    );
+    let signed_out = record(
+        serde_json::json!({"id": "b", "revision": "1", "name": "Signed out",
+        "profile": "CodexSubscriptionResponses", "state": "Partial", "subscriptionRiskAccepted": false,
+        "endpoint": "https://chatgpt.com/backend-api/codex", "lifecycle": "Disconnected"}),
+    );
+    let mut h = panel(vec![fine, signed_out], None);
+    assert!(button(&h, "Sign in"));
+    assert!(
+        !button(&h, "Sign in again"),
+        "a working connection stays one row"
+    );
+    show_details(&mut h, "Signed out");
+    assert!(!button(&h, "Sign in"), "the user can fold it");
+    show_details(&mut h, "Fine");
+    assert!(button(&h, "Sign in again"));
+    // An open editor keeps the row open.
+    h.get_by_role_and_label(Role::Button, "Edit").click();
+    h.run();
+    assert!(
+        h.get_by_role_and_label(Role::Button, "Details of Fine")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(button(&h, "Save connection"));
 }
 
 /// Holds a background inventory response so the UI can inspect the last completed snapshot.
@@ -750,10 +886,8 @@ fn a_completed_background_inventory_updates_settings_and_the_shared_selected_ali
             effort: EffortName::Default,
         },
     );
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, "Provider connections");
-    click(&mut h, Role::ComboBox, "Kind");
-    click(&mut h, Role::Button, "OpenRouter");
+    open_settings(&mut h, Page::Connections);
+    click(&mut h, Role::Button, "Add OpenRouter");
     type_into(&mut h, NEW_NAME_LABEL, "OpenRouter");
     type_into(&mut h, NEW_KEY_LABEL, "sk-or-desktop");
     click(&mut h, Role::Button, ADD_LABEL);

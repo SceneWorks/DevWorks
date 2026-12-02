@@ -53,8 +53,7 @@ fn roles_are_drafted_and_reset_and_harness_skills_are_created() {
     let engine = start(&root);
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1400.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, "Role instructions");
+    open_settings(&mut h, Page::Roles);
     assert!(has_text(&h, "Roles and skills"));
     wait(&mut h, "every role read", |s| {
         s.settings.instructions.roles.len() == 7
@@ -196,8 +195,7 @@ fn a_skill_lists_its_resource_files_by_path() {
     let engine = start(&root);
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1400.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, "Role instructions");
+    open_settings(&mut h, Page::Roles);
     wait(
         &mut h,
         "skills listed",
@@ -243,8 +241,7 @@ fn a_person_creates_and_edits_a_skill_for_one_project() {
     .unwrap();
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1400.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, "Role instructions");
+    open_settings(&mut h, Page::Roles);
     wait(&mut h, "skills listed and the project known", |s| {
         s.settings.instructions.skills.result().is_some()
             && !s.settings.instructions.projects.is_empty()
@@ -321,8 +318,7 @@ fn projects_beyond_the_first_page_are_scoped_and_discovered() {
     }
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1400.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, "Role instructions");
+    open_settings(&mut h, Page::Roles);
     wait(&mut h, "every project gathered", |s| {
         s.settings.instructions.skills.result().is_some()
             && s.settings.instructions.projects.len() == page + 3

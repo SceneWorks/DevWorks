@@ -368,9 +368,8 @@ fn local_free_connection_policy_is_explicit_and_unrelated_edits_preserve_it() {
     );
     let mut h = harness(shell(&engine, &root, Script::default()), 1800.0, 1500.0);
     settle(&mut h);
-    h.state_mut().navigate(Route::Settings);
-    settle(&mut h);
-    press(&mut h, "Provider connections");
+    open_settings(&mut h, Page::Connections);
+    press(&mut h, "Details of Explicit local policy");
     press(&mut h, "Edit");
     // The new-connection form has the same policy choice; this targets the opened record editor.
     h.query_all_by_role_and_label(
@@ -893,9 +892,8 @@ fn native_connection_billing_edit_preserves_refused_and_stale_draft_until_explic
     ops::configured(b.command("router.configure",&ops::router_configure(&*b, serde_json::from_value(json!({"kind":"Connection","name":"Captured billing","profile":"CompatibleChat","endpoint":"http://127.0.0.1:11434/v1"})).unwrap()))).unwrap();
     let mut h = harness(shell(&engine, &root, Script::default()), 1800.0, 1600.0);
     settle(&mut h);
-    h.state_mut().navigate(Route::Settings);
-    settle(&mut h);
-    press(&mut h, "Provider connections");
+    open_settings(&mut h, Page::Connections);
+    press(&mut h, "Details of Captured billing");
     press(&mut h, "Edit");
     replace(&mut h, "Captured billing endpoint", "not a URL");
     click(
@@ -974,9 +972,8 @@ fn native_unknown_connection_billing_edit_survives_restart_with_exact_frame_and_
         1600.0,
     );
     settle(&mut h);
-    h.state_mut().navigate(Route::Settings);
-    settle(&mut h);
-    press(&mut h, "Provider connections");
+    open_settings(&mut h, Page::Connections);
+    press(&mut h, "Details of Uncertain billing");
     press(&mut h, "Edit");
     click(
         &mut h,
@@ -1008,9 +1005,7 @@ fn native_unknown_connection_billing_edit_survives_restart_with_exact_frame_and_
         1600.0,
     );
     settle(&mut h);
-    h.state_mut().navigate(Route::Settings);
-    settle(&mut h);
-    press(&mut h, "Provider connections");
+    open_settings(&mut h, Page::Connections);
     assert_eq!(
         configured_connection(&*real).revision.as_str(),
         "2",
@@ -1408,9 +1403,8 @@ fn native_connection_state_change_preserves_an_unsaved_billing_editor() {
     ops::configured(b.command("router.configure",&ops::router_configure(&*b, serde_json::from_value(json!({"kind":"Connection","name":"Independent billing","profile":"CompatibleChat","endpoint":"http://127.0.0.1:11434/v1"})).unwrap()))).unwrap();
     let mut h = harness(shell(&engine, &root, Script::default()), 1800.0, 1600.0);
     settle(&mut h);
-    h.state_mut().navigate(Route::Settings);
-    settle(&mut h);
-    press(&mut h, "Provider connections");
+    open_settings(&mut h, Page::Connections);
+    press(&mut h, "Details of Independent billing");
     press(&mut h, "Edit");
     replace(&mut h, "Independent billing name", "Retained unsaved name");
     click(

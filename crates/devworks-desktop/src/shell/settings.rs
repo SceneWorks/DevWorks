@@ -1,5 +1,5 @@
-//! Settings requests and replies: categories and their drafts (`settings.*`), Agent tools (web
-//! and MCP servers), Provider connections and embedding spaces (`router.*`) and credential
+//! Settings requests and replies: settings and their drafts (`settings.*`), web tools and MCP
+//! servers, Provider connections and embedding spaces (`router.*`) and credential
 //! intake. Every change is the same command an agent tool submits; a save whose outcome is not
 //! known keeps its exact frame (Confirm outcomes, and the next launch, resubmit it). Roles and
 //! skills, and the repository indexing sources, are drawn inside it by their own screens.
@@ -14,6 +14,7 @@ use crate::projects_ops::ProjectsSlot;
 use crate::route::Route;
 use crate::screen::{Cx, Effect, Screen, ScreenContext, ScreenId, controller};
 use crate::settings_ops::SettingsSlot;
+use crate::settings_screen::pages::Page as SettingsPage;
 use crate::settings_screen::{HostSection, KEEP_AWAKE, SettingsAction, SettingsScreen};
 use crate::web_panel::WebAction;
 use crate::widgets::{self, Tone};
@@ -41,13 +42,10 @@ impl Screen for SettingsScreen {
     /// inventory is read on normal hints and periodic repair. Loading keeps unsaved model edits
     /// and leaves unknown configure outcomes untouched.
     fn refresh(&mut self, cx: &mut Cx, _route: Route) {
-        if self.category == Some(devworks_core::settings::catalog::Category::GitHub)
-            && !self.github_loading
-            && !self.github_busy
-        {
+        if self.page == SettingsPage::GitHub && !self.github_loading && !self.github_busy {
             SettingsCtl { settings: self, cx }.load_github_account();
         }
-        if self.show_connections && !self.connections.connections.loading() {
+        if self.page.router().is_some() && !self.connections.connections.loading() {
             SettingsCtl { settings: self, cx }.load_connections();
         }
     }
@@ -111,13 +109,20 @@ impl Screen for SettingsScreen {
             ctl.index(action);
         }
         if up
-            && ctl.settings.category == Some(devworks_core::settings::catalog::Category::GitHub)
+            && ctl.settings.page == SettingsPage::GitHub
             && ctl.settings.github_account.is_none()
             && ctl.settings.github_error.is_none()
             && !ctl.settings.github_loading
             && !ctl.settings.github_busy
         {
             ctl.load_github_account();
+        }
+        // A remembered page of provider records reads them once the runtime is up.
+        if up
+            && ctl.settings.page.router().is_some()
+            && ctl.settings.connections.last_load.is_none()
+        {
+            ctl.load_connections();
         }
         let ctx = ui.ctx().clone();
         ctl.poll_connections(&ctx);
@@ -161,21 +166,17 @@ impl SettingsScreen {
     }
     /// Shows Provider connections and reads them.
     pub(crate) fn show_connections_topic(&mut self, cx: &mut Cx) {
-        self.show_connections = true;
+        self.show(SettingsPage::Connections);
         SettingsCtl { settings: self, cx }.load_connections();
     }
-    /// Shows the embedding setup of Provider connections and reads it.
+    /// Shows Embeddings & decisions and reads it.
     pub(crate) fn show_embedding_setup(&mut self, cx: &mut Cx) {
-        self.show_connections = true;
-        self.connections.embedding_spaces.open = true;
+        self.show(SettingsPage::Embeddings);
         SettingsCtl { settings: self, cx }.load_connections();
     }
-    /// Shows the Instructions category.
+    /// Shows Roles & skills.
     pub(crate) fn show_instructions(&mut self) {
-        self.category = Some(devworks_core::settings::catalog::Category::Instructions);
-        if let Some(v) = &mut self.view {
-            v.set_category(self.category);
-        }
+        self.show(SettingsPage::Roles);
     }
     /// Confirm outcomes resubmits a save: it runs again (and says so) until its outcome arrives.
     pub(crate) fn outcomes_confirmed(&mut self) {
@@ -400,7 +401,6 @@ impl SettingsCtl<'_, '_> {
                     }
                 }
                 SettingsAction::OpenAddOns => self.navigate(Route::AddOns),
-                SettingsAction::OpenJobs => self.navigate(Route::Jobs),
                 SettingsAction::OpenNotifications => {
                     self.effects.push(Effect::OpenNotifications);
                 }
@@ -789,8 +789,8 @@ impl SettingsCtl<'_, '_> {
         use crate::connections_screen::ConnectionAction as A;
         let saving_editor = matches!(&action, A::ConfigureEdit { .. });
         match action {
+            A::ShowModels => self.settings.show(SettingsPage::Models),
             A::Reload => self.load_connections(),
-            A::EmbeddingSetup => self.open_embedding_setup(),
             A::EmbeddingPrice(model) => {
                 self.effects.push(Effect::OpenPrices(model));
             }
@@ -908,7 +908,7 @@ impl SettingsCtl<'_, '_> {
             })
         });
         let qualifying = p.embedding_spaces.qualifying();
-        if !self.settings.show_connections || (!signing_in && !qualifying) {
+        if self.settings.page.router().is_none() || (!signing_in && !qualifying) {
             return;
         }
         let due =
