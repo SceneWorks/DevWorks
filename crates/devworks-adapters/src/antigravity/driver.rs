@@ -200,12 +200,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
         Ok(())
     }
 
+    fn original_prompt_abandoned(&self) -> bool {
+        self.turn
+            .as_ref()
+            .and_then(|id| self.calls.get(id))
+            .is_some_and(|call| matches!(call, Pending::Prompt(reply) if reply.is_closed()))
+    }
+
     async fn check_deadlines(&mut self) -> Result<(), RuntimeFault> {
-        let abandoned = self
-            .calls
-            .values()
-            .any(|call| matches!(call, Pending::Prompt(reply) if reply.is_closed()));
-        if self.turn.is_some() && self.cancelling.is_none() && abandoned {
+        if self.cancelling.is_none() && self.original_prompt_abandoned() {
             self.cancel_turn().await?;
         }
         let now = Instant::now();
@@ -358,6 +361,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 self.cancel_turn().await?;
             }
             Command::Decide(ticket, answer, reply) => {
+                if self.original_prompt_abandoned() {
+                    let _ = reply.send(Err(RuntimeFault::StaleScope));
+                    return self.cancel_turn().await;
+                }
                 let Some(decision) = self.decisions.get(&ticket) else {
                     let _ = reply.send(Err(RuntimeFault::StaleScope));
                     return Ok(());
@@ -384,6 +391,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 };
                 if !self.current() {
                     return Err(RuntimeFault::StaleScope);
+                }
+                // The human receipt check may have raced abandonment on another executor.
+                if self.original_prompt_abandoned() {
+                    let _ = reply.send(Err(RuntimeFault::StaleScope));
+                    return self.cancel_turn().await;
                 }
                 let decision = self.decisions.remove(&ticket).expect("pending decision");
                 self.wire.answer(&decision.rpc_id, result).await?;
@@ -823,6 +835,43 @@ mod tests {
         );
         d.frame(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}}}})).await.unwrap();
         assert!(feed.try_recv().is_err());
+
+        let (reply, abandoned) = oneshot::channel();
+        d.command(Command::Prompt(
+            vec![json!({"type":"text","text":"abandon"})],
+            false,
+            reply,
+        ))
+        .await
+        .unwrap();
+        let _sent = lines.next_line().await.unwrap().unwrap();
+        d.frame(json!({"jsonrpc":"2.0","id":"abandoned","method":"session/request_permission","params":{
+            "sessionId":"s","toolCall":{"toolCallId":"edit-1"},"options":[{"kind":"allow_once","optionId":"a","name":"Allow"}]}})).await.unwrap();
+        let Some(SessionEvent::Decision(pending)) = feed.recv().await else {
+            panic!("missing second permission")
+        };
+        drop(abandoned);
+        // Deliberately do not run the deadline tick between abandonment and decision.
+        let (reply, answer) = oneshot::channel();
+        d.command(Command::Decide(
+            pending.ticket,
+            Some((
+                Id::new("human").unwrap(),
+                HumanAnswer::Permission {
+                    option_id: "a".into(),
+                },
+            )),
+            reply,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(answer.await.unwrap(), Err(RuntimeFault::StaleScope));
+        let cancel: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let permission: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(permission["result"]["outcome"]["outcome"], "cancelled");
     }
 
     #[tokio::test]

@@ -31,6 +31,7 @@ pub enum RuntimeFault {
     Disconnected,
     Deadline,
     SessionCreationUnresolved,
+    SessionCreationUnresolvedStaleScope,
     StopUnverified { cause: Option<Box<RuntimeFault>> },
     RequestIdUnavailable,
     StaleScope,
@@ -109,12 +110,18 @@ impl RuntimeFault {
             Self::Deadline => {
                 "Antigravity did not respond in time. Check its status before retrying."
             }
+            Self::SessionCreationUnresolvedStaleScope => {
+                "The new Antigravity session could not be confirmed under the original authority. Reconcile its account and worktree before retrying."
+            }
             Self::SessionCreationUnresolved => {
                 "DevWorks could not determine whether Antigravity created the session. Check existing sessions before retrying."
             }
             Self::RequestIdUnavailable => "The host could not create a secure ACP request ID.",
             Self::StopUnverified { cause: Some(cause) }
-                if matches!(cause.as_ref(), Self::SessionCreationUnresolved) =>
+                if matches!(
+                    cause.as_ref(),
+                    Self::SessionCreationUnresolved | Self::SessionCreationUnresolvedStaleScope
+                ) =>
             {
                 "DevWorks could verify neither session creation nor process cleanup. Inspect the Antigravity sessions and DevWorks process record before retrying."
             }
@@ -163,6 +170,10 @@ impl AntigravitySession {
                     .current_generation()
                     .filter(|v| !v.is_empty())
                     .ok_or(RuntimeFault::StaleScope)?;
+                let restoring = !matches!(open.target, SessionTarget::New);
+                let needs_personal_cache =
+                    restoring && matches!(open.authentication, Authentication::Cached);
+                let mut creating_session = false;
                 let mutating = async {
                     let (read, write) = pipes.ok_or(RuntimeFault::Disconnected)?;
                     let mut wire = Wire::new(read, write);
@@ -181,6 +192,9 @@ impl AntigravitySession {
                     if authority.current_generation().as_deref() != Some(&generation) {
                         return Err(RuntimeFault::StaleScope);
                     }
+                    if needs_personal_cache && !authority.has_verified_personal_cache(&generation) {
+                        return Err(RuntimeFault::PersonalAccountUnverified);
+                    }
                     let binding = authority.resume_binding().filter(|b| !b.is_empty());
                     if let SessionTarget::Load(saved) | SessionTarget::Resume(saved) = &open.target
                         && !authority.owns_retained(saved)
@@ -189,7 +203,19 @@ impl AntigravitySession {
                     }
                     let (mut info, updates) = monitor
                         .while_running(
-                            wire.open_session(&open.target, cwd, version, caps, binding.as_deref()),
+                            async {
+                                // Once the write can begin, revocation can race an accepted
+                                // new session even if its acknowledgement has not been read.
+                                creating_session = matches!(open.target, SessionTarget::New);
+                                wire.open_session(
+                                    &open.target,
+                                    cwd,
+                                    version,
+                                    caps,
+                                    binding.as_deref(),
+                                )
+                                .await
+                            },
                             RuntimeFault::SessionCreationUnresolved,
                         )
                         .await?;
@@ -205,22 +231,39 @@ impl AntigravitySession {
                     } else {
                         PersonalAccess::UnreportedCache
                     };
+                    if restoring && info.personal_access == PersonalAccess::UnreportedCache {
+                        return Err(RuntimeFault::PersonalAccountUnverified);
+                    }
                     Ok((wire, info, binding, updates))
                 };
                 let revoked = async {
                     loop {
                         if authority.current_generation().as_deref() != Some(&generation) {
-                            return;
+                            return RuntimeFault::StaleScope;
+                        }
+                        if needs_personal_cache
+                            && !authority.has_verified_personal_cache(&generation)
+                        {
+                            return RuntimeFault::PersonalAccountUnverified;
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 };
-                let (wire, info, binding, updates) = tokio::select! {
+                let opened = tokio::select! {
                     biased;
-                    () = revoked => return Err(RuntimeFault::StaleScope),
-                    parts = mutating => parts?,
+                    fault = revoked => Err(fault),
+                    parts = mutating => parts,
                 };
-                let retained = binding.map(|b| info.retained(cwd, b));
+                let (wire, info, binding, updates) = opened.map_err(|fault| {
+                    if creating_session && fault == RuntimeFault::StaleScope {
+                        RuntimeFault::SessionCreationUnresolvedStaleScope
+                    } else {
+                        fault
+                    }
+                })?;
+                let retained = binding
+                    .filter(|_| info.personal_access != PersonalAccess::UnreportedCache)
+                    .map(|b| info.retained(cwd, b));
                 Ok((wire, info, generation, retained, updates))
             }
             .await;

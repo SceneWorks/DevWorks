@@ -9,6 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 struct Authority {
     revoked: AtomicBool,
     unverified_cache: AtomicBool,
+    holds_saved_session: bool,
 }
 impl SessionAuthority for Authority {
     fn current_generation(&self) -> Option<String> {
@@ -16,6 +17,9 @@ impl SessionAuthority for Authority {
     }
     fn resume_binding(&self) -> Option<String> {
         Some("account-project-chat".into())
+    }
+    fn owns_retained(&self, session: &RetainedSession) -> bool {
+        self.holds_saved_session && session.id() == "fixture-session"
     }
     fn has_verified_personal_cache(&self, generation: &str) -> bool {
         !self.unverified_cache.load(Ordering::SeqCst)
@@ -352,6 +356,7 @@ id=${id%%\"*}
         .unwrap();
     assert_eq!(session.reported_version(), "1.2.3");
     assert_eq!(session.session_id(), "fixture-session");
+    let saved = session.retained().unwrap().clone();
     session.close().await.unwrap();
     assert!(supervisor.owned().is_empty());
 
@@ -388,20 +393,43 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":%s}}\n' "$id" '{result}'
             .await,
         Err(RuntimeFault::PersonalAccountUnverified)
     );
-    let saved = selected.retained().unwrap().clone();
+    assert!(selected.retained().is_none());
     selected.close().await.unwrap();
     // A syntactically valid handle passed by an unrelated owner cannot reopen
     // history, even with the identical cwd, provider version and account label.
     let blocked = scoped_open(
         bind(&step("initialize", "", advertised())),
         SessionOpen {
-            target: SessionTarget::Load(saved),
+            target: SessionTarget::Load(saved.clone()),
             ..SessionOpen::default()
         },
         Arc::new(Authority::default()),
     )
     .await;
     assert!(matches!(blocked, Err(RuntimeFault::StaleScope)));
+    for target in [
+        SessionTarget::Load(saved.clone()),
+        SessionTarget::Resume(saved),
+    ] {
+        let owner = Authority {
+            holds_saved_session: true,
+            ..Default::default()
+        };
+        owner.unverified_cache.store(true, Ordering::SeqCst);
+        let result = scoped_open(
+            bind(""),
+            SessionOpen {
+                target,
+                ..Default::default()
+            },
+            Arc::new(owner),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(RuntimeFault::PersonalAccountUnverified)
+        ));
+    }
     let sign_in = |receipt| SessionOpen {
         authentication: Authentication::PersonalBrowser {
             receipt: Id::new(receipt).unwrap(),
@@ -433,23 +461,50 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":%s}}\n' "$id" '{result}'
     );
     selected.close().await.unwrap();
 
-    let owner = Arc::new(Authority::default());
-    let blocked = launch("read -r request\ntouch awaiting-initialize\nread -r next\n");
-    let opening = tokio::spawn(scoped_open(blocked, SessionOpen::default(), owner.clone()));
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !cwd.join("awaiting-initialize").exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    owner.revoked.store(true, Ordering::SeqCst);
-    let result = tokio::time::timeout(Duration::from_secs(3), opening)
+    for (acknowledged_init, expected) in [
+        (false, RuntimeFault::StaleScope),
+        (true, RuntimeFault::SessionCreationUnresolvedStaleScope),
+    ] {
+        let owner = Arc::new(Authority::default());
+        let mut paused = String::new();
+        let method = if acknowledged_init {
+            paused.push_str(&step("initialize", "", advertised()));
+            "session/new"
+        } else {
+            "initialize"
+        };
+        let marker = if acknowledged_init {
+            "awaiting-new"
+        } else {
+            "awaiting-initialize"
+        };
+        paused.push_str(&format!(
+            r#"read -r request || exit 2
+case "$request" in *'"method":"{method}"'*) ;; *) exit 7 ;; esac
+touch {marker}
+read -r next
+"#
+        ));
+        let opening = tokio::spawn(scoped_open(
+            launch(&paused),
+            SessionOpen::default(),
+            owner.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !cwd.join(marker).exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-    assert!(matches!(result, Err(RuntimeFault::StaleScope)));
-    assert!(supervisor.owned().is_empty());
+        owner.revoked.store(true, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(3), opening)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.err(), Some(expected));
+        assert!(supervisor.owned().is_empty());
+    }
 
     let mut backpressured = step("initialize", "", advertised());
     let updates = r#"i=0
