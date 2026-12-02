@@ -31,6 +31,12 @@ Model inventories refresh hourly/manual/on overdue reopen. A failed/malformed/pa
 
 OpenRouter allow/exclude patterns, cost tier and provider-routing constraints remain attached to that connection and are sent on every qualified request. Never replace a subscription credential with an API key automatically. See [Routing](help:routing-context), [Approvals](help:approvals), and [Recovery](help:recovery).
 
+## Remove a connection
+
+Select **Remove connection**. If discovered models are bound to the connection, DevWorks shows how many it will remove. Select **Remove connection and models** to confirm. If the bindings change before you confirm, open **Remove connection** again to review the current list.
+
+Move explicitly configured models to another connection, or select **Any of its profile** for a catalog model, before removing the connection. Use **SystemOne decision models** to change a decision model's connection.
+
 ## Use a SystemOne decision model
 
 Under **SystemOne decision models**, choose **Add decision model** and enter the upstream ID from a SystemOne connection's model inventory. Select the question types and media that model supports. To make the model eligible for automatic allocation, select **Include in decision pool** and set its input, question and batch limits.

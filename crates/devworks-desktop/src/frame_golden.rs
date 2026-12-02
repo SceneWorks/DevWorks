@@ -482,7 +482,7 @@ fn the_registry_lists_the_wire_revisions_the_desktop_expects() {
         ("router.availability", 3),
         ("router.pin", 3),
         ("router.route", 3),
-        ("router.connections", 3),
+        ("router.connections", 4),
         ("router.embedding_spaces", 3),
         ("web.fetch", 2),
         ("web.search", 2),

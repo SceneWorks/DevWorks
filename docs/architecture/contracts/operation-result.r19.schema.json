@@ -4429,6 +4429,10 @@
         "profile": {
           "$ref": "#/$defs/EndpointKind"
         },
+        "removalPreview": {
+          "$ref": "#/$defs/ConnectionRemovalPreview",
+          "x-since": 4
+        },
         "revision": {
           "$ref": "#/$defs/Revision"
         },
@@ -4464,6 +4468,26 @@
         "profile",
         "state",
         "subscriptionRiskAccepted"
+      ],
+      "type": "object"
+    },
+    "ConnectionRemovalPreview": {
+      "additionalProperties": false,
+      "properties": {
+        "bindingDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "discoveredModelCount": {
+          "$ref": "#/$defs/Counter"
+        },
+        "protectedModelCount": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "discoveredModelCount",
+        "protectedModelCount",
+        "bindingDigest"
       ],
       "type": "object"
     },

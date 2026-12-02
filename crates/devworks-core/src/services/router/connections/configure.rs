@@ -95,7 +95,18 @@ impl ConnectionService {
             RouterConfigAction::RemoveConnection {
                 connection_id,
                 expected_revision,
-            } => self.remove_connection(tx, &actor, connection_id, expected_revision.get()),
+            } => self.remove_connection(tx, &actor, connection_id, expected_revision.get(), None),
+            RouterConfigAction::RemoveConnectionWithDiscoveredModels {
+                connection_id,
+                expected_revision,
+                binding_digest,
+            } => self.remove_connection(
+                tx,
+                &actor,
+                connection_id,
+                expected_revision.get(),
+                Some(binding_digest),
+            ),
             RouterConfigAction::SubscriptionRisk {
                 connection_id,
                 expected_revision,
@@ -360,12 +371,20 @@ impl ConnectionService {
         actor: &ActorId,
         id: &Id,
         expected: i64,
+        confirmation: Option<&Digest>,
     ) -> Result<DomainDecision, Failure> {
         let c = tx
             .router()
             .connection(id)?
             .ok_or_else(|| refuse(DomainErrorCode::NotFound, CONNECTION, Some(id)))?;
         if c.revision != expected {
+            if confirmation.is_some() {
+                return Err(refuse(
+                    DomainErrorCode::Conflict,
+                    "connection_models_changed",
+                    Some(id),
+                ));
+            }
             return Err(Failure::Storage(StorageError::conflict(
                 RevisionDimension::Configuration,
                 CONNECTION,
@@ -374,7 +393,29 @@ impl ConnectionService {
                 rev(c.revision),
             )));
         }
-        if bound_models(tx.router(), id)? {
+        if let Some(digest) = confirmation {
+            let restore = tx.store().restore_epoch;
+            let tiers = removal::tier_models(tx.configuration())?;
+            let decisions = all_decision_models(tx.router())?;
+            let plan = removal::plan(tx.router(), &c, restore, &tiers, &decisions)?;
+            if &plan.preview.binding_digest != digest || plan.models.is_empty() {
+                return Err(refuse(
+                    DomainErrorCode::Conflict,
+                    "connection_models_changed",
+                    Some(id),
+                ));
+            }
+            if plan.preview.protected_model_count.get() != 0 {
+                return Err(refuse(
+                    DomainErrorCode::Conflict,
+                    "connection_in_use",
+                    Some(id),
+                ));
+            }
+            for (model, revision) in plan.models {
+                tx.router().delete_route_model(&model, revision)?;
+            }
+        } else if bound_models(tx.router(), id)? {
             return Err(refuse(
                 DomainErrorCode::Conflict,
                 "connection_in_use",

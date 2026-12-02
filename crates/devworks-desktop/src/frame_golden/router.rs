@@ -140,6 +140,14 @@ pub fn frames() -> Vec<(&'static str, Vec<u8>)> {
             }),
         ),
         (
+            "connection_remove_with_discovered_models",
+            configure(RouterConfigAction::RemoveConnectionWithDiscoveredModels {
+                connection_id: id.clone(),
+                expected_revision: revision.clone(),
+                binding_digest: from(json!("d".repeat(64))),
+            }),
+        ),
+        (
             "connection_risk_accept",
             configure(risk_action(&id, &revision, true)),
         ),
