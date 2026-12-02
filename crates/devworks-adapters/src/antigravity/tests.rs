@@ -1,4 +1,5 @@
 use super::*;
+use crate::process::stdio::OwnedStdio;
 use devworks_core::framing::MAX_FRAME_BYTES;
 use devworks_core::protocol::Id;
 use std::sync::Arc;
