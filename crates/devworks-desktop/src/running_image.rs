@@ -80,3 +80,10 @@ fn measures_the_open_native_image() {
     assert_eq!((loaded.dev(), loaded.ino()), (file.dev(), file.ino()));
     assert!(digest().is_some());
 }
+
+#[cfg(all(test, not(any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn unsupported_kernel_image_is_explicitly_unknown() {
+    assert!(open_image().is_none());
+    assert!(digest().is_none());
+}
