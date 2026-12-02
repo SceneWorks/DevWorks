@@ -3,7 +3,7 @@
 //! compatible endpoints (Ollama, LM Studio), embedding and SystemOne endpoints, plus the
 //! conversational catalog's context windows and connection bindings.
 //!
-//! Everything shown comes from `router.connections` and `router.catalog` (schema revision 3) and
+//! Everything shown comes from `router.connections` and `router.catalog` and
 //! every change is a `router.configure` command: the panel decides nothing. Secrets never sit in
 //! this state longer than one submission: an API key or pasted sign-in code is handed to the host
 //! intake (the OS secret store, or memory for a pasted code) by the request that publishes it, and
@@ -17,6 +17,7 @@ use devworks_core::ports::secrets::Secret;
 use devworks_core::protocol::helpers::profiles::{
     Auth, PROFILES, Profile, RISK_NOTICE, profile, risk_notice_sha256,
 };
+use devworks_core::protocol::provider::Digest;
 use devworks_core::protocol::records::{
     AccountAction, ConnectionRecord, DecisionCatalogModel, DecisionModel, DecisionPolicy,
     DecisionQuestionType, OpenRouterConstraints, OpenRouterProviderRouting, RouteCatalogModel,
@@ -295,6 +296,7 @@ pub struct ConnectionsPanel {
     /// The secret facility, whether it is session-only and whether it is refusing requests
     /// (from the host).
     pub secret_store: Option<SecretStoreStatus>,
+    pending_removal: Option<ConnectionRemoval>,
     edits: BTreeMap<String, Edit>,
     pending_edits: BTreeMap<u64, PendingEdit>,
     refused_edits: BTreeMap<String, PendingEdit>,
@@ -312,6 +314,13 @@ pub struct ConnectionsPanel {
     add_key: String,
     add_local_free: bool,
     new_model: NewModel,
+}
+
+struct ConnectionRemoval {
+    connection: Id,
+    revision: Revision,
+    binding_digest: Digest,
+    discovered_models: i64,
 }
 
 #[derive(Default)]
@@ -731,6 +740,46 @@ impl ConnectionsPanel {
             }
         }
         self.add_ui(ui, actions);
+        self.removal_ui(ui, actions);
+    }
+
+    /// Confirms removing a connection together with the models discovered through it.
+    fn removal_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
+        if let Some(removal) = self.pending_removal.take() {
+            let modal = egui::Modal::new(egui::Id::unique("confirm-provider-connection-removal"))
+                .show(ui.ctx(), |ui| {
+                    ui.heading("Remove provider connection?");
+                    let count = removal.discovered_models;
+                    if count == 1 {
+                        ui.label("1 discovered model is still bound to this connection. Removing this connection will remove that model. Are you sure?");
+                    } else {
+                        ui.label(format!("{count} discovered models are still bound to this connection. Removing this connection will remove those models. Are you sure?"));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            Some(false)
+                        } else if ui.button("Remove connection and models").clicked() {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }).inner
+                });
+            match modal.inner {
+                Some(true) => actions.push(ConnectionAction::Configure {
+                    label: "Removing the connection and discovered models".into(),
+                    action: RouterConfigAction::RemoveConnectionWithDiscoveredModels {
+                        connection_id: removal.connection,
+                        expected_revision: removal.revision,
+                        binding_digest: removal.binding_digest,
+                    },
+                    key: None,
+                    code: None,
+                }),
+                None if !modal.should_close() => self.pending_removal = Some(removal),
+                _ => {}
+            }
+        }
     }
 
     fn connection_ui(
@@ -980,15 +1029,29 @@ impl ConnectionsPanel {
                 });
             }
             if ui.button("Remove connection").clicked() {
-                actions.push(ConnectionAction::Configure {
-                    label: "Removing the connection".into(),
-                    action: RouterConfigAction::RemoveConnection {
-                        connection_id: r.id.clone(),
-                        expected_revision: r.revision.clone(),
-                    },
-                    key: None,
-                    code: None,
-                });
+                match &r.removal_preview {
+                    Some(preview) if preview.protected_model_count.get() > 0 => {
+                        self.message = Some((Tone::Bad,
+                            "Configured models still use this connection. Change their connection in Models or Embeddings & decisions settings before removing it.".into()));
+                    }
+                    Some(preview) if preview.discovered_model_count.get() > 0 => {
+                        self.pending_removal = Some(ConnectionRemoval {
+                            connection: r.id.clone(),
+                            revision: r.revision.clone(),
+                            binding_digest: preview.binding_digest.clone(),
+                            discovered_models: preview.discovered_model_count.get(),
+                        });
+                    }
+                    _ => actions.push(ConnectionAction::Configure {
+                        label: "Removing the connection".into(),
+                        action: RouterConfigAction::RemoveConnection {
+                            connection_id: r.id.clone(),
+                            expected_revision: r.revision.clone(),
+                        },
+                        key: None,
+                        code: None,
+                    }),
+                }
             }
         });
         if self.edits.get(&id).is_some_and(|e| e.open) {

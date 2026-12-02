@@ -1490,6 +1490,11 @@ impl SettingsCtl<'_, '_> {
                 p.message = Some(match result {
                     Ok(true) => (Tone::Good, format!("{label}: done.")),
                     Ok(false) => (Tone::Neutral, format!("{label}: nothing changed.")),
+                    Err(ops::Failure::Refused(fault))
+                        if fault.target_kind.as_ref().is_some_and(|kind| kind.0 == "connection_models_changed") =>
+                    {
+                        (Tone::Bad, "Model bindings changed. Click Remove connection again to review the current models.".into())
+                    }
                     Err(e) => (Tone::Bad, format!("{label}: {}", e.describe())),
                 });
                 self.load_connections();

@@ -727,6 +727,281 @@ fn api_key_connections_publish_test_replace_and_remove_their_credential() {
 }
 
 #[test]
+fn connection_removal_confirms_all_discovered_models_and_retires_the_credential() {
+    let cx = Cx::new();
+    let key = cx.stage("claude-fixture-key");
+    let (connection, models) = removal_fixture(&cx, &key, 11);
+    let preview = connection.removal_preview.as_ref().unwrap();
+    assert_eq!(preview.discovered_model_count.get(), 11);
+    assert_eq!(preview.protected_model_count.get(), 0);
+    assert!(
+        cx.connection(connection.id.as_str())
+            .removal_preview
+            .is_none()
+    );
+    assert_eq!(
+        refused(cx.configure(
+            json!({"kind":"RemoveConnection","connectionId":connection.id,
+            "expectedRevision":connection.revision})
+        ))
+        .target_kind
+        .unwrap()
+        .0,
+        "connection_in_use"
+    );
+    // Historical route evidence does not depend on the catalog row continuing to exist.
+    let pin_model = models[0].clone();
+    let connection_id = connection.id.clone();
+    let pin = cx.write(move |tx| {
+        tx.router().put_session_pin(
+            &StoredPin {
+                session_id: id("old-chat"),
+                pin_id: id("old-route"),
+                revision: 1,
+                model_id: pin_model,
+                connection_id,
+                upstream_model_id: Some("claude-fixture-0".into()),
+                endpoint_profile: Some("AnthropicMessages".into()),
+                identity_origin: "Resolved".into(),
+                intent: json!({"kind":"DevWorksAuto"}).to_string(),
+                requested_effort: "Default".into(),
+                effective_effort: "Default".into(),
+                required_capabilities: vec![],
+                replaced_pin_id: None,
+                reason: "Initial".into(),
+                updated_at_ms: T0,
+            },
+            None,
+        )
+    });
+    let action = confirmed_removal(&connection);
+    let scope = cx.user();
+    for _ in 0..2 {
+        assert!(
+            summary(cx.command_keyed(
+                &scope,
+                "router.configure",
+                "confirmed-removal",
+                json!({"action":action}),
+                Some(5)
+            ))
+            .2
+        );
+    }
+    assert!(cx.read(|r| r.router().connection(&connection.id)).is_none());
+    for model in &models {
+        assert!(cx.read(|r| r.router().route_model(model)).is_none());
+    }
+    assert_eq!(
+        cx.read(|r| r.router().session_pin(&id("old-chat"))),
+        Some(pin)
+    );
+    assert!(cx.secret(&key).is_none());
+}
+
+fn removal_fixture(cx: &Cx, key: &Id, model_count: usize) -> (ConnectionRecord, Vec<Id>) {
+    use devworks_core::services::router::connections::discovered_model_id;
+    let connection = id("remove-provider");
+    cx.add(
+        connection.as_str(),
+        "AnthropicMessages",
+        ANTHROPIC,
+        Some(key),
+    );
+    let names: Vec<_> = (0..model_count)
+        .map(|i| format!("claude-fixture-{i}"))
+        .collect();
+    let data: Vec<_> = names.iter().map(|name| json!({"id":name})).collect();
+    cx.http.on(
+        Method::Get,
+        &format!("{ANTHROPIC}/v1/models"),
+        200,
+        json!({"data":data,"has_more":false}),
+    );
+    summary(cx.configure(json!({"kind":"SignIn","connectionId":connection,"action":"Inspect"})));
+    let models = names
+        .iter()
+        .map(|name| discovered_model_id("AnthropicMessages", &connection, name))
+        .collect();
+    (removal_record(cx, &connection), models)
+}
+
+fn removal_record(cx: &Cx, id: &Id) -> ConnectionRecord {
+    cx.connections_as(&cx.user(), 4)
+        .into_iter()
+        .find(|c| &c.id == id)
+        .expect("listed")
+}
+
+fn confirmed_removal(connection: &ConnectionRecord) -> Value {
+    json!({"kind":"RemoveConnectionWithDiscoveredModels","connectionId":connection.id,
+        "expectedRevision":connection.revision,
+        "bindingDigest":connection.removal_preview.as_ref().unwrap().binding_digest})
+}
+
+#[test]
+fn connection_removal_refuses_stale_and_manually_configured_discovery_shaped_bindings() {
+    use devworks_core::services::router::connections::discovered_model_id;
+    let cx = Cx::new();
+    let key = cx.stage("claude-fixture-key");
+    let (connection, models) = removal_fixture(&cx, &key, 1);
+    let model = models[0].clone();
+    cx.write(move |tx| {
+        let mut current = tx.router().route_model(&model)?.unwrap();
+        current.context_tokens = Some(9000);
+        tx.router()
+            .put_route_model(&current, Some(current.revision))
+    });
+    let changed = removal_record(&cx, &connection.id);
+    assert_eq!(
+        changed
+            .removal_preview
+            .as_ref()
+            .unwrap()
+            .discovered_model_count
+            .get(),
+        1
+    );
+    let refused_stale = refused(cx.command_keyed(
+        &cx.user(),
+        "router.configure",
+        "stale-removal",
+        json!({"action":confirmed_removal(&connection)}),
+        Some(5),
+    ));
+    assert_eq!(
+        refused_stale.target_kind.unwrap().0,
+        "connection_models_changed"
+    );
+
+    let configured = discovered_model_id("AnthropicMessages", &connection.id, "manual-model");
+    summary(cx.configure(json!({"kind":"Model","model":{"id":configured,"displayName":"My Claude",
+        "endpointProfile":"AnthropicMessages","upstreamModelId":"manual-model","connectionId":connection.id,
+        "enabled":false,"tierMemberships":[],"efforts":[],"imageInput":false,"tools":false,"revision":"1"}})));
+    let current = removal_record(&cx, &connection.id);
+    assert_eq!(
+        current
+            .removal_preview
+            .as_ref()
+            .unwrap()
+            .protected_model_count
+            .get(),
+        1
+    );
+    let refused_protected = refused(cx.command_keyed(
+        &cx.user(),
+        "router.configure",
+        "protected-removal",
+        json!({"action":confirmed_removal(&current)}),
+        Some(5),
+    ));
+    assert_eq!(
+        refused_protected.target_kind.unwrap().0,
+        "connection_in_use"
+    );
+    assert!(cx.read(|r| r.router().route_model(&models[0])).is_some());
+    assert!(cx.read(|r| r.router().route_model(&configured)).is_some());
+    assert!(cx.secret(&key).is_some());
+}
+
+#[test]
+fn connection_removal_rolls_back_models_and_credential_if_connection_deletion_fails() {
+    let cx = Cx::new();
+    let key = cx.stage("claude-fixture-key");
+    let (connection, models) = removal_fixture(&cx, &key, 2);
+    // The adapter deletes the connection last. A trigger abort here exercises rollback after
+    // the model rows were already deleted inside the transaction.
+    cx.h.raw()
+        .execute_batch(
+            "CREATE TRIGGER fixture_connection_delete BEFORE DELETE ON router_connections
+         BEGIN SELECT RAISE(ABORT, 'fixture connection delete'); END;",
+        )
+        .unwrap();
+    let frame = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":5,"requestKey":"fail-removal",
+        "body":{"kind":"router.configure","action":confirmed_removal(&connection)}});
+    let gateway = Gateway {
+        authority: &cx.authority(),
+        store: &*cx.store,
+        ids: &*cx.h.ids,
+    };
+    let outcome = cx.cases.command(
+        &gateway,
+        &cx.user(),
+        "router.configure",
+        frame.to_string().as_bytes(),
+    );
+    assert!(
+        !matches!(outcome, Ok(CommandReply::Recorded { receipt, .. }) if matches!(receipt.decision, DomainDecision::Applied { .. }))
+    );
+    assert!(cx.read(|r| r.router().connection(&connection.id)).is_some());
+    for model in models {
+        assert!(cx.read(|r| r.router().route_model(&model)).is_some());
+    }
+    assert!(cx.secret(&key).is_some());
+}
+
+#[test]
+fn connection_removal_counts_discovery_suffixes_and_protects_tier_and_decision_models() {
+    use devworks_core::services::router::connections::discovered_model_id;
+    let cx = Cx::new();
+    let key = cx.stage("claude-fixture-key");
+    let connection_id = id("remove-provider");
+    cx.add(
+        connection_id.as_str(),
+        "AnthropicMessages",
+        ANTHROPIC,
+        Some(&key),
+    );
+    let canonical = discovered_model_id("AnthropicMessages", &connection_id, "claude-fixture-0");
+    summary(cx.configure(json!({"kind":"Model","model":{"id":canonical,"displayName":"Manual",
+        "endpointProfile":"AnthropicMessages","upstreamModelId":"other-model",
+        "enabled":false,"tierMemberships":[],"efforts":[],"imageInput":false,"tools":false,"revision":"1"}})));
+    cx.http.on(
+        Method::Get,
+        &format!("{ANTHROPIC}/v1/models"),
+        200,
+        json!({"data":[{"id":"claude-fixture-0"}],"has_more":false}),
+    );
+    summary(cx.configure(json!({"kind":"SignIn","connectionId":connection_id,"action":"Inspect"})));
+    let before = removal_record(&cx, &connection_id);
+    assert_eq!(
+        before.removal_preview.unwrap().discovered_model_count.get(),
+        1
+    );
+    let suffix = format!("{}_1", canonical.as_str());
+    let revision = cx
+        .read(|r| {
+            r.configuration().current(
+                &ConfigScope::Workspace,
+                devworks_core::settings::model::NAMESPACE,
+            )
+        })
+        .map_or(1, |setting| setting.revision);
+    summary(cx.configure(json!({"kind":"Tier","tier":"High",
+        "expectedRevision":revision.to_string(),"memberIds":[suffix]})));
+    let tiers = removal_record(&cx, &connection_id).removal_preview.unwrap();
+    assert_eq!(tiers.discovered_model_count.get(), 0);
+    assert_eq!(tiers.protected_model_count.get(), 1);
+
+    cx.add(
+        "one-decision",
+        "SystemOne",
+        "http://localhost:8000/v1",
+        None,
+    );
+    summary(cx.configure(json!({"kind":"DecisionModel","model":{
+        "id":"decision","revision":"1","displayName":"Decision","connectionId":"one-decision",
+        "upstreamModelId":"vllm-sr/jev","questionTypes":["choice"],"acceptsImages":false,
+        "acceptsVideos":false,"enabled":false,"extensionQuestionSchemas":[],
+        "resultSchema":{"schemaId":"systemone/result","revision":"1","sha256":"a".repeat(64)}
+    }})));
+    let connection = removal_record(&cx, &id("one-decision"));
+    let decision = connection.removal_preview.unwrap();
+    assert_eq!(decision.discovered_model_count.get(), 0);
+    assert_eq!(decision.protected_model_count.get(), 1);
+}
+
+#[test]
 fn staged_keys_are_bound_to_their_principal_and_only_publish_to_key_profiles() {
     let cx = Cx::new();
     let key = cx.stage("sk-or-key");
