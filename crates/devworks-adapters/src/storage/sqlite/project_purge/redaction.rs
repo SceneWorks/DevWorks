@@ -42,7 +42,7 @@ pub(super) fn scrub(
             payload_json='{{}}',revision=revision+1"
         ),
         "sessions" => format!(
-            "root_id=NULL,title='Deleted session',pin_json=NULL,\
+            "root_id=NULL,title='Deleted session',pin_json=NULL,hosted_agent_json=NULL,\
             context_epoch=context_epoch+1,revision=revision+1,\
             closed_at=COALESCE(closed_at,{now}),closed_by=COALESCE(closed_by,\
             {human}),checkpoint_seq=0"

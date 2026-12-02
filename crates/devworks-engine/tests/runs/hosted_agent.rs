@@ -121,10 +121,28 @@ fn hosted_agent_project_chat_uses_saved_inputs_and_resumes_without_duplicate_dis
         let project_b = ProjectId(id("project-b"));
         let plan = read(&*f.store, |r| r.projects().purge_planning(&project_a)).unwrap();
         let other = read(&*f.store, |r| r.projects().purge_planning(&project_b)).unwrap();
-        for table in ["hosted_agent_turns", "hosted_agent_events", "operations", "operation_attempts"] {
-            let owned: Vec<_> = plan.rows.iter().filter(|r| r.table == table && r.action == devworks_core::ports::storage::ProjectPurgeRowAction::Delete).collect();
+        use devworks_core::ports::storage::ProjectPurgeRowAction::{Delete, Scrub};
+        // The compacted receipt keeps its operation id for replay. The operation header
+        // is scrubbed; its attempts and the native evidence are deleted.
+        for (table, action) in [("hosted_agent_turns", Delete), ("hosted_agent_events", Delete),
+            ("operations", Scrub), ("operation_attempts", Delete)] {
+            let owned: Vec<_> = plan.rows.iter().filter(|r| r.table == table && r.action == action).collect();
             assert_eq!(owned.len(), 2, "project A's {table}");
             assert!(other.rows.iter().all(|r| r.table != table || !owned.iter().any(|owner| owner.key_digest == r.key_digest)), "project B acquired {table}");
+        }
+        let db = rusqlite::Connection::open(f.h.root.join("workspace.sqlite")).unwrap();
+        let mut receipts = db.prepare("SELECT json_array(actor_id,scope_key,idempotency_key)
+             FROM command_receipts WHERE command_kind='sessions.append_message'
+               AND operation_id IN(SELECT id FROM operations WHERE capability='workspace.reply'
+               AND json_extract(payload_json,'$.sessionId')=?1)").unwrap();
+        let receipt_keys = receipts.query_map([session.as_str()], |row| row.get::<_, String>(0))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(receipt_keys.len(), 2);
+        for key in receipt_keys {
+            let digest = devworks_core::fingerprint::sha256_hex(key.as_bytes());
+            assert!(plan.rows.iter().any(|row| row.table == "command_receipts"
+                && row.key_digest == digest && row.action == Scrub));
+            assert!(other.rows.iter().all(|row| row.key_digest != digest));
         }
         app.shutdown().await;
     });
