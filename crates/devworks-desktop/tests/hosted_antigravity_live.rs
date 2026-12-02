@@ -103,6 +103,7 @@ impl Fixture {
         let head = git(&chat, &["rev-parse", "HEAD"]);
         let mut config = common::config(&data.0);
         config.providers = wire;
+        config.connection_tick = None;
         let engine = Engine::start(config).expect("boot the real desktop runtime");
         let app = engine.host().runtime();
         let person = engine.host().user().principal().clone();
@@ -530,10 +531,16 @@ fn seed_coordinator(store: &dyn ApplicationStore) {
     }).unwrap();
 }
 
-#[test]
-#[ignore = "uses the signed-in, installed Antigravity CLI and a small amount of plan quota"]
-fn live_devworks_auto_delegates_an_issue_and_receives_antigravity_handoff() {
-    let _local = common::native_runtime_case();
+struct AutoFixture {
+    fixture: Fixture,
+    wire: Arc<AutoCoordinator>,
+    root: RootId,
+    row: StoredApproval,
+    child: devworks_core::protocol::AssignmentId,
+    path: PathBuf,
+}
+
+fn begin_live_auto() -> AutoFixture {
     let wire = Arc::new(AutoCoordinator::default());
     let fixture = Fixture::new(Some(
         devworks_engine::providers::driver::ProviderComposition::new(wire.clone()),
@@ -596,6 +603,28 @@ fn live_devworks_auto_delegates_an_issue_and_receives_antigravity_handoff() {
     assert_ne!(Path::new(&checkout.path), fixture.chat_worktree);
     let path = PathBuf::from(checkout.path).join("qualification-auto.txt");
     assert!(!path.exists());
+    AutoFixture {
+        fixture,
+        wire,
+        root,
+        row,
+        child,
+        path,
+    }
+}
+
+#[test]
+#[ignore = "uses the signed-in, installed Antigravity CLI and a small amount of plan quota"]
+fn live_devworks_auto_delegates_an_issue_and_receives_antigravity_handoff() {
+    let _local = common::native_runtime_case();
+    let AutoFixture {
+        fixture,
+        wire,
+        root,
+        row,
+        child,
+        path,
+    } = begin_live_auto();
     applied(fixture.decision(&row, "Approve", "approve-real-auto-edit"));
     fixture.process_reaped(&row);
     let assignment = until(
@@ -632,5 +661,84 @@ fn live_devworks_auto_delegates_an_issue_and_receives_antigravity_handoff() {
     assert!(wire.received_handoff.load(Ordering::SeqCst));
     println!(
         "Live DevWorks Auto: scripted native coordinator called agents.delegate, real Antigravity child wrote the approved file in its own worktree, one handoff returned, native root completed"
+    );
+}
+
+#[test]
+#[ignore = "uses the signed-in, installed Antigravity CLI and a small amount of plan quota"]
+fn live_devworks_auto_denial_cannot_complete_the_antigravity_child() {
+    let _local = common::native_runtime_case();
+    let AutoFixture {
+        fixture,
+        wire,
+        root,
+        row,
+        child,
+        path,
+    } = begin_live_auto();
+    applied(fixture.decision(&row, "Reject", "deny-real-auto-edit"));
+    verify_unfinished_child(&fixture, &wire, &root, &row, &child, &path);
+    println!(
+        "Live DevWorks Auto denial: file absent, owned child reaped, no successful task result"
+    );
+}
+
+#[test]
+#[ignore = "uses the signed-in, installed Antigravity CLI and a small amount of plan quota"]
+fn live_devworks_auto_stop_fences_the_pending_antigravity_tool_decision() {
+    let _local = common::native_runtime_case();
+    let AutoFixture {
+        fixture,
+        wire,
+        root,
+        row,
+        child,
+        path,
+    } = begin_live_auto();
+    let control = fixture.read(|s| s.runs().root_control(&root)).unwrap();
+    fixture.command("runs.stop", frame(1, "stop-live-auto", json!({
+        "kind":"runs.stop", "rootId":root, "expectedControlRevision":control.revision.to_string(),
+    })));
+    verify_unfinished_child(&fixture, &wire, &root, &row, &child, &path);
+    assert!(
+        matches!(fixture.decision(&row, "Approve", "late-after-auto-stop"),
+        CommandReply::Recorded { receipt, .. } if matches!(receipt.decision, DomainDecision::Refused { .. }))
+    );
+    assert!(!path.exists());
+    println!(
+        "Live DevWorks Auto stop: pending approval revoked, file absent, owned child reaped, stale grant refused"
+    );
+}
+
+fn verify_unfinished_child(
+    fixture: &Fixture,
+    wire: &AutoCoordinator,
+    root: &RootId,
+    row: &StoredApproval,
+    child: &devworks_core::protocol::AssignmentId,
+    path: &Path,
+) {
+    fixture.process_reaped(row);
+    let ended = until(
+        "stopped or denied native root settled without a successful child",
+        || {
+            fixture.read(|s| {
+                Ok(s.runs()
+                    .activations(&ActivationFilter::Root(root.clone()), None, 5)?
+                    .into_iter()
+                    .filter_map(|activation| activation.outcome)
+                    .next())
+            })
+        },
+    );
+    assert_ne!(ended, ActivationOutcome::Completed);
+    let assignment = fixture
+        .read(|s| s.runs().assignment(child))
+        .expect("retained child assignment");
+    assert_ne!(assignment.state, AssignmentState::Completed);
+    assert!(!path.exists(), "a denied or stopped task wrote a file");
+    assert!(
+        !wire.received_handoff.load(Ordering::SeqCst),
+        "an uncompleted child supplied a success handoff"
     );
 }
