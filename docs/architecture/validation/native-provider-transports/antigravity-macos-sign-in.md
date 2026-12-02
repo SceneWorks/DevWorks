@@ -19,6 +19,12 @@ The probe stages one copy of the installed CLI, matches its release digest, and 
 
 App Sandbox sets the helper's home to its container. The helper restores the account's native home from the OS user record before spawning the CLI. This leaves filesystem authority with App Sandbox. The only native Antigravity file granted by entitlement is `.gemini/antigravity-cli/installation_id` relative to that user's home. The probe doesn't copy credentials or read their contents. [Apple sandbox file access](https://developer.apple.com/documentation/security/accessing-files-from-the-macos-app-sandbox) · [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp#authentication)
 
+## DevWorks adapter and network policy
+
+The ACP adapter accepts stdio, worktree and the session authority from the same sealed launch. Native subprocess fixtures cover streaming, option selection, human decisions, cached session custody, stale approvals, cancellation and close. Revocation during session creation retains the possibility that the vendor already created a session.
+
+The host-owned loopback proxy accepts only CONNECT requests for the exact configured Google endpoints on port 443 and refuses any DNS answer that includes a nonpublic address. Closing the proxy closes active tunnels. Its checks constrain the requested CONNECT name and the resolved peer. The proxy passes TLS through, so these checks do not establish the service in the encrypted request on a shared front end.
+
 ## Outstanding acceptance
 
-Apple's network-server entitlement permits listeners beyond loopback. This probe exercises only the vendor's observed loopback bind. DevWorks still needs a production launch path that enforces its configured network and process limits, validates worktree and approval authority, and observes real tool effects and settlement. Paid entitlement and credit usage also remain unverified. The production adapter remains unwired.
+Apple's network entitlements grant the ability to open or accept connections. The probe observed a loopback listener but did not restrict the runtime or its descendants to the proxy. DevWorks requires that restriction and verified provider destination scope before exposing Chat or delegation. The native host also needs to demonstrate worktree and approval enforcement, real tool effects, process settlement and paid-plan funding. [Apple App Sandbox outbound networking](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.network.client) · [Antigravity CLI credit and provider settings](https://antigravity.google/docs/cli/reference)
