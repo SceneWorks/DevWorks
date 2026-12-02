@@ -60,6 +60,19 @@ pub trait QualifiedClaudeHost: HostedAgentCatalog {
     ) -> Result<Option<Id>, StorageError> {
         Ok(None)
     }
+
+    /// Withdraw only the still-open proposal for this exact binding. A missing ID means
+    /// staging lost its acknowledgement. The owner must reconcile by binding in that case.
+    fn withdraw_permission(
+        &self,
+        _context: &InvocationContext,
+        _binding: &Value,
+        _proposal: Option<&Id>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::InvalidRecord(
+            "Claude Code proposal withdrawal unavailable".into(),
+        ))
+    }
 }
 
 struct Installation {
@@ -268,6 +281,7 @@ impl ActiveTurn<'_> {
         deadline: Instant,
     ) -> HostedTurnEnd {
         let process = session.process().id.clone();
+        let mut pending = BTreeMap::new();
         let end = if let Err(end) = (self.record)(HostedEvent::ProcessStarted {
             process: process.clone(),
         }) {
@@ -277,7 +291,7 @@ impl ActiveTurn<'_> {
         } else {
             match session.send_turn_with_id(self.native_message, prompt) {
                 Ok(()) => self
-                    .consume(&mut session, deadline)
+                    .consume(&mut session, deadline, &mut pending)
                     .unwrap_or_else(|end| end),
                 // A pipe write may have reached the child even when it failed locally.
                 Err(ClaudeError::Transport | ClaudeError::Timeout | ClaudeError::UncertainStop) => {
@@ -286,15 +300,29 @@ impl ActiveTurn<'_> {
                 Err(error) => refused(error),
             }
         };
-        settle(end, session.stop(), &process)
+        let end = settle(end, session.stop(), &process);
+        let mut unresolved = false;
+        for (id, request) in pending {
+            if self.withdraw(id, &request).is_err() {
+                unresolved = true;
+            }
+        }
+        if unresolved {
+            return HostedTurnEnd::Unresolved(format!(
+                "Claude Code process {} has outstanding permission evidence to reconcile. {}",
+                process.as_str(),
+                end_detail(end)
+            ));
+        }
+        end
     }
 
     fn consume(
         &self,
         session: &mut ClaudeCodeSession,
         deadline: Instant,
+        pending: &mut BTreeMap<u64, Pending>,
     ) -> Result<HostedTurnEnd, HostedTurnEnd> {
-        let mut pending = BTreeMap::new();
         let mut poll_decisions_at = Instant::now();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -309,35 +337,38 @@ impl ActiveTurn<'_> {
             match event {
                 Some(ClaudeEvent::TextDelta(text)) => (self.record)(HostedEvent::TextDelta(text))?,
                 Some(ClaudeEvent::Permission(request)) => {
-                    self.permission_event(&request, HostedPermissionDecision::Requested)?;
+                    let id = request.id;
+                    let binding = self.permission_binding(session.process(), &request);
+                    let p = pending.entry(id).or_insert_with(|| Pending {
+                        tool: request.tool,
+                        digest: canonical_digest_or_text(&binding),
+                        binding,
+                        stage: Stage::NotStaged,
+                    });
+                    self.permission_event(id, &p.tool, HostedPermissionDecision::Requested)?;
                     if (self.stopped)() || Instant::now() >= deadline {
                         continue;
                     }
-                    let binding = self.permission_binding(session.process(), &request);
+                    p.stage = Stage::Unacknowledged;
                     let proposal = self
                         .installation
                         .policy
-                        .stage_permission(self.context, &binding)
+                        .stage_permission(self.context, &p.binding)
                         .map_err(|_| ambiguous())?;
                     if let Some(proposal) = proposal {
-                        pending.insert(
-                            request.id,
-                            Pending {
-                                request,
-                                digest: canonical_digest_or_text(&binding),
-                                proposal,
-                            },
-                        );
+                        p.stage = Stage::Staged(proposal);
                     } else {
-                        self.permission_event(&request, HostedPermissionDecision::Denied)?;
+                        p.stage = Stage::NotStaged;
+                        self.permission_event(id, &p.tool, HostedPermissionDecision::Denied)?;
                         session
-                            .reply_permission(request.id, false)
+                            .reply_permission(id, false)
                             .map_err(|_| ambiguous())?;
+                        pending.remove(&id);
                     }
                 }
                 Some(ClaudeEvent::PermissionCancelled(id)) => {
                     if let Some(p) = pending.remove(&id) {
-                        self.permission_event(&p.request, HostedPermissionDecision::Cancelled)?;
+                        self.withdraw(id, &p)?;
                     }
                 }
                 Some(ClaudeEvent::RateLimit(rate)) => {
@@ -354,9 +385,6 @@ impl ActiveTurn<'_> {
                     }
                 }
                 Some(ClaudeEvent::Result(result)) => {
-                    for p in pending.values() {
-                        self.permission_event(&p.request, HostedPermissionDecision::Cancelled)?;
-                    }
                     let u = result.usage;
                     (self.record)(HostedEvent::Usage {
                         input_tokens: u.input_tokens,
@@ -383,15 +411,16 @@ impl ActiveTurn<'_> {
             if !pending.is_empty() && Instant::now() >= poll_decisions_at {
                 poll_decisions_at = Instant::now() + POLL;
                 let decided = self
-                    .decisions(session.process(), &pending)
+                    .decisions(session.process(), pending)
                     .map_err(|_| ambiguous())?;
                 for (id, allow) in decided {
                     if (self.stopped)() || Instant::now() >= deadline {
                         break;
                     }
-                    if let Some(p) = pending.remove(&id) {
+                    if let Some(p) = pending.get(&id) {
                         self.permission_event(
-                            &p.request,
+                            id,
+                            &p.tool,
                             if allow {
                                 HostedPermissionDecision::Granted
                             } else {
@@ -404,6 +433,7 @@ impl ActiveTurn<'_> {
                         session
                             .reply_permission(id, allow)
                             .map_err(|_| ambiguous())?;
+                        pending.remove(&id);
                     }
                 }
             }
@@ -412,13 +442,33 @@ impl ActiveTurn<'_> {
 
     fn permission_event(
         &self,
-        request: &ClaudePermission,
+        id: u64,
+        tool: &str,
         decision: HostedPermissionDecision,
     ) -> Result<(), HostedTurnEnd> {
         (self.record)(HostedEvent::Permission {
-            id: request.id,
-            tool: request.tool.clone(),
+            id,
+            tool: tool.to_owned(),
             decision,
+        })
+    }
+
+    fn withdraw(&self, id: u64, p: &Pending) -> Result<(), HostedTurnEnd> {
+        let owner = &self.installation.policy;
+        let result = match &p.stage {
+            Stage::NotStaged => Ok(()),
+            Stage::Staged(proposal) => {
+                owner.withdraw_permission(self.context, &p.binding, Some(proposal))
+            }
+            Stage::Unacknowledged => owner.withdraw_permission(self.context, &p.binding, None),
+        };
+        // A cancelled native handle can no longer authorize effects. An orphaned human
+        // proposal still needs reconciliation even if the evidence append also fails.
+        self.permission_event(id, &p.tool, HostedPermissionDecision::Cancelled)?;
+        result.map_err(|_| {
+            HostedTurnEnd::Unresolved(format!(
+                "Claude Code permission {id} could not be withdrawn."
+            ))
         })
     }
 
@@ -448,7 +498,10 @@ impl ActiveTurn<'_> {
         read_snapshot(&*self.installation.store, &ReadOptions::default(), |s| {
             let mut ready = Vec::new();
             for (id, p) in pending {
-                let row = s.decisions().approval(&p.proposal)?;
+                let Stage::Staged(proposal) = &p.stage else {
+                    continue;
+                };
+                let row = s.decisions().approval(proposal)?;
                 let exact = row.filter(|r| {
                     r.operation_kind == PERMISSION_OPERATION
                         && r.scope == ConfigScope::Project(project.clone())
@@ -468,7 +521,7 @@ impl ActiveTurn<'_> {
                 }
                 let audit = s
                     .decisions()
-                    .human_decision(ApprovalSource::Generic, &p.proposal)?;
+                    .human_decision(ApprovalSource::Generic, proposal)?;
                 let allow = row.state == "Approved"
                     && audit.is_some_and(|a| {
                         a.decision == "Approved"
@@ -485,9 +538,15 @@ impl ActiveTurn<'_> {
 }
 
 struct Pending {
-    request: ClaudePermission,
+    tool: String,
     digest: String,
-    proposal: Id,
+    binding: Value,
+    stage: Stage,
+}
+enum Stage {
+    NotStaged,
+    Unacknowledged,
+    Staged(Id),
 }
 
 fn refused(error: ClaudeError) -> HostedTurnEnd {
@@ -512,17 +571,21 @@ fn settle(end: HostedTurnEnd, stop: StopOutcome, process: &Id) -> HostedTurnEnd 
     match stop {
         StopOutcome::Reaped { .. } => end,
         StopOutcome::Uncertain(_) => {
-            let detail = match end {
-                HostedTurnEnd::Completed(answer) => format!("Claude Code returned: {answer}"),
-                HostedTurnEnd::Refused(detail)
-                | HostedTurnEnd::Unresolved(detail)
-                | HostedTurnEnd::Interrupted(detail) => detail,
-            };
+            let detail = end_detail(end);
             HostedTurnEnd::Unresolved(format!(
                 "Could not verify that Claude Code process {} and its descendants stopped. {detail}",
                 process.as_str()
             ))
         }
+    }
+}
+
+fn end_detail(end: HostedTurnEnd) -> String {
+    match end {
+        HostedTurnEnd::Completed(answer) => format!("Claude Code returned this response. {answer}"),
+        HostedTurnEnd::Refused(detail)
+        | HostedTurnEnd::Unresolved(detail)
+        | HostedTurnEnd::Interrupted(detail) => detail,
     }
 }
 

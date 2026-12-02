@@ -13,6 +13,7 @@ use devworks_core::services::resources::ResourceService;
 use devworks_test_support::{FixedClock, TempRoot, TestIds, seed};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SESSION: &str = "bf703ae6-4a89-4ca8-b138-862fe7cb4353";
 const MESSAGE: &str = "efc6c0ca-c304-42fe-9d37-9abe6bfb052f";
@@ -38,10 +39,12 @@ enum Review {
     Missing,
     Exact,
     DifferentInput,
+    Pending { withdrawal_fails: bool },
 }
 struct FixturePolicy {
     store: Arc<dyn ApplicationStore>,
     review: Review,
+    staged: AtomicBool,
     script: PathBuf,
     uncertain: bool,
 }
@@ -75,6 +78,7 @@ impl QualifiedClaudeHost for FixturePolicy {
         }
         let context = context.clone();
         let approval_id = proposal.clone();
+        let awaiting = matches!(self.review, Review::Pending { .. });
         run_write(&*self.store, WriteOptions::fixture(), move |tx| {
             let scope_digest = canonical_digest_or_text(&json!(context.project_id()));
             let digest = canonical_digest_or_text(&reviewed);
@@ -101,6 +105,9 @@ impl QualifiedClaudeHost for FixturePolicy {
                 restore_epoch: context.restore_epoch().get(),
             };
             tx.decisions().put_approval(&row, None)?;
+            if awaiting {
+                return Ok(());
+            }
             row.revision = 2;
             row.state = "Approved".into();
             row.decided_by = Some(human.clone());
@@ -119,7 +126,40 @@ impl QualifiedClaudeHost for FixturePolicy {
                 reviewed_snapshot: json!({"reviewedContent":reviewed}),
             })
         })?;
+        self.staged.store(true, Ordering::SeqCst);
         Ok(Some(proposal))
+    }
+
+    fn withdraw_permission(
+        &self,
+        context: &InvocationContext,
+        binding: &Value,
+        proposal: Option<&Id>,
+    ) -> Result<(), StorageError> {
+        if matches!(
+            self.review,
+            Review::Pending {
+                withdrawal_fails: true
+            }
+        ) {
+            return Err(StorageError::CommitUnknown);
+        }
+        let context = context.clone();
+        let digest = canonical_digest_or_text(binding);
+        let id = proposal.cloned().unwrap();
+        run_write(&*self.store, WriteOptions::fixture(), move |tx| {
+            let mut row = tx
+                .decisions()
+                .approval(&id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if row.content_digest != digest || row.author != *context.principal() {
+                return Err(StorageError::ScopeDenied);
+            }
+            let rev = row.revision;
+            row.revision += 1;
+            row.state = "Expired".into();
+            tx.decisions().put_approval(&row, Some(rev))
+        })
     }
 }
 impl ClaudeCodeHost for FixturePolicy {
@@ -186,6 +226,7 @@ fn interaction(review: Review, cancel: bool, uncertain: bool) -> (HostedTurnEnd,
         uncertain,
         store: store.clone(),
         review,
+        staged: AtomicBool::new(false),
     });
     let agent = ActorId(id("fixture-agent"));
     run_write(&*store, WriteOptions::fixture(), |tx| {
@@ -228,7 +269,7 @@ fn interaction(review: Review, cancel: bool, uncertain: bool) -> (HostedTurnEnd,
             roots: &ProtectedRoots::new(Vec::new(), Vec::new(), None),
             protected_branches: &[],
         },
-        fixture,
+        fixture.clone(),
         ClaudeSessionOptions {
             worktree: work,
             model: "haiku".into(),
@@ -254,7 +295,11 @@ fn interaction(review: Review, cancel: bool, uncertain: bool) -> (HostedTurnEnd,
         id: &id("turn"),
         native_session: SESSION,
         native_message: MESSAGE,
-        stopped: &|| stop.get(),
+        stopped: &|| {
+            stop.get()
+                || (matches!(review, Review::Pending { .. })
+                    && fixture.staged.load(Ordering::SeqCst))
+        },
         record: &events,
     }
     .dispatch(session, "fixture", Instant::now() + Duration::from_secs(5));
@@ -267,6 +312,21 @@ fn interaction(review: Review, cancel: bool, uncertain: bool) -> (HostedTurnEnd,
         row.phase,
         ProcessPhase::Reaped | ProcessPhase::Uncertain
     ));
+    if let Review::Pending { withdrawal_fails } = review {
+        let row = read_snapshot(&*store, &ReadOptions::default(), |s| {
+            s.decisions().approval(&id("fixture-approval"))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            row.state,
+            if withdrawal_fails {
+                "Pending"
+            } else {
+                "Expired"
+            }
+        );
+    }
     (end, seen.into_inner())
 }
 
@@ -350,4 +410,21 @@ fn only_the_audited_decision_for_the_exact_live_request_reaches_the_child() {
             ..
         }
     )));
+}
+
+#[test]
+fn stopping_after_staging_withdraws_the_exact_proposal_and_records_the_native_cancellation() {
+    for withdrawal_fails in [false, true] {
+        let (end, events) = interaction(Review::Pending { withdrawal_fails }, false, false);
+        assert!(matches!(events.as_slice(),[
+            HostedEvent::ProcessStarted{..},HostedEvent::TextDelta(_),
+            HostedEvent::Permission{decision:HostedPermissionDecision::Requested,id:first,..},
+            HostedEvent::Permission{decision:HostedPermissionDecision::Cancelled,id:last,..}
+        ] if first == last));
+        if withdrawal_fails {
+            assert!(matches!(end, HostedTurnEnd::Unresolved(_)));
+        } else {
+            assert!(matches!(end, HostedTurnEnd::Interrupted(_)));
+        }
+    }
 }
