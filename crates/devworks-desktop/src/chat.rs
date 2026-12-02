@@ -1300,6 +1300,15 @@ fn hosted_activity(ui: &mut Ui, activity: &[serde_json::Value]) {
     if activity.is_empty() {
         return;
     }
+    if activity.iter().any(|event| {
+        event["SessionUpdate"]["sessionUpdate"] == "hosted_steering_status"
+            && event["SessionUpdate"]["status"] == "not_applied"
+    }) {
+        widgets::caption(
+            ui,
+            "The reply finished before Antigravity applied the steering instruction.",
+        );
+    }
     egui::CollapsingHeader::new("Project agent activity").show(ui, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("hosted-activity")
