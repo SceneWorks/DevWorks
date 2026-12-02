@@ -792,6 +792,7 @@ pub enum TaskOutput {
     HostedChatHistory(devworks_engine::hosted_agent::ChatPage),
     HostedChatState(Option<devworks_engine::hosted_agent::ChatState>),
     HostedChatStopRequested,
+    HostedChatSteered(String),
     CurrentSummary(Box<crate::chat::current::Summary>),
     /// An authorized, volatile provider response snapshot.
     TextPreview(Option<devworks_engine::providers::live::LiveTurn>),

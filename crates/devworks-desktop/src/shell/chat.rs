@@ -879,8 +879,44 @@ impl ChatCtl<'_, '_> {
             slot,
             "Requesting stop of the project agent reply",
             move |b| {
-                b.stop_hosted_chat(&stop, received)
-                    .map(|()| TaskOutput::HostedChatStopRequested)
+                b.stop_hosted_chat(&stop, received).map(|()| {
+                    TaskOutput::HostedChatStopRequested | TaskOutput::HostedChatSteered(_)
+                })
+            },
+        );
+    }
+
+    fn steer_hosted_reply(&mut self, steer: ChatStop) {
+        let id = steer.session().as_str().to_owned();
+        let slot = ChatSlot::HostedSteer(id.clone());
+        if self.chat.selected.as_deref() != Some(&id)
+            || self
+                .chat
+                .hosted_state(&id)
+                .and_then(|state| state.steer.as_ref())
+                != Some(&steer)
+            || self.pending(&slot)
+        {
+            return;
+        }
+        let Some(draft) = self.chat.drafts.get(&id) else {
+            return;
+        };
+        if !draft.attachments.is_empty() || draft.text.trim().is_empty() {
+            return;
+        }
+        let text = draft.text.clone();
+        let Some(client) = &mut self.cx.client else {
+            return;
+        };
+        let received = client.control_epoch();
+        client.network_task(
+            slot.into(),
+            "Steering the active Antigravity reply",
+            move |backend| {
+                backend
+                    .steer_hosted_chat(&steer, &text, received)
+                    .map(|()| TaskOutput::HostedChatSteered(text))
             },
         );
     }
@@ -1709,6 +1745,7 @@ impl ChatCtl<'_, '_> {
                     }
                 }
                 ChatAction::StopHosted(stop) => self.stop_hosted_reply(stop),
+                ChatAction::SteerHosted(steer) => self.steer_hosted_reply(steer),
                 ChatAction::InsertHostedCommand(name) => {
                     if self.chat.input_block().is_none()
                         && self
@@ -2585,6 +2622,26 @@ impl ChatCtl<'_, '_> {
                 }
                 self.read_hosted_state(&id);
             }
+            (ChatSlot::HostedSteer(id), Reply::Task(result)) => {
+                match result {
+                    Ok(TaskOutput::HostedChatSteered(text)) => {
+                        if let Some(draft) = self.chat.drafts.get_mut(&id)
+                            && draft.text == text
+                        {
+                            draft.text.clear();
+                        }
+                        if self.chat.selected.as_deref() == Some(&id) {
+                            self.announce("Steering instruction submitted to the active reply.");
+                            self.load_transcript(&id);
+                        }
+                    }
+                    Err(error) if self.chat.selected.as_deref() == Some(&id) => {
+                        self.chat.notice = Some((Tone::Attention, error));
+                    }
+                    _ => {}
+                }
+                self.refresh_hosted_state(&id);
+            }
             (ChatSlot::TextPreview(id, generation), Reply::Task(result)) => {
                 self.apply_live_text(&id, generation, result);
             }
@@ -2728,6 +2785,7 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::HostedChatHistory(_)
                         | TaskOutput::HostedChatState(_)
                         | TaskOutput::HostedChatStopRequested
+                        | TaskOutput::HostedChatSteered(_)
                         | TaskOutput::CurrentSummary(_)
                         | TaskOutput::Convention(_)
                         | TaskOutput::Instruction(_)
@@ -2833,6 +2891,7 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::HostedChatHistory(_)
                             | TaskOutput::HostedChatState(_)
                             | TaskOutput::HostedChatStopRequested
+                            | TaskOutput::HostedChatSteered(_)
                             | TaskOutput::CurrentSummary(_)
                             | TaskOutput::Convention(_)
                             | TaskOutput::Instruction(_)

@@ -47,6 +47,7 @@ pub enum ChatSlot {
     HostedHistory(u64),
     HostedState(String),
     HostedStop(String),
+    HostedSteer(String),
     TextPreview(String, u64),
     Append(String),
     /// An attachment being stored for a draft (`draft`, local attachment ID).
@@ -938,6 +939,7 @@ pub enum ChatAction {
     },
     RefreshHostedWorktrees(ProjectId),
     StopHosted(ChatStop),
+    SteerHosted(ChatStop),
     InsertHostedCommand(String),
     Select(String),
     Send,
@@ -1360,7 +1362,13 @@ fn composer(
     let mut scrolled = 0.0;
     let input_block = chat.input_block();
     let accepts_input = online.is_ok() && input_block.is_none();
-    let can_edit_draft = online.is_ok() && (input_block.is_none() || chat.selected.is_none());
+    let steer = chat
+        .selected
+        .as_deref()
+        .and_then(|id| chat.hosted_state(id))
+        .and_then(|state| state.steer.clone());
+    let can_edit_draft =
+        online.is_ok() && (input_block.is_none() || chat.selected.is_none() || steer.is_some());
     let route_ready = chat.managed_route_ready();
     let enabled = accepts_input && route_ready && chat.sending.is_none();
     let managed = chat.managed();
@@ -1538,6 +1546,24 @@ fn composer(
                         .widget_info_labeled(SEND_LABEL);
                     if send.clicked() {
                         actions.push(ChatAction::Send);
+                    }
+                    if let Some(steer) = steer
+                        && ui
+                            .add_enabled(
+                                online.is_ok()
+                                    && draft.is_some_and(|draft| {
+                                        !draft.text.trim().is_empty()
+                                            && draft.text.len() <= devworks_engine::hosted_agent::MAX_STEERING_BYTES
+                                            && draft.attachments.is_empty()
+                                    }),
+                                egui::Button::new("Steer reply"),
+                            )
+                            .on_disabled_hover_text(
+                                "Write a text instruction of up to 8 KiB to steer the active reply.",
+                            )
+                            .clicked()
+                    {
+                        actions.push(ChatAction::SteerHosted(steer));
                     }
                     if let Some(stop) = stop
                         && ui
