@@ -887,6 +887,9 @@ impl DecisionRepository for Unmodelled {
     ) -> Result<bool, StorageError> {
         unmodelled()
     }
+    fn recover_hosted_permissions(&mut self) -> Result<u64, StorageError> {
+        unmodelled()
+    }
     fn insert_human_decision(&mut self, _: &StoredHumanDecision) -> Result<(), StorageError> {
         unmodelled()
     }

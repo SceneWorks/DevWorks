@@ -600,6 +600,38 @@ impl DecisionRepository for Unit<'_> {
             params![state, approval.as_str(), OPERATION, only_approved],
         ))? == 1)
     }
+    fn recover_hosted_permissions(&mut self) -> Result<u64, StorageError> {
+        use devworks_core::services::approvals::hosted_permission::OPERATION;
+        let boot = self
+            .store()
+            .boot_id
+            .as_ref()
+            .ok_or_else(|| invalid("hosted permission recovery requires the current boot"))?;
+        let closed = db(self.conn.execute(
+            "UPDATE decision_approvals AS approval
+             SET hosted_permission_closed='Withdrawn',
+                 revision=revision+(state='Pending'),
+                 state=CASE WHEN state='Pending' THEN 'Expired' ELSE state END
+             WHERE operation_kind=?1 AND hosted_permission_closed IS NULL
+               AND state IN ('Pending','Approved') AND NOT EXISTS (
+                 SELECT 1 FROM owned_processes AS process
+                 JOIN hosted_agent_turns AS turn ON turn.session_id=process.session_id
+                 JOIN hosted_agent_events AS started ON started.session_id=turn.session_id
+                      AND started.turn_id=turn.turn_id AND started.ordinal=1
+                 WHERE process.id=approval.target_id AND process.state='Running'
+                   AND process.boot_id=?2 AND approval.restore_epoch=?3
+                   AND process.boot_id=json_extract(approval.payload_json,'$.binding.boot')
+                   AND process.revision=approval.target_revision
+                   AND process.project_id=approval.project_id AND process.actor_id=approval.author_id
+                   AND process.session_id=json_extract(approval.payload_json,'$.binding.session')
+                   AND turn.turn_id=json_extract(approval.payload_json,'$.binding.turn.id')
+                   AND turn.state='Started'
+                   AND json_extract(started.event_json,'$.ProcessStarted.process')=process.id
+               )",
+            params![OPERATION, boot.as_str(), self.store().restore_epoch],
+        ))?;
+        Ok(closed as u64)
+    }
     fn insert_human_decision(&mut self, a: &StoredHumanDecision) -> Result<(), StorageError> {
         if a.reviewed_proposal_revision < 1
             || a.at_ms < 0

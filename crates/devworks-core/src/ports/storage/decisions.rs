@@ -255,6 +255,9 @@ pub trait DecisionRepository: DecisionRead {
         approval: &Id,
         disposition: HostedPermissionClose,
     ) -> Result<bool, StorageError>;
+    /// Withdraws open hosted deliveries with no current running process and active turn.
+    /// Pending reviews expire. An existing human decision and its audit retain their state.
+    fn recover_hosted_permissions(&mut self) -> Result<u64, StorageError>;
     fn insert_human_decision(&mut self, decision: &StoredHumanDecision)
     -> Result<(), StorageError>;
     fn put_approval_resume(

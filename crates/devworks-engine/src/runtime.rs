@@ -2179,8 +2179,11 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
             .map_err(BootError::Composition)
             .map_err(failed)?;
     }
-    // Earlier submissions remain uncertain even if this boot has no native adapter.
+    // Process and run recovery have settled prior ownership. Close orphaned tool
+    // permissions even when this boot has no hosted agent adapter.
     crate::store::write(&store, WriteOptions::recovery(), |tx| {
+        tx.decisions().recover_hosted_permissions()?;
+        // Earlier OS submissions remain uncertain without the original adapter.
         tx.decisions().recover_os_notification_deliveries()
     })
     .await
