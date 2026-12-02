@@ -374,7 +374,7 @@ async fn exercise_pair(native: Option<&std::path::Path>, release_fixture: bool) 
     let suite = build_suite::approved_suite(
         f.store.as_ref(),
         subject.clone(),
-        std::slice::from_ref(&case),
+        &[(&case, "completion")],
         release_fixture,
         artifact,
     );

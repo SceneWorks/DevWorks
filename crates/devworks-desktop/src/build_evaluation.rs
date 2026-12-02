@@ -168,9 +168,13 @@ pub(super) fn run(
         Some(suite) => suite
             .cases
             .iter()
-            .map(|c| (c.id.clone(), c.frozen.clone()))
+            .map(|c| (c.id.clone(), c.check.clone(), c.frozen.clone()))
             .collect(),
-        None => vec![(Id::new("public-file-list")?, public_case()?)],
+        None => vec![(
+            Id::new("public-file-list")?,
+            Id::new("completion")?,
+            public_case()?,
+        )],
     };
     if cases.len() * usize::from(experiment.repetitions) > 1000 {
         return Err("The paired comparison supports up to 1,000 trials per arm.".into());
@@ -195,10 +199,6 @@ pub(super) fn run(
             .ok_or("Installed baseline unavailable.")?,
         candidate: stage.change().candidate.clone(),
     };
-    let check = suite
-        .as_ref()
-        .map(|s| s.suite.target_metric.clone())
-        .unwrap_or(Id::new("completion")?);
     let binding = suite
         .as_ref()
         .map(|s| s.suite.measurement.binding())
@@ -208,7 +208,7 @@ pub(super) fn run(
         let mut pairs = Vec::new();
         let mut settings = None;
         let mut unavailable = None;
-        for (case_id, case) in &cases {
+        for (case_id, check, case) in &cases {
             let identity = devworks_core::fingerprint::canonical_digest(&serde_json::json!([
                 proposal,
                 &experiment,
@@ -287,7 +287,7 @@ pub(super) fn run(
                 .await
                 .map_err(|e| e.to_string())?;
         } else {
-            let case = &cases[0].1;
+            let (_, _, case) = &cases[0];
             let definition = PairedContrastDefinition {
                 subject,
                 snapshot: case.identity().to_owned().try_into()?,

@@ -130,11 +130,17 @@ def check_receipts(root, images, commits, selection):
         rows = db.execute("SELECT body FROM eval_evidence WHERE project_id=? AND evidence_key='trial/receipt'",
                           (project,)).fetchall()
         receipts = [json.loads(row[0]) for row in rows]
-        assert len(receipts) == 4
+        assert len(receipts) == 8
         snapshots = {r["snapshot"] for r in receipts}
-        assert len(snapshots) == 2 and len({r["proposalPreparation"] for r in receipts}) == 1
+        assert len(snapshots) == 4 and len({r["proposalPreparation"] for r in receipts}) == 1
         for snapshot in snapshots:
-            assert {r["build"]["role"] for r in receipts if r["snapshot"] == snapshot} == {"baseline", "candidate"}
+            pair = [r for r in receipts if r["snapshot"] == snapshot]
+            assert {r["build"]["role"] for r in pair} == {"baseline", "candidate"}
+            assert len({r["checkId"] for r in pair}) == 1
+        checks = {"completion", "file-name"}
+        assert {r["checkId"] for r in receipts} == checks
+        for check in checks:
+            assert len({r["snapshot"] for r in receipts if r["checkId"] == check}) == 2
         assert len({r["measurementBinding"] for r in receipts}) == 1
         attempts = set()
         for receipt in receipts:
@@ -154,17 +160,21 @@ def check_receipts(root, images, commits, selection):
                 assert s["inference"]["model"] == "build-qualification-model"
                 attempts.add(s["inference"]["attempt"])
             print("Signed desktop native receipt", json.dumps(receipt), flush=True)
-        assert len(attempts) == 8
+        assert len(attempts) == 16
         summaries = db.execute("SELECT body_json FROM configuration_revisions WHERE namespace LIKE 'eval.proposal.%'").fetchall()
         reports = [report for row in summaries if "evidenceDigest" in (report := json.loads(row[0]))]
         assert len(reports) == 1
         report = reports[0]
         assert report["preparation"] == receipts[0]["proposalPreparation"]
         assert len(bytes.fromhex(report["evidenceDigest"])) == 32 and report["targetMetric"] == "completion"
-        metric, = report["metrics"]
-        for arm in ["baseline", "candidate"]:
-            assert metric[arm + "Runs"] == 2 and metric[arm + "Rate"] == 1.0
-            assert metric[arm + "Coverage"]["graded"] == metric[arm + "Coverage"]["passed"] == "2"
+        assert {metric["metric"] for metric in report["metrics"]} == checks
+        for metric in report["metrics"]:
+            assert metric["label"] == "inconclusive", metric
+            for arm in ["baseline", "candidate"]:
+                assert metric[arm + "Runs"] == 4 and metric[arm + "Rate"] == 1.0
+                coverage = metric[arm + "Coverage"]
+                assert coverage["graded"] == coverage["passed"] == "2"
+                assert coverage["eligible"] == "4"
         print("DW-75 report used by the signed-stage approval", json.dumps(report), flush=True)
 
 
@@ -263,7 +273,7 @@ def main():
             (root / "selection.json").write_text(json.dumps(selection))
             fixture("seed_signed_desktop_stage")
             run_desktop(installed, root, mode, desktop_env)
-            assert digest(installed) == images["baseline"] and len(server.requests) == 8
+            assert digest(installed) == images["baseline"] and len(server.requests) == 16
             if mode == "evaluate":
                 check_receipts(root, images, commits, selection)
             else:
@@ -279,7 +289,7 @@ def main():
         assert digest(rollback_image) == images["candidate"]
         fixture("seed_signed_rollback", rollback)
         run_desktop(rollback_image, rollback, "rollback", {**desktop_env, "HOME": str(rollback_home)})
-        assert digest(rollback_image) == images["baseline"] and len(server.requests) == 8
+        assert digest(rollback_image) == images["baseline"] and len(server.requests) == 16
         with closing(sqlite3.connect((rollback / "profile/workspace.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             preserved = (rollback / "preserved-project-id").read_text()
             assert db.execute("SELECT title FROM projects WHERE id=?", (preserved,)).fetchone() == (
