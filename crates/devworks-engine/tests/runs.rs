@@ -678,6 +678,11 @@ async fn approve_observed_skill(
             .unwrap(),
     );
     app.approval_resumes().tick().await.unwrap();
+    let activated = read(&*fx.store, |snapshot| {
+        snapshot.instructions().instruction_item(&skill.id)
+    })
+    .expect("approved skill");
+    assert_eq!(activated.active_revision, Some(skill.latest_revision));
 }
 
 fn unchanged(r: &DomainCommandReply) -> Value {
