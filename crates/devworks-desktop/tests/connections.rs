@@ -267,6 +267,33 @@ fn an_unaccepted_risk_notice_gates_only_what_reaches_the_provider() {
 }
 
 #[test]
+fn connection_removal_confirms_the_discovered_count_and_cancels_without_a_command() {
+    let mut reviewed = serde_json::to_value(withdrawn_claude()).unwrap();
+    reviewed["removalPreview"] = serde_json::json!({
+        "discoveredModelCount": "11", "protectedModelCount": "0", "bindingDigest": "d".repeat(64)
+    });
+    let mut h = panel(vec![record(reviewed)], None);
+    h.get_by_role_and_label(Role::Button, "Remove connection")
+        .click();
+    h.run();
+    assert!(h.state().actions.is_empty());
+    h.get_by_label("11 discovered models are still bound to this connection. Removing this connection will remove those models. Are you sure?");
+    h.get_by_role_and_label(Role::Button, "Cancel").click();
+    h.run();
+    assert!(h.state().actions.is_empty());
+    assert!(!button(&h, "Remove connection and models"));
+
+    h.get_by_role_and_label(Role::Button, "Remove connection")
+        .click();
+    h.run();
+    let sent = press(&mut h, "Remove connection and models");
+    assert_eq!(sent["kind"], "RemoveConnectionWithDiscoveredModels");
+    assert_eq!(sent["connectionId"], "claude");
+    assert_eq!(sent["expectedRevision"], "4");
+    assert_eq!(sent["bindingDigest"], "d".repeat(64));
+}
+
+#[test]
 fn the_session_only_fallback_follows_the_secret_store_state_not_a_message() {
     let locked = SecretStoreStatus {
         name: "macOS Keychain".into(),

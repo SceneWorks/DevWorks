@@ -499,7 +499,8 @@ impl ConnectionService {
                     staged: credential_ref.clone(),
                 }))
             }
-            RouterConfigAction::RemoveConnection { connection_id, .. } => {
+            RouterConfigAction::RemoveConnection { connection_id, .. }
+            | RouterConfigAction::RemoveConnectionWithDiscoveredModels { connection_id, .. } => {
                 let retire = self
                     .read(|s| s.router().connection(connection_id))?
                     .and_then(|c| c.credential_ref)

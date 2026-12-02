@@ -1777,5 +1777,23 @@ update_review=request('workspace.approve_install','Command')
 update_review['schemaRevision']=40
 update_review['body']['evaluationReason']='Override eval digest\nReviewed signed binary against observed baseline.'
 case('signed-update-exact-eval-review','domain-request.r40',update_review)
+# DW-556: the removal preview and the command that confirms its digest.
+removal_digest=sample('Digest')
+removal_preview={
+ 'discoveredModelCount':'11','protectedModelCount':'0','bindingDigest':removal_digest,
+}
+removal_result={
+ 'kind':'router.connections',
+ 'value':{'items':[{**sample('ConnectionRecord'),'id':'conn-a','removalPreview':removal_preview}],'hasMore':False},
+}
+confirmed_removal={
+ 'kind':'RemoveConnectionWithDiscoveredModels','connectionId':'conn-a',
+ 'expectedRevision':'1','bindingDigest':removal_digest,
+}
+case('r4-input-router.connections','domain-request.r4',domain('router.connections',4))
+case('r4-result-connections-removal-preview','operation-result.r4',removal_result)
+case('reject-r3-result-connections-removal-preview','operation-result.r3',removal_result,False,False)
+case('r5-input-configure-confirmed-removal','domain-request.r5',command_at('router.configure',5,action=confirmed_removal))
+case('reject-r4-configure-confirmed-removal','domain-request.r4',command_at('router.configure',4,action=confirmed_removal),False,False)
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

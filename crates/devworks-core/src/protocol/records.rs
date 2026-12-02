@@ -8109,6 +8109,13 @@ pub struct ConnectionRecord {
     )]
     #[schemars(with = "bool", extend("x-since" = 3))]
     pub local_free: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ConnectionRemovalPreview", extend("x-since" = 4))]
+    pub removal_preview: Option<ConnectionRemovalPreview>,
 }
 impl Check for ConnectionRecord {
     fn check(&self) -> Result<(), String> {
@@ -8134,6 +8141,7 @@ impl Check for ConnectionRecord {
         self.enabled.check()?;
         self.open_router.check()?;
         self.local_free.check()?;
+        self.removal_preview.check()?;
         crate::protocol::rules::record(
             "ConnectionRecord",
             &serde_json::to_value(self).map_err(|e| e.to_string())?,
@@ -8186,6 +8194,29 @@ impl Revisioned for ConnectionRecord {
         if revision < 3 {
             self.local_free = None;
         }
+        if revision < 4 {
+            self.removal_preview = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConnectionRemovalPreview {
+    pub discovered_model_count: Counter,
+    pub protected_model_count: Counter,
+    pub binding_digest: Digest,
+}
+impl Check for ConnectionRemovalPreview {
+    fn check(&self) -> Result<(), String> {
+        self.discovered_model_count.check()?;
+        self.protected_model_count.check()?;
+        self.binding_digest.check()?;
+        crate::protocol::rules::record(
+            "ConnectionRemovalPreview",
+            &serde_json::to_value(self).map_err(|e| e.to_string())?,
+        )?;
+        Ok(())
     }
 }
 
@@ -10565,6 +10596,12 @@ pub enum RouterConfigAction {
         connection_id: Id,
         expected_revision: Revision,
     },
+    #[schemars(extend("x-since" = 5))]
+    RemoveConnectionWithDiscoveredModels {
+        connection_id: Id,
+        expected_revision: Revision,
+        binding_digest: Digest,
+    },
     SubscriptionRisk {
         connection_id: Id,
         expected_revision: Revision,
@@ -10659,6 +10696,15 @@ impl Check for RouterConfigAction {
             } => {
                 connection_id.check()?;
                 expected_revision.check()?;
+            }
+            Self::RemoveConnectionWithDiscoveredModels {
+                connection_id,
+                expected_revision,
+                binding_digest,
+            } => {
+                connection_id.check()?;
+                expected_revision.check()?;
+                binding_digest.check()?;
             }
             Self::SubscriptionRisk {
                 connection_id,
@@ -10757,6 +10803,12 @@ impl Revisioned for RouterConfigAction {
             }
             Self::ClearEmbeddingSpace { .. } if revision < 3 => {
                 return Err("union variant predates its introduction: ClearEmbeddingSpace".into());
+            }
+            Self::RemoveConnectionWithDiscoveredModels { .. } if revision < 5 => {
+                return Err(
+                    "union variant predates its introduction: RemoveConnectionWithDiscoveredModels"
+                        .into(),
+                );
             }
             _ => {}
         }

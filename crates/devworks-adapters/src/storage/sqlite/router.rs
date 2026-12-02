@@ -112,6 +112,31 @@ fn models(
         .and_then(|r| r.collect::<rusqlite::Result<Vec<_>>>()))?;
     rows.into_iter().map(model_of).collect()
 }
+
+fn connection_model_bindings(
+    conn: &Connection,
+    connection: &Id,
+) -> Result<Vec<(StoredRouteModel, bool)>, StorageError> {
+    let mut statement = db(conn.prepare_cached(&format!(
+        "SELECT {MODEL_COLUMNS},
+             EXISTS (SELECT 1 FROM events WHERE aggregate_kind='provider_connection'
+                 AND aggregate_id=?1 AND kind='ConnectionChecked'
+                 AND created_at >= (SELECT created_at FROM router_connections WHERE id=?1)
+                 AND json_extract(payload_json,'$.healthy')=1)
+             AND NOT EXISTS (SELECT 1 FROM events WHERE aggregate_kind='route_model'
+                 AND aggregate_id=router_models.id AND kind='RouteModelConfigured')
+         FROM router_models WHERE connection_id=?1 ORDER BY id"
+    )))?;
+    let rows = db(statement
+        .query_map([connection.as_str()], |row| {
+            Ok((raw_model(row)?, row.get::<_, bool>(13)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()))?;
+    rows.into_iter()
+        .map(|(model, discovery_history)| Ok((model_of(model)?, discovery_history)))
+        .collect()
+}
+
 fn validate_model(m: &StoredRouteModel) -> Result<(), StorageError> {
     if m.endpoint_profile == "SystemOne" {
         return Err(invalid("a decision model cannot be a conversational model"));
@@ -377,6 +402,12 @@ macro_rules! router_reads {
             ) -> Result<Vec<StoredRouteModel>, StorageError> {
                 models(self.conn, after, limit)
             }
+            fn connection_model_bindings(
+                &self,
+                connection: &Id,
+            ) -> Result<Vec<(StoredRouteModel, bool)>, StorageError> {
+                connection_model_bindings(self.conn, connection)
+            }
             fn tier_cursor(&self, tier: &str) -> Result<i64, StorageError> {
                 if !TIERS.contains(&tier) {
                     return Err(invalid(format!("unknown tier {tier}")));
@@ -482,6 +513,27 @@ impl RouterRepository for Unit<'_> {
         ))?;
         self.auto_route(session)?
             .ok_or_else(|| corrupt("automatic route source vanished"))
+    }
+
+    fn delete_route_model(&mut self, id: &Id, expected_revision: i64) -> Result<(), StorageError> {
+        let current = model(self.conn, id)?.ok_or_else(|| StorageError::NotFound {
+            kind: "route_model",
+            id: id.as_str().to_owned(),
+        })?;
+        if current.revision != expected_revision {
+            return Err(conflict(
+                RevisionDimension::Configuration,
+                "route_model",
+                id.as_str(),
+                expected_revision,
+                current.revision,
+            ));
+        }
+        db(self
+            .conn
+            .execute("DELETE FROM router_models WHERE id=?1", [id.as_str()]))?;
+        self.clear_cooldown(id)?;
+        Ok(())
     }
 
     fn set_decision_pool_cursor(&mut self, model: &Id) -> Result<(), StorageError> {

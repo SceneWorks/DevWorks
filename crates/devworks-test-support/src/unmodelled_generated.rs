@@ -3495,6 +3495,12 @@ impl RouterRead for Unmodelled {
     ) -> Result<Vec<StoredRouteModel>, StorageError> {
         unmodelled()
     }
+    fn connection_model_bindings(
+        &self,
+        _: &Id,
+    ) -> Result<Vec<(StoredRouteModel, bool)>, StorageError> {
+        unmodelled()
+    }
     fn tier_cursor(&self, _: &str) -> Result<i64, StorageError> {
         unmodelled()
     }
@@ -3560,6 +3566,9 @@ impl RouterRepository for Unmodelled {
         _: &StoredRouteModel,
         _: Option<i64>,
     ) -> Result<StoredRouteModel, StorageError> {
+        unmodelled()
+    }
+    fn delete_route_model(&mut self, _: &Id, _: i64) -> Result<(), StorageError> {
         unmodelled()
     }
     fn advance_tier_cursor(&mut self, _: &str, _: i64) -> Result<i64, StorageError> {

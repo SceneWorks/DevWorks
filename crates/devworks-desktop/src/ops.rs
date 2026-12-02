@@ -2412,11 +2412,19 @@ pub fn decision_model_records(
         (other, _) => Err(unexpected("router.decision_models", &other)),
     }
 }
-/// A `router.configure` command at the newest schema revision.
+/// A `router.configure` command at the revision that carries the requested action.
 pub fn router_configure(backend: &dyn Backend, action: RouterConfigAction) -> Vec<u8> {
+    let revision = if matches!(
+        &action,
+        RouterConfigAction::RemoveConnectionWithDiscoveredModels { .. }
+    ) {
+        Negotiate::Latest
+    } else {
+        Negotiate::pinned(4, "Only confirmed removal needs revision 5")
+    };
     frame::build(
         backend,
-        Negotiate::Latest,
+        revision,
         Some(In::Router(router::Input::Configure(
             router::ConfigureInput { action },
         ))),
