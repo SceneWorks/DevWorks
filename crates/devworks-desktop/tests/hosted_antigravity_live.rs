@@ -478,6 +478,18 @@ impl StreamingHttp for AutoCoordinator {
         _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let payload: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        if payload["model"] == "devworks-auto-classifier-fixture" {
+            let route = json!({"choices":[{"index":0,"delta":{"content":"High"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":1}});
+            return Ok(Box::new(FixtureStream {
+                head: ResponseHead {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                },
+                response: std::io::Cursor::new(
+                    format!("data: {route}\n\ndata: [DONE]\n\n").into_bytes(),
+                ),
+            }));
+        }
         assert_eq!(
             payload["model"], "devworks-auto-fixture",
             "the real child must not route through native inference"
@@ -559,16 +571,22 @@ fn seed_coordinator(store: &dyn ApplicationStore) {
             endpoint: "http://localhost:11434/v1".into(), enabled: true, local_free: true, open_router: None,
             credential_ref: None, credential_revision: 0, credential_epoch: None, lifecycle: "Connected".into(),
             state_reason: None, account_revision: 1, refresh_operation_id: None, account_digest: None,
-            access_expires_at_ms: None, risk: None, discovered: Some(vec![DiscoveredModel { id:"devworks-auto-fixture".into(), context_tokens: Some(16_000) }]),
+            access_expires_at_ms: None, risk: None, discovered: Some(["devworks-auto-fixture", "devworks-auto-classifier-fixture"].into_iter().map(|model| DiscoveredModel { id:model.into(), context_tokens:Some(16_000) }).collect()),
             discovered_at_ms: Some(time), healthy: Some(true), checked_at_ms: Some(time), revision: 1,
             created_at_ms: time, updated_at_ms: time,
         }, None)?;
         tx.router().put_route_model(&StoredRouteModel {
             id: id("auto-fixture-high"), display_name: "Deterministic coordinator".into(), endpoint_profile: "CompatibleChat".into(),
             upstream_model_id: "devworks-auto-fixture".into(), enabled: true, efforts: Vec::new(), image_input: false,
-            tools: true, context_tokens: Some(16_000), connection_id: Some(connection), position: 1, revision: 1, updated_at_ms: time,
+            tools: true, context_tokens: Some(16_000), connection_id: Some(connection.clone()), position: 1, revision: 1, updated_at_ms: time,
+        }, None)?;
+        tx.router().put_route_model(&StoredRouteModel {
+            id:id("auto-fixture-low"), display_name:"Deterministic classifier".into(), endpoint_profile:"CompatibleChat".into(),
+            upstream_model_id:"devworks-auto-classifier-fixture".into(), enabled:true, efforts:Vec::new(), image_input:false,
+            tools:false, context_tokens:Some(16_000), connection_id:Some(connection), position:2, revision:1, updated_at_ms:time,
         }, None)?;
         let values: serde_json::Map<String, Value> = [
+            ("routing.tierLow.members", json!(["auto-fixture-low"])),
             ("routing.tierHigh.members", json!(["auto-fixture-high"])), ("routing.managedAuto", json!(true)),
         ].into_iter().map(|(key, value)| (key.into(), json!({
             "schema":devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref(), "value":value,
