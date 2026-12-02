@@ -702,7 +702,38 @@ fn live_devworks_auto_denial_cannot_complete_the_antigravity_child() {
         path,
     } = begin_live_auto();
     applied(fixture.decision(&row, "Reject", "deny-real-auto-edit"));
-    verify_unfinished_child(&fixture, &wire, &root, &row, &child, &path);
+    fixture.process_reaped(&row);
+    let child = until("denial settles only the hosted child", || {
+        fixture
+            .read(|s| s.runs().assignment(&child))
+            .filter(|child| child.state == AssignmentState::Failed)
+    });
+    let parent_session = fixture
+        .read(|s| s.runs().assignment(child.parent_id.as_ref().unwrap()))
+        .unwrap()
+        .session_id;
+    until("native parent acknowledged the failed child", || {
+        let events = fixture.read(|s| {
+            s.watchers()
+                .watch_events(&parent_session, &[WatchEventState::Acknowledged], 32)
+        });
+        (events
+            .iter()
+            .filter(|notice| notice.payload.to_string().contains("denied a tool request"))
+            .count()
+            == 1)
+            .then_some(())
+    });
+    assert!(!path.exists());
+    assert!(!wire.received_handoff.load(Ordering::SeqCst));
+    let _native_parent_completed = until("native root continues after a refused child", || {
+        fixture.read(|s| {
+            Ok(s.runs()
+                .activations(&ActivationFilter::Root(root.clone()), None, 5)?
+                .into_iter()
+                .find(|activation| activation.outcome == Some(ActivationOutcome::Completed)))
+        })
+    });
     println!(
         "Live DevWorks Auto denial: file absent, owned child reaped, no successful task result"
     );

@@ -27,7 +27,7 @@ pub struct AntigravityPaths<'a> {
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn hosted_spec(binary: &Path, paths: &AntigravityPaths<'_>) -> Result<ProcessSpec, ProcessError> {
     let binary = absolute(binary)?;
-    let worktree_text = canonical_directory(paths.worktree)?;
+    canonical_directory(paths.worktree)?;
     let profile_text = canonical_directory(paths.profile)?;
     let home = canonical_directory(paths.account_home)?;
     let temporary = canonical_directory(paths.temp)?;
@@ -62,9 +62,11 @@ fn hosted_spec(binary: &Path, paths: &AntigravityPaths<'_>) -> Result<ProcessSpe
         "--disable-telemetry".into(),
         format!("--gemini-dir={profile_text}"),
         "--app-data-dir=antigravity-cli".into(),
+        format!("--agent={}", profile_agent(profile_text)),
     ])
     .expect("nonempty Antigravity argv");
-    spec.cwd = Some(PathBuf::from(worktree_text));
+    // ACP supplies the actual worktree after the native ownership gate.
+    spec.cwd = Some(PathBuf::from(temporary));
     spec.clear_env = true;
     spec.env = vec![
         ("HOME".into(), home.into()),
@@ -74,6 +76,64 @@ fn hosted_spec(binary: &Path, paths: &AntigravityPaths<'_>) -> Result<ProcessSpe
     spec.capture_output = true;
     spec.pipe_stdin = true;
     Ok(spec)
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn profile_agent(profile: &str) -> String {
+    let digest = devworks_core::fingerprint::sha256_hex(profile.as_bytes());
+    format!("devworks-hosted-{}", &digest[..16])
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn prepare_private_agent(profile: &Path) -> Result<(), ProcessError> {
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let name = profile_agent(absolute(profile)?);
+    let definition = format!(
+        "---\nname: {name}\ndescription: DevWorks hosted workspace agent\nmainAgent: true\nsubagent: false\ninheritMcp: false\ninheritCustomizations: false\ncommandExecutionPolicy: sandbox\ntools: [read_file, write_file, edit_file, run_command]\n---\n\n# System Prompt\n\nUse the assigned worktree for the task. Ask questions in chat. Use the terminal sandbox for commands and wait for the client’s permission when requested.\n"
+    );
+    let refuse = |_| {
+        ProcessError::EnforcementUnavailable(
+            "Antigravity could not verify its DevWorks-owned permissions profile".into(),
+        )
+    };
+    let config = profile.join("config");
+    let agents = config.join("agents");
+    for folder in [&config, &agents] {
+        match std::fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !folder
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_dir())
+                {
+                    return Err(refuse(error));
+                }
+            }
+            Err(error) => return Err(refuse(error)),
+        }
+    }
+    let file = agents.join(format!("{name}.md"));
+    if !file.exists() {
+        let mut stage = tempfile::NamedTempFile::new_in(&agents).map_err(refuse)?;
+        stage.write_all(definition.as_bytes()).map_err(refuse)?;
+        if let Err(error) = stage.persist_noclobber(&file)
+            && error.error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(refuse(error.error));
+        }
+    }
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == definition.len() as u64)
+        || std::fs::read(&file).map_err(refuse)? != definition.as_bytes()
+    {
+        return Err(refuse(std::io::Error::other(
+            "managed agent definition changed",
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
@@ -272,6 +332,7 @@ impl ScopedAntigravityLaunch {
                 return Err(RuntimeFault::UnsupportedConfinement);
             }
         }
+        prepare_private_agent(paths.profile).map_err(|_| RuntimeFault::UnsupportedConfinement)?;
         let process = supervisor
             .launch(
                 context,
@@ -386,7 +447,12 @@ mod tests {
         assert_eq!(settings["enableTerminalSandbox"], true);
         assert_eq!(settings["useG1Credits"], false);
         assert_eq!(settings["toolPermission"], "request-review");
-        assert_eq!(spec.cwd.as_deref(), Some(worktree.as_path()));
+        assert_eq!(spec.cwd.as_deref(), Some(temp.as_path()));
+        assert!(
+            spec.args
+                .iter()
+                .any(|arg| arg == &format!("--agent={}", profile_agent(profile.to_str().unwrap())))
+        );
         assert!(spec.clear_env && spec.capture_output && spec.pipe_stdin);
         assert_eq!(
             spec.args[1..5],

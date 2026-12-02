@@ -1193,7 +1193,7 @@ async fn select_option(
 
 fn turn_end(reason: TurnStop, response: String, denied_assignment: bool) -> HostedTurnEnd {
     match reason {
-        TurnStop::EndTurn if denied_assignment => HostedTurnEnd::Interrupted(
+        TurnStop::EndTurn if denied_assignment => HostedTurnEnd::Denied(
             "The Antigravity child stopped after a human denied a tool request. Its assigned worktree is available to inspect.".into(),
         ),
         TurnStop::EndTurn => HostedTurnEnd::Completed(response),

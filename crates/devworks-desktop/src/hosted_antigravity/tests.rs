@@ -133,7 +133,7 @@ fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
 fn vendor_end_turn_after_denial_cannot_complete_an_auto_child() {
     assert!(matches!(
         turn_end(TurnStop::EndTurn, "Reply".into(), true),
-        HostedTurnEnd::Interrupted(_)
+        HostedTurnEnd::Denied(_)
     ));
     assert!(
         matches!(turn_end(TurnStop::EndTurn, "Reply".into(), false), HostedTurnEnd::Completed(text) if text == "Reply")

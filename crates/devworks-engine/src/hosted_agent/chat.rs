@@ -241,7 +241,9 @@ pub(crate) async fn chat(
     };
     Ok(match end {
         HostedTurnEnd::Completed(_) => EffectResult::Completed(completed(intent)),
-        HostedTurnEnd::Refused(detail) => EffectResult::Completed(unavailable(&detail)),
+        HostedTurnEnd::Refused(detail) | HostedTurnEnd::Denied(detail) => {
+            EffectResult::Completed(unavailable(&detail))
+        }
         HostedTurnEnd::Interrupted(_) => EffectResult::Completed(cancelled()),
         HostedTurnEnd::Unresolved(detail) => EffectResult::Unknown(detail),
     })

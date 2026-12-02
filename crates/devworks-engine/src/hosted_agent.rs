@@ -125,6 +125,8 @@ pub enum HostedTurnEnd {
     Completed(String),
     /// No prompt was sent and no effect occurred.
     Refused(String),
+    /// A human denied an action after dispatch and the native process settled.
+    Denied(String),
     /// The connector verified the process tree stopped.
     Interrupted(String),
     /// Possible earlier effects or surviving descendants require reconciliation.
@@ -495,7 +497,7 @@ async fn drive(
                         HostedTurnState::Interrupted,
                         HostedTurnEnd::Interrupted(detail),
                     ),
-                    HostedTurnEnd::Refused(detail) => {
+                    HostedTurnEnd::Refused(detail) | HostedTurnEnd::Denied(detail) => {
                         (HostedTurnState::Refused, HostedTurnEnd::Interrupted(detail))
                     }
                     _ => (
@@ -522,7 +524,9 @@ async fn drive(
             HostedTurnEnd::Completed(_) if cancelled => {
                 HostedTurnEnd::Unresolved("Completion arrived after stop.".into())
             }
-            HostedTurnEnd::Refused(detail) if cancelled => HostedTurnEnd::Interrupted(detail),
+            HostedTurnEnd::Refused(detail) | HostedTurnEnd::Denied(detail) if cancelled => {
+                HostedTurnEnd::Interrupted(detail)
+            }
             end => end,
         };
         let state = match &end {
@@ -575,7 +579,7 @@ async fn drive(
                 }
                 HostedTurnState::Completed
             }
-            HostedTurnEnd::Refused(detail) => {
+            HostedTurnEnd::Refused(detail) | HostedTurnEnd::Denied(detail) => {
                 if owner.admission.is_some() {
                     append_result(tx, &owner, &session, store::bounded(detail))?;
                     settle_assignment(tx, &controls, &owner, AssignmentState::Failed)?;
@@ -657,7 +661,7 @@ fn child_launch_end(end: HostedTurnEnd) -> LaunchEnd {
             outcome: ActivationOutcome::Completed,
             detail: None,
         },
-        HostedTurnEnd::Refused(detail) => LaunchEnd::Finished {
+        HostedTurnEnd::Refused(detail) | HostedTurnEnd::Denied(detail) => LaunchEnd::Finished {
             // The hosted launch settled normally. Its durable assignment and watcher report
             // failure to the coordinator, which still owns the overall run.
             outcome: ActivationOutcome::Completed,

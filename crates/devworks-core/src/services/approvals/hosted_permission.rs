@@ -300,13 +300,20 @@ fn live_fence(
     {
         return Err(StorageError::ScopeDenied);
     }
-    if matches!(
-        tx.sessions().hosted_agent(session_id)?,
-        Some(HostedAgentSelection::Antigravity { .. })
-    ) && tx
-        .sessions()
-        .hosted_native_session(session_id)?
-        .is_none_or(|native| native.session_id != target.native_session)
+    let selection = tx.sessions().hosted_agent(session_id)?;
+    if let (Some(_), Some(selection)) = (ctx.assignment_id(), selection.as_ref()) {
+        crate::services::sessions::hosted::require_delegation_enabled(
+            tx.configuration(),
+            project,
+            selection,
+        )
+        .map_err(|_| StorageError::ScopeDenied)?;
+    }
+    if matches!(selection, Some(HostedAgentSelection::Antigravity { .. }))
+        && tx
+            .sessions()
+            .hosted_native_session(session_id)?
+            .is_none_or(|native| native.session_id != target.native_session)
     {
         return Err(StorageError::ScopeDenied);
     }
