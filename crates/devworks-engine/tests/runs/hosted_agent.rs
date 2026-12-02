@@ -19,6 +19,7 @@ struct ScriptedAgent {
     calls: Mutex<Vec<Call>>,
     lose_process: bool,
     interrupt_before_prompt: bool,
+    finish_child: Option<Arc<tokio::sync::Notify>>,
 }
 impl HostedAgentCatalog for ScriptedAgent {
     fn offers(&self, project: &ProjectId, _: HostedAgentPurpose) -> Vec<HostedAgentSelection> {
@@ -46,6 +47,7 @@ impl HostedAgentConnector for ScriptedAgent {
             delegated: ctx.assignment_id().is_some(),
             prompt: turn.prompt,
         });
+        let finish_child = self.finish_child.clone();
         let lose_process = self.lose_process;
         let interrupt_before_prompt = self.interrupt_before_prompt;
         Box::pin(async move {
@@ -60,6 +62,9 @@ impl HostedAgentConnector for ScriptedAgent {
                 return HostedTurnEnd::Unresolved("Native process outcome is unknown.".into());
             }
             if ctx.assignment_id().is_some() {
+                if let Some(finish) = finish_child {
+                    finish.notified().await;
+                }
                 HostedTurnEnd::Completed("The scoped assignment is verified.".into())
             } else {
                 HostedTurnEnd::Completed("Scoped reply".into())
@@ -244,7 +249,11 @@ fn hosted_agent_native_auto_delegates_whole_issue_and_resumes_from_child_watcher
     let _case = native_runtime_case();
     let f = Fx::new();
     auto_routing::seed_auto(&f, true);
-    let agent = Arc::new(ScriptedAgent::default());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let agent = Arc::new(ScriptedAgent {
+        finish_child: Some(finish.clone()),
+        ..Default::default()
+    });
     let wire = Arc::new(DelegatingWire {
         store: f.store.clone(),
         auto: Default::default(),
@@ -275,6 +284,41 @@ fn hosted_agent_native_auto_delegates_whole_issue_and_resumes_from_child_watcher
             .unwrap(),
         );
         let root = rid("root-i");
+        within("first hosted child dispatch", async {
+            while agent.calls.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        // This is a new command key, using the current parent's real session/claim.
+        // Replacing Claude with another worker must not repeat the running issue.
+        let (parent, child, session, activation, revision) = read(&*f.store, |r| {
+            let assignments = devworks_core::services::runs::root_assignments(r.runs(), &root, false)?;
+            let child = assignments.iter().find(|a| a.purpose == AssignmentPurpose::Child).unwrap();
+            let parent = r.runs().assignment(child.parent_id.as_ref().unwrap())?.unwrap();
+            let session = r.sessions().session(&parent.session_id)?.unwrap();
+            let activation = r.runs().activation(parent.execution_id.as_ref().unwrap())?.unwrap();
+            let control = r.runs().root_control(&root)?.unwrap();
+            Ok((parent.id, child.id.clone(), session, activation, control.revision))
+        });
+        let parent = devworks_core::context::HostIngress::new(&*f.store)
+            .context(session.agent_id, PrincipalKind::Agent, id("second-delegate"), id("second-hosted-assignment"), Counter::new(f.store.info().restore_epoch).unwrap(), Revision::new(1).unwrap())
+            .with_lineage(session.project_id, Some(root.clone()), Some(parent))
+            .with_session(session.id)
+            .with_activation(activation.id, activation.owner_epoch);
+        let duplicate = json!({
+            "mode":"Command","protocol":PROTOCOL,"schemaRevision":42,"requestKey":"distinct-delegate-key",
+            "body":{"kind":"agents.delegate","rootId":root,"expectedControlRevision":revision.to_string(),
+                    "taskIds":[],"roleId":"worker","instruction":"Repeat the same scoped issue."}
+        });
+        let decision = app.command(&parent, "agents.delegate", duplicate.to_string().as_bytes()).unwrap();
+        finish.notify_one();
+        assert!(
+            matches!(decision, CommandReply::Recorded{ref receipt,..} if
+            matches!(receipt.decision, DomainDecision::Refused{ref fault} if
+                fault.code==DomainErrorCode::Conflict && fault.target_id.as_ref()==Some(&child.0))),
+            "second assignment to the same work: {decision:?}"
+        );
         let timeout = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 let ended = read(&*f.store, |r| r.runs().activations(&ActivationFilter::Root(root.clone()), None, 5));
