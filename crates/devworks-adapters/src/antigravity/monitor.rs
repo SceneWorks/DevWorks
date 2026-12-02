@@ -73,6 +73,14 @@ impl Monitor {
         self,
         cause: Option<RuntimeFault>,
     ) -> impl Future<Output = Result<(), RuntimeFault>> {
+        self.finish_close(cause, false)
+    }
+
+    pub(super) fn finish_close(
+        self,
+        cause: Option<RuntimeFault>,
+        acknowledged: bool,
+    ) -> impl Future<Output = Result<(), RuntimeFault>> {
         // Request a stop before the caller closes its pipes. EOF in response to
         // a close is expected and must not turn that close into a crash.
         drop(self.observations);
@@ -81,7 +89,9 @@ impl Monitor {
                 crashed: true,
                 verified: false,
             });
-            let cause = cause.or_else(|| outcome.crashed.then_some(RuntimeFault::Disconnected));
+            let cause = cause.or_else(|| {
+                (outcome.crashed && !acknowledged).then_some(RuntimeFault::Disconnected)
+            });
             Self::settlement(cause, outcome.verified)
         }
     }

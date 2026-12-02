@@ -1,24 +1,21 @@
-//! Bootstrap Google's unmodified ACP v1 agent using the native process owner.
-//! This adapter has no inference or Google credential client. Its production
-//! launcher refuses platforms that lack a qualified direct-effects boundary.
-//! No target currently qualifies. This adapter is unwired from the desktop and agent tools.
+//! ACP v1 for the unmodified, scoped Google Antigravity runtime.
+mod driver;
 mod monitor;
+mod session;
+mod wire;
+use self::driver::{Command, Driver};
 use self::monitor::Monitor;
+use self::wire::{Wire, response};
+use crate::process::antigravity::ScopedAntigravityLaunch;
 use crate::process::stdio::OwnedStdio;
-use devworks_core::context::InvocationContext;
-use devworks_core::framing::{MAX_FRAME_BYTES, parse};
-use devworks_core::ports::process::ProcessSpec;
-use devworks_core::services::process::tools::{BindingRefusal, ToolBindings};
-use devworks_core::services::process::{
-    LaunchPolicy, LaunchRequest, ProcessSupervisor, StopOutcome,
-};
+use devworks_core::protocol::Id;
+use devworks_core::services::process::StopOutcome;
 use serde_json::{Value, json};
+pub use session::*;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
-};
-
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot, watch};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeFault {
     MissingExecutable,
@@ -28,6 +25,9 @@ pub enum RuntimeFault {
     IncompatibleRuntime,
     PersonalLoginUnavailable,
     SignedOut,
+    PersonalAccountUnverified,
+    QuotaLimited,
+    ResourceUnavailable,
     ProviderError(i64),
     InvalidFrame,
     Disconnected,
@@ -35,6 +35,15 @@ pub enum RuntimeFault {
     SessionCreationUnresolved,
     StopUnverified { cause: Option<Box<RuntimeFault>> },
     RequestIdUnavailable,
+    StaleScope,
+    InvalidInput,
+    Busy,
+    UnsupportedCapability,
+    TurnUnresolved,
+    TurnInterrupted { cause: Box<RuntimeFault> },
+    CancellationUnconfirmed,
+    SessionClosureUnresolved,
+    EventDeliveryFailed,
 }
 
 impl RuntimeFault {
@@ -42,6 +51,26 @@ impl RuntimeFault {
     /// account details. Only the numeric provider code can leave this adapter.
     pub fn guidance(&self) -> &'static str {
         match self {
+            Self::StaleScope => {
+                "The session's project, worktree, account or activation binding is no longer current."
+            }
+            Self::InvalidInput => "The selected operation is invalid for this Antigravity session.",
+            Self::Busy => "Wait for the current Antigravity operation to settle.",
+            Self::UnsupportedCapability => {
+                "This Antigravity runtime did not negotiate the requested capability."
+            }
+            Self::TurnUnresolved | Self::TurnInterrupted { .. } => {
+                "Antigravity may have acted before the turn ended. Inspect the worktree and session before retrying."
+            }
+            Self::CancellationUnconfirmed => {
+                "The provider did not report cancellation for the active turn."
+            }
+            Self::SessionClosureUnresolved => {
+                "The runtime did not confirm closure of its saved session."
+            }
+            Self::EventDeliveryFailed => {
+                "The session's event consumer could not accept runtime activity."
+            }
             Self::MissingExecutable => {
                 "Install Google's Antigravity CLI and register its agy executable in DevWorks."
             }
@@ -60,7 +89,16 @@ impl RuntimeFault {
             Self::PersonalLoginUnavailable => {
                 "Use an Antigravity CLI release that offers personal Google sign-in."
             }
+            Self::PersonalAccountUnverified => {
+                "The native cache did not establish a personal Google account. Use Antigravity personal sign-in to enable prompts."
+            }
             Self::SignedOut => "Sign in with a personal Google account through Antigravity.",
+            Self::QuotaLimited => {
+                "Antigravity reported a quota violation. Check the account's quota and overage settings before retrying."
+            }
+            Self::ResourceUnavailable => {
+                "The saved Antigravity session or referenced resource is unavailable. Check its current status."
+            }
             Self::ProviderError(_) => {
                 "Check account status, quota and credit settings in Antigravity. DevWorks could not verify the provider's reason."
             }
@@ -89,162 +127,224 @@ impl RuntimeFault {
     }
 }
 
-/// Resolve the configured executable at dispatch. This is the inner vendor
-/// command. Only a platform boundary can supply its identity, working directory,
-/// runtime-owned account storage, provider egress and descendant policy.
-fn registered_command(bindings: &ToolBindings) -> Result<ProcessSpec, RuntimeFault> {
-    let (program, arg0) = bindings
-        .resolve_launch("agy")
-        .map_err(|error| match error {
-            BindingRefusal::UnknownExecutable => RuntimeFault::MissingExecutable,
-            _ => RuntimeFault::ChangedExecutable,
-        })?;
-    let mut command = ProcessSpec::new(&[program, "acp".to_owned()]).expect("fixed agy acp argv");
-    command.arg0 = Some(arg0);
-    command.clear_env = true;
-    command.capture_output = true;
-    command.pipe_stdin = true;
-    Ok(command)
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnResult {
+    pub stop: TurnStop,
+    /// Unreported usage is unknown. Counts are never converted into charges here.
+    pub usage: Option<Value>,
 }
 
-fn confine_for_project(
-    _command: ProcessSpec,
-    _context: &InvocationContext,
-) -> Result<ProcessSpec, RuntimeFault> {
-    // The Linux build-trial namespace cannot perform provider authentication.
-    // Native process groups and jobs cannot confine filesystem and network access.
-    // A supported implementation must return the actual wrapped launch, never
-    // this ambient command or a caller's indication that it is confined.
-    Err(RuntimeFault::UnsupportedConfinement)
-}
-
-/// A connection initialized as DevWorks with Google's personal login method.
-/// This exchange establishes neither a paid entitlement nor an overage setting.
 pub struct AntigravitySession {
-    monitor: Monitor,
-    wire: Wire<DuplexStream, DuplexStream>,
-    version: String,
-    session_id: String,
+    commands: mpsc::Sender<Command>,
+    state: watch::Receiver<SessionInfo>,
+    completion: watch::Receiver<Option<Result<(), RuntimeFault>>>,
+    retained: Option<RetainedSession>,
 }
 
 impl AntigravitySession {
-    /// Request Google's documented personal browser sign-in explicitly, even
-    /// if the runtime has cached another method. Never select a fallback.
-    pub async fn connect_personal(
-        supervisor: Arc<ProcessSupervisor>,
-        bindings: &ToolBindings,
-        context: &InvocationContext,
-        policy: &LaunchPolicy<'_>,
-    ) -> Result<Self, RuntimeFault> {
-        let spec = confine_for_project(registered_command(bindings)?, context)?;
-        let worktree = spec
-            .cwd
-            .as_deref()
-            .filter(|dir| dir.is_absolute())
-            .and_then(|dir| dir.to_str())
-            .ok_or(RuntimeFault::UnsupportedConfinement)?
-            .to_owned();
-        let process = supervisor
-            .launch(
-                context,
-                LaunchRequest {
-                    spec,
-                    operation_id: None,
-                    lease: None,
-                    approved_hold: false,
-                },
-                policy,
-            )
-            .map_err(|_| RuntimeFault::LaunchRefused)?;
-        Self::from_owned(OwnedStdio::new(supervisor, process), &worktree).await
+    /// Only the native execution boundary can create a launch. Its worktree and
+    /// stdio already belong to the supervised, confined vendor process.
+    pub fn open(
+        launch: ScopedAntigravityLaunch,
+        open: SessionOpen,
+        events: mpsc::Sender<SessionEvent>,
+        authority: Arc<dyn SessionAuthority>,
+    ) -> impl Future<Output = Result<Self, RuntimeFault>> {
+        let (owner, worktree) = launch.into_parts();
+        Self::from_owned(owner, worktree, open, events, authority)
     }
 
     fn from_owned(
         owner: OwnedStdio,
-        worktree: &str,
-    ) -> impl Future<Output = Result<Self, RuntimeFault>> + '_ {
-        // Transfer ownership before returning a future. Even an unpolled or
-        // aborted handshake closes only a channel on its caller's thread.
+        worktree: std::path::PathBuf,
+        open: SessionOpen,
+        events: mpsc::Sender<SessionEvent>,
+        authority: Arc<dyn SessionAuthority>,
+    ) -> impl Future<Output = Result<Self, RuntimeFault>> {
+        // Transfer ownership synchronously: dropping an unpolled startup future
+        // requests cleanup without running the native stop bound on its caller.
         let pipes = owner.pipes();
         let mut monitor = Monitor::start(owner);
         async move {
             let attempt = async {
-                let (read, write) = pipes.ok_or(RuntimeFault::Disconnected)?;
-                let mut wire = Wire::new(read, write);
-                let version = monitor
-                    .while_running(wire.negotiate_personal(), RuntimeFault::Disconnected)
-                    .await?;
-                let session_id = monitor
-                    .while_running(
-                        wire.new_session(worktree),
-                        RuntimeFault::SessionCreationUnresolved,
-                    )
-                    .await?;
-                Ok((wire, version, session_id))
+                let cwd = worktree
+                    .to_str()
+                    .filter(|_| worktree.is_absolute())
+                    .ok_or(RuntimeFault::StaleScope)?;
+                let generation = authority
+                    .current_generation()
+                    .filter(|v| !v.is_empty())
+                    .ok_or(RuntimeFault::StaleScope)?;
+                let mutating = async {
+                    let (read, write) = pipes.ok_or(RuntimeFault::Disconnected)?;
+                    let mut wire = Wire::new(read, write);
+                    let personal = match &open.authentication {
+                        Authentication::Cached => false,
+                        Authentication::PersonalBrowser { receipt } => {
+                            if !authority.consume_personal_sign_in(receipt, &generation) {
+                                return Err(RuntimeFault::StaleScope);
+                            }
+                            true
+                        }
+                    };
+                    let (version, caps) = monitor
+                        .while_running(wire.initialize(personal), RuntimeFault::Disconnected)
+                        .await?;
+                    if authority.current_generation().as_deref() != Some(&generation) {
+                        return Err(RuntimeFault::StaleScope);
+                    }
+                    let binding = authority.resume_binding().filter(|b| !b.is_empty());
+                    if let SessionTarget::Load(saved) | SessionTarget::Resume(saved) = &open.target
+                        && !authority.owns_retained(saved)
+                    {
+                        return Err(RuntimeFault::StaleScope);
+                    }
+                    let (mut info, updates) = monitor
+                        .while_running(
+                            wire.open_session(&open.target, cwd, version, caps, binding.as_deref()),
+                            RuntimeFault::SessionCreationUnresolved,
+                        )
+                        .await?;
+                    if authority.current_generation().as_deref() != Some(&generation)
+                        || binding != authority.resume_binding().filter(|b| !b.is_empty())
+                    {
+                        return Err(RuntimeFault::StaleScope);
+                    }
+                    info.personal_access = if personal {
+                        PersonalAccess::ExplicitPersonalSignIn
+                    } else if authority.has_verified_personal_cache(&generation) {
+                        PersonalAccess::VerifiedPersonalCache
+                    } else {
+                        PersonalAccess::UnreportedCache
+                    };
+                    Ok((wire, info, binding, updates))
+                };
+                let revoked = async {
+                    loop {
+                        if authority.current_generation().as_deref() != Some(&generation) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                };
+                let (wire, info, binding, updates) = tokio::select! {
+                    biased;
+                    () = revoked => return Err(RuntimeFault::StaleScope),
+                    parts = mutating => parts?,
+                };
+                let retained = binding.map(|b| info.retained(cwd, b));
+                Ok((wire, info, generation, retained, updates))
             }
             .await;
-            match attempt {
-                Ok((wire, version, session_id)) => Ok(Self {
-                    monitor,
-                    wire,
-                    version,
-                    session_id,
-                }),
-                Err(error) => {
-                    let fault = monitor
-                        .finish(Some(error))
+            let (wire, info, generation, retained, updates) = match attempt {
+                Ok(parts) => parts,
+                Err(cause) => {
+                    return Err(monitor
+                        .finish(Some(cause))
                         .await
-                        .expect_err("startup failed");
-                    Err(fault)
+                        .expect_err("startup failed"));
                 }
-            }
+            };
+            let (info, state) = watch::channel(info);
+            let (commands, requests) = mpsc::channel(32);
+            let (finished, completion) = watch::channel(None);
+            let driver = Driver::new(wire, info, events, authority, generation);
+            tokio::spawn(async move {
+                finished.send_replace(Some(driver.run(monitor, requests, updates).await));
+            });
+            Ok(Self {
+                commands,
+                state,
+                completion,
+                retained,
+            })
         }
     }
 
-    /// Resolves on loss of the runtime root, including while a descendant has
-    /// kept stdout open. The monitor independently settles the owned tree.
-    pub async fn interrupted(&mut self) {
-        self.monitor.exited().await;
+    pub fn info(&self) -> SessionInfo {
+        self.state.borrow().clone()
+    }
+    pub fn retained(&self) -> Option<&RetainedSession> {
+        self.retained.as_ref()
+    }
+    pub fn info_changes(&self) -> watch::Receiver<SessionInfo> {
+        self.state.clone()
+    }
+    pub fn session_id(&self) -> String {
+        self.state.borrow().id.clone()
+    }
+    pub fn reported_version(&self) -> String {
+        self.state.borrow().runtime_version.clone()
     }
 
-    /// As reported by the negotiated server. Executable provenance belongs to
-    /// the launch boundary and must be established before running the program.
-    pub fn reported_version(&self) -> &str {
-        &self.version
+    async fn command<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, RuntimeFault>>) -> Command,
+    ) -> Result<T, RuntimeFault> {
+        let (reply, outcome) = oneshot::channel();
+        if self.commands.send(make(reply)).await.is_ok()
+            && let Ok(result) = outcome.await
+        {
+            return result;
+        }
+        Err(self
+            .interrupted()
+            .await
+            .err()
+            .unwrap_or(RuntimeFault::Disconnected))
     }
 
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    pub async fn prompt(&self, blocks: Vec<Value>) -> Result<TurnResult, RuntimeFault> {
+        self.command(|r| Command::Prompt(blocks, false, r)).await
     }
-
+    pub async fn steer(&self, blocks: Vec<Value>) -> Result<TurnResult, RuntimeFault> {
+        self.command(|r| Command::Prompt(blocks, true, r)).await
+    }
+    pub async fn set_option(&self, id: String, value: Value) -> Result<(), RuntimeFault> {
+        self.command(|r| Command::Configure(id, value, r)).await
+    }
+    pub async fn set_mode(&self, id: String) -> Result<(), RuntimeFault> {
+        self.command(|r| Command::Mode(id, r)).await
+    }
+    pub async fn cancel(&self) -> Result<(), RuntimeFault> {
+        self.command(Command::Cancel).await
+    }
+    pub async fn decide(
+        &self,
+        ticket: String,
+        receipt: Id,
+        answer: HumanAnswer,
+    ) -> Result<(), RuntimeFault> {
+        self.command(|r| Command::Decide(ticket, Some((receipt, answer)), r))
+            .await
+    }
+    pub async fn dismiss(&self, ticket: String) -> Result<(), RuntimeFault> {
+        self.command(|r| Command::Decide(ticket, None, r)).await
+    }
+    pub async fn interrupted(&self) -> Result<(), RuntimeFault> {
+        let mut completion = self.completion.clone();
+        let terminal = completion
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| RuntimeFault::Disconnected)?;
+        terminal.as_ref().expect("terminal result").clone()
+    }
     pub async fn close(self) -> Result<(), RuntimeFault> {
-        let Self { monitor, wire, .. } = self;
-        let settlement = monitor.finish(None);
-        drop(wire);
-        settlement.await
+        let _ = self.commands.send(Command::Close).await;
+        self.interrupted().await
     }
 }
 
-struct Wire<R, W> {
-    read: BufReader<R>,
-    write: W,
-}
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
-    fn new(read: R, write: W) -> Self {
-        Self {
-            read: BufReader::new(read),
-            write,
-        }
-    }
-
-    async fn negotiate_personal(&mut self) -> Result<String, RuntimeFault> {
+    async fn initialize(
+        &mut self,
+        personal_sign_in: bool,
+    ) -> Result<(String, Value), RuntimeFault> {
         let init = self
             .call(
                 "initialize",
-                json!({
-                    "protocolVersion": 1, "clientCapabilities": {},
-                    "clientInfo": {"name":"DevWorks", "version":env!("CARGO_PKG_VERSION")}
-                }),
+                json!({"protocolVersion":1, "clientCapabilities":{"elicitation":{"form":{}},"session":{"configOptions":{"boolean":{}}}},
+            "clientInfo":{"name":"DevWorks","version":env!("CARGO_PKG_VERSION")}}),
                 Duration::from_secs(20),
             )
             .await?;
@@ -257,120 +357,127 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
         }
         let version = agent["version"]
             .as_str()
-            .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control))
+            .filter(|v| v.len() <= 128 && identifier(v))
             .ok_or(RuntimeFault::IncompatibleRuntime)?
             .to_owned();
-        let personal = init["authMethods"].as_array().is_some_and(|methods| {
-            let mut matching = methods
-                .iter()
-                .filter(|method| method["id"] == "oauth-personal");
-            matching
-                .next()
-                .is_some_and(|method| method.get("type").is_none() || method["type"] == "agent")
-                && matching.next().is_none()
-        });
-        if !personal {
-            return Err(RuntimeFault::PersonalLoginUnavailable);
+        if personal_sign_in {
+            let personal = init["authMethods"].as_array().is_some_and(|methods| {
+                let mut matches = methods.iter().filter(|m| m["id"] == "oauth-personal");
+                matches
+                    .next()
+                    .is_some_and(|m| m.get("type").is_none() || m["type"] == "agent")
+                    && matches.next().is_none()
+            });
+            if !personal {
+                return Err(RuntimeFault::PersonalLoginUnavailable);
+            }
+            let result = self
+                .call(
+                    "authenticate",
+                    json!({"methodId":"oauth-personal"}),
+                    Duration::from_secs(300),
+                )
+                .await?;
+            if !result.is_object() {
+                return Err(RuntimeFault::InvalidFrame);
+            }
         }
-        let outcome = self
-            .call(
-                "authenticate",
-                json!({"methodId":"oauth-personal"}),
-                Duration::from_secs(300),
-            )
-            .await?;
-        if !outcome.is_object() {
-            return Err(RuntimeFault::InvalidFrame);
-        }
-        Ok(version)
+        Ok((version, init["agentCapabilities"].clone()))
     }
 
-    async fn new_session(&mut self, worktree: &str) -> Result<String, RuntimeFault> {
-        let response = self
-            .call(
-                "session/new",
-                json!({
-                    "cwd": worktree, "mcpServers": [],
-                }),
-                Duration::from_secs(20),
-            )
+    async fn open_session(
+        &mut self,
+        target: &SessionTarget,
+        cwd: &str,
+        version: String,
+        caps: Value,
+        binding: Option<&str>,
+    ) -> Result<(SessionInfo, Vec<Value>), RuntimeFault> {
+        let (method, known) = match target {
+            SessionTarget::New => ("session/new", None),
+            SessionTarget::Load(s) if caps["loadSession"] == true => {
+                ("session/load", Some(s.checked_id(&version, cwd, binding)?))
+            }
+            SessionTarget::Resume(s) if caps["sessionCapabilities"]["resume"].is_object() => (
+                "session/resume",
+                Some(s.checked_id(&version, cwd, binding)?),
+            ),
+            _ => return Err(RuntimeFault::UnsupportedCapability),
+        };
+        let mut params = json!({"cwd":cwd,"mcpServers":[]});
+        if let Some(id) = known {
+            params["sessionId"] = json!(id);
+        }
+        let mut updates = Vec::new();
+        let mut bytes = 0usize;
+        let exchange = async {
+            let id = self.request(method, params).await?;
+            loop {
+                let frame = self.read().await?;
+                if frame.get("method").is_none() {
+                    return response(frame, &id);
+                }
+                if frame.get("result").is_some() || frame.get("error").is_some() {
+                    return Err(RuntimeFault::InvalidFrame);
+                }
+                if let Some(call) = frame.get("id") {
+                    self.reject(call, -32601).await?;
+                    continue;
+                }
+                if frame["method"] != "session/update" {
+                    continue;
+                }
+                let params = &frame["params"];
+                let sid = params["sessionId"]
+                    .as_str()
+                    .filter(|s| identifier(s))
+                    .ok_or(RuntimeFault::InvalidFrame)?;
+                if known.is_some_and(|expected| expected != sid) {
+                    return Err(RuntimeFault::StaleScope);
+                }
+                // Deliver replay only after the matching open/load is acknowledged.
+                bytes = bytes.saturating_add(
+                    serde_json::to_vec(params)
+                        .map_err(|_| RuntimeFault::InvalidFrame)?
+                        .len(),
+                );
+                if bytes > 16 * 1024 * 1024 || updates.len() >= 4096 {
+                    return Err(RuntimeFault::EventDeliveryFailed);
+                }
+                updates.push((sid.to_owned(), params["update"].clone()));
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(30), exchange)
             .await
+            .unwrap_or(Err(RuntimeFault::Deadline))
             .map_err(|fault| match fault {
                 RuntimeFault::Deadline
                 | RuntimeFault::Disconnected
                 | RuntimeFault::InvalidFrame => RuntimeFault::SessionCreationUnresolved,
-                other => other,
+                fault => fault,
             })?;
-        response["sessionId"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
-            .map(str::to_owned)
-            .ok_or(RuntimeFault::SessionCreationUnresolved)
-    }
-
-    // Before a session exists there are no authorized host methods or
-    // approvals. Fail closed on unsolicited requests, notifications and late
-    // responses. Never echo raw fields from an agent-controlled frame.
-    async fn call(
-        &mut self,
-        method: &str,
-        params: Value,
-        budget: Duration,
-    ) -> Result<Value, RuntimeFault> {
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| RuntimeFault::RequestIdUnavailable)?;
-        let id = format!("{:032x}", u128::from_le_bytes(nonce));
-        tokio::time::timeout(budget, async {
-            let mut request = serde_json::to_vec(&json!({
-                "jsonrpc":"2.0", "id":id, "method":method, "params":params,
-            }))
-            .map_err(|_| RuntimeFault::InvalidFrame)?;
-            request.push(b'\n');
-            self.write
-                .write_all(&request)
-                .await
-                .map_err(|_| RuntimeFault::Disconnected)?;
-            self.write
-                .flush()
-                .await
-                .map_err(|_| RuntimeFault::Disconnected)?;
-            let mut bytes = Vec::new();
-            (&mut self.read)
-                .take((MAX_FRAME_BYTES + 1) as u64)
-                .read_until(b'\n', &mut bytes)
-                .await
-                .map_err(|_| RuntimeFault::Disconnected)?;
-            if bytes.is_empty() {
-                return Err(RuntimeFault::Disconnected);
-            }
-            if bytes.pop() != Some(b'\n') {
-                return Err(RuntimeFault::InvalidFrame);
-            }
-            let mut value = parse(&bytes).map_err(|_| RuntimeFault::InvalidFrame)?;
-            if value["jsonrpc"] != "2.0"
-                || value["id"].as_str() != Some(&id)
-                || value.get("method").is_some()
-                || value.get("error").is_some() == value.get("result").is_some()
-            {
-                return Err(RuntimeFault::InvalidFrame);
-            }
-            if let Some(error) = value.get("error") {
-                let code = error["code"]
-                    .as_i64()
-                    .filter(|_| error["message"].is_string())
-                    .ok_or(RuntimeFault::InvalidFrame)?;
-                return Err(match code {
-                    -32000 => RuntimeFault::SignedOut,
-                    -32601 => RuntimeFault::IncompatibleRuntime,
-                    _ => RuntimeFault::ProviderError(code),
-                });
-            }
-            Ok(value["result"].take())
-        })
-        .await
-        .map_err(|_| RuntimeFault::Deadline)?
+        if !result.is_object() {
+            return Err(RuntimeFault::SessionCreationUnresolved);
+        }
+        let id = known
+            .or_else(|| result["sessionId"].as_str())
+            .filter(|id| identifier(id))
+            .ok_or(RuntimeFault::SessionCreationUnresolved)?;
+        if result
+            .get("sessionId")
+            .is_some_and(|v| v.as_str() != Some(id))
+            || updates.iter().any(|(sid, _)| sid != id)
+        {
+            return Err(RuntimeFault::StaleScope);
+        }
+        let mut info = SessionInfo::new(id.to_owned(), version, caps, &result)?;
+        let mut replay = Vec::new();
+        for (_, update) in updates {
+            info.apply_update(&update)?;
+            replay.push(update);
+        }
+        Ok((info, replay))
     }
 }
-
 #[cfg(test)]
 mod tests;
