@@ -206,17 +206,26 @@ def main():
         public_key.write_bytes(encoded[-32:])
         env = {**os.environ, "DEVWORKS_RELEASE_PUBLIC_KEYS": encoded[-32:].hex()}
         sources = {role: qualify["checkout"](root, role, commit, cleanup)
-                   for role, commit in [("baseline", BASE), ("candidate", current)]}
-        baseline_version = tomllib.loads((sources["baseline"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+                   for role, commit in [("predecessor", BASE), ("candidate", current)]}
+        predecessor_image = qualify["build_desktop"](
+            sources["predecessor"], target, root / "predecessor", {**env, "DEVWORKS_RELEASE_BUILD": BASE},
+        )
+        baseline_version = tomllib.loads((sources["candidate"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        # The running baseline owns the forward evaluation. Build it from the reviewed source
+        # before marking the candidate package, and keep the pinned predecessor for rollback.
+        worker = root / "bundled-worker"
+        baseline_env = qualify["bundled_worker_env"](
+            sources["candidate"], target, worker, {**env, "DEVWORKS_RELEASE_BUILD": current},
+        )
+        baseline_image = qualify["build_desktop"](sources["candidate"], target, root / "baseline", baseline_env)
         marked, version = release_revision(sources["candidate"], baseline_version)
-        commits = {"baseline": BASE, "candidate": marked}
+        commits = {"baseline": current, "candidate": marked}
         candidate_env = qualify["bundled_worker_env"](
-            sources["candidate"], target, root / "bundled-worker",
+            sources["candidate"], target, worker,
             {**env, "DEVWORKS_RELEASE_BUILD": marked},
         )
         images = {
-            "baseline": qualify["build_desktop"](sources["baseline"], target, root / "baseline",
-                                               {**env, "DEVWORKS_RELEASE_BUILD": BASE}),
+            "baseline": baseline_image,
             "candidate": qualify["build_desktop"](sources["candidate"], target, root / "candidate",
                                                 candidate_env),
         }
@@ -237,13 +246,13 @@ def main():
         stages = rollback / "profile/app-update-stages"
         stages.mkdir(parents=True)
         shutil.copy2(public_key, rollback / "fixture-public.key")
-        prior_release = json.loads(subprocess.check_output([root / "baseline", "--release-evidence"]))
+        prior_release = json.loads(subprocess.check_output([root / "predecessor", "--release-evidence"]))
         assert prior_release["build"] == BASE and prior_release["version"] == baseline_version
         assert prior_release["target"] == release["target"] and prior_release["migrations"] == release["migrations"]
-        predecessor = stage(stages, root / "baseline", prior_release, secret, False)
-        current = selections["evaluate"]
-        shutil.copytree(root / "signed" / current["manifest_digest"], stages / current["manifest_digest"])
-        (rollback / "installed.json").write_text(json.dumps(current))
+        predecessor = stage(stages, root / "predecessor", prior_release, secret, False)
+        staged = selections["evaluate"]
+        shutil.copytree(root / "signed" / staged["manifest_digest"], stages / staged["manifest_digest"])
+        (rollback / "installed.json").write_text(json.dumps(staged))
         (rollback / "selection.json").write_text(json.dumps(predecessor))
         secret.unlink()  # Seal every package before launching the desktop or any worker.
         temp = root / "desktop-tmp"
@@ -289,7 +298,7 @@ def main():
         assert digest(rollback_image) == images["candidate"]
         fixture("seed_signed_rollback", rollback)
         run_desktop(rollback_image, rollback, "rollback", {**desktop_env, "HOME": str(rollback_home)})
-        assert digest(rollback_image) == images["baseline"] and len(server.requests) == 16
+        assert digest(rollback_image) == predecessor_image and len(server.requests) == 16
         with closing(sqlite3.connect((rollback / "profile/workspace.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             preserved = (rollback / "preserved-project-id").read_text()
             assert db.execute("SELECT title FROM projects WHERE id=?", (preserved,)).fetchone() == (
@@ -297,7 +306,7 @@ def main():
             )
             state = json.loads(db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()[0])
             assert state["approval"] is None and state["last"]["state"] == "ObservedComplete", state
-            assert state["last"]["digest"] == images["baseline"], state
+            assert state["last"]["digest"] == predecessor_image, state
         print("The normal signed rollback restarted the exact predecessor and retained the later project.", flush=True)
 
 
