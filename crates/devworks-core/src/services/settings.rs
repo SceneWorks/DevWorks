@@ -1423,6 +1423,21 @@ pub fn effective_setting(
     Ok(effective_entries(read, scope, &[key])?.remove(0))
 }
 
+pub(super) fn claude_code_delegation(
+    read: &dyn ConfigurationRead,
+    project: &ProjectId,
+) -> Result<bool, Failure> {
+    Ok(effective_entries(
+        read,
+        &ConfigScope::Project(project.clone()),
+        &[crate::settings::catalog::CLAUDE_CODE_DELEGATION_KEY],
+    )?
+    .remove(0)
+    .value
+    .value
+    .0 == Value::Bool(true))
+}
+
 /// Snapshot of the repository's effective Auto-Merge setting and its scope revisions.
 pub(crate) fn delivery_auto_merge(
     read: &dyn ConfigurationRead,

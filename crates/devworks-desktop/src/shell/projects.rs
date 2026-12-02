@@ -188,7 +188,17 @@ impl ProjectsCtl<'_, '_> {
             ProjectsSlot::ProjectSettings(project.to_owned()),
             "Reading project settings",
             "settings.read_effective",
-            move |b| ops::project_settings_read(b, &p, &[BASE_DIRECTORY, CONTAINER_RUNTIME]),
+            move |b| {
+                ops::project_settings_read(
+                    b,
+                    &p,
+                    &[
+                        BASE_DIRECTORY,
+                        CONTAINER_RUNTIME,
+                        devworks_core::settings::catalog::CLAUDE_CODE_DELEGATION_KEY,
+                    ],
+                )
+            },
         );
     }
     fn load_delivery(&mut self, project: &str, repository: &str) {

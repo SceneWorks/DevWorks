@@ -198,16 +198,19 @@ fn begin(
         .sessions()
         .hosted_agent(&session.id)?
         .ok_or(StorageError::ScopeDenied)?;
-    require_offer(
-        Some(catalog),
-        session
-            .project_id
-            .as_ref()
-            .ok_or(StorageError::ScopeDenied)?,
-        purpose,
-        &selection,
-    )
-    .map_err(|e| e.into_storage())?;
+    let project = session
+        .project_id
+        .as_ref()
+        .ok_or(StorageError::ScopeDenied)?;
+    if purpose == HostedAgentPurpose::Delegation {
+        devworks_core::services::sessions::hosted::require_delegation_enabled(
+            tx.configuration(),
+            project,
+            &selection,
+        )
+        .map_err(|e| e.into_storage())?;
+    }
+    require_offer(Some(catalog), project, purpose, &selection).map_err(|e| e.into_storage())?;
     let digest = owner.permission_turn().owner_digest(&owner.ctx);
     if tx
         .sessions()

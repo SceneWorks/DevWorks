@@ -290,6 +290,26 @@ fn hosted_agent_native_auto_delegates_whole_issue_and_resumes_from_child_watcher
     ports.config.watch_interval = Duration::from_millis(40);
     runtime().block_on(async {
         let app = Arc::new(boot(ports).await.unwrap());
+        let project_a = ProjectId(id("project-a"));
+        let project_b = ProjectId(id("project-b"));
+        let selection = HostedAgentSelection::ClaudeCode { model: id("fixture-claude") };
+        let enabled = |project| read(&*f.store, |r| {
+            Ok(devworks_core::services::sessions::hosted::require_delegation_enabled(
+                r.configuration(), project, &selection,
+            ).is_ok())
+        });
+        assert!(!enabled(&project_a));
+        let key = devworks_core::settings::catalog::CLAUDE_CODE_DELEGATION_KEY;
+        let schema = devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref();
+        let enable = json!({
+            "mode":"Command","protocol":PROTOCOL,"schemaRevision":8,
+            "requestKey":"enable-claude-delegation-in-project-a",
+            "body":{"kind":"settings.save_revision","scope":{"kind":"Project","projectId":"project-a"},
+                    "expectedRevision":"1","entries":[{"key":key,"value":{"schema":schema,"value":true}}]}
+        });
+        applied(&app.command(&f.user, "settings.save_revision", enable.to_string().as_bytes()).unwrap());
+        assert!(enabled(&project_a));
+        assert!(!enabled(&project_b));
         app.runs().install_launcher(Arc::new(AgentLauncher::new(f.store.clone(), f.h.ids.clone(), app.agents().clone(), Arc::new(NativeAgentTurnExecutor::new(&app))))).unwrap();
         applied(
             &app.command(

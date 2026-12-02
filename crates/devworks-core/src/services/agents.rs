@@ -1058,7 +1058,9 @@ impl AgentService {
             .into());
         }
         if let Some(selection) = &input.hosted_agent {
-            use crate::services::sessions::hosted::{HostedAgentPurpose, require_offer};
+            use crate::services::sessions::hosted::{
+                HostedAgentPurpose, require_delegation_enabled, require_offer,
+            };
             if ctx.principal_kind() != PrincipalKind::Agent
                 || !matches!(
                     parent_role,
@@ -1071,6 +1073,7 @@ impl AgentService {
             {
                 return Err(denied("hosted_delegation_scope").into());
             }
+            require_delegation_enabled(tx.configuration(), &root.project_id, selection)?;
             require_offer(
                 self.hosted.as_deref(),
                 &root.project_id,

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 /// Revision of every value schema in this catalog build.
 pub const SCHEMA_REVISION: i64 = 1;
 /// Revision of the catalog (keys, defaults, Help IDs) recorded with every saved revision.
-pub const CATALOG_REVISION: i64 = 12;
+pub const CATALOG_REVISION: i64 = 13;
 
 /// Settings categories, in navigation order. Labels follow the approved UI reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -348,6 +348,7 @@ impl SettingDescriptor {
 }
 
 const WORKSPACE: &[ScopeKind] = &[ScopeKind::Workspace];
+const PROJECT: &[ScopeKind] = &[ScopeKind::Project];
 const INHERITED: &[ScopeKind] = &[ScopeKind::Workspace, ScopeKind::Project];
 /// Delivery settings also apply per repository. `delivery.mandatoryReview` is not one of them:
 /// it is a harness protection that no scope can set, so a repository cannot weaken it.
@@ -444,6 +445,16 @@ fn build() -> Vec<SettingDescriptor> {
             "Classify each new managed assignment once before its first reply. Existing pins and automatic tiers are retained.",
             Routing,
             WORKSPACE,
+            ValueKind::Bool,
+            false,
+            NextAdmission
+        ),
+        setting!(
+            CLAUDE_CODE_DELEGATION_KEY,
+            "Allow Claude Code task delegation",
+            "Allow this project's DevWorks Auto coordinators to delegate a whole work item to a qualified Claude Code model.",
+            Routing,
+            PROJECT,
             ValueKind::Bool,
             false,
             NextAdmission
@@ -1204,6 +1215,8 @@ pub const PROCESS_EXECUTABLES_KEY: &str = "tools.processExecutables";
 pub const WEB_FETCH_TOOLS_KEY: &str = "tools.webFetch";
 /// Whether new managed sessions default to DevWorks Auto.
 pub const MANAGED_AUTO_KEY: &str = "routing.managedAuto";
+/// Whether this project explicitly enables whole-work-item delegation to Claude Code.
+pub const CLAUDE_CODE_DELEGATION_KEY: &str = "routing.claudeCodeDelegation";
 /// Explicit shared per-tool choices; missing IDs use origin-specific defaults.
 pub const TOOL_OVERRIDES_KEY: &str = "tools.overrides";
 /// The configured external search provider (`none` or a provider ID).

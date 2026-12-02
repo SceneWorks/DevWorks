@@ -1276,6 +1276,19 @@ fn base_directory(
             "An unavailable runtime stays selected until you choose another.",
         );
     }
+    let delegation_key = devworks_core::settings::catalog::CLAUDE_CODE_DELEGATION_KEY;
+    if let Some(item) = view.item(delegation_key) {
+        let mut enabled = item.shown().as_bool().unwrap_or(false);
+        if ui
+            .add_enabled(
+                !saving && !b.saving,
+                egui::Checkbox::new(&mut enabled, "Allow Claude Code task delegation"),
+            )
+            .changed()
+        {
+            let _ = view.edit(delegation_key, json!(enabled));
+        }
+    }
     let dirty = !view.dirty_keys().is_empty();
     ui.horizontal_wrapped(|ui| {
         if widgets::secondary_button(ui, "Choose…").clicked() {
