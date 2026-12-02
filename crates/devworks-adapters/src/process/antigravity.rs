@@ -1,5 +1,6 @@
-//! Ownership of a scoped Antigravity launch. A proxy only mediates traffic sent
-//! to it. The native launcher must separately deny direct network access.
+//! Ownership of a scoped Antigravity launch. The CONNECT proxy enforces the
+//! requested authority and the resolved peer address. It does not inspect the
+//! encrypted destination on a shared provider front end.
 
 use super::stdio::OwnedStdio;
 use crate::browser::egress_proxy::EgressProxy;
@@ -40,8 +41,8 @@ impl ConnectPolicy for ProviderPolicy {
     }
 }
 
-/// The host-owned provider proxy. Stopping it closes existing tunnels as well
-/// as the listener. It never substitutes for native process network policy.
+/// The host-owned CONNECT proxy. Stopping it closes existing tunnels as well
+/// as the listener.
 pub struct AntigravityEgress(EgressProxy);
 
 impl AntigravityEgress {
@@ -54,8 +55,10 @@ impl AntigravityEgress {
     }
 }
 
-/// Proof that the native owner bound the actual process to its worktree and
-/// provider network policy. A process spec or proxy alone cannot construct it.
+/// Proof that the native owner confined the actual process tree to its
+/// worktree, blocked direct traffic, and verified provider destination scope
+/// through its mediated network path. CONNECT authority checks alone cannot
+/// establish the destination of encrypted requests on shared front ends.
 pub struct ScopedAntigravityLaunch {
     stdio: OwnedStdio,
     worktree: PathBuf,
