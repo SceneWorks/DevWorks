@@ -362,7 +362,6 @@ fn live_devworks_chat_approves_denies_and_stops_antigravity() {
                 .unwrap();
         }
         if action == Some("Approve") {
-            assert_eq!(fs::read_to_string(&target).unwrap(), marker);
             until("streamed and retained Antigravity chat reply", || {
                 fixture.read(|s| {
                     Ok(s.sessions()
@@ -375,6 +374,7 @@ fn live_devworks_chat_approves_denies_and_stops_antigravity() {
                         }))
                 })
             });
+            assert_eq!(fs::read_to_string(&target).unwrap(), marker);
             let revision = fixture
                 .read(|read| read.sessions().session(&session_id))
                 .unwrap()
