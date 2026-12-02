@@ -17,11 +17,14 @@ use crate::routing::{self, Routing, Selection};
 use crate::theme;
 use crate::virtual_list::{self, Blocks, Scrolls};
 use crate::widgets::{self, Tone, ViewState, chip};
+use devworks_core::ports::storage::SessionPosition;
 use devworks_core::protocol::helpers::WATCHER_NOTICE_MEDIA_TYPE;
 use devworks_core::protocol::provider::{
     ArtifactRef, TranscriptBody, TranscriptEntry, TranscriptPage, UserContent,
 };
-use devworks_core::protocol::records::SessionRecord;
+use devworks_core::protocol::records::{HostedAgentSelection, SessionRecord};
+use devworks_core::protocol::{Id, ProjectId};
+use devworks_engine::hosted_agent::{ChatState, ChatStop};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText, TextureHandle, Ui};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -38,6 +41,12 @@ pub enum ChatSlot {
     SessionStart,
     Transcript(String),
     WorkspaceReplyStatus(String),
+    HostedModels(u64),
+    HostedWorktrees(u64),
+    HostedProbe(u64),
+    HostedHistory(u64),
+    HostedState(String),
+    HostedStop(String),
     TextPreview(String, u64),
     Append(String),
     /// An attachment being stored for a draft (`draft`, local attachment ID).
@@ -83,6 +92,7 @@ pub const ATTACHMENT_CHIP_WIDTH: f32 = 180.0;
 /// Accessible name and tooltip of the plus-only attachment control (UI-08).
 pub const ATTACH_LABEL: &str = "Attach images or files";
 pub const COMPOSER_LABEL: &str = "Message the workspace coordinator";
+pub const HOSTED_COMPOSER_LABEL: &str = "Message project agent";
 pub const SEND_LABEL: &str = "Send message";
 
 #[derive(Clone, Debug)]
@@ -281,8 +291,24 @@ impl Transcript {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StartReason {
     NewChat,
+    HostedChat,
     /// Started so a pending send or attachment has a conversation.
     ForDraft,
+}
+
+#[derive(Default)]
+pub(crate) struct HostedChatMenu {
+    pub project: Option<ProjectId>,
+    pub generation: u64,
+    pub history_loaded: bool,
+    pub history_error: bool,
+    pub models_loaded: bool,
+    pub worktrees: Option<Result<Vec<crate::backend::HostedChatWorktree>, String>>,
+    pub probing: bool,
+    pub probe_error: Option<String>,
+    pub models: Vec<HostedAgentSelection>,
+    pub sessions: Vec<SessionRecord>,
+    pub next: Option<SessionPosition>,
 }
 
 pub struct Chat {
@@ -296,6 +322,8 @@ pub struct Chat {
     pub selected: Option<String>,
     /// Linked navigation cannot be replaced by a late workspace list result.
     pub(crate) linked_selected: bool,
+    /// The project of the selected hosted conversation, independently of its current turn.
+    pub(crate) selected_hosted_project: Option<ProjectId>,
     /// The workspace chat to restore when switching from a linked conversation to the sidebar.
     pub(crate) workspace_selection: Option<String>,
     pub tab: SidebarTab,
@@ -329,6 +357,8 @@ pub struct Chat {
     pub conversation_heights: [f32; 2],
     pub notice: Option<(Tone, String)>,
     pub reply_status: HashMap<String, devworks_engine::WorkspaceReplyStatus>,
+    pub(crate) hosted_menu: HostedChatMenu,
+    pub(crate) hosted_states: HashMap<String, Result<Option<ChatState>, String>>,
     /// The overlay sidebar is shown on narrow Home layouts.
     pub narrow_sidebar_open: bool,
     pub scrolls: Scrolls,
@@ -361,6 +391,7 @@ impl Chat {
             unavailable_sessions: Default::default(),
             selected: None,
             linked_selected: false,
+            selected_hosted_project: None,
             workspace_selection: None,
             tab: SidebarTab::Current,
             current_summary: None,
@@ -382,6 +413,8 @@ impl Chat {
             conversation_heights: [0.0, 0.0],
             notice: None,
             reply_status: HashMap::new(),
+            hosted_menu: HostedChatMenu::default(),
+            hosted_states: HashMap::new(),
             narrow_sidebar_open: false,
             scrolls: Scrolls::default(),
             routing: Routing::default(),
@@ -404,10 +437,7 @@ impl Chat {
         };
         let t = self.transcripts.get(turn.session_id.as_str());
         let epoch = self
-            .sessions
-            .items
-            .iter()
-            .find(|s| s.id == turn.session_id)
+            .session(turn.session_id.as_str())
             .map_or(turn.context_epoch, |s| s.context_epoch.get());
         let changed_epoch = t.is_some_and(|t| {
             t.entries.iter().any(|e| match &e.body {
@@ -424,10 +454,19 @@ impl Chat {
             t.and_then(|t| t.entries.last())
                 .is_some_and(|e| e.sequence.get() >= through)
         });
+        let hosted_stop = turn.finalized_through.is_none()
+            && self
+                .hosted_state(turn.session_id.as_str())
+                .is_some_and(|state| {
+                    use devworks_engine::WorkspaceReplyStatus::{Cancelled, NeedsReconciliation};
+                    state.stop_requested
+                        || matches!(state.status, Some(Cancelled | NeedsReconciliation))
+                });
         if self.selected.as_deref() != Some(turn.session_id.as_str())
             || epoch > turn.context_epoch
             || changed_epoch
             || caught_up
+            || hosted_stop
         {
             self.text_preview = None;
         }
@@ -496,6 +535,7 @@ impl Chat {
         }
         self.selected = id;
         self.linked_selected = false;
+        self.selected_hosted_project = None;
         self.workspace_selection = None;
     }
 
@@ -503,6 +543,9 @@ impl Chat {
         if self.sessions.items.iter().any(|s| s.id.as_str() == id) {
             self.select_workspace(Some(id));
             return;
+        }
+        if self.selected.as_deref() != Some(id.as_str()) {
+            self.selected_hosted_project = None;
         }
         if !self.linked_selected {
             self.workspace_selection = self
@@ -514,9 +557,34 @@ impl Chat {
         self.linked_selected = true;
     }
 
+    pub(crate) fn select_hosted(&mut self, id: String, project: ProjectId) {
+        self.select_linked(id);
+        self.selected_hosted_project = Some(project);
+    }
+
     pub(crate) fn managed(&self) -> bool {
         self.selected_session()
             .is_some_and(|s| s.project_id.is_some())
+    }
+
+    fn may_be_hosted(&self, id: &str) -> bool {
+        self.session(id)
+            .is_some_and(|s| s.project_id.is_some() && s.root_id.is_none())
+    }
+
+    pub(crate) fn native_routing_for(&self, id: &str) -> bool {
+        !(self.selected.as_deref() == Some(id) && self.selected_hosted_project.is_some())
+            && (!self.may_be_hosted(id) || matches!(self.hosted_states.get(id), Some(Ok(None))))
+    }
+
+    pub(crate) fn native_routing(&self) -> bool {
+        self.selected
+            .as_deref()
+            .is_none_or(|id| self.native_routing_for(id))
+    }
+
+    pub(crate) fn hosted_state(&self, id: &str) -> Option<&ChatState> {
+        self.hosted_states.get(id)?.as_ref().ok()?.as_ref()
     }
 
     pub(crate) fn input_block(&self) -> Option<&'static str> {
@@ -538,13 +606,36 @@ impl Chat {
             Some(s) if s.closed || s.accepts_input == Some(false) => {
                 Some("This conversation is available as history.")
             }
+            Some(s) if self.may_be_hosted(s.id.as_str()) => {
+                match self.hosted_states.get(s.id.as_str()) {
+                    None => Some("Checking this project conversation."),
+                    Some(Err(_)) => Some("This project conversation is unavailable."),
+                    Some(Ok(None)) if self.selected_hosted_project.is_none() => None,
+                    Some(Ok(None)) => Some("This project conversation is unavailable."),
+                    Some(Ok(Some(state))) => {
+                        use devworks_engine::WorkspaceReplyStatus::*;
+                        match state.status {
+                            Some(NeedsReconciliation) => {
+                                Some("The previous reply needs reconciliation.")
+                            }
+                            _ if state.stop_requested => Some("Waiting for the reply to stop."),
+                            Some(Queued | Running) => Some("Wait for the current reply."),
+                            _ if state.stop.is_some() => Some("Wait for the current reply."),
+                            _ if !state.available => {
+                                Some("This project agent model is unavailable.")
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+            }
             Some(_) => None,
         }
     }
 
     /// An explicit managed selection must agree with the latest observed router pin.
     pub(crate) fn managed_route_ready(&self) -> bool {
-        if !self.managed() {
+        if !self.managed() || !self.native_routing() {
             return true;
         }
         let key = self.draft_key();
@@ -570,7 +661,31 @@ impl Chat {
     }
     pub fn coordinator_reply_notice(&self) -> Option<(Tone, &'static str)> {
         use devworks_engine::WorkspaceReplyStatus::*;
-        match self.reply_status.get(self.selected.as_ref()?)? {
+        let id = self.selected.as_ref()?;
+        let status = self.reply_status.get(id);
+        if let Some(state) = self.hosted_state(id) {
+            return match state.status {
+                Some(NeedsReconciliation) => Some((
+                    Tone::Attention,
+                    "The project agent reply needs reconciliation before this conversation can continue.",
+                )),
+                _ if state.stop_requested => {
+                    Some((Tone::Neutral, "Stopping the project agent reply."))
+                }
+                Some(Queued) => Some((Tone::Neutral, "Project agent reply queued.")),
+                Some(Running) => Some((Tone::Neutral, "Project agent reply in progress.")),
+                Some(Cancelled) => Some((Tone::Neutral, "Project agent reply cancelled.")),
+                Some(Unavailable | BillingLimit) => Some((
+                    Tone::Attention,
+                    "The project agent could not finish the reply.",
+                )),
+                _ if !state.available && self.selected_session().is_some_and(|s| !s.closed) => {
+                    Some((Tone::Attention, "This project agent model is unavailable."))
+                }
+                _ => None,
+            };
+        }
+        match status? {
             Queued => Some((Tone::Neutral, "Coordinator reply queued.")),
             Running => Some((Tone::Neutral, "Coordinator reply in progress.")),
             NeedsReconciliation => Some((
@@ -785,6 +900,22 @@ pub fn date_group(now: &jiff::Zoned, at_ms: Option<i64>) -> DateGroup {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatAction {
     NewChat,
+    StartHosted {
+        project: ProjectId,
+        generation: u64,
+        offer: usize,
+    },
+    OpenHosted {
+        project: ProjectId,
+        session: Id,
+    },
+    MoreHosted(ProjectId),
+    ProbeHosted {
+        project: ProjectId,
+        worktree: Id,
+    },
+    RefreshHostedWorktrees(ProjectId),
+    StopHosted(ChatStop),
     Select(String),
     Send,
     AttachDialog,
@@ -1159,6 +1290,12 @@ fn composer(
     let route_ready = chat.managed_route_ready();
     let enabled = accepts_input && route_ready && chat.sending.is_none();
     let managed = chat.managed();
+    let native_routing = chat.native_routing();
+    let stop = chat
+        .selected
+        .as_deref()
+        .and_then(|id| chat.hosted_state(id))
+        .and_then(|state| state.stop.clone());
     let input_id = egui::Id::unique(("composer", surface.salt()));
     // The send shortcut is taken before the multiline input can turn it into a newline.
     let focused = ui.ctx().memory(|m| m.has_focus(input_id));
@@ -1235,22 +1372,27 @@ fn composer(
                         egui::WidgetInfo::labeled(
                             egui::Role::TextInput,
                             can_edit_draft,
-                            COMPOSER_LABEL,
+                            if native_routing {
+                                COMPOSER_LABEL
+                            } else {
+                                HOSTED_COMPOSER_LABEL
+                            },
                         )
                     });
                 })
                 .inner_rect
                 .height();
             ui.horizontal_wrapped(|ui| {
-                if widgets::icon_button(
-                    ui,
-                    widgets::Icon::Plus,
-                    ATTACH_LABEL,
-                    ATTACH_LABEL,
-                    accepts_input,
-                    None,
-                )
-                .clicked()
+                if native_routing
+                    && widgets::icon_button(
+                        ui,
+                        widgets::Icon::Plus,
+                        ATTACH_LABEL,
+                        ATTACH_LABEL,
+                        accepts_input,
+                        None,
+                    )
+                    .clicked()
                 {
                     actions.push(ChatAction::AttachDialog);
                 }
@@ -1265,14 +1407,16 @@ fn composer(
                         .get(&key)
                         .is_some_and(|s| s.availability.is_some()))
                     && !chat.route_selection_locked(&key);
-                selectors(
-                    ui,
-                    chat,
-                    &selection,
-                    surface,
-                    accepts_input && known,
-                    actions,
-                );
+                if native_routing {
+                    selectors(
+                        ui,
+                        chat,
+                        &selection,
+                        surface,
+                        accepts_input && known,
+                        actions,
+                    );
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let draft = chat.draft();
                     let ready = draft.is_some_and(|d| !d.is_empty() && !d.busy());
@@ -1296,6 +1440,13 @@ fn composer(
                     if send.clicked() {
                         actions.push(ChatAction::Send);
                     }
+                    if let Some(stop) = stop
+                        && ui
+                            .add_enabled(online.is_ok(), egui::Button::new("Stop reply"))
+                            .clicked()
+                    {
+                        actions.push(ChatAction::StopHosted(stop));
+                    }
                 });
             });
         });
@@ -1304,7 +1455,11 @@ fn composer(
             widgets::caption(ui, "All projects");
         }
         let key = chat.draft_key();
-        if managed && !chat.routing.selections.contains_key(&key) {
+        if !native_routing {
+            if let Some(state) = chat.hosted_state(&key) {
+                widgets::caption(ui, hosted_selection_label(&state.selection));
+            }
+        } else if managed && !chat.routing.selections.contains_key(&key) {
             widgets::caption(ui, "Managed default");
         } else {
             widgets::caption(
@@ -1504,6 +1659,113 @@ pub fn header_actions(ui: &mut Ui, online: bool, actions: &mut Vec<ChatAction>) 
     {
         actions.push(ChatAction::NewChat);
     }
+}
+
+fn hosted_model_label(selection: &HostedAgentSelection) -> String {
+    match selection.thinking() {
+        Some(thinking) => format!("{} · {}", selection.model().as_str(), thinking.as_str()),
+        None => selection.model().as_str().to_owned(),
+    }
+}
+
+fn hosted_selection_label(selection: &HostedAgentSelection) -> String {
+    format!(
+        "{} · {}",
+        selection.provider_label(),
+        hosted_model_label(selection)
+    )
+}
+
+pub(crate) fn project_chat_actions(
+    ui: &mut Ui,
+    online: bool,
+    chat: &Chat,
+    actions: &mut Vec<ChatAction>,
+) {
+    let menu = &chat.hosted_menu;
+    let Some(project) = &menu.project else { return };
+    ui.menu_button("Project Chat", |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .show(ui, |ui| {
+                if menu.probing {
+                    widgets::caption(ui, "Checking Antigravity’s sign-in and sandbox…");
+                }
+                if let Some(error) = &menu.probe_error {
+                    widgets::caption(ui, error);
+                }
+                match &menu.worktrees {
+                    Some(Ok(trees)) if !trees.is_empty() => {
+                        ui.menu_button("Prepare Antigravity worktree", |ui| {
+                            for tree in trees {
+                                if ui.add_enabled(online && !menu.probing, egui::Button::new(&tree.branch))
+                                    .on_hover_text(&tree.path)
+                                    .clicked()
+                                {
+                                    actions.push(ChatAction::ProbeHosted {
+                                        project: project.clone(),
+                                        worktree: tree.id.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    Some(Ok(_)) if menu.models.is_empty() => {
+                        widgets::caption(ui, "Create an owned worktree for a project work item to use Antigravity Chat.");
+                    }
+                    Some(Err(error)) => { widgets::caption(ui, error); }
+                    None if menu.models.is_empty() => { widgets::caption(ui, "Finding project worktrees…"); }
+                    _ => {}
+                }
+                if ui.add_enabled(online && !menu.probing, egui::Button::new("Refresh project worktrees")).clicked() {
+                    actions.push(ChatAction::RefreshHostedWorktrees(project.clone()));
+                }
+                for (offer, selection) in menu.models.iter().enumerate() {
+                    let label = format!("New {} chat · {}", selection.provider_label(), hosted_model_label(selection));
+                    if ui
+                        .add_enabled(online && !menu.probing && chat.starting.is_none(), egui::Button::new(label))
+                        .clicked()
+                    {
+                        actions.push(ChatAction::StartHosted {
+                            project: project.clone(),
+                            generation: menu.generation,
+                            offer,
+                        });
+                        ui.close();
+                    }
+                }
+                if !menu.models.is_empty() && !menu.sessions.is_empty() {
+                    ui.separator();
+                }
+                for session in &menu.sessions {
+                    if ui
+                        .selectable_label(
+                            chat.selected.as_deref() == Some(session.id.as_str()),
+                            &session.title.0,
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChatAction::OpenHosted {
+                            project: project.clone(),
+                            session: session.id.clone(),
+                        });
+                        ui.close();
+                    }
+                }
+                if menu.history_error {
+                    widgets::caption(ui, "Project Chat history unavailable.");
+                    if ui
+                        .add_enabled(online, egui::Button::new("Retry project Chat history"))
+                        .clicked()
+                    {
+                        actions.push(ChatAction::MoreHosted(project.clone()));
+                    }
+                } else if menu.next.is_some() && ui.button("Older project chats").clicked() {
+                    actions.push(ChatAction::MoreHosted(project.clone()));
+                }
+            });
+    });
 }
 
 /// The Home right sidebar: Current first, Chat History second.

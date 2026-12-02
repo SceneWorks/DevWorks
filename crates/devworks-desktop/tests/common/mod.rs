@@ -441,6 +441,31 @@ struct Gated {
     gate: Gate,
 }
 impl Backend for Gated {
+    fn hosted_chat_history(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+        after: Option<&devworks_core::ports::storage::SessionPosition>,
+    ) -> Result<devworks_engine::hosted_agent::ChatPage, String> {
+        let operation = "hosted_chat_history";
+        if self.gate.host_call(operation, b"{}")
+            || (operation == self.gate.operation
+                && self.gate.fail_query.swap(false, Ordering::SeqCst))
+        {
+            return Err("Controlled project Chat history failure.".into());
+        }
+        self.inner.hosted_chat_history(project, after)
+    }
+
+    fn hosted_chat_state(
+        &self,
+        session: &devworks_core::protocol::Id,
+    ) -> Result<Option<devworks_engine::hosted_agent::ChatState>, String> {
+        if self.gate.host_call("hosted_chat_state", b"{}") {
+            return Err("Controlled project Chat state failure.".into());
+        }
+        self.inner.hosted_chat_state(session)
+    }
+
     fn query(&self, operation: &str, frame: &[u8]) -> devworks_core::gateway::QueryOutcome {
         if (self.gate.refuse && self.gate.matches(operation, frame))
             || (operation == self.gate.operation

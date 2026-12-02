@@ -146,6 +146,9 @@ pub struct DesktopConfig {
     /// Inference-only streaming transport and explicit native model/space qualification.
     /// None composes the real native HTTP client; tests inject controlled streaming ports.
     pub providers: Option<devworks_engine::providers::driver::ProviderComposition>,
+    /// The hosted-agent port for network-free desktop integration tests.
+    #[cfg(feature = "test-support")]
+    pub hosted_agents_fixture: Option<Arc<dyn devworks_engine::hosted_agent::HostedAgentConnector>>,
     /// The interval of the connection service's background tick (device-code polling, flow
     /// expiry, periodic connection checks, secret reconciliation); `None` disables it.
     pub connection_tick: Option<Duration>,
@@ -209,6 +212,8 @@ impl DesktopConfig {
             secrets: None,
             http: None,
             providers: None,
+            #[cfg(feature = "test-support")]
+            hosted_agents_fixture: None,
             connection_tick: Some(CONNECTION_TICK),
             web: Arc::new(native_ports),
             indexing: IndexingConfig::default(),
@@ -632,6 +637,10 @@ async fn compose(
         ));
     }
 
+    #[cfg(feature = "test-support")]
+    if let Some(fixture) = &config.hosted_agents_fixture {
+        runtime_config.hosted_agents = Some(fixture.clone());
+    }
     runtime_config.managed_worker =
         crate::build_evaluation::bundled_managed_worker(config.running_image.clone());
     runtime_config.managed_profiles = Some(Arc::new(
@@ -2178,6 +2187,148 @@ impl Backend for DesktopBackend {
         )
         .map_err(|r| crate::repository_deletion::refusal_text(&r))
     }
+    fn hosted_chat_worktrees(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<crate::backend::HostedChatWorktree>, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use crate::backend::HostedChatWorktree;
+            use devworks_core::ports::storage::{ACTIVE, ReadOptions, read_snapshot};
+            self.host
+                .antigravity
+                .as_ref()
+                .map_err(|fault| fault.guidance().to_owned())?;
+            let store = self.host.runtime.store();
+            read_snapshot(&**store, &ReadOptions::default(), |read| {
+                if !read
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == ACTIVE)
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let mut available = Vec::new();
+                for repository in read.projects().members(project)? {
+                    let mut after = None;
+                    loop {
+                        let page = read.git().git_repository_worktrees(
+                            &repository,
+                            after.as_ref(),
+                            100,
+                        )?;
+                        after = page.last().map(|tree| tree.id.clone());
+                        let more = page.len() == 100;
+                        for tree in page {
+                            if !tree.removed
+                                && tree.owner_assignment_id.is_none()
+                                && tree.pending_operation_id.is_none()
+                                && tree.location.is_some()
+                                && read
+                                    .work()
+                                    .work(&tree.work_id)?
+                                    .is_some_and(|work| &work.project_id == project)
+                                && read
+                                    .work()
+                                    .work_repositories(&tree.work_id)?
+                                    .contains(&repository)
+                            {
+                                available.push(HostedChatWorktree {
+                                    id: tree.id,
+                                    branch: tree
+                                        .branch
+                                        .strip_prefix("refs/heads/")
+                                        .unwrap_or(&tree.branch)
+                                        .to_owned(),
+                                    path: tree.path,
+                                });
+                            }
+                        }
+                        if !more {
+                            break;
+                        }
+                    }
+                }
+                available.sort_by(|a, b| (&a.branch, &a.path).cmp(&(&b.branch, &b.path)));
+                Ok(available)
+            })
+            .map_err(|_| "Could not read the selected project's worktrees.".into())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = project;
+            Err("Antigravity's tool sandbox is unverified on this platform.".into())
+        }
+    }
+
+    fn probe_hosted_chat(
+        &self,
+        project: devworks_core::protocol::ProjectId,
+        worktree: Id,
+        received: ControlEpoch,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if !self.host.runtime.control_quiet_since(received) {
+                return Err("Preparing Antigravity Chat requires direct desktop input.".into());
+            }
+            let probe = self
+                .antigravity_models_for_worktree(project, worktree)
+                .map_err(|fault| fault.guidance().to_owned())?;
+            self.host
+                .async_runtime
+                .block_on(probe)
+                .map_err(|_| "The Antigravity worktree check was interrupted.".to_owned())?
+                .map_err(|fault| fault.guidance().to_owned())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (project, worktree, received);
+            Err("Antigravity's tool sandbox is unverified on this platform.".into())
+        }
+    }
+
+    fn hosted_chat_models(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        self.host
+            .runtime
+            .hosted_chat_models(&self.host.ctx, project)
+            .map_err(|e| e.to_string())
+    }
+    fn hosted_chat_history(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+        after: Option<&devworks_core::ports::storage::SessionPosition>,
+    ) -> Result<devworks_engine::hosted_agent::ChatPage, String> {
+        self.host
+            .runtime
+            .hosted_chat_history(&self.host.ctx, project, after)
+            .map_err(|e| e.to_string())
+    }
+    fn hosted_chat_state(
+        &self,
+        session: &Id,
+    ) -> Result<Option<devworks_engine::hosted_agent::ChatState>, String> {
+        self.host
+            .runtime
+            .hosted_chat_state(&self.host.ctx, session)
+            .map_err(|e| e.to_string())
+    }
+    fn stop_hosted_chat(
+        &self,
+        stop: &devworks_engine::hosted_agent::ChatStop,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Only the person using DevWorks can stop this reply.".into());
+        }
+        self.host
+            .runtime
+            .stop_hosted_chat(&self.host.ctx, stop)
+            .map_err(|e| e.to_string())
+    }
     fn workspace_reply_status(
         &self,
         session: &Id,
@@ -2196,6 +2347,16 @@ impl Backend for DesktopBackend {
             &crate::ops::session_get(self, session.as_str()),
         ))
         .map_err(|e| e.describe())?;
+        if record.root_id.is_none()
+            && record.project_id.is_some()
+            && let Some(preview) = self
+                .host
+                .runtime
+                .hosted_chat_preview(&self.host.ctx, session)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(preview);
+        }
         Ok(self.host.runtime.providers().and_then(|providers| {
             providers.text_preview(session).filter(|turn| {
                 turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()
