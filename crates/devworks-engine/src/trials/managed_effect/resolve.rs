@@ -340,25 +340,36 @@ impl ManagedProfile {
     /// classifier. The same renderer and storage transaction serve ordinary managed turns.
     pub async fn capture_classifier(&self, cancel: &Cancellation) -> Result<Source, StorageError> {
         self.revalidate().await?;
-        let requested = snapshot(self.store().as_ref(), &ReadOptions::default(), |s| {
+        let actor = self.actor().clone();
+        let requested = store::read(self.store(), move |s| {
             crate::auto_routing::unpinned_selection(
                 s,
-                self.actor(),
-                self.actor().session_id().ok_or(StorageError::ScopeDenied)?,
+                &actor,
+                actor.session_id().ok_or(StorageError::ScopeDenied)?,
             )
-        })?;
+        })
+        .await?;
         if !matches!(requested.0, RouteIntent::DevWorksAuto {}) {
             return Err(StorageError::ScopeDenied);
         }
         let context = self.classifier_rendered_context().await?;
-        crate::auto_routing::capture_source(
-            self.store().as_ref(),
-            self.artifacts(),
-            self.actor(),
-            "managed-assignment".into(),
-            context,
-            cancel,
-        )
+        let (storage, artifacts, actor, cancel) = (
+            self.store().clone(),
+            self.artifacts().clone(),
+            self.actor().clone(),
+            cancel.clone(),
+        );
+        store::blocking(move || {
+            crate::auto_routing::capture_source(
+                storage.as_ref(),
+                &artifacts,
+                &actor,
+                "managed-assignment".into(),
+                context,
+                &cancel,
+            )
+        })
+        .await
     }
 }
 

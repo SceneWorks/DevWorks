@@ -179,13 +179,7 @@ pub(crate) async fn assign(
     if let Some(classification) =
         classify_systemone(engine, ctx, &source, &text, &media, cancel, capacity).await?
     {
-        return commit_assignment(
-            engine.store().as_ref(),
-            ctx,
-            &source,
-            classification,
-            cancel,
-        );
+        return commit_assignment(engine.store(), ctx, &source, classification, cancel).await;
     }
     let router = engine
         .inference_router
@@ -338,7 +332,7 @@ pub(crate) async fn assign_low(
                 .await?
             {
                 LowResult::Assigned(classification) => {
-                    return commit_assignment(store.as_ref(), ctx, source, classification, cancel);
+                    return commit_assignment(store, ctx, source, classification, cancel).await;
                 }
                 LowResult::Cooling(until) if candidate.ordinal == 0 => {
                     cooling.insert(candidate.model_id, until);
@@ -347,12 +341,15 @@ pub(crate) async fn assign_low(
             }
         }
     }
-    if read_snapshot(store.as_ref(), &ReadOptions::default(), |read| {
+    let session = session.clone();
+    if crate::store::read(store, move |read| {
         Ok(read
             .router()
-            .auto_route(session)?
+            .auto_route(&session)?
             .is_some_and(|record| record.decision.is_some()))
-    })? {
+    })
+    .await?
+    {
         return check_cancel(cancel);
     }
     Err(failure(
@@ -749,17 +746,18 @@ pub(crate) fn assignment(
     }
 }
 
-pub(crate) fn commit_assignment(
-    store: &dyn ApplicationStore,
+async fn commit_assignment(
+    store: &Arc<dyn ApplicationStore>,
     ctx: &InvocationContext,
     source: &Source,
     decision: Assignment,
     cancel: &Cancellation,
 ) -> Result<(), TurnError> {
     let (ctx, source, cancelling) = (ctx.clone(), source.clone(), cancel.clone());
-    run_write(store, WriteOptions::observed(), move |tx| {
+    crate::store::write(store, WriteOptions::observed(), move |tx| {
         commit_assignment_in(tx, &ctx, &source, &decision, &cancelling)
-    })?;
+    })
+    .await?;
     // Cancellation after the decision commits must still stop the generation of this request.
     check_cancel(cancel)
 }

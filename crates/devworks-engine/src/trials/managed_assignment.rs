@@ -797,11 +797,11 @@ impl ManagedProfile {
     /// Exact native outward classifier material. The assignment precursor is sealed independently.
     pub async fn classifier_rendered_context(&self) -> Result<ProviderContext, StorageError> {
         let precursor = self.classifier_context().await?;
-        let rendered = crate::auto_routing::classifier_material(
-            self.store().as_ref(),
-            self.actor(),
-            precursor,
-        )?;
+        let (storage, actor) = (self.store().clone(), self.actor().clone());
+        let rendered = crate::store::blocking(move || {
+            crate::auto_routing::classifier_material(storage.as_ref(), &actor, precursor)
+        })
+        .await?;
         if digest(&rendered) != self.classifier_rendered {
             return Err(StorageError::ScopeDenied);
         }
