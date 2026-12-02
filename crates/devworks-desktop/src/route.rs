@@ -466,7 +466,12 @@ mod tests {
             .collect();
         assert_eq!(
             intelligence,
-            [Route::Knowledge, Route::Dreaming, Route::Databases]
+            [
+                Route::Knowledge,
+                Route::Dreaming,
+                Route::Evals,
+                Route::Databases
+            ]
         );
         // Activity lives inside Overview, not in the navigation.
         assert!(Route::Overview.screen().subviews.contains(&"Activity"));
