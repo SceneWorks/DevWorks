@@ -26,7 +26,7 @@ use devworks_core::services::UseCases;
 use devworks_core::services::jobs::discovery::{self, ActionClaim, ActionOutcome};
 use devworks_core::services::jobs::runner::{
     InferenceJobs, InferenceOutcome, InferenceRefusal, InferenceStart, JobLifecycle,
-    NativeJobDispatch, NoInferencePipeline, Step, StopVerdict,
+    MAX_CONCURRENT_RUNS, NativeJobDispatch, NoInferencePipeline, Step, StopVerdict,
 };
 use devworks_core::services::jobs::{JobConfig, JobService, NativeCatalog, argument_schema};
 use devworks_core::services::projects::{ProjectService, RepositoryService};
@@ -1087,6 +1087,103 @@ fn native_runs_dispatch_once_through_the_gateway_and_report_their_outcome() {
     let svc = fx.jobs.clone();
     assert_eq!(fx.write(move |tx| svc.poll_inner(tx)), 1);
     assert_eq!(fx.run(&s(&r3, "id")).status, "Failed");
+}
+
+#[test]
+fn pending_jobs_take_only_free_execution_slots() {
+    let fx = Fx::new();
+    let user = fx.user();
+    let limit = usize::from(MAX_CONCURRENT_RUNS);
+    let inference_job = fx.job(
+        &user,
+        body(
+            "Scripted continuation",
+            json!({"kind": "Manual"}),
+            seed_prompt(&fx, None),
+            true,
+        ),
+    );
+    let queued = value_of(&applied(run_now(&fx, &user, &s(&inference_job, "id"))));
+    let pipeline: Arc<dyn InferenceJobs> = Arc::new(Pipeline {
+        available: true,
+        ..Pipeline::default()
+    });
+    let started = fx.execute(&s(&queued, "id"), &pipeline).unwrap();
+    let (svc, id_of_held, revision) = (fx.jobs.clone(), started.id.clone(), started.revision);
+    let held = fx.write(move |tx| {
+        svc.finish_inference(
+            tx,
+            &id_of_held,
+            revision,
+            &InferenceOutcome::Holding("ApprovalWait".into()),
+        )
+    });
+    let mut runs = Vec::new();
+    for index in 0..(limit + 2) {
+        let job = fx.job(
+            &user,
+            body(
+                &format!("Docs {index}"),
+                json!({"kind": "Manual"}),
+                native(),
+                true,
+            ),
+        );
+        let queued = value_of(&applied(run_now(&fx, &user, &s(&job, "id"))));
+        runs.push(id(&s(&queued, "id")));
+    }
+    runs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let runnable = || {
+        let svc = fx.jobs.clone();
+        fx.write(move |tx| svc.runnable(tx))
+            .into_iter()
+            .map(|run| run.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(runnable(), runs[..limit]);
+    *fx.docs.mode.lock().unwrap() = Docs::Accepted;
+    let mut started = Vec::new();
+    for run in &runs[..limit] {
+        let running = fx.execute(run.as_str(), &none()).unwrap();
+        assert_eq!(running.status, "Running");
+        started.push(running);
+    }
+    assert!(runnable().is_empty());
+    assert!(fx.execute(runs[limit].as_str(), &none()).is_none());
+    assert_eq!(fx.run(runs[limit].as_str()).status, "Queued");
+    let (svc, id_of_held, revision) = (fx.jobs.clone(), held.id.clone(), held.revision);
+    let resume = move |tx: &mut dyn WriteTransaction| {
+        svc.finish_inference(tx, &id_of_held, revision, &InferenceOutcome::Resumed)
+    };
+    assert!(matches!(
+        run_write(&*fx.store, WriteOptions::fixture(), resume.clone()),
+        Err(StorageError::Busy)
+    ));
+    assert_eq!(fx.run(held.id.as_str()), held);
+    let inner = started[0].inner_operation_id.clone().unwrap();
+    fx.write(move |tx| {
+        let record = tx.operations().operation(&inner)?.unwrap();
+        tx.operations()
+            .transition(&inner, record.revision, None, OperationState::Failed, None)
+    });
+    let svc = fx.jobs.clone();
+    assert_eq!(fx.write(move |tx| svc.poll_inner(tx)), 1);
+    assert_eq!(fx.write(resume).status, "Running");
+    assert!(runnable().is_empty());
+    let inner = started[1].inner_operation_id.clone().unwrap();
+    fx.write(move |tx| {
+        let record = tx.operations().operation(&inner)?.unwrap();
+        tx.operations()
+            .transition(&inner, record.revision, None, OperationState::Failed, None)
+    });
+    let svc = fx.jobs.clone();
+    assert_eq!(fx.write(move |tx| svc.poll_inner(tx)), 1);
+    assert_eq!(runnable(), vec![runs[limit].clone()]);
+    assert_eq!(
+        fx.execute(runs[limit].as_str(), &none()).unwrap().status,
+        "Running"
+    );
+    assert_eq!(fx.run(runs[limit + 1].as_str()).status, "Queued");
 }
 
 #[test]

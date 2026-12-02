@@ -1458,6 +1458,7 @@ impl NativeProviders {
             .map_err(|_| invalid("current OpenRouter policy"))?;
         let skill_eligibility = self.verify_instruction_context(context, request, targets)?;
         let private_schemas = DreamMaterialSchemas;
+        let registered_schemas = self.schemas.for_request(context);
         let materials = OwnedMaterials {
             store: self.store.as_ref(),
             artifacts: self.artifacts.as_ref(),
@@ -1465,7 +1466,7 @@ impl NativeProviders {
             schemas: if matches!(request.purpose, InferencePurpose::Dreaming) {
                 &private_schemas
             } else {
-                self.schemas.as_ref()
+                &registered_schemas
             },
         };
         let mut prepared = encode::prepare(
@@ -1698,6 +1699,7 @@ impl OwnedInferenceSource for LazySource {
                 &instruction_request,
                 instruction_targets.as_deref(),
             )?;
+            let registered_schemas = owner.schemas.for_request(&context);
             for tool in &publication.tools {
                 let alias = ToolSchema {
                     wire_name: tool.wire_name.clone(),
@@ -1707,10 +1709,11 @@ impl OwnedInferenceSource for LazySource {
                 if dream_lease.is_some() {
                     DreamMaterialSchemas.tool(&context, &alias)
                 } else {
-                    owner.schemas.tool(&context, &alias)
+                    registered_schemas.tool(&context, &alias)
                 }
                 .map_err(|_| StorageError::ScopeDenied)?;
             }
+            let mcp_selection = registered_schemas.mcp_selection_fence();
             let dream_lease = dream_lease.clone();
             let context = context.clone();
             let captured = captured.clone();
@@ -1725,6 +1728,9 @@ impl OwnedInferenceSource for LazySource {
                     super::sink::validate(tx, &context, &captured)?;
                     if let Some(custody) = &custody {
                         custody.before_send(tx, &captured)?;
+                    }
+                    if let Some(selection) = mcp_selection {
+                        selection.check(tx.configuration())?;
                     }
                     if let Some(fence) = &context_head_fence {
                         fence.check(tx)?;

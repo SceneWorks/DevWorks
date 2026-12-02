@@ -114,11 +114,15 @@ pub fn decision(p: &ApprovalViewRecord, approve: bool, rationale: &str) -> Optio
 }
 /// `notifications.list` of the completion notices still unacknowledged (workspace scope).
 pub fn completions(cursor: Option<&str>) -> Option<In> {
+    completion_list(true, cursor)
+}
+
+pub(crate) fn completion_list(unacknowledged_only: bool, cursor: Option<&str>) -> Option<In> {
     Some(In::Notifications(notifications::Input::List(
         notifications::ListInput {
             scope: DataScope::Workspace,
             page: page(cursor)?,
-            unacknowledged_only: true,
+            unacknowledged_only,
             categories: None,
             read: None,
             completion_only: Some(true),

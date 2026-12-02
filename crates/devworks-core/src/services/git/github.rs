@@ -2,6 +2,7 @@
 //! Transport credentials remain Git's concern; API authorization uses github.credential.
 use crate::ports::http::{HttpRequest, HttpResponse, HttpTransport, Method};
 pub(crate) mod delivery;
+pub(crate) mod publication;
 use crate::ports::secrets::{Secret, SecretResolver};
 use crate::ports::storage::{ApplicationStore, ReadOptions, read_snapshot};
 use crate::services::github::credentials;
@@ -195,10 +196,21 @@ impl GitHubClient {
         body: Option<Value>,
         version: &str,
     ) -> Result<HttpResponse, Fault> {
+        self.request_with_token(method, url, body, version, self.token(store)?)
+    }
+
+    fn request_with_token(
+        &self,
+        method: Method,
+        url: String,
+        body: Option<Value>,
+        version: &str,
+        token: Secret,
+    ) -> Result<HttpResponse, Fault> {
         let mut request = HttpRequest::get(url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", version)
-            .secret_header("Authorization", self.token(store)?);
+            .secret_header("Authorization", token);
         request.method = method;
         request.timeout_ms = 15_000;
         request.max_response_bytes = 2 * 1024 * 1024;

@@ -435,7 +435,9 @@ impl ImportService {
                 &row,
                 "ConventionImported",
             )?;
-            index.record_changed(tx, &ctx, &row)?;
+            if ctx.principal_kind() != crate::context::PrincipalKind::McpClient {
+                index.record_changed(tx, &ctx, &row)?;
+            }
             let id = EventId(tx.new_id(IdKind::Event));
             tx.history().append(NewEvent {
                 id,

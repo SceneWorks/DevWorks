@@ -175,6 +175,8 @@ pub enum AuthorityFence {
     AnalysisRequest { operation: OperationId, request: Id },
     /// The selected database's exact registration that granted this operation.
     DatabaseSource { id: Id, revision: i64 },
+    /// Current incoming MCP registration, credential, and exact target scope.
+    ExternalMcp(Box<crate::kernel::mcp_inbound::AccessFence>),
     /// Current durable task-branch ownership and repository membership.
     GitWorktree { id: Id, digest: String },
     /// The principal binding revision authority resolved.

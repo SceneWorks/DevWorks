@@ -336,7 +336,7 @@ impl ProcessToolService {
             &job.spec,
             job.project.as_ref(),
             &*self.secrets,
-            self.store.info().store_id.0.as_str(),
+            &self.store.info().secret_namespace(),
             &mut spec,
         ) {
             Ok(values) => values,

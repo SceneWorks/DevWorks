@@ -304,3 +304,10 @@ pub(crate) fn snapshot(view: &StoredView) -> Result<RepositorySnapshot, Failure>
             .transpose()?,
     })
 }
+
+pub(crate) fn overlay(view: &StoredView) -> bool {
+    view.coverage.get("head").is_some()
+        || view.coverage.get("overlayId").is_some()
+        || view.branch_id.is_some()
+        || view.worktree_id.is_some()
+}

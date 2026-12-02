@@ -2,7 +2,7 @@ use super::publish::{destination, repository_target};
 use super::source::Captured;
 use super::{ImportSources, SnapshotError, SourceRecord};
 use crate::context::{InvocationContext, PrincipalKind};
-use crate::fingerprint::{canonical_digest, sha256_hex};
+use crate::fingerprint::{canonical_digest, canonical_digest_or_text, sha256_hex};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::{OperationInput, imports as ops};
 use crate::ports::storage::{
@@ -667,11 +667,13 @@ pub(super) fn calculate(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let binding_digest = digest(&json!({
+    // Native file identities contain full-width integers. Keep the canonical digest when
+    // possible and preserve the exact identity when it falls outside JCS's integer range.
+    let binding_digest = canonical_digest_or_text(&json!({
         "sourceSnapshot":snapshot.digest, "scopeDigest":scope_digest, "mode":mode, "updatedSinceMs":since,
         "rootIdentity":source.root_identity, "destinationWitness":witness,
         "repositoryBindings":repository_bindings,
-    }))?;
+    }));
     let bytes = serde_json::to_vec(&json!({
         "format": "DevWorksWorkImportPreview", "version":1,
         "source":{"namespace":namespace,"revision":snapshot.manifest.source_revision,

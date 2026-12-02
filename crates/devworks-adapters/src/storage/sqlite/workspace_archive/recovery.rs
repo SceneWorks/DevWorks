@@ -315,7 +315,8 @@ fn fence_candidate(
     carry_restore_receipts(&transaction, live, epoch)?;
     copy_effects(&transaction, live, epoch, approved, source, prior)?;
     // Historical dispatch is retained for observation. Deliveries from the imported epoch
-    // must never re-enter an effect consumer under the new host's authority.
+    // must never re-enter an effect consumer under the new host's authority. Restored provider
+    // destinations also need fresh approval, including providers that use no credential.
     conn::db(transaction.execute_batch(
         "UPDATE queue_entries SET state='Cancelled',owner_id=NULL,lease_until=NULL,
           claim_boot_id=NULL,cancel_requested=1,awaiting_eligibility=0,revision=revision+1
@@ -327,6 +328,7 @@ fn fence_candidate(
          UPDATE operations SET state='OutcomeUnknown',revision=revision+1
           WHERE state IN ('Dispatching','RetryPending','Preflighted','IntentRecorded');
          UPDATE approval_resumes SET state='Refused',revision=revision+1 WHERE state IN ('Pending','Unknown');
+         UPDATE router_connections SET enabled=0,revision=revision+1 WHERE enabled=1;
          UPDATE packages SET enabled=0,revision=revision+1 WHERE enabled=1;
          UPDATE package_registry SET revision=revision+1;
          UPDATE package_versions SET approval_json=NULL,
@@ -383,7 +385,10 @@ fn fence_candidate(
         return Err(invalid("cannot seal the restore candidate"));
     }
     writer.close().map_err(|(_, error)| conn::db_err(error))?;
-    File::open(path)
+    // Windows FlushFileBuffers requires a write-capable handle for this flush.
+    File::options()
+        .write(true)
+        .open(path)
         .and_then(|file| file.sync_all())
         .map_err(io)
 }
@@ -570,6 +575,21 @@ fn verify(
     Ok(())
 }
 
+fn verify_inactive_providers(path: &Path) -> Result<(), StorageError> {
+    let reader = conn::open_probe(path)?;
+    let active = conn::db(reader.query_row(
+        "SELECT EXISTS(SELECT 1 FROM router_connections WHERE enabled=1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    ))?;
+    if active {
+        return Err(invalid(
+            "the prepared restore would activate provider connections",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rollback {
@@ -618,18 +638,28 @@ fn publish(
     let candidate_dir = archives.stage(&prepared.candidate)?;
     if active_identity != Some(prepared.candidate_identity) {
         verify(path, &prepared.target_before, &prepared.prior.checkpoint)?;
+        let candidate_path = candidate_dir.location().join(DATABASE_FILE);
         verify(
-            &candidate_dir.location().join(DATABASE_FILE),
+            &candidate_path,
             &prepared.candidate_digest,
             &prepared.candidate_checkpoint,
         )?;
+        // A previous build may have sealed this image without holding its providers.
+        if let Err(error) = verify_inactive_providers(&candidate_path) {
+            return Ok(Outcome {
+                restored: false,
+                detail: Some(error.to_string()),
+            });
+        }
         root.publish_database(&candidate_dir, DATABASE_FILE)?;
     }
     match verify(
         path,
         &prepared.candidate_digest,
         &prepared.candidate_checkpoint,
-    ) {
+    )
+    .and_then(|()| verify_inactive_providers(path))
+    {
         Ok(()) => Ok(Outcome {
             restored: true,
             detail: None,
@@ -853,6 +883,8 @@ mod tests {
         AfterSwitch,
         CorruptedCandidate,
         CorruptedAfterOutcome,
+        LegacyBeforeSwitch,
+        LegacyAfterOutcome,
     }
 
     #[test]
@@ -873,6 +905,16 @@ mod tests {
     #[test]
     fn restart_rechecks_candidate_after_outcome_marker() {
         test_cutover(Cutover::CorruptedAfterOutcome);
+    }
+
+    #[test]
+    fn restart_refuses_an_earlier_candidate_with_enabled_providers_before_switch() {
+        test_cutover(Cutover::LegacyBeforeSwitch);
+    }
+
+    #[test]
+    fn restart_rolls_back_an_earlier_candidate_with_enabled_providers_after_outcome() {
+        test_cutover(Cutover::LegacyAfterOutcome);
     }
 
     fn test_cutover(cutover: Cutover) {
@@ -924,7 +966,11 @@ mod tests {
              INSERT INTO operations(id,root_id,capability,schema_version,args_digest,payload_json,state,revision,created_at)
               VALUES('observed-effect','observed','test.observation',1,'same-fingerprint','{}','OutcomeUnknown',1,1);
              INSERT INTO schedules(id,enabled,revision,timezone,definition_json,title)
-              VALUES('restored-schedule',1,1,'UTC','{}','Restored schedule');"
+              VALUES('restored-schedule',1,1,'UTC','{}','Restored schedule');
+             INSERT INTO router_connections(id,name,profile,endpoint,enabled,credential_revision,
+               lifecycle,revision,created_at,updated_at)
+              VALUES('fixture-provider','Fixture provider','CompatibleChat','https://archive.invalid/v1',
+               1,0,'Connected',1,1,1);"
         ))).unwrap();
         store
             .with_writer_connection(add_effect("source-fingerprint"))
@@ -1020,7 +1066,21 @@ mod tests {
         let root_dir = ArchiveDirectory::open(root.path(), None).unwrap();
         let arm: Arm = read(&root_dir, PENDING).unwrap().unwrap();
         let database = root.join(DATABASE_FILE);
-        let prepared = prepare(&next, &archives, &database, &arm).unwrap();
+        let mut prepared = prepare(&next, &archives, &database, &arm).unwrap();
+        let before_switch = matches!(cutover, Cutover::BeforeSwitch | Cutover::LegacyBeforeSwitch);
+        let earlier_activation = matches!(
+            cutover,
+            Cutover::LegacyBeforeSwitch | Cutover::LegacyAfterOutcome
+        );
+        if earlier_activation {
+            // Model the legitimate stage left by a build that preserved provider activation.
+            let candidate = archives.staged_database(&prepared.candidate).unwrap();
+            Connection::open(&candidate).unwrap().execute(
+                "UPDATE router_connections SET enabled=1,revision=1 WHERE id='fixture-provider'", []
+            ).unwrap();
+            prepared.candidate_digest =
+                digest_private_file(&candidate, u64::MAX, &Cancellation::default()).unwrap();
+        }
         let stage = archives.stage(&id).unwrap();
         seal(
             &stage,
@@ -1029,12 +1089,15 @@ mod tests {
             &prepared,
         )
         .unwrap();
-        if cutover != Cutover::BeforeSwitch {
+        if !before_switch {
             root_dir
                 .publish_database(&archives.stage(&prepared.candidate).unwrap(), DATABASE_FILE)
                 .unwrap();
         }
-        if cutover == Cutover::CorruptedAfterOutcome {
+        if matches!(
+            cutover,
+            Cutover::CorruptedAfterOutcome | Cutover::LegacyAfterOutcome
+        ) {
             seal(
                 &stage,
                 OUTCOME,
@@ -1060,10 +1123,12 @@ mod tests {
         }
         let reopened = SqliteStore::open(next).unwrap();
         assert_eq!(reopened.info().store_id, info.store_id);
-        if matches!(
-            cutover,
-            Cutover::CorruptedCandidate | Cutover::CorruptedAfterOutcome
-        ) {
+        if earlier_activation
+            || matches!(
+                cutover,
+                Cutover::CorruptedCandidate | Cutover::CorruptedAfterOutcome
+            )
+        {
             assert_eq!(reopened.info().restore_epoch, info.restore_epoch);
             let actual = reopened
                 .with_writer_connection(|db| {
@@ -1076,8 +1141,25 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(actual, ("Failed".into(), "Latest edit".into()));
+            if earlier_activation {
+                let reason = reopened
+                    .with_writer_connection(|db| {
+                        conn::db(db.query_row(
+                        "SELECT json_extract(record_json,'$.detail') FROM workspace_archive_runs
+                         WHERE id='restore-proposal'", [], |r| r.get::<_, String>(0),
+                    ))
+                    })
+                    .unwrap();
+                assert!(
+                    reason.contains("would activate provider connections"),
+                    "{reason}"
+                );
+            }
             assert!(!root.join(PENDING).exists());
-            assert!(read::<Rollback>(&stage, ROLLING_BACK).unwrap().is_some());
+            assert_eq!(
+                read::<Rollback>(&stage, ROLLING_BACK).unwrap().is_some(),
+                !before_switch
+            );
             drop(reopened);
             assert_eq!(
                 SqliteStore::open(config(&root))
@@ -1159,12 +1241,13 @@ mod tests {
         })
         .unwrap();
         reopened.with_writer_connection(|db| {
-            let states: (i64, i64) = conn::db(db.query_row(
+            let states: (i64, i64, i64) = conn::db(db.query_row(
                 "SELECT (SELECT count(*) FROM root_controls WHERE desired_state='Paused'),
-                   (SELECT count(*) FROM schedules WHERE hold='ReactivationRequired' AND activated_epoch=0)",
-                [], |row| Ok((row.get(0)?,row.get(1)?)),
+                   (SELECT count(*) FROM schedules WHERE hold='ReactivationRequired' AND activated_epoch=0),
+                   (SELECT enabled FROM router_connections WHERE id='fixture-provider')",
+                [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             ))?;
-            assert_eq!(states, (3, 1));
+            assert_eq!(states, (3, 1, 0));
             Ok(())
         }).unwrap();
         let earlier = conn::open_probe(

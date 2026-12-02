@@ -5289,7 +5289,10 @@ fn signed_dw62_published_reply_survives_migration_and_is_purgeable_only_with_its
     };
     set_digest(&fx, DW62_REPLY);
     let fx = fx.restart();
-    assert_eq!(fx.store.compatibility().unwrap().store_schema_version, 86);
+    assert_eq!(
+        fx.store.compatibility().unwrap().store_schema_version,
+        MIGRATIONS.last().unwrap().version
+    );
     let plan = || {
         read_snapshot(fx.store.as_ref(), &ReadOptions::default(), |r| {
             r.projects().purge_planning(&project("project-a"))

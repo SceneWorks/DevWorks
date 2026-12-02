@@ -1748,7 +1748,8 @@ fn selected_tool_bytes(
     let schemas = engine
         .providers()
         .ok_or(StorageError::ScopeDenied)?
-        .schemas();
+        .schemas()
+        .for_request(ctx);
     let offered = offered_tools(engine, ctx, window)?;
     let mut tool_bytes = 0usize;
     for alias in &offered {

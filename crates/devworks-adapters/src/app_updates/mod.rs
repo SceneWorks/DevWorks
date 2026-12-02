@@ -214,6 +214,7 @@ impl ReleaseSource for NativeReleaseSource {
         }
         let pending = format!("pending-{}", random_token()?);
         let directory = root.create_folder(&pending).map_err(storage)?;
+        let identity = directory.identity();
         let result = (|| {
             for (name, body) in [
                 (MANIFEST, bytes.as_slice()),
@@ -247,16 +248,15 @@ impl ReleaseSource for NativeReleaseSource {
                 .map_err(storage)?;
             inspect_archive(&directory, &staged.manifest, None, cancellation)?;
             check_cancel(cancellation)?;
-            root.publish_child(&directory, &staged.manifest_digest)
+            root.publish_child(directory, &staged.manifest_digest)
                 .map_err(storage)?;
             Ok(())
         })();
         if result.is_err()
             && root
                 .child(&pending)
-                .is_ok_and(|child| child.identity() == directory.identity())
+                .is_ok_and(|child| child.identity() == identity)
         {
-            drop(directory);
             let _ = std::fs::remove_dir_all(root.location().join(&pending));
         }
         result?;
@@ -631,11 +631,8 @@ mod tests {
             attributed
         );
         let cancel = Cancellation::default();
-        let directory = source
-            .staging()
-            .unwrap()
-            .create_folder(&staged.manifest_digest)
-            .unwrap();
+        let root = source.staging().unwrap();
+        let directory = root.create_folder("pending-fixture").unwrap();
         for (name, bytes) in [
             (MANIFEST, encoded.as_slice()),
             (SIGNATURE, &signature[..]),
@@ -649,6 +646,8 @@ mod tests {
                 .write_member(name, bytes, &digest, &cancel)
                 .unwrap();
         }
+        root.publish_child(directory, &staged.manifest_digest)
+            .unwrap();
         source.verify(&staged, &cancel).unwrap();
         let path = profile.join("new-install");
         std::fs::create_dir(&path).unwrap();
@@ -663,6 +662,7 @@ mod tests {
         );
         cancel.cancel();
         assert!(source.verify(&staged, &cancel).unwrap_err().cancelled);
+        let directory = root.child(&staged.manifest_digest).unwrap();
         std::fs::write(directory.location().join(ARCHIVE), b"corrupt executable").unwrap();
         assert!(source.verify(&staged, &Cancellation::default()).is_err());
     }

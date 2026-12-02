@@ -345,6 +345,116 @@ fn notification(b: &dyn Backend, id: &str) -> devworks_core::protocol::records::
     ))
     .unwrap()
 }
+
+#[test]
+fn chat_current_links_to_cross_project_approvals_work_and_verified_completions() {
+    use devworks_core::services::work::workflow::default_status_id;
+
+    let root = Root::new("chat-current");
+    let engine = start(&root);
+    let b = engine.backend();
+    let review = feature_plan(&*b, &root, "Checkout project");
+    let completed = feature_plan(&*b, &root, "Inventory project");
+    let issue = |title, status| {
+        let input = command_input(
+            "issues.create",
+            json!({
+                "projectId": completed.project_id, "title": title, "description": "",
+                "repositoryIds": [], "statusId": default_status_id(&completed.project_id, status),
+                "priority": 0
+            }),
+        );
+        wops::work_changed(b.command("issues.create", &wops::work_command(&*b, input))).unwrap()
+    };
+
+    let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1100.0);
+    settle(&mut h);
+    assert!(has_text(&h, "No decisions or approvals are waiting."));
+    h.state_mut()
+        .select_project(Some(review.project_id.0.as_str().to_owned()));
+    let approval = request(&*b, &review);
+    let active = issue("Fix stock count", "in-review");
+    let feature_input = command_input(
+        "features.create",
+        json!({"projectId":review.project_id,
+            "creation":{"kind":"Single","title":"Improve checkout","description":"",
+                "repositoryIds":[],"statusId":default_status_id(&review.project_id, "in-progress"),"priority":0}
+        }),
+    );
+    let active_feature =
+        wops::work_changed(b.command("features.create", &wops::work_command(&*b, feature_input)))
+            .unwrap();
+    issue("Manually marked done", "done");
+    seed_notification(
+        &engine,
+        "verified-inventory",
+        "Inventory acceptance verified",
+        &completed,
+        100,
+    );
+    let notice = notification(&*b, "verified-inventory");
+    dops::notified(b.command(
+        "notifications.acknowledge",
+        &dops::command(&*b, dops::notification_change(&notice, None)),
+    ))
+    .unwrap();
+
+    h.state_mut().refresh_visible();
+    settle(&mut h);
+    assert!(
+        has_text(&h, "Checkout project") && has_text(&h, "Inventory project"),
+        "route {:?}, labels: {:?}",
+        h.state().route(),
+        h.query_all_by_label_contains("")
+            .filter_map(|n| n.accesskit_node().label())
+            .collect::<Vec<_>>(),
+    );
+    assert!(!has_text(&h, "Manually marked done"));
+    assert!(!has_text(&h, "Not available in this build"));
+
+    click(&mut h, Role::Link, &approval.summary.0);
+    assert_eq!(h.state().route(), Route::Approvals);
+    assert_eq!(
+        h.state().decisions.selected.as_ref().unwrap().id,
+        approval.id
+    );
+    rationale(
+        &mut h,
+        "Revise the inventory verification scope before implementation.",
+    );
+    press(&mut h, "Reject proposal");
+    h.state_mut().navigate(Route::Chat);
+    click(&mut h, Role::Link, &active.title.0);
+    assert_eq!(h.state().route(), Route::Issues);
+    assert_eq!(
+        h.state().selected_project(),
+        Some(completed.project_id.0.as_str())
+    );
+    assert_eq!(
+        h.state().route_memory(Route::Issues).selection.as_deref(),
+        Some(active.id.as_str())
+    );
+
+    h.state_mut().navigate(Route::Chat);
+    click(&mut h, Role::Link, &active_feature.title.0);
+    assert_eq!(h.state().route(), Route::Features);
+    assert_eq!(
+        h.state().route_memory(Route::Features).selection.as_deref(),
+        Some(active_feature.id.as_str())
+    );
+    h.state_mut().navigate(Route::Chat);
+    click(&mut h, Role::Link, "Inventory acceptance verified");
+    assert_eq!(h.state().route(), Route::Features);
+    assert_eq!(
+        h.state().route_memory(Route::Features).selection.as_deref(),
+        Some(completed.id.as_str())
+    );
+    assert!(notification(&*b, "verified-inventory").acknowledged);
+    h.state_mut().navigate(Route::Chat);
+    settle(&mut h);
+    assert!(has_text(&h, "No decisions or approvals are waiting."));
+}
+
 #[test]
 fn durable_completion_cards_open_actual_work_and_separate_read_from_individual_acknowledgment() {
     let root = Root::new("notification-native-durable");

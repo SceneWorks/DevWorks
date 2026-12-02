@@ -160,22 +160,21 @@ impl InferenceJobs for ScheduledInference {
             project: run.project_id.clone(),
             role: opened.role,
         });
+        let cancel = Cancellation::new();
         let report = Reporter {
             store: engine.store().clone(),
             jobs: self.jobs.clone(),
             diagnostics: self.diagnostics.clone(),
             stopping: self.stopping.clone(),
+            cancel: cancel.clone(),
             run: run.run_id.clone(),
             operation: opened.operation.clone(),
             attempt: opened.attempt,
             held: AtomicBool::new(run.hold.is_some()),
         };
         let ctx = run.ctx.clone().with_session(opened.session.clone());
-        let (cancel, requested, stopping) = (
-            Cancellation::new(),
-            Arc::new(AtomicBool::new(false)),
-            self.stopping.clone(),
-        );
+        let requested = Arc::new(AtomicBool::new(false));
+        let stopping = self.stopping.clone();
         let (stop, asked) = (cancel.clone(), requested.clone());
         let turn = self.next_turn.fetch_add(1, Ordering::SeqCst);
         let (turns, key) = (self.turns.clone(), run.run_id.as_str().to_owned());
@@ -458,6 +457,7 @@ struct Reporter {
     jobs: Arc<JobService>,
     diagnostics: Arc<DiagnosticService>,
     stopping: Arc<AtomicBool>,
+    cancel: Cancellation,
     run: Id,
     operation: OperationId,
     attempt: i64,
@@ -541,7 +541,16 @@ impl Reporter {
         let deadline = tokio::time::Instant::now() + REPORT_BOUND;
         let mut wait = Duration::from_millis(10);
         let mut traced = false;
+        let resuming = matches!(outcome, InferenceOutcome::Resumed);
+        let max_backoff = if resuming {
+            Duration::from_millis(500)
+        } else {
+            MAX_REPORT_BACKOFF
+        };
         loop {
+            if resuming && self.cancel.is_cancelled() {
+                return;
+            }
             let (jobs, run, operation, attempt, recorded) = (
                 self.jobs.clone(),
                 self.run.clone(),
@@ -592,6 +601,8 @@ impl Reporter {
                 }
                 Ok(Reported::NotHandedOff) => {}
                 Err(_) if self.stopping.load(Ordering::SeqCst) => return,
+                // A held run waits for capacity before it can send another provider request.
+                Err(StorageError::Busy) if resuming => {}
                 Err(error) => {
                     if late && !traced {
                         traced = true;
@@ -604,7 +615,7 @@ impl Reporter {
                 }
             }
             tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(MAX_REPORT_BACKOFF);
+            wait = (wait * 2).min(max_backoff);
         }
     }
 

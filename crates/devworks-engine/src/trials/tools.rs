@@ -1,6 +1,6 @@
 use super::{Files, Resource, TrialCase, repository::Repository};
-use crate::tool_turn::admit_frame;
 use devworks_core::{
+    admission::frame_and_decode_tool,
     fingerprint::sha256_hex,
     protocol::{DomainErrorCode, Id, records::ArtifactReadContent},
     registry::{self, Mode, OperationDescriptor},
@@ -198,7 +198,8 @@ impl Sandbox {
         let revision = *descriptor.revisions.last().expect("registered revision");
         self.sequence += 1;
         let id = format!("trial-call-{}", self.sequence);
-        let (_, decoded) = admit_frame(id.clone(), descriptor, mode, revision, args.clone())?;
+        let (_, decoded) =
+            frame_and_decode_tool(id.clone(), descriptor, mode, revision, args.clone())?;
         let mut no_change = false;
         let value = if !step.resolve(Resource::Tool(name.into()), private) {
             Err("resource unavailable")

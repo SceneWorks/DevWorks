@@ -2,7 +2,7 @@
 
 2 November 2026 · Candidate schemas, not production service acceptance. This reference is generated from the same explicit source as the native DTOs and coverage register. Read [the normative contracts](domain-operation-contracts.html) for scope, admission, results, faults and recovery. Optional fields use `?T`; all ordinary records/actions reject unknown fields. `Items`, `NonEmpty`, `Rows`, `Page`, text, counters, money and descriptor-bound JSON are defined there.
 
-All 408 qualified operations have typed input/result candidates. Existing input selectors retain their earlier schemas. The host must apply selected operation/mode, current authority and semantic rules; schema validity alone cannot authorize or complete work.
+All 417 qualified operations have typed input/result candidates. Existing input selectors retain their earlier schemas. The host must apply selected operation/mode, current authority and semantic rules; schema validity alone cannot authorize or complete work.
 
 ## Operation families
 
@@ -751,6 +751,15 @@ All 408 qualified operations have typed input/result candidates. Existing input 
 | `evals.accept_exception` | **Command**<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`checkId`: `Id`<br>`matchedInstance`: `EvalStepSource`<br>`reason`: `Content`<br><br>**Schema revisions** 23, 34, 37, 38 ([revision 38 input](contracts/domain-request.r38.schema.json)) | `EvalSuiteRecord` |
 | `evals.grade_mcp_command` | **Command**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`suite`: `EvalSuiteSnapshot`<br><br>**Schema revisions** 35, 39 ([revision 39 input](contracts/domain-request.r39.schema.json)) | `EvalMcpCommandReport` |
 | `evals.mcp_results` | **Query**<br>`projectId`: `ProjectId`<br>`commandId`: `Id`<br>`page`: `PageRequest`<br><br>**Schema revisions** 35, 39 ([revision 39 input](contracts/domain-request.r39.schema.json)) | `EvalMcpCommandPage` |
+| `evals.suite_results` | **Query**<br>`suiteId`: `Id`<br>`projectId`: `?ProjectId`<br>`suiteRevision`: `?Revision`<br>`page`: `PageRequest`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteResultsPage` |
+| `evals.suite_run_evidence` | **Query**<br>`projectId`: `ProjectId`<br>`runId`: `Id`<br>`evidenceKind`: `EvalSuiteEvidenceKind`<br>`evidenceId`: `Id`<br>`instanceIndex`: `?Counter`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRunEvidence` |
+| `evals.suite_run_history` | **Query**<br>`projectId`: `ProjectId`<br>`suiteId`: `Id`<br>`suiteRevision`: `?Revision`<br>`page`: `PageRequest`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRunHistoryPage` |
+| `evals.suite_run_policy` | **Query**<br>`projectId`: `ProjectId`<br>`suiteId`: `Id`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRunPolicyStatus` |
+| `evals.suite_run_estimate` | **Query**<br>`projectId`: `ProjectId`<br>`suiteId`: `Id`<br>`suiteRevision`: `Revision`<br>`modelId`: `Id`<br>`repetitions`: `Counter`<br>`maxTokens`: `Counter`<br>`limitMicroUsd`: `?Counter`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRunEstimate` |
+| `evals.start_suite_run` | **Command**<br>`projectId`: `ProjectId`<br>`suiteId`: `Id`<br>`suiteRevision`: `Revision`<br>`modelId`: `Id`<br>`repetitions`: `Counter`<br>`maxTokens`: `Counter`<br>`limitMicroUsd`: `?Counter`<br>`expectedEstimate`: `Digest`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRun` |
+| `evals.suite_run` | **Query**<br>`projectId`: `ProjectId`<br>`runId`: `Id`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRun` |
+| `evals.schedule_suite_run` | **Command**<br>`projectId`: `ProjectId`<br>`suiteId`: `Id`<br>`suiteRevision`: `Revision`<br>`modelId`: `Id`<br>`repetitions`: `Counter`<br>`maxTokens`: `Counter`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRun` |
+| `evals.configure_suite_runs` | **Command**<br>`projectId`: `ProjectId`<br>`suiteId`: `Id`<br>`expectedRevision`: `Revision`<br>`enabled`: `bool`<br>`autoRunProposals`: `bool`<br>`modelId`: `Id`<br>`repetitions`: `Counter`<br>`maxTokens`: `Counter`<br>`limitMicroUsd`: `Counter`<br>`managedAssignmentId`: `?AssignmentId`<br><br>**Schema revisions** 41 ([revision 41 input](contracts/domain-request.r41.schema.json)) | `EvalSuiteRunPolicy` |
 | `evals.skill_delivery_report` | **Query**<br>`scope`: `DataScope`<br>`startMs`: `Counter`<br>`endMs`: `Counter`<br>`page`: `PageRequest`<br><br>**Schema revisions** 36 ([revision 36 input](contracts/domain-request.r36.schema.json)) | `EvalSkillDeliveryPage` |
 
 ### Watch
@@ -4722,6 +4731,84 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `revision` | `Revision` |
 | `disposition` | `Label` |
 
+### EvalSuiteRunTrigger
+
+| Kind | Fields |
+| --- | --- |
+| `OnDemand` | No caller fields |
+| `Proposal` | `proposalId`: `Id`<br>`proposalRevision`: `Revision` |
+| `Scheduled` | `jobRunId`: `Id` |
+
+### EvalSuiteRunState
+
+`Queued`, `Running`, `Complete`, `Paused`, `Cancelled`, `Unavailable`.
+
+### EvalSuiteRunEstimate
+
+| Field | Type |
+| --- | --- |
+| `fingerprint` | `Digest` |
+| `expectedTrials` | `Counter` |
+| `expectedVotes` | `Counter` |
+| `expectedRecordedRuns` | `Counter` |
+| `estimatedMicroUsd` | `?Counter` |
+| `monetaryComplete` | `bool` |
+| `package` | `?EvalSuitePackage` |
+
+### EvalSuiteRunUsage
+
+| Field | Type |
+| --- | --- |
+| `attempts` | `Counter` |
+| `reportedMicroUsd` | `Counter` |
+| `estimatedMicroUsd` | `Counter` |
+| `spentMicroUsd` | `Counter` |
+| `reservedMicroUsd` | `Counter` |
+| `freeAttempts` | `Counter` |
+| `untrackedAttempts` | `Counter` |
+| `monetaryIncompleteAttempts` | `Counter` |
+| `unknownTailAttempts` | `Counter` |
+
+### EvalSuiteRun
+
+| Field | Type |
+| --- | --- |
+| `id` | `Id` |
+| `projectId` | `ProjectId` |
+| `suiteId` | `Id` |
+| `suiteRevision` | `Revision` |
+| `trigger` | `EvalSuiteRunTrigger` |
+| `state` | `EvalSuiteRunState` |
+| `estimate` | `EvalSuiteRunEstimate` |
+| `usage` | `EvalSuiteRunUsage` |
+| `limitMicroUsd` | `?Counter` |
+| `trialIds` | `Items<Id>` |
+| `rubricRunIds` | `Items<Id>` |
+| `recordedReportIds` | `Items<Id>` |
+| `detail` | `?Content` |
+
+### EvalSuiteRunPolicy
+
+| Field | Type |
+| --- | --- |
+| `projectId` | `ProjectId` |
+| `suiteId` | `Id` |
+| `revision` | `Revision` |
+| `enabled` | `bool` |
+| `autoRunProposals` | `bool` |
+| `modelId` | `Id` |
+| `repetitions` | `Counter` |
+| `maxTokens` | `Counter` |
+| `limitMicroUsd` | `Counter` |
+| `managedAssignmentId` | `?AssignmentId` |
+
+### EvalSuiteRunPolicyStatus
+
+| Field | Type |
+| --- | --- |
+| `revision` | `Revision` |
+| `policy` | `?EvalSuiteRunPolicy` |
+
 ### EvalReportPage
 
 | Field | Type |
@@ -4801,6 +4888,78 @@ Before revision 3: exact legacy `Page<GithubObservation>`. Revision 3 and later:
 | `items` | `Rows<EvalMcpCommandReport>` |
 | `nextCursor` | `?Cursor` |
 | `hasMore` | `bool` |
+
+### EvalSuiteResult
+
+| Kind | Fields |
+| --- | --- |
+| `RecordedSession` | `report`: `EvalReport` |
+| `RecordedMcpCommand` | `report`: `EvalMcpCommandReport` |
+
+### EvalSuiteResultsPage
+
+| Field | Type |
+| --- | --- |
+| `items` | `Rows<EvalSuiteResult>` |
+| `nextCursor` | `?Cursor` |
+| `hasMore` | `bool` |
+| `relatedExceptions` | `?EvalSuiteExceptionOverlay` |
+
+### EvalSuiteExceptionOverlay
+
+| Field | Type |
+| --- | --- |
+| `suiteId` | `Id` |
+| `sourceRevision` | `Revision` |
+| `suiteRevision` | `Revision` |
+| `latestRevision` | `Revision` |
+| `checks` | `Items<EvalDeterministicCheck>` |
+| `exceptions` | `Items<EvalAcceptedException>` |
+
+### EvalSuiteRunHistoryItem
+
+| Field | Type |
+| --- | --- |
+| `id` | `Id` |
+| `createdAtMs` | `Counter` |
+| `suiteRevision` | `Revision` |
+| `state` | `EvalSuiteRunState` |
+| `trialPassed` | `Counter` |
+| `trialFailed` | `Counter` |
+| `trialUnavailable` | `Counter` |
+| `expectedTrials` | `Counter` |
+| `rubricRuns` | `Counter` |
+| `recordedReports` | `Counter` |
+
+### EvalSuiteRunHistoryPage
+
+| Field | Type |
+| --- | --- |
+| `items` | `Rows<EvalSuiteRunHistoryItem>` |
+| `nextCursor` | `?Cursor` |
+| `hasMore` | `bool` |
+
+### EvalSuiteEvidenceKind
+
+`Trial`, `Rubric`, `RecordedSession`.
+
+### EvalRubricOutputCoverage
+
+| Field | Type |
+| --- | --- |
+| `outputId` | `Id` |
+| `outcome` | `EvalOutcome` |
+| `passed` | `Counter` |
+| `failed` | `Counter` |
+| `unclear` | `Counter` |
+
+### EvalSuiteRunEvidence
+
+| Kind | Fields |
+| --- | --- |
+| `Trial` | `id`: `Id`<br>`checkId`: `Id`<br>`repetition`: `Counter`<br>`outcome`: `EvalOutcome`<br>`score`: `?Probability`<br>`caseDigest`: `?Digest`<br>`measurementDigest`: `Digest`<br>`isolationVerified`: `bool`<br>`stepIds`: `Items<Id>`<br>`detectionLimit`: `Content` |
+| `Rubric` | `id`: `Id`<br>`instanceId`: `Id`<br>`rubricId`: `Id`<br>`rubricRevision`: `Revision`<br>`expectedVotes`: `Counter`<br>`receivedVotes`: `Counter`<br>`graderErrors`: `Counter`<br>`blind`: `bool`<br>`gateEligible`: `bool`<br>`outputs`: `Items<EvalRubricOutputCoverage>` |
+| `RecordedSession` | `report`: `EvalReport` |
 
 ### EvalSuiteOrigin
 

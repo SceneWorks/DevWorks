@@ -7113,7 +7113,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
         result_schema: schema_of::<ReleaseRecord>,
         completion: true,
         revisions: &[SchemaRevision(1)],
-        native_execution: false,
+        native_execution: true,
         approval_required: false,
         human_only: false,
         assignment_scope: AssignmentScope::Project,
@@ -7142,7 +7142,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
         result_schema: schema_of::<ReleaseRecord>,
         completion: true,
         revisions: &[SchemaRevision(1)],
-        native_execution: false,
+        native_execution: true,
         approval_required: false,
         human_only: false,
         assignment_scope: AssignmentScope::Project,
@@ -10895,7 +10895,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
         revisions: &[SchemaRevision(1)],
         native_execution: false,
         approval_required: false,
-        human_only: false,
+        human_only: true,
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
@@ -10922,7 +10922,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
         revisions: &[SchemaRevision(1)],
         native_execution: false,
         approval_required: false,
-        human_only: false,
+        human_only: true,
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
@@ -10949,7 +10949,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
         revisions: &[SchemaRevision(1)],
         native_execution: false,
         approval_required: false,
-        human_only: false,
+        human_only: true,
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {
@@ -10976,7 +10976,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
         revisions: &[SchemaRevision(1)],
         native_execution: false,
         approval_required: false,
-        human_only: false,
+        human_only: true,
         assignment_scope: AssignmentScope::Project,
     },
     OperationDescriptor {

@@ -16,8 +16,8 @@
     "codegraph-capability-inventory.json": "285cab4d95f162b118fd965be7c068208dad5fc493604495fcdd8e83298f5d01",
     "capability-validation-contracts.json": "9722c1fe17c9aaed5c65fc43f1f4f412cca2813276e5108c7daf15585ae2ed81",
     "validation-workloads.json": "62c76bba3f262331403a5a38fa3d1aa1c7dc649737e36369ca4736780cfc3dcf",
-    "contracts/family-coverage.json": "57e61338a317434269c80b8bbeef20086f3eaceb035bea9c4fd82782628eadb8",
-    "mcp-publication-candidates.json": "eb5eba9fec20fac5606549e50d76c13350680f7fc524e3fc48f253f4b959da61",
+    "contracts/family-coverage.json": "6bbad0c4577680af46d36181d794d8517ad7c9d206bf6d37613f14a6da37a54c",
+    "mcp-publication-candidates.json": "02afc4b72154bed67eb1b034014a33dbbd1cedcab301f53298773de800ead4a9",
     "codegraph-work-map.json": "b0c85f12da4d7a6210e7590424ade8466d2f3ef05ace36fc27c4418aa1f0e83e"
   },
   "counts": {
@@ -37173,11 +37173,11 @@
   ],
   "mcpPublication": {
     "counts": {
-      "catalogOperations": 408,
-      "modeDispositions": 413,
-      "tools": 165,
-      "readTools": 104,
-      "commandTools": 61
+      "catalogOperations": 417,
+      "modeDispositions": 422,
+      "tools": 153,
+      "readTools": 97,
+      "commandTools": 56
     },
     "queryAdapterSlice": "mcp_server",
     "commandAndAccessSlice": "mcp_server_access",

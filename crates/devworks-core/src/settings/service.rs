@@ -1448,6 +1448,29 @@ pub(crate) fn delivery_auto_merge(
     .remove(0))
 }
 
+/// Resolves one publication policy and its owning scope.
+pub(crate) fn publication_setting(
+    read: &dyn ConfigurationRead,
+    project: &ProjectId,
+    repository: &Id,
+    deploy: bool,
+) -> Result<SettingEntry, Failure> {
+    let key = if deploy {
+        "delivery.deployment"
+    } else {
+        "delivery.releasePublishing"
+    };
+    Ok(effective_entries(
+        read,
+        &ConfigScope::Repository {
+            project: project.clone(),
+            repository: repository.clone(),
+        },
+        &[key],
+    )?
+    .remove(0))
+}
+
 /// Resolved delivery review settings, including the revisions that produced the policy.
 pub struct ReviewSettings {
     pub final_review_required: bool,

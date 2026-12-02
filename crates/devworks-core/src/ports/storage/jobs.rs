@@ -149,6 +149,12 @@ pub enum JobScope {
 pub enum RunFilter {
     /// Active runs (any boot).
     Active,
+    /// Runs eligible to start or reattach, with no pending cancellation.
+    Startable,
+    /// Runs using a durable execution slot.
+    Running,
+    /// Started or reattached runs still owned by this boot.
+    StartedOfBoot(Id),
     /// Active runs a boot other than this one owned (or none owned).
     ActiveNotOfBoot(Id),
     /// Active runs with a cancellation request.

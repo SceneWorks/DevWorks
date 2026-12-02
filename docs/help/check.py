@@ -184,7 +184,7 @@ def main():
     services = (ROOT / 'crates/devworks-core/src/services/mod.rs').read_text()
     owners = {
         'evals':'evaluations', 'approvals':'approvals', 'queue':'workflow', 'settings':'settings',
-        'git':'git-delivery', 'artifacts':'artifacts', 'sessions':'chat', 'history':'overview',
+        'git':'git-delivery', 'releases':'git-delivery', 'artifacts':'artifacts', 'sessions':'chat', 'history':'overview',
         'resources':'resources', 'runs':'work-controls', 'router':'routing-context', 'jobs':'jobs',
         'connections':'settings-connections', 'knowledge':'knowledge', 'diagnostics':'diagnostics',
         'browser':'browser', 'packages':'addons', 'web':'integrations', 'projects':'projects',
@@ -194,7 +194,7 @@ def main():
         'repository_documentation':'code-exploration',
         'instructions':'settings-Instructions',
         'watchers':'watchers', 'agents':'agents', 'conventions':'conventions',
-        'schemas':'databases', 'database':'databases', 'embedding_spaces':'routing-context', 'mcp':'mcp-servers',
+        'schemas':'databases', 'database':'databases', 'embedding_spaces':'routing-context', 'mcp':'mcp-servers', 'inbound_mcp':'mcp-servers',
         'process_tools':'process-tools', 'containers':'containers', 'desktop':'desktop-control',
         'document_library':'documents-retrieval', 'dreaming':'dreaming',
         'systemone':'settings-connections', 'work_imports':'work-imports',

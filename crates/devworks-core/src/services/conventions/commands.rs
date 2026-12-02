@@ -324,7 +324,10 @@ impl ConventionService {
             &row,
             "ConventionEdited",
         )?;
-        if changed_body && row.lifecycle == "Active" {
+        if changed_body
+            && row.lifecycle == "Active"
+            && ctx.principal_kind() != crate::context::PrincipalKind::McpClient
+        {
             self.index.record_changed(tx, ctx, &row)?;
         }
         Ok(DomainDecision::Applied {
@@ -363,7 +366,10 @@ impl ConventionService {
             &row,
             "ConventionApplicabilityChanged",
         )?;
-        if old.lifecycle != "Active" && row.lifecycle == "Active" {
+        if old.lifecycle != "Active"
+            && row.lifecycle == "Active"
+            && ctx.principal_kind() != crate::context::PrincipalKind::McpClient
+        {
             self.index.record_changed(tx, ctx, &row)?;
         }
         Ok(DomainDecision::Applied {
@@ -744,7 +750,9 @@ impl ConventionService {
             &row,
             "ConventionMoved",
         )?;
-        if row.lifecycle == "Active" {
+        if row.lifecycle == "Active"
+            && ctx.principal_kind() != crate::context::PrincipalKind::McpClient
+        {
             self.index.record_changed(tx, ctx, &row)?;
         }
         Ok(row)

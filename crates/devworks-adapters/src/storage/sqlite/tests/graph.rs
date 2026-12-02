@@ -365,6 +365,31 @@ fn graph31_masking_scope_composite_identity_and_pages_precede_caps() {
     assert!(!edges.has_more);
     assert_eq!(edges.items.len(), 2);
     assert!(edges.items.iter().all(|e| e.edge.edge_id != "masked-edge"));
+    let filter = GraphEdgeFilter {
+        kinds: vec!["CALLS".into()],
+        ..Default::default()
+    };
+    let mut after = None;
+    for (expected, more) in [
+        ("masked-edge", true),
+        ("cross-repo", true),
+        ("deleted-target", false),
+    ] {
+        let page = read(&f.s, |r| {
+            r.graph()
+                .graph_edges(&f.baseline, &filter, after.as_ref(), 1)
+        });
+        let [edge] = page.items.as_slice() else {
+            panic!("expected exactly one edge, got {:?}", page.items);
+        };
+        assert_eq!(edge.edge.edge_id, expected);
+        assert_eq!(page.has_more, more);
+        after = Some(GraphPosition {
+            repository_id: edge.repository_id.clone(),
+            unit_key: edge.edge.unit_key.clone(),
+            item_id: edge.edge.edge_id.clone(),
+        });
+    }
     let cross = read(&f.s, |r| {
         r.graph().graph_edges(
             &f.scope,
@@ -427,6 +452,117 @@ fn graph31_masking_scope_composite_identity_and_pages_precede_caps() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn repository_edge_pages_agree_across_sparse_and_ordered_reads() {
+    let h = Harness::new();
+    let s = h.store();
+    let scope = write(&s, |tx| {
+        repository(tx, "repo-a")?;
+        generation(tx, "ga", "repo-a", LAYER_BASELINE)?;
+        for index in 0..256 {
+            let key = format!("a/{index:04}.rs");
+            let edges = if index % 2 == 0 {
+                vec![StoredEdge {
+                    unit_key: key.clone(),
+                    edge_id: "other-kind".into(),
+                    source_node_id: "shared".into(),
+                    target_node_id: "shared".into(),
+                    kind: "IMPORTS".into(),
+                    payload: json!({"targetUnit":key}),
+                }]
+            } else {
+                Vec::new()
+            };
+            tx.indexing()
+                .put_unit(&unit("ga", &key), &[node(&key, &key, "Function")], &edges)?;
+        }
+        for (key, edges) in [
+            (
+                "a.rs",
+                [("edge-0", true), ("edge-1", true), ("edge-2", true)],
+            ),
+            (
+                "b.rs",
+                [("edge-0", true), ("edge-1", false), ("edge-2", false)],
+            ),
+        ] {
+            let edges: Vec<_> = edges
+                .into_iter()
+                .map(|(identity, names_repository)| StoredEdge {
+                    unit_key: key.into(),
+                    edge_id: identity.into(),
+                    source_node_id: "shared".into(),
+                    target_node_id: "shared".into(),
+                    kind: "CALLS".into(),
+                    payload: if names_repository {
+                        json!({"targetRepositoryId":"repo-a", "targetUnit":key})
+                    } else {
+                        json!({"targetUnit":key})
+                    },
+                })
+                .collect();
+            tx.indexing()
+                .put_unit(&unit("ga", key), &[node(key, key, "Function")], &edges)?;
+        }
+        seal(tx, "ga")?;
+        Ok(GraphScope {
+            views: vec![view(tx, "va", "repo-a", "ga", None)?],
+        })
+    });
+    let direct = read(&s, |r| r.graph().graph_repository_edges(&scope, None, 4)).unwrap();
+    assert!(!direct.has_more);
+    let mut after = None;
+    let mut actual = Vec::new();
+    for (key, identity, more) in [
+        ("a.rs", "edge-0", true),
+        ("a.rs", "edge-1", true),
+        ("a.rs", "edge-2", true),
+        ("b.rs", "edge-0", false),
+    ] {
+        let page = read(&s, |r| {
+            r.graph().graph_repository_edges(&scope, after.as_ref(), 1)
+        })
+        .unwrap();
+        let [edge] = page.items.as_slice() else {
+            panic!("expected exactly one named edge, got {:?}", page.items);
+        };
+        assert_eq!(
+            (edge.edge.unit_key.as_str(), edge.edge.edge_id.as_str()),
+            (key, identity)
+        );
+        assert_eq!(page.has_more, more);
+        after = Some(GraphPosition {
+            repository_id: edge.repository_id.clone(),
+            unit_key: edge.edge.unit_key.clone(),
+            item_id: edge.edge.edge_id.clone(),
+        });
+        actual.extend(page.items);
+    }
+    assert_eq!(direct.items, actual);
+    let filter = GraphEdgeFilter {
+        kinds: vec!["CALLS".into()],
+        ..Default::default()
+    };
+    let after = GraphPosition {
+        repository_id: id("repo-a"),
+        unit_key: "a.rs".into(),
+        item_id: "edge-2".into(),
+    };
+    let page = read(&s, |r| {
+        r.graph().graph_edges(&scope, &filter, Some(&after), 1)
+    });
+    assert_eq!(page.items[0].edge.unit_key, "b.rs");
+    assert_eq!(page.items[0].edge.edge_id, "edge-0");
+    assert!(page.has_more);
+    let absent = GraphEdgeFilter {
+        kinds: vec!["EXTENDS".into()],
+        ..Default::default()
+    };
+    let empty = read(&s, |r| r.graph().graph_edges(&scope, &absent, None, 1));
+    assert!(empty.items.is_empty());
+    assert!(!empty.has_more);
 }
 
 #[test]

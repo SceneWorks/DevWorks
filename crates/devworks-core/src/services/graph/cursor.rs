@@ -5,6 +5,8 @@ use crate::protocol::Id;
 use crate::services::cursor::CursorBinding;
 use crate::services::kernel::Failure;
 
+pub(crate) use crate::kernel::graph_request::requested_view;
+
 pub(super) struct Cursors {
     binding: CursorBinding,
     pin: Option<Id>,
@@ -34,8 +36,5 @@ impl Cursors {
         .ok_or(StorageError::CursorExpired)?;
         serde_json::from_str(&self.binding.decode(body)?)
             .map_err(|_| StorageError::CursorExpired.into())
-    }
-    pub fn pin(cursor: &str) -> Result<Option<Id>, Failure> {
-        crate::kernel::graph_request::cursor_pin(cursor)
     }
 }

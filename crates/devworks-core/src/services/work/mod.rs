@@ -423,7 +423,7 @@ impl QueryHandler for WorkService {
         use items::Family;
         let answered = match query.input() {
             OperationInput::Workflows(wops::Input::List(i)) => self
-                .list_workflow(snapshot, ctx, i)
+                .list_workflow(snapshot, ctx, i, query.schema_revision().0)
                 .map(|(v, s)| (O::WorkflowsList { value: v }, s)),
             OperationInput::NextWork(crate::operations::next_work::Input::InspectClaim(i)) => {
                 self.inspect_claim(snapshot, ctx, i)

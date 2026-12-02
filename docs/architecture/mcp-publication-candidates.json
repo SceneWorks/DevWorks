@@ -3,17 +3,17 @@
   "architectureVersion": "1.1",
   "status": "Reviewed architecture publication candidates; actual MCP schema projection and client interoperability unimplemented",
   "source": "contracts/family-coverage.json",
-  "sourceSha256": "f3c1fa078af257a96202f892520b0fb60f8c203109f7d94fce0df20c2102344f",
+  "sourceSha256": "6bbad0c4577680af46d36181d794d8517ad7c9d206bf6d37613f14a6da37a54c",
   "contract": "mcp-server-contracts.html",
   "argumentProjection": "Existing selected request schema and exact mode; adapter pins protocol and operation and derives authenticated actor/context. A JSON-RPC ID is not a command idempotency key.",
   "newRegistrationPolicy": "Disabled and no grants; human approval selects reads/scopes; commands remain separately opt-in.",
   "resourcePolicy": "Static safe devworks:// templates; object enumeration/read is an authenticated scoped tool/resource projection of these exact queries, preserving the query stamp and citations.",
   "counts": {
-    "catalogOperations": 408,
-    "modeDispositions": 413,
-    "tools": 165,
-    "readTools": 104,
-    "commandTools": 61
+    "catalogOperations": 417,
+    "modeDispositions": 422,
+    "tools": 153,
+    "readTools": 97,
+    "commandTools": 56
   },
   "tools": [
     {
@@ -35,7 +35,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_projects_get",
@@ -56,49 +57,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_projects_purge_manifest",
-      "operation": "projects.purge_manifest",
-      "mode": "Query",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "projects.purge_manifest"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "projects.purge_manifest"
-      },
-      "authority": "Scoped",
-      "effect": "Local",
-      "clientGrant": "SelectedRead",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_projects_purge_status",
-      "operation": "projects.purge_status",
-      "mode": "Query",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "projects.purge_status"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "projects.purge_status"
-      },
-      "authority": "Scoped",
-      "effect": "Local",
-      "clientGrant": "SelectedRead",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_features_list",
@@ -119,7 +79,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_features_get",
@@ -140,7 +101,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_features_create",
@@ -161,7 +123,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_features_edit_plan",
@@ -182,7 +145,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_features_prioritize",
@@ -203,7 +167,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_features_dependencies",
@@ -224,7 +189,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_features_request_plan_approval",
@@ -245,7 +211,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_features_edit",
@@ -266,7 +233,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_issues_list",
@@ -287,7 +255,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_issues_get",
@@ -308,7 +277,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_issues_create",
@@ -329,7 +299,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_issues_edit",
@@ -350,7 +321,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_issues_prioritize",
@@ -371,7 +343,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_issues_publish",
@@ -392,7 +365,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_issues_link",
@@ -413,7 +387,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_list",
@@ -434,7 +409,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_get",
@@ -455,7 +431,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_create",
@@ -476,7 +453,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_edit",
@@ -497,7 +475,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_prioritize",
@@ -518,7 +497,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_tasks_move",
@@ -539,7 +519,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_assign",
@@ -560,7 +541,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_dependency_links",
@@ -581,7 +563,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_acceptance_evidence",
@@ -602,7 +585,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_sync_plan",
@@ -623,7 +607,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_tasks_set_feature",
@@ -644,7 +629,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_workflows_list",
@@ -665,7 +651,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_workflows_create_status",
@@ -686,7 +673,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_workflows_rename_status",
@@ -707,7 +695,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_workflows_order",
@@ -728,7 +717,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_workflows_reassign_and_remove",
@@ -749,7 +739,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_next_work_inspect_claim",
@@ -770,7 +761,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_next_work_inspect_queue",
@@ -791,7 +783,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_runs_inspect",
@@ -812,7 +805,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_runs_eligibility",
@@ -833,7 +827,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_agents_inspect",
@@ -854,49 +849,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_agents_history",
-      "operation": "agents.history",
-      "mode": "Query",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "agents.history"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "agents.history"
-      },
-      "authority": "Scoped",
-      "effect": "Local",
-      "clientGrant": "SelectedRead",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_agents_events",
-      "operation": "agents.events",
-      "mode": "Query",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "agents.events"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "agents.events"
-      },
-      "authority": "Scoped",
-      "effect": "Local",
-      "clientGrant": "SelectedRead",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_agents_inbox",
@@ -917,28 +871,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_agents_list",
-      "operation": "agents.list",
-      "mode": "Query",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "agents.list"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "agents.list"
-      },
-      "authority": "Scoped",
-      "effect": "Local",
-      "clientGrant": "SelectedRead",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_sessions_list",
@@ -959,7 +893,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_sessions_get",
@@ -980,7 +915,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_sessions_transcript",
@@ -998,7 +934,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_sessions_briefing",
@@ -1019,7 +956,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_sessions_context_sources",
@@ -1040,7 +978,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_history_events",
@@ -1061,7 +1000,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_history_work_lineage",
@@ -1082,7 +1022,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_history_git_links",
@@ -1103,7 +1044,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_history_evidence_links",
@@ -1124,7 +1066,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_history_operation_status",
@@ -1145,7 +1088,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_history_tool_usage",
@@ -1166,7 +1110,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_history_command_receipt",
@@ -1187,7 +1132,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 6
     },
     {
       "name": "devworks_code_search",
@@ -1208,7 +1154,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_architecture",
@@ -1229,7 +1176,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_dependency",
@@ -1250,7 +1198,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_impact",
@@ -1271,7 +1220,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_source",
@@ -1292,7 +1242,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_traverse",
@@ -1313,7 +1264,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_graph_scope_status",
@@ -1334,7 +1286,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_overview",
@@ -1355,7 +1308,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_nodes_by_file",
@@ -1376,7 +1330,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_node_detail",
@@ -1397,7 +1352,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_set_trust",
@@ -1418,7 +1374,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_file_impact",
@@ -1439,7 +1396,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_graph_schema",
@@ -1460,7 +1418,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_call_path",
@@ -1481,7 +1440,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_data_lineage",
@@ -1502,7 +1462,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_consumers",
@@ -1523,7 +1484,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_publishers",
@@ -1544,7 +1506,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_snippet",
@@ -1565,7 +1528,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_code_repository_dependencies",
@@ -1586,7 +1550,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_indexing_discover",
@@ -1607,7 +1572,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_indexing_index",
@@ -1628,7 +1594,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_indexing_reindex",
@@ -1649,7 +1616,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_indexing_refresh_overlay",
@@ -1670,7 +1638,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_indexing_retire_view",
@@ -1691,7 +1660,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_indexing_cancel",
@@ -1712,7 +1682,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_indexing_status",
@@ -1733,7 +1704,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_indexing_runs",
@@ -1754,7 +1726,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_indexing_configure_sources",
@@ -1775,7 +1748,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_analysis_health",
@@ -1796,7 +1770,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_cross_repo_links",
@@ -1817,7 +1792,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_status",
@@ -1838,7 +1814,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_clusters",
@@ -1859,7 +1836,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_cluster_detail",
@@ -1880,7 +1858,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_security",
@@ -1901,7 +1880,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_metrics",
@@ -1922,7 +1902,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_hotspots",
@@ -1943,7 +1924,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_fleet_health",
@@ -1964,7 +1946,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_archival_candidates",
@@ -1985,7 +1968,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_analysis_file_hotspot",
@@ -2006,7 +1990,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_schemas_connections",
@@ -2027,7 +2012,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 5
     },
     {
       "name": "devworks_schemas_objects",
@@ -2048,7 +2034,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 5
     },
     {
       "name": "devworks_schemas_relationships",
@@ -2069,7 +2056,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 5
     },
     {
       "name": "devworks_schemas_code_references",
@@ -2090,7 +2078,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_search",
@@ -2111,7 +2100,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_read",
@@ -2132,7 +2122,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_record",
@@ -2153,7 +2144,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_revise",
@@ -2174,7 +2166,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_relate",
@@ -2195,7 +2188,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_tag",
@@ -2216,7 +2210,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_verify",
@@ -2237,7 +2232,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_retract",
@@ -2258,7 +2254,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_scope",
@@ -2279,7 +2276,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_diagnostics",
@@ -2300,7 +2298,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_knowledge_delete_by_source",
@@ -2321,7 +2320,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_knowledge_delete_selected",
@@ -2342,7 +2342,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_knowledge_write_status",
@@ -2363,7 +2364,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_subgraph",
@@ -2384,7 +2386,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_entity_bundle",
@@ -2405,7 +2408,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_entity_graph",
@@ -2426,7 +2430,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_claim_bundle",
@@ -2447,7 +2452,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_expand_frontier",
@@ -2468,7 +2474,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_render_summary",
@@ -2489,7 +2496,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_knowledge_query",
@@ -2510,28 +2518,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_knowledge_import_user_data",
-      "operation": "knowledge.import_user_data",
-      "mode": "Command",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "knowledge.import_user_data"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "knowledge.import_user_data"
-      },
-      "authority": "Scoped",
-      "effect": "Journaled",
-      "clientGrant": "ExplicitCommand",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_knowledge_promote",
@@ -2552,7 +2540,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_challenge",
@@ -2573,7 +2562,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 2
     },
     {
       "name": "devworks_knowledge_tagged_lessons",
@@ -2594,7 +2584,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 8
     },
     {
       "name": "devworks_documents_import",
@@ -2615,7 +2606,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 13
     },
     {
       "name": "devworks_documents_list",
@@ -2636,7 +2628,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 13
     },
     {
       "name": "devworks_documents_read",
@@ -2657,7 +2650,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 13
     },
     {
       "name": "devworks_documents_search",
@@ -2675,49 +2669,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_documents_share",
-      "operation": "documents.share",
-      "mode": "Command",
-      "inputSchema": "contracts/artifact-command-request.schema.json",
-      "inputSelection": {
-        "pointer": "/command/kind",
-        "equals": "Share"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "documents.share"
-      },
-      "authority": "Existing host authority contract",
-      "effect": "Existing journaled command contract",
-      "clientGrant": "ExplicitCommand",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_documents_move",
-      "operation": "documents.move",
-      "mode": "Command",
-      "inputSchema": "contracts/artifact-command-request.schema.json",
-      "inputSelection": {
-        "pointer": "/command/kind",
-        "equals": "Move"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "documents.move"
-      },
-      "authority": "Existing host authority contract",
-      "effect": "Existing journaled command contract",
-      "clientGrant": "ExplicitCommand",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_documents_index",
@@ -2738,7 +2691,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 12
     },
     {
       "name": "devworks_documents_retry",
@@ -2759,7 +2713,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_documents_disable_retrieval",
@@ -2780,7 +2735,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 13
     },
     {
       "name": "devworks_documents_remove_index",
@@ -2801,91 +2757,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_documents_resolve_citation",
-      "operation": "documents.resolve_citation",
-      "mode": "Query",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "documents.resolve_citation"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "documents.resolve_citation"
-      },
-      "authority": "Scoped",
-      "effect": "ReadOnly",
-      "clientGrant": "SelectedRead",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_documents_transfer_propose",
-      "operation": "documents.transfer_propose",
-      "mode": "Command",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "documents.transfer_propose"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "documents.transfer_propose"
-      },
-      "authority": "Scoped",
-      "effect": "Local",
-      "clientGrant": "ExplicitCommand",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_documents_transfer_respond",
-      "operation": "documents.transfer_respond",
-      "mode": "Command",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "documents.transfer_respond"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "documents.transfer_respond"
-      },
-      "authority": "Scoped",
-      "effect": "Local",
-      "clientGrant": "ExplicitCommand",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
-    },
-    {
-      "name": "devworks_documents_transfer_status",
-      "operation": "documents.transfer_status",
-      "mode": "Query",
-      "inputSchema": "contracts/domain-request.schema.json",
-      "inputSelection": {
-        "pointer": "/body/kind",
-        "equals": "documents.transfer_status"
-      },
-      "resultSchema": "contracts/operation-result.schema.json",
-      "resultSelection": {
-        "pointer": "/kind",
-        "equals": "documents.transfer_status"
-      },
-      "authority": "Scoped",
-      "effect": "ReadOnly",
-      "clientGrant": "SelectedRead",
-      "defaultForNewRegistration": false,
-      "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 13
     },
     {
       "name": "devworks_artifacts_list",
@@ -2906,7 +2779,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 4
     },
     {
       "name": "devworks_artifacts_read",
@@ -2927,7 +2801,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 4
     },
     {
       "name": "devworks_artifacts_preview",
@@ -2948,7 +2823,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_artifacts_export",
@@ -2969,7 +2845,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_conventions_list",
@@ -2990,7 +2867,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 4
     },
     {
       "name": "devworks_conventions_read",
@@ -3011,7 +2889,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_edit",
@@ -3032,7 +2911,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_version",
@@ -3053,7 +2933,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 4
     },
     {
       "name": "devworks_conventions_applicability",
@@ -3074,7 +2955,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_retire",
@@ -3095,7 +2977,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_index",
@@ -3116,7 +2999,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_import",
@@ -3137,7 +3021,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_delete",
@@ -3158,7 +3043,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_move",
@@ -3179,7 +3065,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_resources",
@@ -3200,7 +3087,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 4
     },
     {
       "name": "devworks_conventions_delete_resource",
@@ -3221,7 +3109,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_conventions_search",
@@ -3242,7 +3131,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 4
     },
     {
       "name": "devworks_help_search",
@@ -3263,7 +3153,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_help_read",
@@ -3284,7 +3175,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_help_topic_for_screen",
@@ -3305,7 +3197,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_help_package_guides",
@@ -3326,7 +3219,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_repositories_list",
@@ -3347,7 +3241,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_repositories_get",
@@ -3368,7 +3263,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_repositories_nodes",
@@ -3389,7 +3285,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 3
     },
     {
       "name": "devworks_repositories_remove_index",
@@ -3410,7 +3307,8 @@
       "clientGrant": "ExplicitCommand",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": true,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_repositories_readme",
@@ -3431,7 +3329,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_repositories_summary",
@@ -3452,7 +3351,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     },
     {
       "name": "devworks_repositories_search",
@@ -3473,7 +3373,8 @@
       "clientGrant": "SelectedRead",
       "defaultForNewRegistration": false,
       "requiresApplicationIdempotencyKey": false,
-      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation."
+      "hostChecks": "Current registration, scope/view, role, policy, selected operation/mode, revisions and publication revocation; no human impersonation.",
+      "schemaRevision": 1
     }
   ],
   "dispositions": [
@@ -3529,25 +3430,25 @@
       "operation": "projects.prepare_purge",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Native project maintenance requires the human confirmation flow."
     },
     {
       "operation": "projects.purge_manifest",
       "mode": "Query",
-      "disposition": "PublishCandidate",
-      "reason": "Eligible scoped read; explicit client selection required."
+      "disposition": "InternalOnly",
+      "reason": "Private native project purge review and file locations."
     },
     {
       "operation": "projects.purge",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Native human-only project purge confirmation."
     },
     {
       "operation": "projects.purge_status",
       "mode": "Query",
-      "disposition": "PublishCandidate",
-      "reason": "Eligible scoped read; explicit client selection required."
+      "disposition": "InternalOnly",
+      "reason": "Private native project purge progress."
     },
     {
       "operation": "features.list",
@@ -3565,37 +3466,37 @@
       "operation": "features.create",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "features.edit_plan",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "features.prioritize",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "features.dependencies",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "features.request_plan_approval",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "features.edit",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "issues.list",
@@ -3613,31 +3514,31 @@
       "operation": "issues.create",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "issues.edit",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "issues.prioritize",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "issues.publish",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "issues.link",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.list",
@@ -3655,55 +3556,55 @@
       "operation": "tasks.create",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.edit",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.prioritize",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.move",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.assign",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.dependency_links",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.acceptance_evidence",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.sync_plan",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "tasks.set_feature",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "workflows.list",
@@ -3715,25 +3616,25 @@
       "operation": "workflows.create_status",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "workflows.rename_status",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "workflows.order",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "workflows.reassign_and_remove",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "next_work.claim_project_queue",
@@ -3829,31 +3730,31 @@
       "operation": "agents.post",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Internal agent coordination can dispatch messages or change work."
     },
     {
       "operation": "agents.receive",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Internal retained inbox coordination."
     },
     {
       "operation": "agents.ack",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Internal retained inbox coordination."
     },
     {
       "operation": "agents.history",
       "mode": "Query",
-      "disposition": "PublishCandidate",
-      "reason": "Eligible scoped read; explicit client selection required."
+      "disposition": "InternalOnly",
+      "reason": "Private agent-to-agent messages and delivery state."
     },
     {
       "operation": "agents.events",
       "mode": "Query",
-      "disposition": "PublishCandidate",
-      "reason": "Eligible scoped read; explicit client selection required."
+      "disposition": "InternalOnly",
+      "reason": "Private agent-to-agent events and delivery state."
     },
     {
       "operation": "agents.inbox",
@@ -3876,8 +3777,8 @@
     {
       "operation": "agents.list",
       "mode": "Query",
-      "disposition": "PublishCandidate",
-      "reason": "Eligible scoped read; explicit client selection required."
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },
     {
       "operation": "sessions.list",
@@ -3931,7 +3832,7 @@
       "operation": "sessions.append_screen_context",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "ui.current_screen",
@@ -4045,7 +3946,7 @@
       "operation": "code.set_trust",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "code.file_impact",
@@ -4105,31 +4006,31 @@
       "operation": "indexing.index",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "indexing.reindex",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "indexing.refresh_overlay",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "indexing.retire_view",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "indexing.cancel",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "indexing.status",
@@ -4147,7 +4048,7 @@
       "operation": "indexing.configure_sources",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "analysis.health",
@@ -4357,43 +4258,43 @@
       "operation": "knowledge.record",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.revise",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.relate",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.tag",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.verify",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.retract",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.scope",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.diagnostics",
@@ -4405,13 +4306,13 @@
       "operation": "knowledge.delete_by_source",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.delete_selected",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.write_status",
@@ -4464,20 +4365,20 @@
     {
       "operation": "knowledge.import_user_data",
       "mode": "Command",
-      "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "disposition": "InternalOnly",
+      "reason": "Native import requires the human actor that supplied the retained user data."
     },
     {
       "operation": "knowledge.promote",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.challenge",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "knowledge.tagged_lessons",
@@ -4543,13 +4444,13 @@
       "operation": "dreaming.review",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "documents.import",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "documents.list",
@@ -4572,62 +4473,62 @@
     {
       "operation": "documents.share",
       "mode": "Command",
-      "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "disposition": "InternalOnly",
+      "reason": "Document transfers require the source and destination project coordinators."
     },
     {
       "operation": "documents.move",
       "mode": "Command",
-      "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "disposition": "InternalOnly",
+      "reason": "Document transfers require the source and destination project coordinators."
     },
     {
       "operation": "documents.index",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "documents.retry",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "documents.disable_retrieval",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "documents.remove_index",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "documents.resolve_citation",
       "mode": "Query",
-      "disposition": "PublishCandidate",
-      "reason": "Eligible scoped read; explicit client selection required."
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },
     {
       "operation": "documents.transfer_propose",
       "mode": "Command",
-      "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "disposition": "InternalOnly",
+      "reason": "Only the native source project coordinator can propose a transfer."
     },
     {
       "operation": "documents.transfer_respond",
       "mode": "Command",
-      "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "disposition": "InternalOnly",
+      "reason": "Only the native destination project coordinator can decide its need."
     },
     {
       "operation": "documents.transfer_status",
       "mode": "Query",
-      "disposition": "PublishCandidate",
-      "reason": "Eligible scoped read; explicit client selection required."
+      "disposition": "InternalOnly",
+      "reason": "Private to the authorized native coordinators."
     },
     {
       "operation": "artifacts.save",
@@ -4675,7 +4576,7 @@
       "operation": "artifacts.tag",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Artifact organization is outside the selected command set."
     },
     {
       "operation": "conventions.list",
@@ -4693,7 +4594,7 @@
       "operation": "conventions.edit",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.version",
@@ -4705,37 +4606,37 @@
       "operation": "conventions.applicability",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.retire",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.index",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.import",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.delete",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.move",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.resources",
@@ -4747,7 +4648,7 @@
       "operation": "conventions.delete_resource",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "conventions.search",
@@ -4801,7 +4702,7 @@
       "operation": "skills.set_enabled",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Native skills configuration."
     },
     {
       "operation": "roles.read",
@@ -4855,13 +4756,13 @@
       "operation": "approvals.record_human_decision",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "approvals.review_queue",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private human approval queue."
     },
     {
       "operation": "notifications.list",
@@ -4897,7 +4798,7 @@
       "operation": "notifications.mark_read",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Native notification state."
     },
     {
       "operation": "git.worktree",
@@ -5431,7 +5332,7 @@
       "operation": "router.embedding_spaces",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private provider and embedding configuration."
     },
     {
       "operation": "mcp.servers",
@@ -5455,13 +5356,13 @@
       "operation": "mcp.disable",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Human/configuration authority; native administration, not an incoming context tool."
+      "reason": "Private outgoing MCP administration."
     },
     {
       "operation": "mcp.remove",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Human/configuration authority; native administration, not an incoming context tool."
+      "reason": "Private outgoing MCP administration."
     },
     {
       "operation": "mcp.discover",
@@ -5479,7 +5380,7 @@
       "operation": "mcp.classify_tool",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Human/configuration authority; native administration, not an incoming context tool."
+      "reason": "Private outgoing MCP administration."
     },
     {
       "operation": "mcp.resources",
@@ -5563,25 +5464,25 @@
       "operation": "addons.invoke",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private package dispatch."
     },
     {
       "operation": "addons.run_workflow",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private package workflow dispatch."
     },
     {
       "operation": "addons.read_content",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private package result access."
     },
     {
       "operation": "addons.invocation",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private package invocation state."
     },
     {
       "operation": "help.search",
@@ -5611,7 +5512,7 @@
       "operation": "help.generate_capability_docs",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "workspace.diagnostics",
@@ -5623,19 +5524,19 @@
       "operation": "workspace.backup",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "workspace.restore",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "workspace.migrate",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "workspace.update_status",
@@ -5647,7 +5548,7 @@
       "operation": "workspace.approve_install",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "workspace.logs",
@@ -5683,7 +5584,7 @@
       "operation": "repositories.remove_index",
       "mode": "Command",
       "disposition": "PublishCandidate",
-      "reason": "Explicit command grant plus all existing domain authority and recovery."
+      "reason": "Explicit command grant plus existing domain authority and recovery."
     },
     {
       "operation": "repositories.readme",
@@ -5707,31 +5608,31 @@
       "operation": "queue.inspect",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "queue.resolve",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "queue.retry",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "queue.consumer_status",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "queue.reconcile",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "imports.preview",
@@ -5791,43 +5692,43 @@
       "operation": "maintenance.prune_diagnostics",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "maintenance.prune_index_runs",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "maintenance.prune_messages",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "maintenance.prune_sessions",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "maintenance.inspect",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "maintenance.scheduled_prune",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "maintenance.cancel",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
     },
     {
       "operation": "repository_docs.generate",
@@ -5863,13 +5764,13 @@
       "operation": "evals.grade",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private evaluation execution."
     },
     {
       "operation": "evals.results",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private evaluation results."
     },
     {
       "operation": "evals.suites",
@@ -5926,6 +5827,60 @@
       "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
     },
     {
+      "operation": "evals.suite_results",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_evidence",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_history",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_policy",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run_estimate",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.start_suite_run",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.suite_run",
+      "mode": "Query",
+      "disposition": "InternalOnly",
+      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+    },
+    {
+      "operation": "evals.schedule_suite_run",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
+    },
+    {
+      "operation": "evals.configure_suite_runs",
+      "mode": "Command",
+      "disposition": "InternalOnly",
+      "reason": "Human/configuration authority; native administration, not an incoming context tool."
+    },
+    {
       "operation": "evals.skill_delivery_report",
       "mode": "Query",
       "disposition": "InternalOnly",
@@ -5935,25 +5890,25 @@
       "operation": "watch.create",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private watcher control with possible process execution."
     },
     {
       "operation": "watch.list",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private watcher state."
     },
     {
       "operation": "watch.inspect",
       "mode": "Query",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private watcher state."
     },
     {
       "operation": "watch.cancel",
       "mode": "Command",
       "disposition": "InternalOnly",
-      "reason": "Outside code/work/Knowledge context and selected mutation scope; no implicit automation or proxy surface."
+      "reason": "Private watcher control."
     }
   ]
 }
