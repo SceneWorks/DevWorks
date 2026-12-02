@@ -273,7 +273,7 @@ fn interaction(review: Review, cancel: bool, uncertain: bool) -> (HostedTurnEnd,
         },
         fixture.clone(),
         ClaudeSessionOptions {
-            worktree: work,
+            worktree: work.clone(),
             model: "haiku".into(),
             session_id: SESSION.into(),
             resume: false,
