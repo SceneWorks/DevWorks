@@ -595,7 +595,7 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
             .with_lineage(session.project_id, Some(root.clone()), Some(parent))
             .with_session(session.id)
             .with_activation(activation.id, activation.owner_epoch);
-        let source = read(&*f.store, |r| r.runs().assignment(&child)).unwrap();
+        let child_source = read(&*f.store, |r| r.runs().assignment(&child)).unwrap();
         let parent_session = parent.session_id().unwrap();
         let canonical = read(&*f.store, |r| r.watchers().watchers(
             &devworks_core::ports::storage::WatcherFilter::Session(parent_session.clone()), &[], None, 10));
@@ -609,7 +609,7 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
             };
             let watcher = &serde_json::to_value(result).unwrap()["value"];
             assert_eq!(watcher["id"], json!(canonical.id));
-            assert_eq!(watcher["assignment"]["sessionId"], json!(source.session_id));
+            assert_eq!(watcher["assignment"]["sessionId"], json!(child_source.session_id));
             assert_eq!(watcher["expiresAtMs"], json!(canonical.expires_at_ms.unwrap().to_string()));
         }
         let duplicate = json!({
