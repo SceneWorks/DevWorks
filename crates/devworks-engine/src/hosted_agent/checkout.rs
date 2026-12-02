@@ -17,6 +17,12 @@ pub(super) enum CheckoutFailure {
     Unresolved(String),
 }
 
+impl From<StorageError> for CheckoutFailure {
+    fn from(_: StorageError) -> Self {
+        uncertain(None)
+    }
+}
+
 pub(super) async fn provision(
     engine: &TurnEngine,
     ctx: &InvocationContext,

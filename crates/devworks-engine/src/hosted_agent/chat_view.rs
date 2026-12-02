@@ -180,7 +180,7 @@ impl Runtime {
                         && cancellable(read.sessions(), &entry, id)? =>
                 {
                     Some(ChatStop {
-                        session: session.id,
+                        session: session.id.clone(),
                         delivery: entry.id,
                     })
                 }

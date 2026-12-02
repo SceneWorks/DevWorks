@@ -642,7 +642,7 @@ fn settle_assignment(
     let actor = tx.store().host_actor.clone();
     controls
         .set_assignment_state(tx, &actor, id, assignment.revision, state, None)?
-        .map_err(|fence| invalid(format!("Hosted child settlement fenced: {fence:?}")))?;
+        .map_err(|fence| invalid(&format!("Hosted child settlement fenced: {fence:?}")))?;
     Ok(())
 }
 
@@ -695,7 +695,7 @@ async fn refuse_child(
                     purpose: ActivationPurpose::Implementation,
                 },
             )?
-            .map_err(|fence| invalid(format!("Hosted child refusal fenced: {fence:?}")))?;
+            .map_err(|fence| invalid(&format!("Hosted child refusal fenced: {fence:?}")))?;
         let owner = Owner {
             ctx,
             turn: assignment.0,
