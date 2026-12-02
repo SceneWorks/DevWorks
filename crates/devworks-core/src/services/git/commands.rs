@@ -520,13 +520,7 @@ impl GitService {
                 match input.action {
                     GitActionKind::Create => {
                         let root = self.validate_new_worktree(tx, &work, &repository, input)?;
-                        let hosted = hosted_checkout::hosted_work(
-                            tx.runs(),
-                            tx.sessions(),
-                            tx.configuration(),
-                            ctx,
-                            tx.now_ms(),
-                        )?;
+                        let hosted = hosted_checkout::hosted_work_in(tx, ctx)?;
                         if hosted.as_ref().is_some_and(|id| id != &work.id) {
                             return Err(refuse(
                                 DomainErrorCode::PermissionDenied,

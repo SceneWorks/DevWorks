@@ -73,7 +73,7 @@ impl GitService {
             return Err(StorageError::Cancelled.into());
         }
         let current = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-            eligible_repository(read, &work)
+            Ok(eligible_repository(read, &work))
         })??;
         if current != repository {
             return Err(refuse(
@@ -100,18 +100,18 @@ impl GitService {
     ) -> Result<Result<CheckoutSource, Failure>, StorageError> {
         Ok((|| {
             if &read.stamp().store_id != ctx.store_id()
-                || read.stamp().restore_epoch.get() != ctx.restore_epoch().get()
+                || read.stamp().restore_epoch != ctx.restore_epoch().get()
             {
                 return Err(StorageError::ScopeDenied.into());
             }
-            let work = hosted_work(
-                read.runs(),
-                read.sessions(),
+            let (selection, session) =
+                hosted_session(read.sessions(), ctx)?.ok_or(StorageError::ScopeDenied)?;
+            let work = current_hosted_work(read.runs(), &session, ctx, self.clock.now_ms().get())?;
+            require_delegation_enabled(
                 read.configuration(),
-                ctx,
-                self.clock.now_ms().get(),
-            )?
-            .ok_or(StorageError::ScopeDenied)?;
+                &session.project_id.ok_or(StorageError::ScopeDenied)?,
+                &selection,
+            )?;
             let work = read.work().work(&work)?.ok_or(StorageError::ScopeDenied)?;
             let mut after = None;
             let mut owned = None;
@@ -264,13 +264,30 @@ fn feature_base(git: &dyn GitRead, feature: &Id, repository: &Id) -> Result<GitO
     })
 }
 
-pub(super) fn hosted_work(
-    runs: &dyn RunRead,
-    sessions: &dyn SessionRead,
-    configuration: &dyn ConfigurationRead,
+pub(super) fn hosted_work_in(
+    tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
-    now: i64,
 ) -> Result<Option<Id>, Failure> {
+    let Some((selection, session)) = hosted_session(tx.sessions(), ctx)? else {
+        return Ok(None);
+    };
+    let now = tx.now_ms();
+    let work = current_hosted_work(tx.runs(), &session, ctx, now)?;
+    require_delegation_enabled(
+        tx.configuration(),
+        session
+            .project_id
+            .as_ref()
+            .ok_or(StorageError::ScopeDenied)?,
+        &selection,
+    )?;
+    Ok(Some(work))
+}
+
+fn hosted_session(
+    sessions: &dyn SessionRead,
+    ctx: &InvocationContext,
+) -> Result<Option<(HostedAgentSelection, StoredSession)>, Failure> {
     let Some(session_id) = ctx.session_id() else {
         return Ok(None);
     };
@@ -282,6 +299,15 @@ pub(super) fn hosted_work(
     let session = sessions
         .session(session_id)?
         .ok_or(StorageError::ScopeDenied)?;
+    Ok(Some((selection, session)))
+}
+
+fn current_hosted_work(
+    runs: &dyn RunRead,
+    session: &StoredSession,
+    ctx: &InvocationContext,
+    now: i64,
+) -> Result<Id, Failure> {
     let root = ctx.root_id().ok_or(StorageError::ScopeDenied)?;
     let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
     let assignment_id = ctx.assignment_id().ok_or(StorageError::ScopeDenied)?;
@@ -301,7 +327,7 @@ pub(super) fn hosted_work(
         || assignment.state != AssignmentState::Active
         || assignment.purpose != AssignmentPurpose::Child
         || assignment.parent_id.is_none()
-        || &assignment.session_id != session_id
+        || assignment.session_id != session.id
         || &assignment.root_id != root
         || assignment.execution_id.as_ref() != Some(activation_id)
         || &activation.root_id != root
@@ -313,6 +339,5 @@ pub(super) fn hosted_work(
     {
         return Err(StorageError::ScopeDenied.into());
     }
-    require_delegation_enabled(configuration, project, &selection)?;
-    Ok(Some(assignment.work_id.0))
+    Ok(assignment.work_id.0)
 }
