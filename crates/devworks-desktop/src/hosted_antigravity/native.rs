@@ -330,8 +330,7 @@ pub(super) async fn hosted_session_commands(session: &AntigravitySession) -> Vec
         info.wait_for(|state| state.hosted_commands.is_some()),
     )
     .await;
-    let commands = info.borrow().hosted_commands.clone().unwrap_or_default();
-    commands
+    info.borrow().hosted_commands.clone().unwrap_or_default()
 }
 
 async fn discover_models(
