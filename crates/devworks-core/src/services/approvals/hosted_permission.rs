@@ -225,11 +225,38 @@ struct Fence {
     arguments_digest: String,
 }
 
+/// The current native process and checkout that may receive a hosted prompt.
+pub struct DispatchTarget<'a> {
+    pub process: &'a Id,
+    pub worktree: &'a Worktree,
+    pub native_session: &'a str,
+}
+
+impl Request {
+    fn dispatch_target(&self) -> DispatchTarget<'_> {
+        DispatchTarget {
+            process: &self.process,
+            worktree: &self.worktree,
+            native_session: &self.native_session,
+        }
+    }
+}
+
+pub fn authorize_dispatch(
+    tx: &mut dyn WriteTransaction,
+    context: &InvocationContext,
+    turn: &Turn,
+    target: DispatchTarget<'_>,
+) -> Result<(), StorageError> {
+    live_fence(tx, context, turn, target, &Value::Null).map(|_| ())
+}
+
 fn live_fence(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
     turn: &Turn,
-    request: &Request,
+    target: DispatchTarget<'_>,
+    input: &Value,
 ) -> Result<Fence, StorageError> {
     let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
     let session_id = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
@@ -264,7 +291,7 @@ fn live_fence(
             .sessions()
             .hosted_turn_process(session_id, &turn.id)?
             .as_ref()
-            != Some(&request.process)
+            != Some(target.process)
         || tx
             .sessions()
             .hosted_turn_owner(session_id, &turn.id)?
@@ -279,14 +306,14 @@ fn live_fence(
     ) && tx
         .sessions()
         .hosted_native_session(session_id)?
-        .is_none_or(|native| native.session_id != request.native_session)
+        .is_none_or(|native| native.session_id != target.native_session)
     {
         return Err(StorageError::ScopeDenied);
     }
     let chat_delivery = turn.current(tx, ctx)?;
     let process = tx
         .resources()
-        .process(&request.process)?
+        .process(target.process)?
         .ok_or(StorageError::ScopeDenied)?;
     if process.boot_id != boot
         || process.phase != ProcessPhase::Running
@@ -300,7 +327,7 @@ fn live_fence(
     }
     let tree = tx
         .git()
-        .git_worktree(&request.worktree.id)?
+        .git_worktree(&target.worktree.id)?
         .ok_or(StorageError::ScopeDenied)?;
     if tree.removed
         || tree.location.is_none()
@@ -325,7 +352,7 @@ fn live_fence(
                 || bound.work_id() != &tree.work_id
                 || bound.ownership_revision() != tree.ownership_revision
         })
-        || Worktree::from(tree) != request.worktree
+        || Worktree::from(tree) != *target.worktree
     {
         return Err(StorageError::ScopeDenied);
     }
@@ -341,7 +368,7 @@ fn live_fence(
         session_context_epoch: session.context_epoch,
         boot,
         process_revision: process.revision,
-        arguments_digest: canonical_digest_or_text(&request.input),
+        arguments_digest: canonical_digest_or_text(input),
     })
 }
 
@@ -378,7 +405,7 @@ pub fn stage(
             Err(StorageError::ScopeDenied)
         };
     }
-    let fence = live_fence(tx, ctx, turn, request)?;
+    let fence = live_fence(tx, ctx, turn, request.dispatch_target(), &request.input)?;
     let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?.clone();
     let selection = tx
         .sessions()
@@ -434,7 +461,14 @@ fn validate_current(
 ) -> Result<(), StorageError> {
     if !same_request(p, ctx, turn, request)
         || p.payload["authority"] != authority_binding(tx, ctx)?
-        || p.payload["binding"] != json!(live_fence(tx, ctx, turn, request)?)
+        || p.payload["binding"]
+            != json!(live_fence(
+                tx,
+                ctx,
+                turn,
+                request.dispatch_target(),
+                &request.input
+            )?)
         || p.payload["binding"] != p.payload["reviewed"]["scope"]
         || p.payload["reviewed"]["project"] != json!(ctx.project_id())
         || p.payload["binding"]["processRevision"] != p.target_revision

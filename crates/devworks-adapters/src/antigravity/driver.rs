@@ -25,7 +25,7 @@ pub(super) enum Command {
     Configure(String, Value, Reply<()>),
     Mode(String, Reply<()>),
     Cancel(Reply<()>),
-    Decide(String, Option<(Id, HumanAnswer)>, Reply<()>),
+    Decide(String, Option<(Id, HumanAnswer)>, bool, Reply<()>),
 }
 
 enum Pending {
@@ -323,6 +323,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                         return Err(RuntimeFault::WorkspaceCustomization);
                     }
                 }
+                let authority = self.authority.clone();
+                let generation = self.generation.clone();
+                if !tokio::task::spawn_blocking(move || authority.authorize_prompt(&generation))
+                    .await
+                    .unwrap_or(false)
+                {
+                    let _ = reply.send(Err(RuntimeFault::StaleScope));
+                    return Err(RuntimeFault::StaleScope);
+                }
                 let params = json!({"sessionId":session_id,"prompt":content});
                 if reply.is_closed() {
                     return Ok(());
@@ -405,7 +414,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 self.cancel_waiters.push(reply);
                 self.cancel_turn().await?;
             }
-            Command::Decide(ticket, answer, reply) => {
+            Command::Decide(ticket, answer, reject, reply) => {
                 if self.original_prompt_abandoned() {
                     let _ = reply.send(Err(RuntimeFault::StaleScope));
                     return self.cancel_turn().await;
@@ -420,17 +429,27 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                             let _ = reply.send(Err(RuntimeFault::InvalidInput));
                             return Ok(());
                         };
-                        if self.cancelling.is_some()
-                            || !self.authority.consume_human_decision(
-                                receipt,
-                                &decision.request,
-                                answer,
-                            )
+                        if self.cancelling.is_some() {
+                            let _ = reply.send(Err(RuntimeFault::StaleScope));
+                            return Ok(());
+                        }
+                        let authority = self.authority.clone();
+                        let request = decision.request.clone();
+                        let receipt = receipt.clone();
+                        let answer = answer.clone();
+                        if !tokio::task::spawn_blocking(move || {
+                            authority.consume_human_decision(&receipt, &request, &answer)
+                        })
+                        .await
+                        .unwrap_or(false)
                         {
                             let _ = reply.send(Err(RuntimeFault::StaleScope));
                             return Ok(());
                         }
                         value
+                    }
+                    None if reject && decision.request.method == "session/request_permission" => {
+                        rejected_permission(&decision.request.params)
                     }
                     None => cancelled(&decision.request.method),
                 };
@@ -981,6 +1000,7 @@ mod tests {
                         option_id: option.into(),
                     },
                 )),
+                false,
                 tx,
             ))
             .await
@@ -1031,6 +1051,7 @@ mod tests {
                     option_id: "a".into(),
                 },
             )),
+            false,
             reply,
         ))
         .await

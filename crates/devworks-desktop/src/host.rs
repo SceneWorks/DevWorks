@@ -402,6 +402,23 @@ enum Restart {
 }
 
 impl Host {
+    /// Qualify the official runtime and model options for the user's selected worktree.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn antigravity_models_for_worktree(
+        &self,
+        project: devworks_core::protocol::ProjectId,
+        worktree: Id,
+    ) -> Result<AntigravityModelProbe, devworks_adapters::antigravity::RuntimeFault> {
+        let installation = self.antigravity.as_ref().map_err(Clone::clone)?;
+        let antigravity = installation.host.clone();
+        let supervisor = self.runtime.processes().clone();
+        let context = self.ctx.clone().with_lineage(Some(project), None, None);
+        Ok(self.async_runtime.spawn(async move {
+            antigravity
+                .discover_project(supervisor, &context, &worktree)
+                .await
+        }))
+    }
     pub fn updates(&self) -> &Arc<UpdateService> {
         &self.updates
     }
@@ -1372,28 +1389,6 @@ pub struct DesktopBackend {
     host: Arc<Host>,
 }
 impl DesktopBackend {
-    /// Qualify the official runtime and model options for the user's selected worktree.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub fn antigravity_models_for_worktree(
-        &self,
-        project: devworks_core::protocol::ProjectId,
-        worktree: Id,
-    ) -> Result<AntigravityModelProbe, devworks_adapters::antigravity::RuntimeFault> {
-        let installation = self.host.antigravity.as_ref().map_err(Clone::clone)?;
-        let antigravity = installation.host.clone();
-        let supervisor = self.host.runtime.processes().clone();
-        let context = self
-            .host
-            .ctx
-            .clone()
-            .with_lineage(Some(project), None, None);
-        Ok(self.host.async_runtime.spawn(async move {
-            antigravity
-                .discover_project(supervisor, &context, &worktree)
-                .await
-        }))
-    }
-
     fn archive_service(
         &self,
         received: ControlEpoch,

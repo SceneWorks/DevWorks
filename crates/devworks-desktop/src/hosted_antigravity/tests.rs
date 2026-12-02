@@ -91,6 +91,7 @@ fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
         stop,
         deadline: OnceLock::new(),
         paid_session: OnceLock::new(),
+        dispatch: OnceLock::new(),
         receipt: Mutex::new(None),
     };
     let d = decision(tool("execute", "run_command", json!({"CommandLine":"pwd"})));
@@ -102,15 +103,16 @@ fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
         proposal: p.clone(),
         decision: d.clone(),
         option: "once".into(),
+        request: None,
     };
     authority.receipt.locked().replace(receipt());
     let mut changed = d.clone();
     changed.params["toolCall"]["rawInput"]["CommandLine"] = json!("other command");
-    assert!(!authority.consume_human_decision(&p, &changed, &a));
-    assert!(authority.consume_human_decision(&p, &d, &a));
-    assert!(!authority.consume_human_decision(&p, &d, &a));
+    assert!(authority.take_receipt(&p, &changed, &a).is_none());
+    assert!(authority.take_receipt(&p, &d, &a).is_some());
+    assert!(authority.take_receipt(&p, &d, &a).is_none());
     authority.receipt.locked().replace(receipt());
     stop_tx.send_replace(true);
     assert!(authority.current_generation().is_none());
-    assert!(!authority.consume_human_decision(&p, &d, &a));
+    assert!(authority.take_receipt(&p, &d, &a).is_none());
 }

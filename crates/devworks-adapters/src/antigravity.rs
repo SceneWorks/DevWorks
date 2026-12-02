@@ -371,12 +371,19 @@ impl AntigravitySession {
         receipt: Id,
         answer: HumanAnswer,
     ) -> Result<(), RuntimeFault> {
-        self.command(|r| Command::Decide(ticket, Some((receipt, answer)), r))
+        self.command(|r| Command::Decide(ticket, Some((receipt, answer)), false, r))
             .await
     }
     pub async fn dismiss(&self, ticket: String) -> Result<(), RuntimeFault> {
-        self.command(|r| Command::Decide(ticket, None, r)).await
+        self.command(|r| Command::Decide(ticket, None, false, r))
+            .await
     }
+    /// Send the provider's explicit one-time denial rather than cancelling the turn.
+    pub async fn reject(&self, ticket: String) -> Result<(), RuntimeFault> {
+        self.command(|r| Command::Decide(ticket, None, true, r))
+            .await
+    }
+
     pub async fn interrupted(&self) -> Result<(), RuntimeFault> {
         let mut completion = self.completion.clone();
         let terminal = completion

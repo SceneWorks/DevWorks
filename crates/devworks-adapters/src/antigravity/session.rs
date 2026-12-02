@@ -33,6 +33,11 @@ pub trait SessionAuthority: Send + Sync {
     fn consume_personal_sign_in(&self, _receipt: &Id, _generation: &str) -> bool {
         false
     }
+    /// Called at prompt dispatch, after capability and funding checks. The
+    /// native owner checks the current durable invocation and worktree fence.
+    fn authorize_prompt(&self, generation: &str) -> bool {
+        self.current_generation().as_deref() == Some(generation)
+    }
     fn consume_human_decision(
         &self,
         receipt: &Id,

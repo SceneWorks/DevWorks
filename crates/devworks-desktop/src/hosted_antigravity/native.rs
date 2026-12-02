@@ -70,6 +70,7 @@ impl NativeAntigravityHost {
             stop,
             deadline: OnceLock::from(deadline),
             paid_session: OnceLock::new(),
+            dispatch: OnceLock::new(),
             receipt: Mutex::new(None),
         });
         let (launch, _pinned) = start_native(

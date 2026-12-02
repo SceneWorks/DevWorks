@@ -129,6 +129,7 @@ impl HostedAgentConnector for AntigravityConnector {
                 stop,
                 deadline: OnceLock::new(),
                 paid_session: OnceLock::new(),
+                dispatch: OnceLock::new(),
                 receipt: Mutex::new(None),
             });
             let driver = Driver {
@@ -146,6 +147,17 @@ struct Receipt {
     proposal: Id,
     decision: DecisionRequest,
     option: String,
+    request: Option<hosted_permission::Request>,
+}
+
+#[derive(Clone)]
+struct LiveDispatch {
+    store: Arc<dyn ApplicationStore>,
+    context: InvocationContext,
+    turn: hosted_permission::Turn,
+    worktree: hosted_permission::Worktree,
+    process: Id,
+    path: PathBuf,
 }
 
 struct Authority {
@@ -153,6 +165,7 @@ struct Authority {
     stop: watch::Receiver<bool>,
     deadline: OnceLock<Instant>,
     paid_session: OnceLock<String>,
+    dispatch: OnceLock<LiveDispatch>,
     receipt: Mutex<Option<Receipt>>,
 }
 
@@ -188,14 +201,66 @@ impl SessionAuthority for Authority {
         }
     }
 
+    fn authorize_prompt(&self, generation: &str) -> bool {
+        let (Some(dispatch), Some(native_session)) = (self.dispatch.get(), self.paid_session.get())
+        else {
+            return false;
+        };
+        let dispatch = dispatch.clone();
+        let store = dispatch.store.clone();
+        let native_session = native_session.clone();
+        generation == self.generation
+            && !self.stopped()
+            && run_write(&*store, WriteOptions::observed(), move |tx| {
+                hosted_permission::authorize_dispatch(
+                    tx,
+                    &dispatch.context,
+                    &dispatch.turn,
+                    hosted_permission::DispatchTarget {
+                        process: &dispatch.process,
+                        worktree: &dispatch.worktree,
+                        native_session: &native_session,
+                    },
+                )
+            })
+            .is_ok()
+    }
+
     fn consume_human_decision(
         &self,
         proposal: &Id,
         decision: &DecisionRequest,
         answer: &HumanAnswer,
     ) -> bool {
-        if self.stopped() {
+        let Some(dispatch) = self.dispatch.get() else {
             return false;
+        };
+        let Some(receipt) = self.take_receipt(proposal, decision, answer) else {
+            return false;
+        };
+        let Some(request) = receipt.request else {
+            return false;
+        };
+        let dispatch = dispatch.clone();
+        let store = dispatch.store.clone();
+        approved_option(decision, &dispatch.path).as_deref() == Some(&receipt.option)
+            && run_write(&*store, WriteOptions::host_state(), move |tx| {
+                hosted_permission::consume(tx, &dispatch.context, &dispatch.turn, &request)
+            })
+            .unwrap_or(false)
+            && !self.stopped()
+    }
+}
+
+impl Authority {
+    fn take_receipt(
+        &self,
+        proposal: &Id,
+        decision: &DecisionRequest,
+        answer: &HumanAnswer,
+    ) -> Option<Receipt> {
+        if self.stopped() {
+            return None;
         }
         let mut receipt = self.receipt.locked();
         let matches = receipt.as_ref().is_some_and(|candidate| {
@@ -209,10 +274,7 @@ impl SessionAuthority for Authority {
                 && approved.params == decision.params
                 && matches!(answer, HumanAnswer::Permission { option_id } if *option_id == candidate.option)
         });
-        if matches {
-            receipt.take();
-        }
-        matches
+        matches.then(|| receipt.take()).flatten()
     }
 }
 
@@ -468,6 +530,18 @@ impl ActiveTurn<'_> {
                 }),
             )
             .await
+            .map_err(|_| unsettled())?;
+        self.driver
+            .owner
+            .dispatch
+            .set(LiveDispatch {
+                store: self.driver.store.clone(),
+                context: self.driver.context.clone(),
+                turn: self.permission_turn.clone(),
+                worktree: self.worktree.clone(),
+                process: self.process.clone(),
+                path: self.path.clone(),
+            })
             .map_err(|_| unsettled())
     }
 
@@ -642,14 +716,7 @@ impl ActiveTurn<'_> {
             let request = &pending[&ticket];
             let allowed = approved
                 && approved_option(&request.decision, &self.path).as_deref()
-                    == Some(&request.option)
-                && self
-                    .write(
-                        WriteOptions::host_state(),
-                        request.request.clone(),
-                        hosted_permission::consume,
-                    )
-                    .await?;
+                    == Some(&request.option);
             if self.driver.owner.stopped() {
                 return Err(stopped());
             }
@@ -659,6 +726,7 @@ impl ActiveTurn<'_> {
                     proposal: proposal.clone(),
                     decision: request.decision.clone(),
                     option: request.option.clone(),
+                    request: Some(request.request.clone()),
                 });
                 let result = session
                     .decide(
@@ -672,7 +740,7 @@ impl ActiveTurn<'_> {
                 self.driver.owner.receipt.locked().take();
                 result.map_err(ambiguous)?;
             } else {
-                session.dismiss(ticket.clone()).await.map_err(ambiguous)?;
+                session.reject(ticket.clone()).await.map_err(ambiguous)?;
                 self.write(
                     WriteOptions::settlement(),
                     request.request.clone(),
