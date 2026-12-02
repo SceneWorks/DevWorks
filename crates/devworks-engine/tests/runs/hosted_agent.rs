@@ -412,6 +412,7 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
     });
     let mut ports = workspace_reply::workspace_ports(&f, wire.clone());
     let source = antigravity.then(|| {
+        ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
         use devworks_core::ports::storage::StoredRepository;
         use devworks_core::services::git::{GitConfig, RegisteredGitRoot};
         let source = f.h.root.join("hosted-source");
