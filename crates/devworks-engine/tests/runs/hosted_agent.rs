@@ -490,6 +490,17 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
             },
             github_http: None,
         });
+        ports.indexing = Some(devworks_engine::IndexComposition {
+            parser: Arc::new(devworks_adapters::index::treesitter::TreeSitterParser::new()),
+            source: Arc::new(devworks_adapters::index::NativeSourceTree::new()),
+            fs: Arc::new(NativeFilesystem::new()),
+            settings: Default::default(),
+            config: devworks_engine::IndexingConfig {
+                discover_at_boot: false,
+                ..Default::default()
+            },
+            enrichers: Vec::new(),
+        });
         (source, owned)
     });
     ports.config.hosted_agents = Some(agent.clone());
