@@ -1799,7 +1799,14 @@ pub(crate) fn project_chat_actions(
                     actions.push(ChatAction::RefreshHostedWorktrees(project.clone()));
                 }
                 for (offer, selection) in menu.models.iter().enumerate() {
-                    let label = format!("New {} chat · {}", selection.provider_label(), hosted_model_label(selection));
+                    let model = hosted_model_label(selection);
+                    let checkout = selection.chat_checkout().and_then(|(id, _)| {
+                        menu.worktrees.as_ref()?.as_ref().ok()?.iter().find(|tree| &tree.id == id)
+                    });
+                    let label = match checkout {
+                        Some(tree) => format!("New {} chat · {model} · {}", selection.provider_label(), tree.branch),
+                        None => format!("New {} chat · {model}", selection.provider_label()),
+                    };
                     if ui
                         .add_enabled(online && !menu.probing && chat.starting.is_none(), egui::Button::new(label))
                         .clicked()

@@ -395,3 +395,130 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
     drop(h);
     engine.shutdown();
 }
+
+#[derive(Debug, Default)]
+struct AntigravityChat {
+    project: Mutex<Option<ProjectId>>,
+    received: Arc<Mutex<Vec<(HostedAgentSelection, String, Vec<u8>)>>>,
+}
+
+impl HostedAgentCatalog for AntigravityChat {
+    fn offers(
+        &self,
+        project: &ProjectId,
+        purpose: HostedAgentPurpose,
+    ) -> Vec<HostedAgentSelection> {
+        if purpose == HostedAgentPurpose::Chat
+            && self.project.lock().unwrap().as_ref() == Some(project)
+        {
+            vec![HostedAgentSelection::Antigravity {
+                model: Id::new("gemini-fixture").unwrap(),
+                thinking: Some(Id::new("high").unwrap()),
+                worktree: Some(Id::new("owned-gemini-checkout").unwrap()),
+                worktree_revision: Some(devworks_core::protocol::Revision::new(9).unwrap()),
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl HostedAgentConnector for AntigravityChat {
+    fn run(
+        &self,
+        ctx: devworks_core::context::InvocationContext,
+        turn: HostedTurn,
+        _stop: tokio::sync::watch::Receiver<bool>,
+    ) -> HostedTurnFuture {
+        assert_eq!(self.project.lock().unwrap().as_ref(), ctx.project_id());
+        let received = self.received.clone();
+        Box::pin(async move {
+            let [attachment] = turn.attachments.as_slice() else {
+                panic!("the exact project attachment did not reach the hosted runtime");
+            };
+            assert_eq!(attachment.reference.media_type, "text/plain");
+            received
+                .lock()
+                .unwrap()
+                .push((turn.selection, turn.prompt, attachment.bytes.clone()));
+            turn.events
+                .bind_native_session("hosted-chat-fixture", serde_json::json!({"reattach":false}))
+                .await
+                .unwrap();
+            turn.events
+                .record(HostedEvent::SessionUpdate(serde_json::json!({
+                    "sessionUpdate":"tool_call_update", "title":"Checked the project attachment",
+                    "toolCallId":"fixture-action", "status":"completed", "content":[{
+                        "type":"diff","path":"receipt.txt","oldText":"draft","newText":"ready"
+                    }]
+                })))
+                .await
+                .unwrap();
+            HostedTurnEnd::Completed("Saved Antigravity reply".into())
+        })
+    }
+}
+
+#[test]
+fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment() {
+    let _case = native_runtime_case();
+    let root = Root::new("antigravity-project-chat");
+    let connector = Arc::new(AntigravityChat::default());
+    let mut cfg = config(&root.0);
+    cfg.hosted_agents_fixture = Some(connector.clone());
+    let engine = Engine::start(cfg).unwrap();
+    let backend = engine.backend();
+    let project = project(backend.as_ref(), "Gemini project");
+    *connector.project.lock().unwrap() = Some(project.clone());
+    Memory {
+        selected_project: Some(project.0.as_str().into()),
+        ..Memory::default()
+    }
+    .save(&root.memory())
+    .unwrap();
+    let attachment = root.file("notes.txt", b"owned project content");
+    let dialogs = Script::default();
+    dialogs.files.lock().unwrap().push(vec![attachment]);
+    let mut h = harness(shell(&engine, &root, dialogs), 1440.0, 1000.0);
+    h.get_by_role_and_label(Role::Button, "Project Chat")
+        .click_accesskit();
+    wait_for(&mut h, "exact hosted model and thinking choice", |h| {
+        h.query_by_label("New Antigravity chat · gemini-fixture · high")
+            .is_some()
+    });
+    h.get_by_role_and_label(Role::Button, "New Antigravity chat · gemini-fixture · high")
+        .click_accesskit();
+    wait_for(&mut h, "the hosted project composer", |h| {
+        h.state()
+            .chat
+            .selected_session()
+            .is_some_and(|session| session.project_id.as_ref() == Some(&project))
+            && h.query_by_label(ATTACH_LABEL)
+                .is_some_and(|node| !node.accesskit_node().is_disabled())
+    });
+    h.get_by_role_and_label(Role::Button, ATTACH_LABEL)
+        .click_accesskit();
+    wait_for(&mut h, "the verified project attachment", |h| {
+        h.state()
+            .chat
+            .draft()
+            .is_some_and(|draft| draft.stored().len() == 1)
+    });
+    send(&mut h, "Check this attachment");
+    wait_for(&mut h, "the persisted reply and tool activity", |h| {
+        has_text(h, "Saved Antigravity reply") && has_text(h, "Project agent activity")
+    });
+    let received = connector.received.lock().unwrap();
+    let [(selection, prompt, bytes)] = received.as_slice() else {
+        panic!("the connector must receive exactly one user prompt");
+    };
+    assert_eq!(selection.model().as_str(), "gemini-fixture");
+    assert_eq!(selection.thinking().unwrap().as_str(), "high");
+    assert_eq!(
+        selection.chat_checkout().unwrap().0.as_str(),
+        "owned-gemini-checkout"
+    );
+    assert_eq!(selection.chat_checkout().unwrap().1.get(), 9);
+    assert_eq!(prompt, "Check this attachment");
+    assert_eq!(bytes, b"owned project content");
+}
