@@ -2,6 +2,7 @@
 use super::*;
 use devworks_core::context::PrincipalKind;
 use devworks_core::ports::storage::{ACTIVE, ReadSnapshot, StoredGitWorktree};
+use devworks_core::protocol::Revision;
 use devworks_core::services::git::context::{AssignmentCheckout, assignment_worktree};
 use std::collections::HashMap;
 
@@ -19,10 +20,9 @@ pub struct NativeAntigravitySettings {
 pub struct NativeAntigravityHost {
     store: Arc<dyn ApplicationStore>,
     settings: NativeAntigravitySettings,
-    projects: Mutex<HashMap<ProjectId, ProjectOffer>>,
+    projects: Mutex<HashMap<(ProjectId, Id), ProjectOffer>>,
 }
 
-#[derive(Clone)]
 struct ProjectOffer {
     worktree: StoredGitWorktree,
     models: Vec<HostedAgentSelection>,
@@ -62,7 +62,8 @@ impl NativeAntigravityHost {
         if tree.owner_assignment_id.is_some() {
             return Err(RuntimeFault::StaleScope);
         }
-        self.projects.locked().remove(project);
+        let key = (project.clone(), worktree.clone());
+        self.projects.locked().remove(&key);
         let deadline = Instant::now() + Duration::from_secs(90);
         let (_stop, stop) = watch::channel(false);
         let owner = Arc::new(Authority {
@@ -86,7 +87,7 @@ impl NativeAntigravityHost {
         let opened = AntigravitySession::open(launch, SessionOpen::default(), send).await;
         let result = match opened {
             Ok(session) => {
-                let result = discover_models(&session).await;
+                let result = discover_models(&session, &tree).await;
                 session.close().await.and(result)
             }
             Err(fault) => Err(fault),
@@ -97,7 +98,7 @@ impl NativeAntigravityHost {
             return Err(RuntimeFault::StaleScope);
         }
         self.projects.locked().insert(
-            project.clone(),
+            key,
             ProjectOffer {
                 worktree: tree,
                 models: models.clone(),
@@ -136,14 +137,57 @@ impl HostedAgentCatalog for NativeAntigravityHost {
     fn offers(
         &self,
         project: &ProjectId,
-        _purpose: HostedAgentPurpose,
+        purpose: HostedAgentPurpose,
     ) -> Vec<HostedAgentSelection> {
-        self.projects
-            .locked()
-            .get(project)
-            .map(|offer| offer.models.clone())
-            .unwrap_or_default()
+        project_offers(&self.projects.locked(), project, purpose)
     }
+}
+
+fn project_offers(
+    projects: &HashMap<(ProjectId, Id), ProjectOffer>,
+    project: &ProjectId,
+    purpose: HostedAgentPurpose,
+) -> Vec<HostedAgentSelection> {
+    let mut scoped = projects
+        .iter()
+        .filter(|((owner, _), _)| owner == project)
+        .map(|((_, tree), offer)| (tree, offer))
+        .collect::<Vec<_>>();
+    scoped.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+
+    let mut selections = Vec::new();
+    for (_, offer) in scoped {
+        for candidate in &offer.models {
+            match purpose {
+                HostedAgentPurpose::Chat => selections.push(candidate.clone()),
+                HostedAgentPurpose::Delegation => {
+                    let selection = HostedAgentSelection::Antigravity {
+                        model: candidate.model().clone(),
+                        thinking: candidate.thinking().cloned(),
+                        worktree: None,
+                        worktree_revision: None,
+                    };
+                    if !selections.contains(&selection) {
+                        selections.push(selection);
+                    }
+                }
+            }
+        }
+    }
+    selections
+}
+
+fn chat_offer<'a>(
+    projects: &'a HashMap<(ProjectId, Id), ProjectOffer>,
+    project: &ProjectId,
+    selection: &HostedAgentSelection,
+) -> Option<&'a ProjectOffer> {
+    let (id, revision) = selection.chat_checkout()?;
+    projects
+        .get(&(project.clone(), id.clone()))
+        .filter(|offer| {
+            offer.worktree.ownership_revision == revision.get() && offer.models.contains(selection)
+        })
 }
 
 impl QualifiedAntigravityHost for NativeAntigravityHost {
@@ -153,20 +197,30 @@ impl QualifiedAntigravityHost for NativeAntigravityHost {
         turn: &HostedTurn,
     ) -> Result<AntigravityLaunch, RuntimeFault> {
         let project = ctx.project_id().ok_or(RuntimeFault::StaleScope)?;
-        let offer = self
-            .projects
-            .locked()
-            .get(project)
-            .cloned()
-            .ok_or(RuntimeFault::UnsupportedCapability)?;
+        let purpose = if ctx.assignment_id().is_some() {
+            HostedAgentPurpose::Delegation
+        } else {
+            HostedAgentPurpose::Chat
+        };
         if !matches!(turn.selection, HostedAgentSelection::Antigravity { .. })
-            || !offer.models.iter().any(|candidate| {
-                candidate.model() == turn.selection.model()
-                    && candidate.thinking() == turn.selection.thinking()
-            })
+            || !turn.selection.allows_purpose(purpose)
         {
             return Err(RuntimeFault::UnsupportedCapability);
         }
+        let discovered_chat = match purpose {
+            HostedAgentPurpose::Chat => {
+                let discovered = chat_offer(&self.projects.locked(), project, &turn.selection)
+                    .map(|offer| offer.worktree.clone())
+                    .ok_or(RuntimeFault::UnsupportedCapability)?;
+                Some(discovered)
+            }
+            HostedAgentPurpose::Delegation => {
+                if !self.offers(project, purpose).contains(&turn.selection) {
+                    return Err(RuntimeFault::UnsupportedCapability);
+                }
+                None
+            }
+        };
         let tree = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
             if ctx.assignment_id().is_some() {
                 let resolved = assignment_worktree(read, ctx, AssignmentCheckout::default())?;
@@ -186,8 +240,9 @@ impl QualifiedAntigravityHost for NativeAntigravityHost {
                 }
                 Ok(tree)
             } else {
-                let tree = scope_tree(read, project, &offer.worktree.id)?;
-                if tree.owner_assignment_id.is_some() || !same_checkout(&tree, &offer.worktree) {
+                let discovered = discovered_chat.as_ref().ok_or(StorageError::ScopeDenied)?;
+                let tree = scope_tree(read, project, &discovered.id)?;
+                if tree.owner_assignment_id.is_some() || !same_checkout(&tree, discovered) {
                     return Err(StorageError::ScopeDenied);
                 }
                 Ok(tree)
@@ -203,6 +258,10 @@ fn same_checkout(first: &StoredGitWorktree, second: &StoredGitWorktree) -> bool 
         && first.path == second.path
         && first.repository_id == second.repository_id
         && first.work_id == second.work_id
+        && first.registered_root_id == second.registered_root_id
+        && first.owner == second.owner
+        && first.owner_root_id == second.owner_root_id
+        && first.owner_assignment_id == second.owner_assignment_id
         && first.location == second.location
         && first.ownership_revision == second.ownership_revision
 }
@@ -244,7 +303,9 @@ fn scope_tree(
 
 async fn discover_models(
     session: &AntigravitySession,
+    tree: &StoredGitWorktree,
 ) -> Result<Vec<HostedAgentSelection>, RuntimeFault> {
+    let revision = Revision::new(tree.ownership_revision).map_err(|_| RuntimeFault::StaleScope)?;
     let info = session.info();
     if info.personal_plan.is_none() {
         return Err(RuntimeFault::SubscriptionUnverified);
@@ -259,11 +320,15 @@ async fn discover_models(
         models.push(HostedAgentSelection::Antigravity {
             model: model.clone(),
             thinking: None,
+            worktree: Some(tree.id.clone()),
+            worktree_revision: Some(revision.clone()),
         });
         for thinking in options(&session.info().config_options, "thought_level") {
             models.push(HostedAgentSelection::Antigravity {
                 model: model.clone(),
                 thinking: Some(thinking),
+                worktree: Some(tree.id.clone()),
+                worktree_revision: Some(revision.clone()),
             });
         }
     }
@@ -300,4 +365,76 @@ fn options(configuration: &[Value], id: &str) -> Vec<Id> {
         }
     }
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devworks_core::protocol::ActorId;
+    use devworks_core::protocol::data::{GitOid, ObjectFormat};
+
+    fn probe_offer(checkout: &str, ownership_revision: i64) -> ProjectOffer {
+        let id = Id::new(checkout).unwrap();
+        let worktree = StoredGitWorktree {
+            id: id.clone(),
+            repository_id: Id::new("repo").unwrap(),
+            work_id: Id::new("work").unwrap(),
+            owner: ActorId(Id::new("owner").unwrap()),
+            ownership_revision,
+            owner_root_id: None,
+            owner_assignment_id: None,
+            registered_root_id: Id::new("root").unwrap(),
+            path: checkout.to_owned(),
+            branch: format!("refs/heads/{checkout}"),
+            head: GitOid {
+                format: ObjectFormat::Sha1,
+                hex: "0".repeat(40),
+            },
+            revision: ownership_revision,
+            removed: false,
+            location: None,
+            pending_operation_id: None,
+            last_operation_id: None,
+            last_result: None,
+        };
+        let models = vec![HostedAgentSelection::Antigravity {
+            model: Id::new("gemini-fixture").unwrap(),
+            thinking: None,
+            worktree: Some(id),
+            worktree_revision: Some(Revision::new(ownership_revision).unwrap()),
+        }];
+        ProjectOffer { worktree, models }
+    }
+
+    #[test]
+    fn antigravity_chat_scope_survives_a_second_probe_and_rejects_revision_drift() {
+        let project = ProjectId(Id::new("project").unwrap());
+        let other_project = ProjectId(Id::new("other-project").unwrap());
+        let first = probe_offer("checkout-a", 1);
+        let selected = first.models[0].clone();
+        let first_key = (project.clone(), first.worktree.id.clone());
+        let mut offers = HashMap::from([(first_key.clone(), first)]);
+        let second = probe_offer("checkout-b", 1);
+        offers.insert((project.clone(), second.worktree.id.clone()), second);
+
+        assert_eq!(
+            chat_offer(&offers, &project, &selected)
+                .unwrap()
+                .worktree
+                .path,
+            "checkout-a"
+        );
+        assert!(chat_offer(&offers, &other_project, &selected).is_none());
+        assert_eq!(
+            project_offers(&offers, &project, HostedAgentPurpose::Chat).len(),
+            2
+        );
+        let delegation = project_offers(&offers, &project, HostedAgentPurpose::Delegation);
+        assert_eq!(delegation.len(), 1);
+        assert!(delegation[0].allows_purpose(HostedAgentPurpose::Delegation));
+        assert!(!delegation[0].allows_purpose(HostedAgentPurpose::Chat));
+
+        offers.insert(first_key, probe_offer("checkout-a", 2));
+        assert!(chat_offer(&offers, &project, &selected).is_none());
+    }
 }

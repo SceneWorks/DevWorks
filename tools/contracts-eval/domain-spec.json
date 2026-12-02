@@ -699,7 +699,7 @@
       "kind": "union",
       "variants": {
         "ClaudeCode": {"model": "Id"},
-        "Antigravity": {"model": "Id", "thinking": "?Id"}
+        "Antigravity": {"model": "Id", "thinking": "?Id", "worktree": "?Id", "worktree_revision": "?Revision"}
       }
     },
     "AgentRecord": {

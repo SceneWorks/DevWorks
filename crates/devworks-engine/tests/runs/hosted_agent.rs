@@ -13,6 +13,7 @@ struct Call {
     resumed: bool,
     retained_native_session: Option<String>,
     delegated: bool,
+    chat_worktree: Option<Id>,
     prompt: String,
 }
 
@@ -20,16 +21,20 @@ struct Call {
 struct ScriptedAgent {
     calls: Mutex<Vec<Call>>,
     antigravity: bool,
+    second_checkout_qualified: std::sync::atomic::AtomicBool,
     lose_process: bool,
     interrupt_before_prompt: bool,
     finish_child: Option<Arc<tokio::sync::Notify>>,
 }
 impl ScriptedAgent {
-    fn selection(&self) -> HostedAgentSelection {
+    fn selection(&self, purpose: HostedAgentPurpose, chat_worktree: &str) -> HostedAgentSelection {
         if self.antigravity {
             HostedAgentSelection::Antigravity {
                 model: id("fixture-gemini"),
                 thinking: Some(id("high")),
+                worktree: (purpose == HostedAgentPurpose::Chat).then(|| id(chat_worktree)),
+                worktree_revision: (purpose == HostedAgentPurpose::Chat)
+                    .then(|| Revision::new(1).unwrap()),
             }
         } else {
             HostedAgentSelection::ClaudeCode {
@@ -40,12 +45,22 @@ impl ScriptedAgent {
 }
 
 impl HostedAgentCatalog for ScriptedAgent {
-    fn offers(&self, project: &ProjectId, _: HostedAgentPurpose) -> Vec<HostedAgentSelection> {
-        if project.0.as_str() == "project-a" {
-            vec![self.selection()]
-        } else {
-            vec![]
+    fn offers(
+        &self,
+        project: &ProjectId,
+        purpose: HostedAgentPurpose,
+    ) -> Vec<HostedAgentSelection> {
+        if project.0.as_str() != "project-a" {
+            return Vec::new();
         }
+        let mut offers = vec![self.selection(purpose, "checkout-a")];
+        if self.antigravity
+            && purpose == HostedAgentPurpose::Chat
+            && self.second_checkout_qualified.load(Ordering::SeqCst)
+        {
+            offers.push(self.selection(purpose, "checkout-b"));
+        }
+        offers
     }
 }
 impl HostedAgentConnector for ScriptedAgent {
@@ -65,6 +80,10 @@ impl HostedAgentConnector for ScriptedAgent {
                 .as_ref()
                 .map(|n| n.session_id.clone()),
             delegated: ctx.assignment_id().is_some(),
+            chat_worktree: turn
+                .selection
+                .chat_checkout()
+                .map(|(checkout, _)| checkout.clone()),
             prompt: turn.prompt,
         });
         let finish_child = self.finish_child.clone();
@@ -133,12 +152,19 @@ fn verify_saved_chat(antigravity: bool) {
         let start = |project: &str| {
             json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":42,
             "requestKey":format!("open-{project}"),"body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":project},"title":"Hosted project chat",
-            "hostedAgent":agent.selection()}})
+            "hostedAgent":agent.selection(HostedAgentPurpose::Chat, "checkout-a")}})
         };
         let rejected = app.command(&f.user, "sessions.start", start("project-b").to_string().as_bytes()).unwrap();
         assert!(matches!(rejected,CommandReply::Recorded{receipt,..} if matches!(receipt.decision,DomainDecision::Refused{ref fault} if fault.code==DomainErrorCode::UnsupportedCapability)));
         let session = applied(&app.command(&f.user, "sessions.start", start("project-a").to_string().as_bytes()).unwrap());
         let session = id(session["id"].as_str().unwrap());
+        agent.second_checkout_qualified.store(true, Ordering::SeqCst);
+        if antigravity {
+            assert_eq!(
+                agent.offers(&ProjectId(id("project-a")), HostedAgentPurpose::Chat).len(),
+                2
+            );
+        }
         for (n, text) in ["First question", "Second question"].into_iter().enumerate() {
             let revision = read(&*f.store, |r| r.sessions().session(&session)).unwrap().revision;
             let message = json!({"protocol":PROTOCOL,"schemaRevision":33,"requestKey":format!("hosted-chat-{n}"),"sessionId":session,
@@ -162,6 +188,9 @@ fn verify_saved_chat(antigravity: bool) {
                 antigravity.then_some("agy-assigned-fixture-id")
             );
             assert!(!calls[0].delegated && !calls[1].delegated);
+            for call in &*calls {
+                assert_eq!(call.chat_worktree, antigravity.then(|| id("checkout-a")));
+            }
             assert_eq!(calls[0].prompt, "First question");
             assert_eq!(calls[1].prompt, "Second question");
         }
@@ -337,7 +366,7 @@ fn verify_scoped_native_delegation(antigravity: bool) {
     let wire = Arc::new(DelegatingWire {
         store: f.store.clone(),
         auto: Default::default(),
-        selection: agent.selection(),
+        selection: agent.selection(HostedAgentPurpose::Delegation, "checkout-a"),
         delegated: false.into(),
         resumed: false.into(),
     });
@@ -360,7 +389,7 @@ fn verify_scoped_native_delegation(antigravity: bool) {
         let app = Arc::new(boot(ports).await.unwrap());
         let project_a = ProjectId(id("project-a"));
         let project_b = ProjectId(id("project-b"));
-        let selection = agent.selection();
+        let selection = agent.selection(HostedAgentPurpose::Delegation, "checkout-a");
         let enabled = |project| read(&*f.store, |r| {
             Ok(devworks_core::services::sessions::hosted::require_delegation_enabled(
                 r.configuration(), project, &selection,
@@ -474,6 +503,7 @@ fn verify_scoped_native_delegation(antigravity: bool) {
             let calls = agent.calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
             assert!(calls[0].delegated && calls[0].prompt.contains("Verify the complete scoped issue."));
+            assert!(calls[0].chat_worktree.is_none());
         }
         app.shutdown().await;
     });

@@ -14751,6 +14751,26 @@
                   "type": "null"
                 }
               ]
+            },
+            "worktree": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Id"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "worktreeRevision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Revision"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [

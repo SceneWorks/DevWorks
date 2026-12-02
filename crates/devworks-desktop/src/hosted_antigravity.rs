@@ -294,7 +294,10 @@ impl Driver {
         if self.owner.stopped() {
             return stopped();
         }
-        let HostedAgentSelection::Antigravity { model, thinking } = &self.turn.selection else {
+        let HostedAgentSelection::Antigravity {
+            model, thinking, ..
+        } = &self.turn.selection
+        else {
             return refused(RuntimeFault::UnsupportedCapability);
         };
         if !model.as_str().starts_with("gemini-") {
@@ -423,6 +426,13 @@ impl Driver {
                     .members(project)?
                     .contains(&tree.repository_id)
                 || grant.worktree.as_path() != Path::new(&tree.path)
+                || self
+                    .turn
+                    .selection
+                    .chat_checkout()
+                    .is_some_and(|(id, revision)| {
+                        &tree.id != id || tree.ownership_revision != revision.get()
+                    })
                 || ctx.assignment_id().is_some_and(|assignment| {
                     tree.owner_assignment_id.as_ref() != Some(assignment)
                         || tree.owner_root_id.as_ref() != ctx.root_id()

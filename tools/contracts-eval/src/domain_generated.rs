@@ -1521,6 +1521,10 @@ pub enum HostedAgentSelection {
         model: Id,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_revision: Option<Revision>,
     },
 }
 impl Check for HostedAgentSelection {
@@ -1529,9 +1533,16 @@ impl Check for HostedAgentSelection {
             Self::ClaudeCode { model } => {
                 model.check()?;
             }
-            Self::Antigravity { model, thinking } => {
+            Self::Antigravity {
+                model,
+                thinking,
+                worktree,
+                worktree_revision,
+            } => {
                 model.check()?;
                 thinking.check()?;
+                worktree.check()?;
+                worktree_revision.check()?;
             }
         }
         Ok(())

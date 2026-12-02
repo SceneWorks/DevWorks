@@ -2,7 +2,7 @@
 //! connector and must include the model and this use of it in the selected project.
 use crate::ports::storage::ConfigurationRead;
 use crate::protocol::records::HostedAgentSelection;
-use crate::protocol::{DomainErrorCode, Id, ProjectId};
+use crate::protocol::{DomainErrorCode, Id, ProjectId, Revision};
 use crate::services::kernel::{Failure, Refusal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,37 @@ impl HostedAgentSelection {
         }
     }
 
+    /// The immutable checkout selected when the user starts an Antigravity chat.
+    pub fn chat_checkout(&self) -> Option<(&Id, &Revision)> {
+        let (worktree, revision) = self.checkout_scope();
+        worktree.zip(revision)
+    }
+
+    fn checkout_scope(&self) -> (Option<&Id>, Option<&Revision>) {
+        match self {
+            Self::Antigravity {
+                worktree,
+                worktree_revision,
+                ..
+            } => (worktree.as_ref(), worktree_revision.as_ref()),
+            Self::ClaudeCode { .. } => (None, None),
+        }
+    }
+
+    pub fn allows_purpose(&self, purpose: HostedAgentPurpose) -> bool {
+        match self {
+            Self::Antigravity {
+                worktree,
+                worktree_revision,
+                ..
+            } => match purpose {
+                HostedAgentPurpose::Chat => self.chat_checkout().is_some(),
+                HostedAgentPurpose::Delegation => worktree.is_none() && worktree_revision.is_none(),
+            },
+            Self::ClaudeCode { .. } => true,
+        }
+    }
+
     pub fn provider_label(&self) -> &'static str {
         match self {
             Self::Antigravity { .. } => "Antigravity",
@@ -32,6 +63,16 @@ impl HostedAgentSelection {
         }
     }
 }
+
+impl PartialEq for HostedAgentSelection {
+    fn eq(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self.model() == other.model()
+            && self.thinking() == other.thinking()
+            && self.checkout_scope() == other.checkout_scope()
+    }
+}
+impl Eq for HostedAgentSelection {}
 
 pub trait HostedAgentCatalog: Send + Sync {
     /// Current eligible models under this project's opt-in and the effective account policy.
@@ -68,13 +109,9 @@ pub fn require_offer(
     purpose: HostedAgentPurpose,
     selection: &HostedAgentSelection,
 ) -> Result<(), Failure> {
-    if catalog.is_some_and(|catalog| {
-        catalog.offers(project, purpose).into_iter().any(|offer| {
-            std::mem::discriminant(&offer) == std::mem::discriminant(selection)
-                && offer.model() == selection.model()
-                && offer.thinking() == selection.thinking()
-        })
-    }) {
+    if selection.allows_purpose(purpose)
+        && catalog.is_some_and(|catalog| catalog.offers(project, purpose).contains(selection))
+    {
         Ok(())
     } else {
         Err(Refusal::new(
