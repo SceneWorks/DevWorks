@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import select
 import selectors
 import shutil
 import signal
@@ -22,6 +23,10 @@ SHA256 = "3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d"
 GOOGLE_SIGNER = '=anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"'
 INSTALLATION_ID = "/.gemini/antigravity-cli/installation_id"  # dev-host: allow-path home-relative App Sandbox entitlement syntax
 FRAME_LIMIT = 1024 * 1024
+
+
+class CleanupUnverified(RuntimeError):
+    pass
 
 
 def build_bundle(root, installed):
@@ -40,10 +45,10 @@ def build_bundle(root, installed):
     if digest.hexdigest() != SHA256:
         raise ValueError("Installed agy differs from the pinned release")
     binary.chmod(0o500)
-    checked_run(["codesign", "--verify", "--strict", "-R", GOOGLE_SIGNER, binary])
+    checked_run(["/usr/bin/codesign", "--verify", "--strict", "-R", GOOGLE_SIGNER, binary])
     source = Path(__file__).with_name("antigravity_macos_scope.m")
     builder = root / "bookmark"
-    checked_run(["clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-framework",
+    checked_run(["/usr/bin/clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-framework",
                  "Foundation", source, "-o", builder])
     shutil.copyfile(builder, executable)
     executable.chmod(0o700)
@@ -55,24 +60,34 @@ def build_bundle(root, installed):
 
 
 def checked_run(command):
-    return subprocess.run(command, check=True, capture_output=True, timeout=20)
+    return subprocess.run(command, check=True, capture_output=True, timeout=20,
+                          env={"PATH": os.defpath, "LC_ALL": "C"})
 
 
 class Client:
     def __init__(self, process):
         self.process = process
+        self.writer = process.stdin.fileno()
+        os.set_blocking(self.writer, False)
         self.reader = selectors.DefaultSelector()
         self.reader.register(process.stdout, selectors.EVENT_READ)
         self.pending = bytearray()
 
-    def send(self, frame):
-        self.process.stdin.write(json.dumps(frame).encode("utf-8") + b"\n")
-        self.process.stdin.flush()
+    def send(self, frame, deadline):
+        pending = memoryview(json.dumps(frame).encode("utf-8") + b"\n")
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [self.writer], [], remaining)[1]:
+                raise TimeoutError("ACP write expired")
+            try:
+                pending = pending[os.write(self.writer, pending):]
+            except BlockingIOError:
+                continue
 
     def response(self, method, params):
         nonce = uuid.uuid4().hex
-        self.send(dict(jsonrpc="2.0", id=nonce, method=method, params=params))
         stop = time.monotonic() + 15
+        self.send(dict(jsonrpc="2.0", id=nonce, method=method, params=params), stop)
         while (remaining := stop - time.monotonic()) > 0:
             if b"\n" not in self.pending:
                 if not self.reader.select(remaining):
@@ -91,7 +106,7 @@ class Client:
                 return frame
             if "method" in frame and "id" in frame:
                 self.send(dict(jsonrpc="2.0", id=frame["id"],
-                               error={"code": -32601, "message": "Probe has no tools"}))
+                               error={"code": -32601, "message": "Probe has no tools"}), stop)
         raise TimeoutError("ACP response expired")
 
 
@@ -105,23 +120,47 @@ def sign(root, bundle, identity_file, listener):
             INSTALLATION_ID]
     manifest = root / "entitlements.plist"
     manifest.write_bytes(plistlib.dumps(entitlements))
-    checked_run(["codesign", "--force", "--sign", "-", "--options", "runtime",
+    checked_run(["/usr/bin/codesign", "--force", "--sign", "-", "--options", "runtime",
                  "--entitlements", manifest, bundle])
-    checked_run(["codesign", "--verify", "--strict", bundle])
+    checked_run(["/usr/bin/codesign", "--verify", "--strict", bundle])
+
+
+def group_is_live(group):
+    snapshot = subprocess.run(["/bin/ps", "-axo", "pgid=,state="],
+                              check=True, capture_output=True, timeout=2)
+    return any(pgid == str(group).encode() and not state.startswith(b"Z")
+               for pgid, state in (line.split() for line in snapshot.stdout.splitlines()))
+
+
+def wait_for_group(group, seconds):
+    deadline = time.monotonic() + seconds
+    while group_is_live(group):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+    return True
 
 
 def stop_process(process):
     process.stdin.close()
     try:
+        # Leave the group leader unreaped while settling its children so its
+        # native PID and group ID cannot be reused during escalation.
+        for stop_signal in (signal.SIGTERM, signal.SIGKILL):
+            if wait_for_group(process.pid, 2):
+                break
+            try:
+                os.killpg(process.pid, stop_signal)
+            except ProcessLookupError:
+                break
+        if not wait_for_group(process.pid, 2):
+            raise CleanupUnverified()
         process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=2)
-    process.stdout.close()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise CleanupUnverified() from error
+    finally:
+        process.stdout.close()
     if process.returncode != 0:
         raise ValueError("The sandboxed helper did not exit cleanly")
 
@@ -187,6 +226,8 @@ def main():
             ]
             report = {name: test_scope(root, app, name, identity, listener)
                       for name, identity, listener, _ in cases}
+    except CleanupUnverified:
+        sys.exit("Antigravity sandbox probe could not verify process-group cleanup.")
     except (OSError, ValueError, KeyError, AttributeError, TimeoutError, subprocess.SubprocessError):
         sys.exit("Antigravity sandbox probe failed. Provider output was discarded.")
     print(json.dumps(report, indent=2))
