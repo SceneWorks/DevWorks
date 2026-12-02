@@ -2255,6 +2255,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         admitter: admitter.clone(),
         commits: turn_commits,
         hosted_agents: config.hosted_agents.clone(),
+        hosted_chat_text: Default::default(),
     });
     if let Some(worker) = &workspace_replies {
         worker.bind(&turn);

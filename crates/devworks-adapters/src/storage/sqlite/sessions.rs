@@ -186,12 +186,15 @@ fn sessions(
     limit: u16,
 ) -> Result<Vec<StoredSession>, StorageError> {
     let n = bounded(limit)?;
-    let (scope_kind, project, root, one) = match scope {
-        SessionScope::All => (0, None, None, None),
-        SessionScope::Project(p) => (1, Some(p.0.as_str()), None, None),
-        SessionScope::Workspace => (2, None, None, None),
-        SessionScope::Root(p, r) => (3, Some(p.0.as_str()), Some(r.0.as_str()), None),
-        SessionScope::One(id) => (4, None, None, Some(id.as_str())),
+    let (scope_kind, project, root, one, creator) = match scope {
+        SessionScope::All => (0, None, None, None, None),
+        SessionScope::Project(p) => (1, Some(p.0.as_str()), None, None, None),
+        SessionScope::Workspace => (2, None, None, None, None),
+        SessionScope::Root(p, r) => (3, Some(p.0.as_str()), Some(r.0.as_str()), None, None),
+        SessionScope::One(id) => (4, None, None, Some(id.as_str()), None),
+        SessionScope::HostedChat(p, actor) => {
+            (5, Some(p.0.as_str()), None, None, Some(actor.0.as_str()))
+        }
     };
     let closed_kind = match closed {
         None => 0,
@@ -201,7 +204,9 @@ fn sessions(
     let mut stmt = db(conn.prepare_cached(&format!(
         "SELECT {SESSION_COLUMNS} FROM sessions s
          WHERE (?5=0 OR (?5=1 AND s.project_id=?1) OR (?5=2 AND s.project_id IS NULL)
-                OR (?5=3 AND s.project_id=?1 AND s.root_id=?7) OR (?5=4 AND s.id=?8))
+                OR (?5=3 AND s.project_id=?1 AND s.root_id=?7) OR (?5=4 AND s.id=?8)
+                OR (?5=5 AND s.project_id=?1 AND s.root_id IS NULL AND s.created_by=?9
+                    AND s.hosted_agent_json IS NOT NULL))
          AND (?6=0 OR (?6=1 AND s.closed_at IS NOT NULL) OR (?6=2 AND s.closed_at IS NULL))
          AND (?2 IS NULL OR s.created_at<?2 OR (s.created_at=?2 AND s.id<?3))
          AND substr(s.id,1,{prefix_len})<>'{HOST_SESSION_PREFIX}'
@@ -217,7 +222,8 @@ fn sessions(
             scope_kind,
             closed_kind,
             root,
-            one
+            one,
+            creator
         ],
         session_row,
     ))?;

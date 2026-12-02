@@ -3,8 +3,11 @@
 mod assignment;
 mod chat;
 pub(crate) use assignment::child;
-pub(crate) use chat::{chat, recover_chat};
+pub(crate) use chat::{chat, recover_chat, stop_requested};
+mod chat_view;
+pub use chat_view::{ChatPage, ChatState, ChatStop};
 
+use crate::providers::live::LiveTurns;
 use crate::{store, turn_engine::TurnEngine};
 use devworks_core::context::{InvocationContext, PrincipalKind};
 use devworks_core::ports::IdKind;
@@ -94,18 +97,30 @@ pub enum HostedEvent {
 pub struct HostedTurnEvents {
     store: Arc<dyn ApplicationStore>,
     owner: Owner,
+    live_text: Option<Arc<LiveTurns>>,
 }
 
 impl HostedTurnEvents {
     pub async fn record(&self, event: HostedEvent) -> Result<(), StorageError> {
-        let value = serde_json::to_value(event).map_err(|_| invalid("hosted event"))?;
+        let value = serde_json::to_value(&event).map_err(|_| invalid("hosted event"))?;
         let owner = self.owner.clone();
-        store::write(&self.store, WriteOptions::observed(), move |tx| {
-            owner.current(tx)?;
+        let epoch = store::write(&self.store, WriteOptions::observed(), move |tx| {
+            let session = owner.current(tx)?;
             tx.sessions()
-                .append_hosted_event(owner.session(), &owner.turn, &value)
+                .append_hosted_event(owner.session(), &owner.turn, &value)?;
+            Ok(session.context_epoch)
         })
-        .await
+        .await?;
+        if let (Some(preview), HostedEvent::TextDelta(text)) = (&self.live_text, event) {
+            // The journal is authoritative. Presentation capacity cannot fail a hosted turn.
+            let _ = preview.text(
+                self.owner.session(),
+                &AttemptId(self.owner.turn.clone()),
+                epoch,
+                &text,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -274,8 +289,16 @@ async fn drive(
         events: HostedTurnEvents {
             store: engine.store().clone(),
             owner: owner.clone(),
+            live_text: owner
+                .admission
+                .is_none()
+                .then(|| engine.hosted_chat_text.clone()),
         },
     };
+    let chat_preview = owner
+        .admission
+        .is_none()
+        .then(|| (owner.session().clone(), AttemptId(owner.turn.clone())));
     let stop_fence = stop.clone();
     let end = connector.run(owner.ctx.clone(), turn, stop).await;
     let controls = engine.runs().service().clone();
@@ -324,11 +347,13 @@ async fn drive(
                 )?;
                 tx.sessions()
                     .settle_hosted_turn(owner.session(), &owner.turn, state)?;
-                return Ok(terminal);
+                return Ok((terminal, None));
             }
             Err(error) => return Err(error),
         };
-        let end = if *stop_fence.borrow() && matches!(&end, HostedTurnEnd::Completed(_)) {
+        let cancelled = *stop_fence.borrow()
+            || (owner.admission.is_none() && stop_requested(tx.queue(), &session.id, &owner.turn)?);
+        let end = if cancelled && matches!(&end, HostedTurnEnd::Completed(_)) {
             HostedTurnEnd::Unresolved("Completion arrived after stop.".into())
         } else {
             end
@@ -365,7 +390,7 @@ async fn drive(
                             &owner.turn,
                             HostedTurnState::Unresolved,
                         )?;
-                        return Ok(HostedTurnEnd::Unresolved(reason));
+                        return Ok((HostedTurnEnd::Unresolved(reason), None));
                     }
                 }
                 let batch = batch_of(
@@ -393,10 +418,19 @@ async fn drive(
         };
         tx.sessions()
             .settle_hosted_turn(&session.id, &owner.turn, state)?;
-        Ok(end)
+        let completed = matches!(state, HostedTurnState::Completed);
+        Ok((end, completed.then_some(session.next_sequence)))
     })
     .await;
-    result.unwrap_or_else(|error| {
+    if let Some((session, attempt)) = chat_preview {
+        match &result {
+            Ok((_, Some(sequence))) => engine
+                .hosted_chat_text
+                .finalize(&session, &attempt, *sequence),
+            _ => engine.hosted_chat_text.discard(&session, &attempt),
+        }
+    }
+    result.map(|(end, _)| end).unwrap_or_else(|error| {
         HostedTurnEnd::Unresolved(format!("Hosted result needs reconciliation: {error}"))
     })
 }

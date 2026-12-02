@@ -11,7 +11,7 @@ use crate::providers::sink::ProviderResult;
 use crate::turn_engine::TurnEngine;
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind, WorkspaceReply};
 use devworks_core::ports::storage::{
-    Cancellation, EventFilter, OperationRecord, QueueState, ReadOptions, ReadSnapshot,
+    Cancellation, EventFilter, OperationRecord, QueueEntry, QueueState, ReadOptions, ReadSnapshot,
     StorageError, StoredSession, WatchEventState, WriteOptions, WriteTransaction, read_snapshot,
 };
 use devworks_core::protocol::provider::TranscriptBody;
@@ -59,80 +59,97 @@ pub(crate) fn status(
         {
             return Err(StorageError::ScopeDenied);
         }
-        use WorkspaceReplyStatus::*;
-        if session.project_id.is_some()
-            && read.sessions().latest_hosted_turn(session_id)?
-                == Some(devworks_core::ports::storage::HostedTurnState::Unresolved)
-        {
-            return Ok(Some(NeedsReconciliation));
-        }
-        let partition = session_id.as_str();
-        if let Some(entry) = read.queue().partition_head(CONSUMER, partition)? {
-            return Ok(match entry.state {
-                QueueState::Ready => Some(Queued),
-                QueueState::Claimed => Some(Running),
-                QueueState::Reconciling => Some(NeedsReconciliation),
-                QueueState::Failed => Some(Unavailable),
-                _ => None,
-            });
-        }
-        let checkpoint = read.queue().checkpoint(CONSUMER, Some(partition))?;
-        if checkpoint == 0 {
-            return Ok(None);
-        }
-        let event = read
-            .history()
-            .page(
-                &EventFilter::Aggregate {
-                    kind: devworks_core::services::sessions::transcript::SESSION_AGGREGATE.into(),
-                    id: partition.into(),
-                },
-                checkpoint - 1,
-                1,
-            )?
-            .events
-            .into_iter()
-            .next();
-        let Some(event) = event.filter(|event| {
-            event.sequence == checkpoint && event.kind == "WorkspaceReplyRequested"
-        }) else {
-            return Ok(None);
-        };
-        let Some(entry) = read.queue().delivery(CONSUMER, &event.id)? else {
-            return Ok(None);
-        };
-        if entry.state == QueueState::Cancelled {
-            return Ok(Some(Cancelled));
-        }
-        let Some(operation) = entry.operation_id else {
-            return Ok(None);
-        };
-        let ended = read
-            .operations()
-            .operation(&operation)?
-            .filter(|op| op.capability == CAPABILITY)
-            .and_then(|op| op.attempts.into_iter().last());
-        Ok(ended.and_then(|attempt| {
-            attempt.observations.iter().rev().find_map(|value| {
-                [
-                    &value["replySettlement"],
-                    &value["reconciliation"]["evidence"],
-                ]
-                .into_iter()
-                .find(|settlement| settlement["kind"] == "WorkspaceReplyUnavailable")
-                .map(|settlement| {
-                    if settlement["detail"]
-                        .as_str()
-                        .is_some_and(|detail| detail.starts_with("Billing:"))
-                    {
-                        BillingLimit
-                    } else {
-                        Unavailable
-                    }
-                })
-            })
-        }))
+        let head = read.queue().partition_head(CONSUMER, session_id.as_str())?;
+        status_in(read, &session, head.as_ref())
     })
+}
+
+pub(crate) fn status_in(
+    read: &dyn ReadSnapshot,
+    session: &StoredSession,
+    head: Option<&QueueEntry>,
+) -> Result<Option<WorkspaceReplyStatus>, StorageError> {
+    use WorkspaceReplyStatus::*;
+    let session_id = &session.id;
+    if session.project_id.is_some()
+        && read.sessions().latest_hosted_turn(session_id)?
+            == Some(devworks_core::ports::storage::HostedTurnState::Unresolved)
+    {
+        return Ok(Some(NeedsReconciliation));
+    }
+    let partition = session_id.as_str();
+    if let Some(entry) = head {
+        return Ok(match entry.state {
+            QueueState::Ready => Some(Queued),
+            QueueState::Claimed => Some(Running),
+            QueueState::Reconciling => Some(NeedsReconciliation),
+            QueueState::Failed => Some(Unavailable),
+            _ => None,
+        });
+    }
+    let checkpoint = read.queue().checkpoint(CONSUMER, Some(partition))?;
+    if checkpoint == 0 {
+        return Ok(None);
+    }
+    let event = read
+        .history()
+        .page(
+            &EventFilter::Aggregate {
+                kind: devworks_core::services::sessions::transcript::SESSION_AGGREGATE.into(),
+                id: partition.into(),
+            },
+            checkpoint - 1,
+            1,
+        )?
+        .events
+        .into_iter()
+        .next();
+    let Some(event) = event
+        .filter(|event| event.sequence == checkpoint && event.kind == "WorkspaceReplyRequested")
+    else {
+        return Ok(None);
+    };
+    let Some(entry) = read.queue().delivery(CONSUMER, &event.id)? else {
+        return Ok(None);
+    };
+    if entry.state == QueueState::Cancelled {
+        return Ok(Some(Cancelled));
+    }
+    let Some(operation) = entry.operation_id else {
+        return Ok(None);
+    };
+    let ended = read
+        .operations()
+        .operation(&operation)?
+        .filter(|op| op.capability == CAPABILITY)
+        .and_then(|op| op.attempts.into_iter().last());
+    Ok(ended.and_then(|attempt| {
+        attempt.observations.iter().rev().find_map(|value| {
+            [
+                &value["replySettlement"],
+                &value["reconciliation"]["evidence"],
+            ]
+            .into_iter()
+            .find(|settlement| {
+                matches!(
+                    settlement["kind"].as_str(),
+                    Some("WorkspaceReplyUnavailable" | "WorkspaceReplyCancelled")
+                )
+            })
+            .map(|settlement| {
+                if settlement["kind"] == "WorkspaceReplyCancelled" {
+                    Cancelled
+                } else if settlement["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.starts_with("Billing:"))
+                {
+                    BillingLimit
+                } else {
+                    Unavailable
+                }
+            })
+        })
+    }))
 }
 
 #[derive(Default)]

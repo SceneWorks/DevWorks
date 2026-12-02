@@ -146,6 +146,9 @@ pub struct DesktopConfig {
     /// Inference-only streaming transport and explicit native model/space qualification.
     /// None composes the real native HTTP client; tests inject controlled streaming ports.
     pub providers: Option<devworks_engine::providers::driver::ProviderComposition>,
+    /// The hosted-agent port for network-free desktop integration tests.
+    #[cfg(feature = "test-support")]
+    pub hosted_agents_fixture: Option<Arc<dyn devworks_engine::hosted_agent::HostedAgentConnector>>,
     /// The interval of the connection service's background tick (device-code polling, flow
     /// expiry, periodic connection checks, secret reconciliation); `None` disables it.
     pub connection_tick: Option<Duration>,
@@ -209,6 +212,8 @@ impl DesktopConfig {
             secrets: None,
             http: None,
             providers: None,
+            #[cfg(feature = "test-support")]
+            hosted_agents_fixture: None,
             connection_tick: Some(CONNECTION_TICK),
             web: Arc::new(native_ports),
             indexing: IndexingConfig::default(),
@@ -519,6 +524,10 @@ async fn compose(
         .with_store(&*store),
     );
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
+    #[cfg(feature = "test-support")]
+    {
+        runtime_config.hosted_agents = config.hosted_agents_fixture.clone();
+    }
     runtime_config.managed_worker =
         crate::build_evaluation::bundled_managed_worker(config.running_image.clone());
     runtime_config.managed_profiles = Some(Arc::new(
@@ -2022,6 +2031,47 @@ impl Backend for DesktopBackend {
         )
         .map_err(|r| crate::repository_deletion::refusal_text(&r))
     }
+    fn hosted_chat_models(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        self.host
+            .runtime
+            .hosted_chat_models(&self.host.ctx, project)
+            .map_err(|e| e.to_string())
+    }
+    fn hosted_chat_history(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+        after: Option<&devworks_core::ports::storage::SessionPosition>,
+    ) -> Result<devworks_engine::hosted_agent::ChatPage, String> {
+        self.host
+            .runtime
+            .hosted_chat_history(&self.host.ctx, project, after)
+            .map_err(|e| e.to_string())
+    }
+    fn hosted_chat_state(
+        &self,
+        session: &Id,
+    ) -> Result<Option<devworks_engine::hosted_agent::ChatState>, String> {
+        self.host
+            .runtime
+            .hosted_chat_state(&self.host.ctx, session)
+            .map_err(|e| e.to_string())
+    }
+    fn stop_hosted_chat(
+        &self,
+        stop: &devworks_engine::hosted_agent::ChatStop,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Only the person using DevWorks can stop this reply.".into());
+        }
+        self.host
+            .runtime
+            .stop_hosted_chat(&self.host.ctx, stop)
+            .map_err(|e| e.to_string())
+    }
     fn workspace_reply_status(
         &self,
         session: &Id,
@@ -2040,6 +2090,16 @@ impl Backend for DesktopBackend {
             &crate::ops::session_get(self, session.as_str()),
         ))
         .map_err(|e| e.describe())?;
+        if record.root_id.is_none()
+            && record.project_id.is_some()
+            && let Some(preview) = self
+                .host
+                .runtime
+                .hosted_chat_preview(&self.host.ctx, session)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(preview);
+        }
         Ok(self.host.runtime.providers().and_then(|providers| {
             providers.text_preview(session).filter(|turn| {
                 turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()

@@ -852,6 +852,7 @@ impl SessionService {
             SessionScope::Workspace => "workspace".to_owned(),
             SessionScope::Root(p, r) => format!("project:{}:root:{}", p.0.as_str(), r.0.as_str()),
             SessionScope::One(id) => format!("session:{}", id.as_str()),
+            SessionScope::HostedChat(..) => unreachable!("hosted chat is a host-only scope"),
         };
         let closed_part = format!("{:?}", input.closed);
         let binding = CursorBinding::new(ctx, "sessions.list", &[&scope_part, &closed_part], 1);

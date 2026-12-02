@@ -377,7 +377,37 @@ pub trait Backend: Send + Sync {
     fn purge_client_freeze(&self, _project: &str, _frozen: bool) -> Result<(), String> {
         Err("Native project purge custody is unavailable".into())
     }
-    /// Reads the durable reply for the host-bound human's workspace conversation.
+    /// Offers, history and state for the host-bound human's project Chat.
+    fn hosted_chat_models(
+        &self,
+        _project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        Ok(Vec::new())
+    }
+    fn hosted_chat_history(
+        &self,
+        _project: &devworks_core::protocol::ProjectId,
+        _after: Option<&devworks_core::ports::storage::SessionPosition>,
+    ) -> Result<devworks_engine::hosted_agent::ChatPage, String> {
+        Ok(devworks_engine::hosted_agent::ChatPage {
+            sessions: Vec::new(),
+            next: None,
+        })
+    }
+    fn hosted_chat_state(
+        &self,
+        _session: &Id,
+    ) -> Result<Option<devworks_engine::hosted_agent::ChatState>, String> {
+        Ok(None)
+    }
+    fn stop_hosted_chat(
+        &self,
+        _stop: &devworks_engine::hosted_agent::ChatStop,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Hosted Chat is unavailable.".into())
+    }
+    /// Reads a durable reply for the host-bound human's conversation.
     fn workspace_reply_status(
         &self,
         _session: &Id,
@@ -717,6 +747,10 @@ pub enum TaskOutput {
     },
     /// The saved status of a workspace reply.
     WorkspaceReplyStatus(Option<devworks_engine::WorkspaceReplyStatus>),
+    HostedChatModels(Vec<devworks_core::protocol::records::HostedAgentSelection>),
+    HostedChatHistory(devworks_engine::hosted_agent::ChatPage),
+    HostedChatState(Option<devworks_engine::hosted_agent::ChatState>),
+    HostedChatStopRequested,
     CurrentSummary(Box<crate::chat::current::Summary>),
     /// An authorized, volatile provider response snapshot.
     TextPreview(Option<devworks_engine::providers::live::LiveTurn>),

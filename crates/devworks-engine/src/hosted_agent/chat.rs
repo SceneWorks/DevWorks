@@ -2,7 +2,9 @@
 use super::*;
 use crate::dispatch::EffectResult;
 use devworks_core::context::HostIngress;
-use devworks_core::ports::storage::{Cancellation, NewPrincipalBinding, OperationRecord, Wake};
+use devworks_core::ports::storage::{
+    Cancellation, NewPrincipalBinding, OperationRecord, QueueRead, Wake,
+};
 use devworks_core::protocol::provider::{TranscriptBody, UserContent};
 use devworks_core::protocol::{Counter, OperationId, Revision};
 use devworks_core::services::sessions::workspace_reply::ReplyIntent;
@@ -22,9 +24,10 @@ pub(crate) async fn recover_chat(
     Ok(match state {
         None => EffectResult::NotApplied("No hosted prompt was admitted.".into()),
         Some(HostedTurnState::Completed) => EffectResult::Completed(completed(intent)),
-        Some(HostedTurnState::Refused | HostedTurnState::Interrupted) => EffectResult::Completed(
-            unavailable("The hosted turn ended without a completed reply."),
-        ),
+        Some(HostedTurnState::Refused) => EffectResult::Completed(unavailable(
+            "The hosted turn ended without a completed reply.",
+        )),
+        Some(HostedTurnState::Interrupted) => EffectResult::Completed(cancelled()),
         Some(HostedTurnState::Started | HostedTurnState::Unresolved) => EffectResult::Unknown(
             "The hosted turn needs reconciliation before another prompt.".into(),
         ),
@@ -35,6 +38,22 @@ fn completed(intent: &ReplyIntent) -> serde_json::Value {
 }
 fn unavailable(detail: &str) -> serde_json::Value {
     serde_json::json!({"kind":"WorkspaceReplyUnavailable","detail":detail})
+}
+fn cancelled() -> serde_json::Value {
+    serde_json::json!({"kind":"WorkspaceReplyCancelled"})
+}
+
+pub(crate) fn stop_requested(
+    queue: &dyn QueueRead,
+    session: &Id,
+    turn: &Id,
+) -> Result<bool, StorageError> {
+    use devworks_core::services::sessions::workspace_reply::CONSUMER;
+    Ok(queue
+        .partition_head(CONSUMER, session.as_str())?
+        .is_some_and(|entry| {
+            entry.operation_id.as_ref().is_some_and(|op| &op.0 == turn) && entry.cancel_requested
+        }))
 }
 
 pub(crate) async fn chat(
@@ -80,13 +99,16 @@ pub(crate) async fn chat(
         .latest_attempt()
         .ok_or(StorageError::ScopeDenied)?
         .attempt_no;
-    let (prepared, prompt) = store::write(engine.store(), WriteOptions::host_state(), move |tx| {
+    let prepared = store::write(engine.store(), WriteOptions::host_state(), move |tx| {
         crate::background_turn::dispatching_attempt(
             tx,
             &OperationId(live.turn.clone()),
             attempt,
             "workspace_reply",
         )?;
+        if stop_requested(tx.queue(), &input.session_id, &live.turn)? {
+            return Ok(None);
+        }
         let session = tx
             .sessions()
             .session(&input.session_id)?
@@ -147,9 +169,14 @@ pub(crate) async fn chat(
             .map_err(|_| StorageError::ScopeDenied)?;
         }
         let prepared = begin(tx, &live, connector.as_ref(), HostedAgentPurpose::Chat)?;
-        Ok((prepared, prompt.join("\n")))
+        Ok(Some((prepared, prompt.join("\n"))))
     })
     .await?;
+    let Some((prepared, prompt)) = prepared else {
+        return Ok(EffectResult::NotApplied(
+            "The reply was stopped before admission.".into(),
+        ));
+    };
     let (tx, rx) = watch::channel(stopping.is_cancelled());
     let wake = Wake::new();
     stopping.wake_on_cancel(&wake);
@@ -158,6 +185,7 @@ pub(crate) async fn chat(
         tx.send_replace(true);
     }
     let mut changes = engine.commit_changes();
+    let operation_id = owner.turn.clone();
     let mut turn = Box::pin(drive(engine, owner, prepared, prompt, rx));
     let end = loop {
         tokio::select! {
@@ -167,8 +195,10 @@ pub(crate) async fn chat(
             }
             change = changes.changed(), if !*tx.borrow() => {
                 let id = intent.session_id.clone();
+                let operation = operation_id.clone();
                 let closed = change.is_err() || store::read(engine.store(), move |read| {
-                    Ok(read.sessions().session(&id)?.is_none_or(|session| session.closed()))
+                    Ok(read.sessions().session(&id)?.is_none_or(|session| session.closed())
+                        || stop_requested(read.queue(), &id, &operation)?)
                 }).await.unwrap_or(true);
                 if closed {
                     tx.send_replace(true);
@@ -178,9 +208,8 @@ pub(crate) async fn chat(
     };
     Ok(match end {
         HostedTurnEnd::Completed(_) => EffectResult::Completed(completed(intent)),
-        HostedTurnEnd::Refused(detail) | HostedTurnEnd::Interrupted(detail) => {
-            EffectResult::Completed(unavailable(&detail))
-        }
+        HostedTurnEnd::Refused(detail) => EffectResult::Completed(unavailable(&detail)),
+        HostedTurnEnd::Interrupted(_) => EffectResult::Completed(cancelled()),
         HostedTurnEnd::Unresolved(detail) => EffectResult::Unknown(detail),
     })
 }

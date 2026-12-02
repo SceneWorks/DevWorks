@@ -228,6 +228,8 @@ pub enum SessionScope {
     All,
     /// Sessions of one project.
     Project(ProjectId),
+    /// Hosted conversations created by one human in a project.
+    HostedChat(ProjectId, ActorId),
     /// Sessions of one work root in a project.
     Root(ProjectId, RootId),
     /// One session, used when an agent has no work root.
