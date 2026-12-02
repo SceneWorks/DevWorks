@@ -769,7 +769,11 @@ impl SessionService {
                 .into());
             }
             if matches!(selection, HostedAgentSelection::Antigravity { .. })
-                && tx.sessions().hosted_native_session(&session.id)?.is_some()
+                && let Some(retained) = tx.sessions().hosted_native_session(&session.id)?
+                && !self
+                    .hosted
+                    .as_deref()
+                    .is_some_and(|catalog| catalog.can_continue(project, &session.id, &retained))
             {
                 return Err(Refusal::new(
                     DomainErrorCode::UnsupportedCapability,

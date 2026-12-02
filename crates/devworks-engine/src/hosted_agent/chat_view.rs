@@ -152,23 +152,28 @@ impl Runtime {
                 .projects()
                 .project(project)?
                 .is_some_and(|p| p.lifecycle == ACTIVE);
-            let fresh_session_required =
-                matches!(selection, HostedAgentSelection::Antigravity { .. })
-                    && read
-                        .sessions()
-                        .hosted_native_session(&session.id)?
-                        .is_some();
+            let head = read.queue().partition_head(CONSUMER, id.as_str())?;
+            let catalog = self.turn_engine().hosted_agents.as_deref();
+            let fresh_session_required = !head.as_ref().is_some_and(reply_outstanding)
+                && matches!(selection, HostedAgentSelection::Antigravity { .. })
+                && read
+                    .sessions()
+                    .hosted_native_session(&session.id)?
+                    .is_some_and(|retained| {
+                        !catalog.is_some_and(|connector| {
+                            connector.can_continue(project, &session.id, &retained)
+                        })
+                    });
             let available = active
                 && !session.closed()
                 && !fresh_session_required
                 && require_offer(
-                    self.turn_engine().hosted_agents.as_deref().map(|h| h as _),
+                    catalog.map(|connector| connector as _),
                     project,
                     HostedAgentPurpose::Chat,
                     &selection,
                 )
                 .is_ok();
-            let head = read.queue().partition_head(CONSUMER, id.as_str())?;
             let stop_requested = head
                 .as_ref()
                 .is_some_and(|entry| entry.cancel_requested && reply_outstanding(entry));
