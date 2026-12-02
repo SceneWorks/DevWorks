@@ -57,7 +57,9 @@ impl HostedAgentConnector for ChatScript {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> HostedTurnFuture {
         assert_eq!(self.project.lock().unwrap().as_ref(), ctx.project_id());
-        let HostedAgentSelection::ClaudeCode { model } = &turn.selection;
+        let HostedAgentSelection::ClaudeCode { model } = &turn.selection else {
+            panic!("unexpected hosted provider in scripted Chat fixture");
+        };
         assert_eq!(model.as_str(), "chat-fixture");
         let number = {
             let mut calls = self.calls.lock().unwrap();
