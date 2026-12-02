@@ -285,11 +285,11 @@ impl ScopedAntigravityLaunch {
                 LaunchRefusal::Spawn(ProcessError::EnforcementUnavailable(_)) => {
                     RuntimeFault::UnsupportedConfinement
                 }
-                LaunchRefusal::Spawn(ProcessError::Ownership(_)) | LaunchRefusal::Storage(_) => {
-                    RuntimeFault::StopUnverified {
-                        cause: Some(Box::new(RuntimeFault::LaunchRefused)),
-                    }
-                }
+                LaunchRefusal::Spawn(ProcessError::Ownership(_))
+                | LaunchRefusal::Storage(_)
+                | LaunchRefusal::LateStopUnverified(_) => RuntimeFault::StopUnverified {
+                    cause: Some(Box::new(RuntimeFault::LaunchRefused)),
+                },
                 _ => RuntimeFault::LaunchRefused,
             })?;
         let stdio = OwnedStdio::new(supervisor, process);

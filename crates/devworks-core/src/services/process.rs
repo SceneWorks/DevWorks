@@ -106,6 +106,8 @@ pub enum LaunchRefusal {
     /// The invocation's project is archived or deleted: it allocates no work (nothing was
     /// started).
     ProjectClosed,
+    /// Project authority changed after spawning and process cleanup is unresolved.
+    LateStopUnverified(Id),
     /// The native spawn failed (recorded `Failed`).
     Spawn(ProcessError),
     Storage(StorageError),
@@ -651,7 +653,10 @@ impl ProcessSupervisor {
                     });
                     let open = matches!(fence, Ok(Fence::Open(e)) if e == epoch);
                     if !open {
-                        let _ = self.cancel(&owned, Duration::ZERO, LATE_LAUNCH_STOP_BOUND);
+                        let stop = self.cancel(&owned, Duration::ZERO, LATE_LAUNCH_STOP_BOUND);
+                        if !matches!(stop, Ok(StopOutcome::Reaped { .. })) {
+                            return Err(LaunchRefusal::LateStopUnverified(owned.id));
+                        }
                         return Err(match fence {
                             Err(e) => LaunchRefusal::Storage(e),
                             Ok(_) => LaunchRefusal::ProjectClosed,

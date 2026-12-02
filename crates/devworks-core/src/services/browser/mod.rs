@@ -972,9 +972,21 @@ impl BrowserService {
                 self.forget(id);
                 return failed(DomainErrorCode::Conflict, "archived_project", &why);
             }
+            Err(LaunchRefusal::LateStopUnverified(process)) => {
+                let why = "the project closed during browser startup and process cleanup remains unverified";
+                let _ = self.update(id, move |session| {
+                    session.process_id = Some(process);
+                    Some(("BrowserProcessUncertain", json!({})))
+                });
+                self.fail_session(id, why, BrowserPhase::Uncertain);
+                drop(guard);
+                return failed(DomainErrorCode::ExternalFailure, ASSET, why);
+            }
             Err(r) => {
                 let why = match r {
-                    LaunchRefusal::ProjectClosed => unreachable!("handled above"),
+                    LaunchRefusal::ProjectClosed | LaunchRefusal::LateStopUnverified(_) => {
+                        unreachable!("handled above")
+                    }
                     LaunchRefusal::Blocked(_) => {
                         "the launch was blocked by the process preflight".to_owned()
                     }

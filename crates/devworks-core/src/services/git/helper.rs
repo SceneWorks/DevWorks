@@ -300,6 +300,9 @@ impl SupervisedHelpers {
             .map_err(|r| match r {
                 LaunchRefusal::Spawn(e) => HelperFault::Spawn(e.to_string()),
                 LaunchRefusal::Storage(e) => HelperFault::Storage(e.to_string()),
+                LaunchRefusal::LateStopUnverified(process) => HelperFault::Uncertain(format!(
+                    "could not verify stop of process {process} after project closure"
+                )),
                 LaunchRefusal::ProjectClosed => {
                     HelperFault::Refused("project closed to work".into())
                 }
