@@ -1090,7 +1090,7 @@ macro_rules! session_reads {
             }
             fn hosted_session_has_history(&self, session: &Id) -> Result<bool, StorageError> {
                 db(self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM hosted_agent_turns WHERE session_id=?1 AND state IN ('Completed','Interrupted'))",
+                    "SELECT EXISTS(SELECT 1 FROM hosted_agent_turns WHERE session_id=?1 AND state='Completed')",
                     [session.as_str()], |row| row.get(0),
                 ))
             }

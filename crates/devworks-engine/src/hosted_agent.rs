@@ -287,6 +287,23 @@ async fn drive(
     let end = connector.run(owner.ctx.clone(), turn, stop).await;
     let controls = engine.runs().service().clone();
     let result = store::write(engine.store(), WriteOptions::observed(), move |tx| {
+        // A verified stop proves process settlement, but does not establish that the CLI
+        // created resumable history. Keep an ambiguous first prompt on hold until reconciled.
+        let end = if owner.admission.is_none()
+            && matches!(&end, HostedTurnEnd::Interrupted(_))
+            && !tx.sessions().hosted_session_has_history(owner.session())?
+        {
+            tx.sessions().append_hosted_event(
+                owner.session(),
+                &owner.turn,
+                &serde_json::json!({"NativeStopVerified": true}),
+            )?;
+            HostedTurnEnd::Unresolved(
+                "The process stopped before native session history could be confirmed.".into(),
+            )
+        } else {
+            end
+        };
         let session = match owner.current(tx) {
             Ok(session) => session,
             Err(StorageError::ScopeDenied) => {

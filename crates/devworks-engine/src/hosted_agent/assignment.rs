@@ -59,13 +59,23 @@ pub(crate) async fn child(
     stop: watch::Receiver<bool>,
 ) -> Result<Option<LaunchEnd>, StorageError> {
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?.clone();
-    if !store::read(engine.store(), move |read| {
-        Ok(read.sessions().hosted_agent(&session)?.is_some())
+    let root = agent.root_id.clone();
+    let assignment = agent.assignment_id.clone();
+    let scope = store::read(engine.store(), move |read| {
+        if read.sessions().hosted_agent(&session)?.is_none() {
+            return Ok(None);
+        }
+        let control = devworks_core::services::runs::control_of(read.runs(), &root)?;
+        let current = read
+            .runs()
+            .assignment(&assignment)?
+            .ok_or(StorageError::ScopeDenied)?;
+        Ok(Some((control, current.revision)))
     })
-    .await?
-    {
+    .await?;
+    let Some((prompt_control, assignment_revision)) = scope else {
         return Ok(None);
-    }
+    };
     let Some(connector) = engine.hosted_agents.clone() else {
         return Ok(Some(LaunchEnd::Failed(ActivationFailure::Deterministic(
             "Hosted agent is unavailable for this assignment.".into(),
@@ -109,6 +119,19 @@ pub(crate) async fn child(
         let admission = controls
             .begin_dispatch(tx, &request)?
             .map_err(|f| invalid(&format!("Hosted assignment dispatch fenced: {f:?}")))?;
+        // The brief, task list, and role were frozen when the assignment was created. Redirects
+        // are read while rendering. A concurrent redirect, stop, plan adoption, or assignment
+        // replacement invalidates that render even if the replacement is itself eligible.
+        if admission.instruction_revision != prompt_control.instruction_revision
+            || admission.generation != prompt_control.generation
+            || admission.stop_epoch != prompt_control.stop_epoch
+            || tx
+                .runs()
+                .assignment(context.assignment_id().ok_or(StorageError::ScopeDenied)?)?
+                .is_none_or(|assignment| assignment.revision != assignment_revision)
+        {
+            return Err(invalid("Hosted assignment inputs changed before dispatch."));
+        }
         // A replacement activation cannot repeat an earlier effect under a fresh logical key.
         let turn = context
             .assignment_id()

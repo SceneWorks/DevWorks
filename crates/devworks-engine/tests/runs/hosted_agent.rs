@@ -18,6 +18,7 @@ struct Call {
 struct ScriptedAgent {
     calls: Mutex<Vec<Call>>,
     lose_process: bool,
+    interrupt_before_prompt: bool,
 }
 impl HostedAgentCatalog for ScriptedAgent {
     fn offers(&self, project: &ProjectId, _: HostedAgentPurpose) -> Vec<HostedAgentSelection> {
@@ -46,7 +47,11 @@ impl HostedAgentConnector for ScriptedAgent {
             prompt: turn.prompt,
         });
         let lose_process = self.lose_process;
+        let interrupt_before_prompt = self.interrupt_before_prompt;
         Box::pin(async move {
+            if interrupt_before_prompt {
+                return HostedTurnEnd::Interrupted("Verified stop before prompt admission.".into());
+            }
             turn.events
                 .record(HostedEvent::TextDelta("Scoped reply".into()))
                 .await
@@ -104,16 +109,37 @@ fn hosted_agent_project_chat_uses_saved_inputs_and_resumes_without_duplicate_dis
             assert_eq!(calls[0].prompt, "First question");
             assert_eq!(calls[1].prompt, "Second question");
         }
+        // The normal desktop human ingress has no explicit project lineage. The exact
+        // recorded session still owns its reply operations, attempts, and native evidence.
+        let project_a = ProjectId(id("project-a"));
+        let project_b = ProjectId(id("project-b"));
+        let plan = read(&*f.store, |r| r.projects().purge_planning(&project_a)).unwrap();
+        let other = read(&*f.store, |r| r.projects().purge_planning(&project_b)).unwrap();
+        for table in ["hosted_agent_turns", "hosted_agent_events", "operations", "operation_attempts"] {
+            let owned: Vec<_> = plan.rows.iter().filter(|r| r.table == table && r.action == devworks_core::ports::storage::ProjectPurgeRowAction::Delete).collect();
+            assert_eq!(owned.len(), 2, "project A's {table}");
+            assert!(other.rows.iter().all(|r| r.table != table || !owned.iter().any(|owner| owner.key_digest == r.key_digest)), "project B acquired {table}");
+        }
         app.shutdown().await;
     });
 }
 
 #[test]
 fn hosted_agent_unknown_process_outcome_preserves_evidence_and_blocks_another_prompt() {
+    verify_first_turn_hold(true);
+}
+
+#[test]
+fn hosted_agent_first_interruption_does_not_establish_native_resume_history() {
+    verify_first_turn_hold(false);
+}
+
+fn verify_first_turn_hold(process_lost: bool) {
     let _case = native_runtime_case();
     let f = Fx::new();
     let agent = Arc::new(ScriptedAgent {
-        lose_process: true,
+        lose_process: process_lost,
+        interrupt_before_prompt: !process_lost,
         ..Default::default()
     });
     let mut ports =
@@ -143,6 +169,14 @@ fn hosted_agent_unknown_process_outcome_preserves_evidence_and_blocks_another_pr
             })
             .unwrap();
         assert_eq!(evidence, ("Unresolved".into(), 1));
+        assert!(!read(&*f.store, |r| r.sessions().hosted_session_has_history(&session)));
+        let event: String = db.query_row("SELECT event_json FROM hosted_agent_events WHERE session_id=?1", [session.as_str()], |row| row.get(0)).unwrap();
+        let event: Value = serde_json::from_str(&event).unwrap();
+        if process_lost {
+            assert_eq!(event["TextDelta"], "Scoped reply");
+        } else {
+            assert_eq!(event["NativeStopVerified"], true);
+        }
         assert_eq!(agent.calls.lock().unwrap().len(), 1);
         app.shutdown().await;
     });
