@@ -641,16 +641,18 @@ fn bridge_child_uses_the_test_desktop_image() {
 #[test]
 fn cli_bridge_leaves_a_missing_profile_untouched() {
     let root = common::Root::new("no-running-desktop");
-    let absent = root.0.join("absent-profile");
+    let profile_name = "--devworks-build-trial-worker-profile";
+    let absent = root.0.join(profile_name);
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_devworks-desktop"))
+        .current_dir(&root.0)
         .arg("mcp")
         .arg("--data-dir")
-        .arg(&absent)
+        .arg(profile_name)
         .env("DEVWORKS_MCP_TOKEN", "unregistered-test-client")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(!status.status.success());
+    assert_eq!(status.status.code(), Some(1), "{status:?}");
     assert!(status.stdout.is_empty());
     assert!(!absent.exists());
 }

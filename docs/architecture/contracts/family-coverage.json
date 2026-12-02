@@ -26,7 +26,14 @@
       "get_service_clusters",
       "graph_cluster",
       "repository_report"
-    ]
+    ],
+    "evaluationEvidence": {
+      "verifiedCompositionCommit": "27d50e5e5ef09fce5d406367ea67a54ec96216fa",
+      "verifiedCompositionTree": "036cf6013ce837d2a65dc33781a8986518e45f5d",
+      "featureSourceCommit": "50e313a09085638b8968628530f0d4e8787f0ef1",
+      "baseSourceCommit": "bd9c5d27935f40de25b1f86cdf1ddd9bbd4f5a7b",
+      "verification": "Booted the integrated native macOS arm64 desktop with disposable SQLite. Checked registration for all 21 evaluation operations and every mode. Captured selected tool names for bound project worker, feature coordinator and workspace coordinator roles. Mode visibility and permission to apply a command are separate."
+    }
   },
   "families": [
     {

@@ -106,6 +106,21 @@ fn arg(name: &str) -> Option<String> {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(any(unix, windows))]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
+        let data_root = arg("--data-dir")
+            .map(PathBuf::from)
+            .or_else(default_data_root);
+        let result = data_root
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("no DevWorks data root is configured"))
+            .and_then(devworks_desktop::run_mcp_bridge);
+        if let Err(error) = result {
+            eprintln!("devworks mcp: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     use devworks_engine::trials::worker;
     let mut args = std::env::args_os().skip(1);
     if std::env::args_os().skip(1).any(|arg| {
@@ -121,21 +136,6 @@ fn main() -> eframe::Result {
         if let Err(reason) = worker::run(std::io::stdin().lock(), std::io::stdout().lock()) {
             eprintln!("devworks: {reason}");
             std::process::exit(2);
-        }
-        return Ok(());
-    }
-    #[cfg(any(unix, windows))]
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
-        let data_root = arg("--data-dir")
-            .map(PathBuf::from)
-            .or_else(default_data_root);
-        let result = data_root
-            .as_deref()
-            .ok_or_else(|| std::io::Error::other("no DevWorks data root is configured"))
-            .and_then(devworks_desktop::run_mcp_bridge);
-        if let Err(error) = result {
-            eprintln!("devworks mcp: {error}");
-            std::process::exit(1);
         }
         return Ok(());
     }
