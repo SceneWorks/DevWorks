@@ -361,7 +361,6 @@ fn live_devworks_chat_approves_denies_and_stops_antigravity() {
             app.stop_hosted_chat(person, &snapshot.stop.expect("exact active native reply"))
                 .unwrap();
         }
-        fixture.process_reaped(&proposal);
         if action == Some("Approve") {
             assert_eq!(fs::read_to_string(&target).unwrap(), marker);
             until("streamed and retained Antigravity chat reply", || {
@@ -376,17 +375,65 @@ fn live_devworks_chat_approves_denies_and_stops_antigravity() {
                         }))
                 })
             });
+            let revision = fixture
+                .read(|read| read.sessions().session(&session_id))
+                .unwrap()
+                .revision;
+            const SECOND: &str = "DW551_DEVWORKS_SECOND";
+            let title = "qualification-second.txt";
+            fixture.command("sessions.append_message", json!({"protocol":PROTOCOL,"schemaRevision":33,
+                "requestKey":"message-continue", "sessionId":session_id,"expectedSessionRevision":revision.to_string(),
+                "content":[{"kind":"Text","text":format!("Use the write_file tool to create {title} with exact content {SECOND}. Wait for client approval. Reply DW551_SECOND_FINISHED.")}]}));
+            let second = fixture.pending(SECOND);
+            assert_eq!(
+                second.target_id, proposal.target_id,
+                "the same owned ACP process continued Chat"
+            );
+            assert_ne!(
+                second.id, proposal.id,
+                "a new turn has a distinct approval receipt"
+            );
+            applied(fixture.decision(&second, "Approve", "decision-continue"));
+            until("second DevWorks Chat reply persisted", || {
+                fixture.read(|read| {
+                    Ok(read
+                        .sessions()
+                        .entries(&session_id, 0, 40)?
+                        .into_iter()
+                        .find(|entry| {
+                            entry.body["visibleText"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("DW551_SECOND_FINISHED"))
+                        }))
+                })
+            });
+            assert_eq!(
+                fs::read_to_string(fixture.chat_worktree.join(title)).unwrap(),
+                SECOND
+            );
         } else {
+            if action.is_some() {
+                until("exact denied Chat permission settled", || {
+                    fixture.read(|read| {
+                        Ok(read
+                            .sessions()
+                            .recent_hosted_activity(&session_id)?
+                            .into_iter()
+                            .find(|item| item.to_string().contains("Denied")))
+                    })
+                });
+            }
             assert!(!target.exists(), "denied or stopped file effect occurred");
         }
         if action.is_none() {
+            fixture.process_reaped(&proposal);
             let late = fixture.decision(&proposal, "Approve", "late-after-exact-stop");
             assert!(matches!(late, CommandReply::Recorded { receipt, .. }
                 if matches!(receipt.decision, DomainDecision::Refused { .. })));
             assert!(!target.exists(), "late decision escaped the Stop fence");
         }
         println!(
-            "Live DevWorks Chat {case}: paid native ACP, exact proposal, file effect checked, owned process reaped"
+            "Live DevWorks Chat {case}: paid native ACP, exact proposal, checked worktree effect"
         );
     }
     assert_eq!(
