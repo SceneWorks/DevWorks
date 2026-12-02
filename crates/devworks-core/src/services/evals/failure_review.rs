@@ -318,9 +318,14 @@ pub fn record_assessment(
             body: json!(review),
             calibration: None,
         })?;
-        let scope = ConfigScope::Project(project.clone());
-        let key = format!("eval.failure.assessment.{}", sample.fingerprint.as_str());
-        let current = tx.configuration().current(&scope, &key)?;
+    }
+    let scope = ConfigScope::Project(project.clone());
+    let key = format!("eval.failure.assessment.{}", sample.fingerprint.as_str());
+    let current = tx.configuration().current(&scope, &key)?;
+    let active = current
+        .as_ref()
+        .and_then(|record| record.body["review"].as_str());
+    if active != Some(review.id.as_str()) {
         tx.configuration().append_revision(
             &scope,
             &key,

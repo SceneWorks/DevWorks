@@ -275,9 +275,31 @@ fn monitor_drafts_two_scoped_knowledge_proposals_only_for_confirmed_distinct_fai
             let selection=FailureSelection{source:WorkSource::Session{session_id:id(name)},report:report.id,
                 check:id("check"),step:Some(EvalStepSource{session_id:id(name),sequence:bounded(1),entry_id:id(&format!("entry-{name}")),kind:BoundedText("UserMessage".into())})};
             let sample=app.evals().inspect_failing_instance(&ctx,project.clone(),subject().subject,selection.clone()).await.unwrap();
-            reviews.push(app.evals().review_failing_instance(&ctx,project.clone(),subject().subject,selection,sample.fingerprint,
-                if name=="after-2"{Assessment::GraderDefect}else{Assessment::ObservedBehavior},
-                "I inspected the exact recorded message against the check and expected greeting.".into()).await.unwrap().id);
+            let review = |assessment| app.evals().review_failing_instance(
+                &ctx, project.clone(), subject().subject, selection.clone(), sample.fingerprint.clone(),
+                assessment, "I inspected the exact recorded message against the check and expected greeting.".into(),
+            );
+            let first = review(if name == "after-2" { Assessment::GraderDefect } else { Assessment::ObservedBehavior }).await.unwrap();
+            if name == "after-0" {
+                let active = || read(&*store, |read| {
+                    read.configuration().current(
+                        &ConfigScope::Project(project.clone()),
+                        &format!("eval.failure.assessment.{}", sample.fingerprint.as_str()),
+                    ).map(Option::unwrap)
+                });
+                let original = active();
+                let defect = review(Assessment::GraderDefect).await.unwrap();
+                let replaced = active();
+                assert_eq!(replaced.body["review"], json!(defect.id));
+                assert!(replaced.revision > original.revision);
+                assert_eq!(review(Assessment::ObservedBehavior).await.unwrap().id, first.id);
+                let reactivated = active();
+                assert_eq!(reactivated.body["review"], json!(first.id));
+                assert!(reactivated.revision > replaced.revision);
+                assert_eq!(review(Assessment::ObservedBehavior).await.unwrap().id, first.id);
+                assert_eq!(active().revision, reactivated.revision);
+            }
+            reviews.push(first.id);
         }
         let make=|ids:Vec<Id>|ImprovementDrafts{
             project:project.clone(),reviews:ids,
