@@ -3,6 +3,7 @@ use devworks_core::{
     protocol::{Id, provider::ArtifactRef},
 };
 use serde_json::json;
+use std::collections::BTreeSet;
 
 fn id(s: &str) -> Id {
     Id::new(s).unwrap()
@@ -13,7 +14,7 @@ fn id(s: &str) -> Id {
 pub(super) fn approved_suite(
     store: &dyn ApplicationStore,
     subject: devworks_core::protocol::records::EvalSubjectRef,
-    cases: &[devworks_engine::trials::FrozenTrial],
+    cases: &[(&devworks_engine::trials::FrozenTrial, &str)],
     share_with_build_workers: bool,
     publish: impl Fn(&[u8]) -> ArtifactRef,
 ) -> devworks_core::services::evals::measurement::ResolvedSuite {
@@ -22,31 +23,48 @@ pub(super) fn approved_suite(
         evals::{comparison::*, measurement},
         instructions::suite,
     };
-    let c = id("completion");
-    let definition=suite::Definition{measures:vec![subject],checks:vec![serde_json::from_value(json!({"id":"completion","ruleRef":"development fixture","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"public"}})).unwrap()]};
+    let checks: BTreeSet<_> = cases.iter().map(|(_, check)| *check).collect();
+    let definition = suite::Definition {
+        measures: vec![subject],
+        checks: checks.iter().map(|check| {
+            serde_json::from_value(json!({"id":check,"ruleRef":"development fixture","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"public"}})).unwrap()
+        }).collect(),
+    };
     let cases: Vec<_> = cases
         .iter()
+        .copied()
         .enumerate()
-        .map(|(index, case)| (format!("cases/disposable-{index}.json"), case))
+        .map(|(index, (case, check))| (format!("cases/disposable-{index}.json"), case, check))
         .collect();
     let criteria = measurement::SuiteCriteria {
-        target_metric: c.clone(),
-        metrics: vec![MetricDefinition {
-            check_id: c,
-            source: MetricSource::RecordedCheck,
-            direction: MetricDirection::HigherIsBetter,
-            method: MetricMethod::DifferenceInMeanRunPassRates,
-            uncertainty: UncertaintyMethod::Hoeffding,
-            confidence: Probability::new(0.95).unwrap(),
-            minimum_effect: Probability::new(0.1).unwrap(),
-            minimum_sample: 2,
-            minimum_coverage: Probability::new(1.).unwrap(),
-            provisional: false,
-            require_held_out_cases: false,
-        }],
+        target_metric: id("completion"),
+        metrics: checks
+            .iter()
+            .map(|check| MetricDefinition {
+                check_id: id(check),
+                source: MetricSource::RecordedCheck,
+                direction: MetricDirection::HigherIsBetter,
+                method: MetricMethod::DifferenceInMeanRunPassRates,
+                uncertainty: UncertaintyMethod::Hoeffding,
+                confidence: Probability::new(0.95).unwrap(),
+                minimum_effect: Probability::new(0.1).unwrap(),
+                minimum_sample: 2,
+                minimum_coverage: Probability::new(
+                    cases
+                        .iter()
+                        .filter(|(_, _, approved)| approved == check)
+                        .count() as f64
+                        / cases.len() as f64,
+                )
+                .unwrap(),
+                provisional: false,
+                require_held_out_cases: false,
+            })
+            .collect(),
         case_projects: cases
             .iter()
-            .map(|(path, case)| {
+            .map(|(path, case, check)| {
+                let check = id(check);
                 (
                     path.clone(),
                     measurement::SuiteCaseProject {
@@ -55,14 +73,21 @@ pub(super) fn approved_suite(
                         case_identity: case.case_identity(),
                         snapshot: Some(case.identity().to_owned().try_into().unwrap()),
                         fixture: Some(case.fixture_digest()),
-                        check_id: Some(id("completion")),
-                        scorer_digest: Some(case.measurement_digest(&id("completion"))),
+                        scorer_digest: Some(case.measurement_digest(&check)),
+                        check_id: Some(check),
                     },
                 )
             })
             .collect(),
     };
-    let docs = "# Build evaluation\n## What it measures\nA disposable task.\n## Graders\n### completion\nChecks: final response.\nCannot check: broader performance.\n## How to run\nRun both arms.\n## Reading results\nCompare the receipts.\n";
+    let mut docs =
+        "# Build evaluation\n## What it measures\nA disposable task.\n## Graders\n".to_owned();
+    for check in checks {
+        docs.push_str(&format!(
+            "### {check}\nChecks: final response.\nCannot check: broader performance.\n"
+        ));
+    }
+    docs.push_str("## How to run\nRun both arms.\n## Reading results\nCompare the receipts.\n");
     let mut files = vec![
         ("suite.json".into(), suite::definition_bytes(&definition)),
         (
@@ -73,13 +98,13 @@ pub(super) fn approved_suite(
     files.extend(
         cases
             .into_iter()
-            .map(|(path, case)| (path, serde_json::to_vec(case.private_snapshot()).unwrap())),
+            .map(|(path, case, _)| (path, serde_json::to_vec(case.private_snapshot()).unwrap())),
     );
     let borrowed: Vec<_> = files
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    let parsed = suite::parse(docs, &borrowed).unwrap();
+    let parsed = suite::parse(&docs, &borrowed).unwrap();
     let source = publish(docs.as_bytes());
     let mut resources = vec![];
     let mut digests = vec![];

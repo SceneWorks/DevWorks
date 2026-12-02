@@ -180,8 +180,9 @@ def main():
                 wait_for(app, entered, f"evaluation field {index + 1} received its exact value", 10)
             activate(name("Run paired evaluation"))
             name("completion (target) · inconclusive", 160)
+            name("file-name · inconclusive")
             for arm in ["Baseline", "Candidate"]:
-                wait_for(app, lambda nodes: any(n.get_name() == arm + " · 2 runs · 2 of 2 eligible observations graded"
+                wait_for(app, lambda nodes: any(n.get_name() == arm + " · 4 runs · 2 of 4 eligible observations graded"
                                                 for n in nodes), arm + " coverage")
         elif mode == "replacement":
             click(name("Review update"))

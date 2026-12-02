@@ -55,18 +55,25 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
     );
     let store = host.runtime().store().as_ref();
     let case = devworks_engine::trials::build::public_case().unwrap();
-    let mut second = case.private_snapshot().clone();
-    second.source = "devworks-public-filename-v2".into();
-    second.task = "Report the name of the single file in this fixture.".into();
-    *second.files.get_mut("example.txt").unwrap() = "A different public fixture.\n".into();
-    let second = devworks_engine::trials::FrozenTrial::freeze(second).unwrap();
-    build_suite::approved_suite(
+    let variant = |index| {
+        let mut snapshot = case.private_snapshot().clone();
+        snapshot.source = format!("devworks-public-filename-v{index}");
+        snapshot.task = "Report the name of the single file in this fixture.".into();
+        *snapshot.files.get_mut("example.txt").unwrap() = format!("Public fixture {index}.\n");
+        devworks_engine::trials::FrozenTrial::freeze(snapshot).unwrap()
+    };
+    let approved = build_suite::approved_suite(
         store,
         EvalSubjectRef {
             kind: EvalSubjectKind::Build,
             name: BoundedText("DevWorks".into()),
         },
-        &[case, second],
+        &[
+            (&case, "completion"),
+            (&variant(2), "completion"),
+            (&variant(3), "file-name"),
+            (&variant(4), "file-name"),
+        ],
         true,
         |bytes| {
             host.runtime()
@@ -91,6 +98,17 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
                 .unwrap()
                 .0
         },
+    );
+    assert_eq!(approved.target_metric.as_str(), "completion");
+    let mut checks: Vec<_> = approved
+        .case_projects
+        .values()
+        .map(|case| case.check_id.as_ref().unwrap().as_str())
+        .collect();
+    checks.sort_unstable();
+    assert_eq!(
+        checks,
+        ["completion", "completion", "file-name", "file-name"]
     );
     project.0.as_str().to_owned()
 }

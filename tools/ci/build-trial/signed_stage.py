@@ -130,11 +130,17 @@ def check_receipts(root, images, commits, selection):
         rows = db.execute("SELECT body FROM eval_evidence WHERE project_id=? AND evidence_key='trial/receipt'",
                           (project,)).fetchall()
         receipts = [json.loads(row[0]) for row in rows]
-        assert len(receipts) == 4
+        assert len(receipts) == 8
         snapshots = {r["snapshot"] for r in receipts}
-        assert len(snapshots) == 2 and len({r["proposalPreparation"] for r in receipts}) == 1
+        assert len(snapshots) == 4 and len({r["proposalPreparation"] for r in receipts}) == 1
         for snapshot in snapshots:
-            assert {r["build"]["role"] for r in receipts if r["snapshot"] == snapshot} == {"baseline", "candidate"}
+            pair = [r for r in receipts if r["snapshot"] == snapshot]
+            assert {r["build"]["role"] for r in pair} == {"baseline", "candidate"}
+            assert len({r["checkId"] for r in pair}) == 1
+        checks = {"completion", "file-name"}
+        assert {r["checkId"] for r in receipts} == checks
+        for check in checks:
+            assert len({r["snapshot"] for r in receipts if r["checkId"] == check}) == 2
         assert len({r["measurementBinding"] for r in receipts}) == 1
         attempts = set()
         for receipt in receipts:
@@ -154,17 +160,21 @@ def check_receipts(root, images, commits, selection):
                 assert s["inference"]["model"] == "build-qualification-model"
                 attempts.add(s["inference"]["attempt"])
             print("Signed desktop native receipt", json.dumps(receipt), flush=True)
-        assert len(attempts) == 8
+        assert len(attempts) == 16
         summaries = db.execute("SELECT body_json FROM configuration_revisions WHERE namespace LIKE 'eval.proposal.%'").fetchall()
         reports = [report for row in summaries if "evidenceDigest" in (report := json.loads(row[0]))]
         assert len(reports) == 1
         report = reports[0]
         assert report["preparation"] == receipts[0]["proposalPreparation"]
         assert len(bytes.fromhex(report["evidenceDigest"])) == 32 and report["targetMetric"] == "completion"
-        metric, = report["metrics"]
-        for arm in ["baseline", "candidate"]:
-            assert metric[arm + "Runs"] == 2 and metric[arm + "Rate"] == 1.0
-            assert metric[arm + "Coverage"]["graded"] == metric[arm + "Coverage"]["passed"] == "2"
+        assert {metric["metric"] for metric in report["metrics"]} == checks
+        for metric in report["metrics"]:
+            assert metric["label"] == "inconclusive", metric
+            for arm in ["baseline", "candidate"]:
+                assert metric[arm + "Runs"] == 4 and metric[arm + "Rate"] == 1.0
+                coverage = metric[arm + "Coverage"]
+                assert coverage["graded"] == coverage["passed"] == "2"
+                assert coverage["eligible"] == "4"
         print("DW-75 report used by the signed-stage approval", json.dumps(report), flush=True)
 
 
@@ -196,17 +206,26 @@ def main():
         public_key.write_bytes(encoded[-32:])
         env = {**os.environ, "DEVWORKS_RELEASE_PUBLIC_KEYS": encoded[-32:].hex()}
         sources = {role: qualify["checkout"](root, role, commit, cleanup)
-                   for role, commit in [("baseline", BASE), ("candidate", current)]}
-        baseline_version = tomllib.loads((sources["baseline"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+                   for role, commit in [("predecessor", BASE), ("candidate", current)]}
+        predecessor_image = qualify["build_desktop"](
+            sources["predecessor"], target, root / "predecessor", {**env, "DEVWORKS_RELEASE_BUILD": BASE},
+        )
+        baseline_version = tomllib.loads((sources["candidate"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        # The running baseline owns the forward evaluation. Build it from the reviewed source
+        # before marking the candidate package, and keep the pinned predecessor for rollback.
+        worker = root / "bundled-worker"
+        baseline_env = qualify["bundled_worker_env"](
+            sources["candidate"], target, worker, {**env, "DEVWORKS_RELEASE_BUILD": current},
+        )
+        baseline_image = qualify["build_desktop"](sources["candidate"], target, root / "baseline", baseline_env)
         marked, version = release_revision(sources["candidate"], baseline_version)
-        commits = {"baseline": BASE, "candidate": marked}
+        commits = {"baseline": current, "candidate": marked}
         candidate_env = qualify["bundled_worker_env"](
-            sources["candidate"], target, root / "bundled-worker",
+            sources["candidate"], target, worker,
             {**env, "DEVWORKS_RELEASE_BUILD": marked},
         )
         images = {
-            "baseline": qualify["build_desktop"](sources["baseline"], target, root / "baseline",
-                                               {**env, "DEVWORKS_RELEASE_BUILD": BASE}),
+            "baseline": baseline_image,
             "candidate": qualify["build_desktop"](sources["candidate"], target, root / "candidate",
                                                 candidate_env),
         }
@@ -227,13 +246,13 @@ def main():
         stages = rollback / "profile/app-update-stages"
         stages.mkdir(parents=True)
         shutil.copy2(public_key, rollback / "fixture-public.key")
-        prior_release = json.loads(subprocess.check_output([root / "baseline", "--release-evidence"]))
+        prior_release = json.loads(subprocess.check_output([root / "predecessor", "--release-evidence"]))
         assert prior_release["build"] == BASE and prior_release["version"] == baseline_version
         assert prior_release["target"] == release["target"] and prior_release["migrations"] == release["migrations"]
-        predecessor = stage(stages, root / "baseline", prior_release, secret, False)
-        current = selections["evaluate"]
-        shutil.copytree(root / "signed" / current["manifest_digest"], stages / current["manifest_digest"])
-        (rollback / "installed.json").write_text(json.dumps(current))
+        predecessor = stage(stages, root / "predecessor", prior_release, secret, False)
+        staged = selections["evaluate"]
+        shutil.copytree(root / "signed" / staged["manifest_digest"], stages / staged["manifest_digest"])
+        (rollback / "installed.json").write_text(json.dumps(staged))
         (rollback / "selection.json").write_text(json.dumps(predecessor))
         secret.unlink()  # Seal every package before launching the desktop or any worker.
         temp = root / "desktop-tmp"
@@ -263,7 +282,7 @@ def main():
             (root / "selection.json").write_text(json.dumps(selection))
             fixture("seed_signed_desktop_stage")
             run_desktop(installed, root, mode, desktop_env)
-            assert digest(installed) == images["baseline"] and len(server.requests) == 8
+            assert digest(installed) == images["baseline"] and len(server.requests) == 16
             if mode == "evaluate":
                 check_receipts(root, images, commits, selection)
             else:
@@ -279,7 +298,7 @@ def main():
         assert digest(rollback_image) == images["candidate"]
         fixture("seed_signed_rollback", rollback)
         run_desktop(rollback_image, rollback, "rollback", {**desktop_env, "HOME": str(rollback_home)})
-        assert digest(rollback_image) == images["baseline"] and len(server.requests) == 8
+        assert digest(rollback_image) == predecessor_image and len(server.requests) == 16
         with closing(sqlite3.connect((rollback / "profile/workspace.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             preserved = (rollback / "preserved-project-id").read_text()
             assert db.execute("SELECT title FROM projects WHERE id=?", (preserved,)).fetchone() == (
@@ -287,7 +306,7 @@ def main():
             )
             state = json.loads(db.execute("SELECT record_json FROM app_update_state WHERE singleton=1").fetchone()[0])
             assert state["approval"] is None and state["last"]["state"] == "ObservedComplete", state
-            assert state["last"]["digest"] == images["baseline"], state
+            assert state["last"]["digest"] == predecessor_image, state
         print("The normal signed rollback restarted the exact predecessor and retained the later project.", flush=True)
 
 
