@@ -409,6 +409,22 @@ impl ScopedAntigravityLaunch {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn managed_agent_refuses_a_modified_definition() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        prepare_private_agent(&profile).unwrap();
+        prepare_private_agent(&profile).unwrap();
+        let agent = profile_agent(profile.to_str().unwrap());
+        let definition = profile
+            .join("config")
+            .join("agents")
+            .join(format!("{agent}.md"));
+        std::fs::write(definition, "changed").unwrap();
+        assert!(prepare_private_agent(&profile).is_err());
+    }
+
     #[test]
     fn workspace_customizations_are_checked_through_the_repository_root() {
         let root = tempfile::tempdir().unwrap();

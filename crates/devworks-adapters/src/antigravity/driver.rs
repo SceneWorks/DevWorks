@@ -309,7 +309,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                                     |commands| commands.iter().any(|offered| offered == command),
                                 )
                             }
-                            Ok(Some(_)) | Err(_) => false,
+                            Err(_) => false,
                         }
                     };
                 if !advertised {
