@@ -53,6 +53,7 @@ pub mod discovery;
 mod health;
 pub mod lifecycle;
 mod models;
+mod removal;
 mod secrets;
 mod signin;
 
@@ -810,6 +811,7 @@ impl ConnectionService {
             enabled: Some(c.enabled),
             local_free: Some(c.local_free),
             open_router: constraints_of(c),
+            removal_preview: None,
         })
     }
 
@@ -827,6 +829,7 @@ impl ConnectionService {
         snapshot: &dyn ReadSnapshot,
         ctx: &InvocationContext,
         i: &ops::ConnectionsInput,
+        schema_revision: u32,
     ) -> Result<OperationResult, Failure> {
         let rows = all_connections(snapshot.router())?;
         // Cursors are bound to the exact set of (connection, revision) pairs, so any change
@@ -840,6 +843,14 @@ impl ConnectionService {
         let restore = snapshot.stamp().restore_epoch;
         let now = self.now();
         let human = (ctx.principal_kind() == PrincipalKind::Human).then(|| ctx.principal());
+        let removal_inputs = (schema_revision >= 4 && human.is_some())
+            .then(|| {
+                Ok::<_, StorageError>((
+                    removal::tier_models(snapshot.configuration())?,
+                    all_decision_models(snapshot.router())?,
+                ))
+            })
+            .transpose()?;
         let live = self.live();
         let page = cursor::page(
             &binding,
@@ -855,7 +866,14 @@ impl ConnectionService {
             |c| c.id.as_str().to_owned(),
         )?;
         Ok(OperationResult::RouterConnections {
-            value: page.try_into_page(|c| self.record(c, &live, restore, now, human))?,
+            value: page.try_into_page(|c| {
+                let mut record = self.record(c, &live, restore, now, human)?;
+                if let Some((tiers, decisions)) = &removal_inputs {
+                    record.removal_preview =
+                        Some(removal::plan(snapshot.router(), c, restore, tiers, decisions)?.preview);
+                }
+                Ok::<_, StorageError>(record)
+            })?,
         })
     }
 
@@ -897,7 +915,7 @@ impl QueryHandler for ConnectionService {
     ) -> Result<QueryAnswer, DomainFault> {
         let answered = match query.input() {
             OperationInput::Router(ops::Input::Connections(i)) => {
-                self.connections_query(snapshot, ctx, i)
+                self.connections_query(snapshot, ctx, i, query.schema_revision().0)
             }
             _ => Err(refuse(
                 DomainErrorCode::UnsupportedCapability,
