@@ -117,7 +117,8 @@ impl ContainerRunner {
                     CliError::Unknown(format!("container CLI launch record unavailable: {error}"))
                 }
                 LaunchRefusal::LateStopUnverified(process) => CliError::Unknown(format!(
-                    "could not verify stop of process {process} after project closure"
+                    "could not verify stop of process {} after project closure",
+                    process.as_str()
                 )),
                 other => CliError::Refused(format!("container CLI launch refused: {other:?}")),
             })?;

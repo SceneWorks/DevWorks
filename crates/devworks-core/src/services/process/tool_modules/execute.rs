@@ -498,7 +498,8 @@ impl ProcessToolService {
             }
             Err(LaunchRefusal::LateStopUnverified(process)) => {
                 return EffectOutcome::Unknown(format!(
-                    "could not verify stop of process {process} after project closure"
+                    "could not verify stop of process {} after project closure",
+                    process.as_str()
                 ));
             }
             Err(reason) => {

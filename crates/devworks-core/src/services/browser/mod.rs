@@ -975,7 +975,7 @@ impl BrowserService {
             Err(LaunchRefusal::LateStopUnverified(process)) => {
                 let why = "the project closed during browser startup and process cleanup remains unverified";
                 let _ = self.update(id, move |session| {
-                    session.process_id = Some(process);
+                    session.process_id = Some(process.clone());
                     Some(("BrowserProcessUncertain", json!({})))
                 });
                 self.fail_session(id, why, BrowserPhase::Uncertain);
