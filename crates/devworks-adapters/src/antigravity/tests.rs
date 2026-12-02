@@ -27,32 +27,56 @@ fn lines(frames: &[Value]) -> Vec<u8> {
     out
 }
 
+// Respond to the actual request only after receiving it. The client and agent
+// have independent pipes, so a queued message may precede the next request.
+fn scripted(
+    mut responses: Vec<Value>,
+) -> (
+    Wire<DuplexStream, DuplexStream>,
+    tokio::task::JoinHandle<Vec<Value>>,
+) {
+    let (client_out, agent_in) = tokio::io::duplex(8192);
+    let (client_in, mut agent_out) = tokio::io::duplex(8192);
+    let agent = tokio::spawn(async move {
+        let mut lines = BufReader::new(agent_in).lines();
+        let mut requests = Vec::new();
+        for response in &mut responses {
+            let line = lines.next_line().await.unwrap().expect("request");
+            let request: Value = serde_json::from_str(&line).unwrap();
+            response["jsonrpc"] = json!("2.0");
+            response["id"] = request["id"].clone();
+            requests.push(request);
+            let mut message = serde_json::to_vec(response).unwrap();
+            message.push(b'\n');
+            agent_out.write_all(&message).await.unwrap();
+        }
+        requests
+    });
+    (Wire::new(client_in, client_out), agent)
+}
+
 #[tokio::test]
 async fn negotiates_only_personal_login_and_opens_the_selected_worktree() {
-    let bytes = lines(&[
-        reply(1, advertised()),
-        reply(2, json!({})),
-        reply(3, json!({"sessionId":"s-abc"})),
+    let (mut wire, agent) = scripted(vec![
+        json!({"result":advertised()}),
+        json!({"result":{}}),
+        json!({"result":{"sessionId":"s-abc"}}),
     ]);
-    let mut wire = Wire::new(bytes.as_slice(), Vec::new());
     assert_eq!(wire.negotiate_personal().await.unwrap(), "1.2.3");
     let cwd = std::env::current_dir().unwrap();
     let cwd = cwd.to_str().unwrap();
     assert_eq!(wire.new_session(cwd).await.unwrap(), "s-abc");
-    let frames: Vec<Value> = String::from_utf8(wire.write)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let frames = agent.await.unwrap();
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0]["params"]["clientCapabilities"], json!({}));
     assert_eq!(frames[0]["params"]["clientInfo"]["name"], "DevWorks");
-    assert_eq!(
-        frames[1],
-        json!({"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"oauth-personal"}})
-    );
+    assert_eq!(frames[1]["method"], "authenticate");
+    assert_eq!(frames[1]["params"], json!({"methodId":"oauth-personal"}));
     assert_eq!(frames[2]["method"], "session/new");
     assert_eq!(frames[2]["params"], json!({"cwd":cwd,"mcpServers":[]}));
+    assert!(frames.iter().all(|f| f["id"].as_str().unwrap().len() == 32));
+    assert_ne!(frames[0]["id"], frames[1]["id"]);
+    assert_ne!(frames[1]["id"], frames[2]["id"]);
 }
 
 #[tokio::test]
@@ -77,10 +101,9 @@ async fn unsupported_versions_and_auth_methods_never_send_credentials_or_create_
         (ambiguous, RuntimeFault::PersonalLoginUnavailable),
         (terminal, RuntimeFault::PersonalLoginUnavailable),
     ] {
-        let bytes = lines(&[reply(1, init)]);
-        let mut wire = Wire::new(bytes.as_slice(), Vec::new());
+        let (mut wire, agent) = scripted(vec![json!({"result":init})]);
         assert_eq!(wire.negotiate_personal().await, Err(expected));
-        assert_eq!(wire.write.iter().filter(|b| **b == b'\n').count(), 1);
+        assert_eq!(agent.await.unwrap().len(), 1);
     }
 }
 
@@ -90,15 +113,41 @@ async fn authentication_and_unknown_provider_failures_discard_raw_diagnostics() 
         (-32000, RuntimeFault::SignedOut),
         (-32099, RuntimeFault::ProviderError(-32099)),
     ] {
-        let raw = lines(&[
-            reply(1, advertised()),
-            json!({"jsonrpc":"2.0","id":2,"error":{"code":code,"message":"sensitive provider text","data":{"reason":"private"}}}),
+        let (mut wire, agent) = scripted(vec![
+            json!({"result":advertised()}),
+            json!({"error":{"code":code,"message":"sensitive provider text","data":{"reason":"private"}}}),
         ]);
-        let mut wire = Wire::new(raw.as_slice(), Vec::new());
         let fault = wire.negotiate_personal().await.unwrap_err();
         assert_eq!(fault, expected);
+        assert_eq!(agent.await.unwrap().len(), 2);
         assert!(!format!("{fault:?} {}", fault.guidance()).contains("private"));
     }
+}
+
+#[tokio::test]
+async fn preloaded_successes_cannot_authenticate_or_create_a_session() {
+    let bytes = lines(&[
+        reply(1, advertised()),
+        reply(2, json!({})),
+        reply(3, json!({"sessionId":"forged"})),
+    ]);
+    let mut wire = Wire::new(bytes.as_slice(), Vec::new());
+    assert_eq!(
+        wire.negotiate_personal().await,
+        Err(RuntimeFault::InvalidFrame)
+    );
+    assert_eq!(wire.write.iter().filter(|b| **b == b'\n').count(), 1);
+}
+
+#[test]
+fn an_unverified_stop_retains_the_unresolved_session_creation() {
+    let failure = Monitor::settlement(Some(RuntimeFault::SessionCreationUnresolved), false);
+    assert_eq!(
+        failure,
+        Err(RuntimeFault::StopUnverified {
+            cause: Some(Box::new(RuntimeFault::SessionCreationUnresolved))
+        })
+    );
 }
 
 #[tokio::test]
@@ -167,7 +216,7 @@ fn registration_builds_only_the_documented_command_with_an_empty_environment() {
 /// A local script exercises real stdio, child ownership and shutdown without a
 /// Google account, entitlements, network request, or an installed vendor CLI.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn owned_stdio_reports_startup_crash_and_settles_on_close_and_host_shutdown() {
     use crate::fs::NativeFilesystem;
     use crate::process::NativeProcessHost;
@@ -260,25 +309,79 @@ async fn owned_stdio_reports_startup_crash_and_settles_on_close_and_host_shutdow
     ));
     assert!(supervisor.owned().is_empty());
 
-    let mut script = String::new();
-    for frame in [
-        reply(1, advertised()),
-        reply(2, json!({})),
-        reply(3, json!({"sessionId":"fixture-session"})),
+    let mut handshake = String::new();
+    for result in [
+        advertised(),
+        json!({}),
+        json!({"sessionId":"fixture-session"}),
     ] {
-        script.push_str(&format!(
-            "read -r request || exit 2\nprintf '%s\\n' '{frame}'\n"
+        handshake.push_str(
+            r#"read -r request || exit 2
+id=${request#*\"id\":\"}
+id=${id%%\"*}
+"#,
+        );
+        handshake.push_str(&format!(
+            r#"printf '{{"jsonrpc":"2.0","id":"%s","result":%s}}\n' "$id" '{result}'
+"#
         ));
     }
-    // The fixture and a live descendant remain until the group stops.
-    script.push_str("sleep 60 &\nwait\n");
-    let session = AntigravitySession::from_owned(launch(&script), cwd)
-        .await
-        .unwrap();
+    let session =
+        AntigravitySession::from_owned(launch(&format!("{handshake}sleep 60 &\nwait\n")), cwd)
+            .await
+            .unwrap();
     assert_eq!(session.reported_version(), "1.2.3");
     assert_eq!(session.session_id(), "fixture-session");
     session.close().await.unwrap();
     assert!(supervisor.owned().is_empty());
+
+    // A descendant keeps the agent's pipes open when the root exits. Holding
+    // the returned session must not keep the descendant running.
+    let crash_script =
+        format!("{handshake}sleep 60 &\nwhile [ ! -e exit-now ]; do sleep 0.02; done\nexit 19\n");
+    let mut session = AntigravitySession::from_owned(launch(&crash_script), cwd)
+        .await
+        .unwrap();
+    std::fs::write(temp.path().join("exit-now"), []).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        session.interrupted().await;
+        while !supervisor.owned().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("root crash settles descendants with the session still held");
+    assert_eq!(session.close().await, Err(RuntimeFault::Disconnected));
+
+    // Ignoring TERM forces the native stop grace period to elapse. Aborting a
+    // pending handshake on this single async worker must leave that wait to
+    // the monitor. Unrelated work resumes while the child is still owned.
+    let stubborn =
+        launch("trap '' TERM\nread -r request\ntouch ready\nwhile :; do sleep 3; done\n");
+    let pending = tokio::spawn(AntigravitySession::from_owned(stubborn, "fixture"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !temp.path().join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    pending.abort();
+    tokio::spawn(async { tokio::task::yield_now().await })
+        .await
+        .unwrap();
+    assert!(pending.await.is_err());
+    assert!(
+        !supervisor.owned().is_empty(),
+        "the async worker waited for native cleanup"
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !supervisor.owned().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let blocked = launch("read -r request\nread -r next_request\n");
     let pending = tokio::spawn(AntigravitySession::from_owned(blocked, "fixture"));

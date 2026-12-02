@@ -2,6 +2,8 @@
 //! This adapter has no inference or Google credential client. Its production
 //! launcher refuses platforms that lack a qualified direct-effects boundary.
 //! No target currently qualifies. This adapter is unwired from the desktop and agent tools.
+mod monitor;
+use self::monitor::Monitor;
 use crate::process::stdio::OwnedStdio;
 use devworks_core::context::InvocationContext;
 use devworks_core::framing::{MAX_FRAME_BYTES, parse};
@@ -31,7 +33,8 @@ pub enum RuntimeFault {
     Disconnected,
     Deadline,
     SessionCreationUnresolved,
-    StopUnverified,
+    StopUnverified { cause: Option<Box<RuntimeFault>> },
+    RequestIdUnavailable,
 }
 
 impl RuntimeFault {
@@ -73,7 +76,13 @@ impl RuntimeFault {
             Self::SessionCreationUnresolved => {
                 "DevWorks could not determine whether Antigravity created the session. Check existing sessions before retrying."
             }
-            Self::StopUnverified => {
+            Self::RequestIdUnavailable => "The host could not create a secure ACP request ID.",
+            Self::StopUnverified { cause: Some(cause) }
+                if matches!(cause.as_ref(), Self::SessionCreationUnresolved) =>
+            {
+                "DevWorks could verify neither session creation nor process cleanup. Inspect the Antigravity sessions and DevWorks process record before retrying."
+            }
+            Self::StopUnverified { .. } => {
                 "DevWorks could not confirm that the Antigravity process and its descendants stopped. Inspect the process record."
             }
         }
@@ -109,18 +118,10 @@ fn confine_for_project(
     Err(RuntimeFault::UnsupportedConfinement)
 }
 
-async fn stop(owner: OwnedStdio) -> Result<(), RuntimeFault> {
-    let result = tokio::task::spawn_blocking(move || owner.stop()).await;
-    match result {
-        Ok(Ok(StopOutcome::Reaped { .. })) => Ok(()),
-        _ => Err(RuntimeFault::StopUnverified),
-    }
-}
-
 /// A connection initialized as DevWorks with Google's personal login method.
 /// This exchange establishes neither a paid entitlement nor an overage setting.
 pub struct AntigravitySession {
-    owner: OwnedStdio,
+    monitor: Monitor,
     wire: Wire<DuplexStream, DuplexStream>,
     version: String,
     session_id: String,
@@ -158,33 +159,52 @@ impl AntigravitySession {
         Self::from_owned(OwnedStdio::new(supervisor, process), &worktree).await
     }
 
-    async fn from_owned(owner: OwnedStdio, worktree: &str) -> Result<Self, RuntimeFault> {
-        let attempt = async {
-            let (read, write) = owner.pipes().ok_or(RuntimeFault::Disconnected)?;
-            let mut wire = Wire::new(read, write);
-            let version = wire.negotiate_personal().await?;
-            if owner.root_exited() {
-                return Err(RuntimeFault::Disconnected);
+    fn from_owned(
+        owner: OwnedStdio,
+        worktree: &str,
+    ) -> impl Future<Output = Result<Self, RuntimeFault>> + '_ {
+        // Transfer ownership before returning a future. Even an unpolled or
+        // aborted handshake closes only a channel on its caller's thread.
+        let pipes = owner.pipes();
+        let mut monitor = Monitor::start(owner);
+        async move {
+            let attempt = async {
+                let (read, write) = pipes.ok_or(RuntimeFault::Disconnected)?;
+                let mut wire = Wire::new(read, write);
+                let version = monitor
+                    .while_running(wire.negotiate_personal(), RuntimeFault::Disconnected)
+                    .await?;
+                let session_id = monitor
+                    .while_running(
+                        wire.new_session(worktree),
+                        RuntimeFault::SessionCreationUnresolved,
+                    )
+                    .await?;
+                Ok((wire, version, session_id))
             }
-            let session_id = wire.new_session(worktree).await?;
-            if owner.root_exited() {
-                return Err(RuntimeFault::SessionCreationUnresolved);
+            .await;
+            match attempt {
+                Ok((wire, version, session_id)) => Ok(Self {
+                    monitor,
+                    wire,
+                    version,
+                    session_id,
+                }),
+                Err(error) => {
+                    let fault = monitor
+                        .finish(Some(error))
+                        .await
+                        .expect_err("startup failed");
+                    Err(fault)
+                }
             }
-            Ok((wire, version, session_id))
         }
-        .await;
-        match attempt {
-            Ok((wire, version, session_id)) => Ok(Self {
-                owner,
-                wire,
-                version,
-                session_id,
-            }),
-            Err(error) => {
-                stop(owner).await?;
-                Err(error)
-            }
-        }
+    }
+
+    /// Resolves on loss of the runtime root, including while a descendant has
+    /// kept stdout open. The monitor independently settles the owned tree.
+    pub async fn interrupted(&mut self) {
+        self.monitor.exited().await;
     }
 
     /// As reported by the negotiated server. Executable provenance belongs to
@@ -198,9 +218,10 @@ impl AntigravitySession {
     }
 
     pub async fn close(self) -> Result<(), RuntimeFault> {
-        let Self { owner, wire, .. } = self;
+        let Self { monitor, wire, .. } = self;
+        let settlement = monitor.finish(None);
         drop(wire);
-        stop(owner).await
+        settlement.await
     }
 }
 
@@ -219,7 +240,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
     async fn negotiate_personal(&mut self) -> Result<String, RuntimeFault> {
         let init = self
             .call(
-                1,
                 "initialize",
                 json!({
                     "protocolVersion": 1, "clientCapabilities": {},
@@ -254,7 +274,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
         }
         let outcome = self
             .call(
-                2,
                 "authenticate",
                 json!({"methodId":"oauth-personal"}),
                 Duration::from_secs(300),
@@ -269,7 +288,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
     async fn new_session(&mut self, worktree: &str) -> Result<String, RuntimeFault> {
         let response = self
             .call(
-                3,
                 "session/new",
                 json!({
                     "cwd": worktree, "mcpServers": [],
@@ -295,11 +313,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
     // responses. Never echo raw fields from an agent-controlled frame.
     async fn call(
         &mut self,
-        id: u64,
         method: &str,
         params: Value,
         budget: Duration,
     ) -> Result<Value, RuntimeFault> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| RuntimeFault::RequestIdUnavailable)?;
+        let id = format!("{:032x}", u128::from_le_bytes(nonce));
         tokio::time::timeout(budget, async {
             let mut request = serde_json::to_vec(&json!({
                 "jsonrpc":"2.0", "id":id, "method":method, "params":params,
@@ -328,7 +348,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
             }
             let mut value = parse(&bytes).map_err(|_| RuntimeFault::InvalidFrame)?;
             if value["jsonrpc"] != "2.0"
-                || value["id"].as_u64() != Some(id)
+                || value["id"].as_str() != Some(&id)
                 || value.get("method").is_some()
                 || value.get("error").is_some() == value.get("result").is_some()
             {
