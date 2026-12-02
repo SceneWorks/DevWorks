@@ -22,6 +22,8 @@ pub struct ChatPage {
 pub struct ChatState {
     pub selection: HostedAgentSelection,
     pub available: bool,
+    pub fresh_session_required: bool,
+    pub activity: Vec<serde_json::Value>,
     pub status: Option<crate::WorkspaceReplyStatus>,
     pub stop_requested: bool,
     pub stop: Option<ChatStop>,
@@ -148,8 +150,15 @@ impl Runtime {
                 .projects()
                 .project(project)?
                 .is_some_and(|p| p.lifecycle == ACTIVE);
+            let fresh_session_required =
+                matches!(selection, HostedAgentSelection::Antigravity { .. })
+                    && read
+                        .sessions()
+                        .hosted_native_session(&session.id)?
+                        .is_some();
             let available = active
                 && !session.closed()
+                && !fresh_session_required
                 && require_offer(
                     self.turn_engine().hosted_agents.as_deref().map(|h| h as _),
                     project,
@@ -180,6 +189,8 @@ impl Runtime {
             Ok(Some(ChatState {
                 selection,
                 available,
+                fresh_session_required,
+                activity: read.sessions().recent_hosted_activity(&session.id)?,
                 status,
                 stop_requested,
                 stop,

@@ -4086,6 +4086,9 @@ impl SessionRead for Unmodelled {
     fn latest_hosted_turn(&self, _: &Id) -> Result<Option<HostedTurnState>, StorageError> {
         unmodelled()
     }
+    fn recent_hosted_activity(&self, _: &Id) -> Result<Vec<Value>, StorageError> {
+        unmodelled()
+    }
     fn work_root(&self, _: &RootId) -> Result<Option<WorkRoot>, StorageError> {
         Ok(None)
     }

@@ -577,6 +577,18 @@ impl Chat {
             && (!self.may_be_hosted(id) || matches!(self.hosted_states.get(id), Some(Ok(None))))
     }
 
+    pub(crate) fn attachments_allowed(&self) -> bool {
+        self.native_routing()
+            || self
+                .selected
+                .as_deref()
+                .and_then(|id| self.hosted_state(id))
+                .is_some_and(|state| {
+                    state.available
+                        && matches!(state.selection, HostedAgentSelection::Antigravity { .. })
+                })
+    }
+
     pub(crate) fn native_routing(&self) -> bool {
         self.selected
             .as_deref()
@@ -621,6 +633,9 @@ impl Chat {
                             _ if state.stop_requested => Some("Waiting for the reply to stop."),
                             Some(Queued | Running) => Some("Wait for the current reply."),
                             _ if state.stop.is_some() => Some("Wait for the current reply."),
+                            _ if state.fresh_session_required => Some(
+                                "Start a new Antigravity chat. The saved account binding could not be verified.",
+                            ),
                             _ if !state.available => {
                                 Some("This project agent model is unavailable.")
                             }
@@ -678,6 +693,10 @@ impl Chat {
                 Some(Unavailable | BillingLimit) => Some((
                     Tone::Attention,
                     "The project agent could not finish the reply.",
+                )),
+                _ if state.fresh_session_required => Some((
+                    Tone::Attention,
+                    "Start a new Antigravity chat to continue working.",
                 )),
                 _ if !state.available && self.selected_session().is_some_and(|s| !s.closed) => {
                     Some((Tone::Attention, "This project agent model is unavailable."))
@@ -1271,6 +1290,57 @@ pub fn bytes_label(n: i64) -> String {
     }
 }
 
+fn hosted_activity(ui: &mut Ui, activity: &[serde_json::Value]) {
+    if activity.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new("Project agent activity").show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("hosted-activity")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for event in activity {
+                    if let Some(permission) = event.get("Permission") {
+                        let tool = permission["tool"].as_str().unwrap_or("Tool");
+                        let decision = permission["decision"].as_str().unwrap_or("Unavailable");
+                        ui.label(format!("{tool} · {decision}"));
+                    }
+                    if let Some(update) = event.get("SessionUpdate") {
+                        let title = update["title"].as_str().or_else(|| update["kind"].as_str());
+                        let status = update["status"].as_str();
+                        if let Some(title) = title {
+                            if let Some(status) = status {
+                                ui.label(format!("{title} · {status}"));
+                            } else {
+                                ui.label(title);
+                            }
+                        }
+                        if let Some(changes) = update["content"].as_array() {
+                            for change in changes {
+                                let Some(path) = change["path"].as_str() else {
+                                    continue;
+                                };
+                                egui::CollapsingHeader::new(format!("Changes to {path}")).show(
+                                    ui,
+                                    |ui| {
+                                        if let Some(old) = change["oldText"].as_str() {
+                                            widgets::caption(ui, "Before");
+                                            ui.monospace(old);
+                                        }
+                                        if let Some(new) = change["newText"].as_str() {
+                                            widgets::caption(ui, "After");
+                                            ui.monospace(new);
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
 /// The composer: pending attachments, the input, the controls aligned with Send along its
 /// bottom edge, and the scope / pinned model / shortcut line below its border (UI-02).
 fn composer(
@@ -1291,6 +1361,13 @@ fn composer(
     let enabled = accepts_input && route_ready && chat.sending.is_none();
     let managed = chat.managed();
     let native_routing = chat.native_routing();
+    if let Some(state) = chat
+        .selected
+        .as_deref()
+        .and_then(|id| chat.hosted_state(id))
+    {
+        hosted_activity(ui, &state.activity);
+    }
     let stop = chat
         .selected
         .as_deref()
@@ -1383,7 +1460,7 @@ fn composer(
                 .inner_rect
                 .height();
             ui.horizontal_wrapped(|ui| {
-                if native_routing
+                if chat.attachments_allowed()
                     && widgets::icon_button(
                         ui,
                         widgets::Icon::Plus,

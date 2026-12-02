@@ -1,6 +1,7 @@
 //! Project-scoped hosted agent selection. Offers come from the desktop host's qualified
 //! connector and must include the model and this use of it in the selected project.
 use crate::ports::storage::ConfigurationRead;
+use crate::protocol::provider::ArtifactRef;
 use crate::protocol::records::HostedAgentSelection;
 use crate::protocol::{DomainErrorCode, Id, ProjectId, Revision};
 use crate::services::kernel::{Failure, Refusal};
@@ -73,6 +74,39 @@ impl PartialEq for HostedAgentSelection {
     }
 }
 impl Eq for HostedAgentSelection {}
+
+/// Leave room for ACP framing and base64 expansion within the shared 1 MiB request bound.
+pub const MAX_CHAT_ATTACHMENT_BYTES: u64 = 384 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostedAttachmentFormat {
+    Image,
+    EmbeddedText,
+}
+
+pub fn chat_attachment_format(media: &str) -> Option<HostedAttachmentFormat> {
+    match media {
+        "image/png" | "image/jpeg" => Some(HostedAttachmentFormat::Image),
+        "text/plain" | "text/markdown" | "text/csv" | "application/json" => {
+            Some(HostedAttachmentFormat::EmbeddedText)
+        }
+        _ => None,
+    }
+}
+
+pub fn accepts_chat_attachments<'a>(
+    selection: &HostedAgentSelection,
+    attachments: impl IntoIterator<Item = &'a ArtifactRef>,
+) -> bool {
+    let mut total = 0_u64;
+    attachments.into_iter().enumerate().all(|(i, reference)| {
+        total = total.saturating_add(reference.byte_length.get() as u64);
+        i < 4
+            && total <= MAX_CHAT_ATTACHMENT_BYTES
+            && matches!(selection, HostedAgentSelection::Antigravity { .. })
+            && chat_attachment_format(&reference.media_type).is_some()
+    })
+}
 
 pub trait HostedAgentCatalog: Send + Sync {
     /// Current eligible models under this project's opt-in and the effective account policy.

@@ -100,6 +100,9 @@ pub(crate) async fn chat(
         )
     };
     let host = context(info.host_actor, PrincipalKind::Host);
+    let uploader = context(intent.creator_id.clone(), PrincipalKind::Human)
+        .with_lineage(Some(project.clone()), None, None)
+        .with_session(intent.session_id.clone());
     let ctx = context(intent.agent_id.clone(), PrincipalKind::Agent)
         .with_lineage(Some(project.clone()), None, None)
         .with_session(intent.session_id.clone());
@@ -158,12 +161,20 @@ pub(crate) async fn chat(
         else {
             return Err(StorageError::ScopeDenied);
         };
-        let mut prompt = Vec::new();
+        let mut text = Vec::new();
+        let mut attachments = Vec::new();
         for entry in content {
             match entry {
-                UserContent::Text { text } => prompt.push(text),
-                UserContent::Attachment { .. } => {
-                    return Err(invalid("Hosted chat cannot send this attachment type."));
+                UserContent::Text { text: body } => text.push(body),
+                UserContent::Attachment { artifact } => {
+                    if !tx
+                        .artifacts()
+                        .artifact(&artifact.artifact_id)?
+                        .is_some_and(|row| row.scope.project() == Some(&project))
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    attachments.push(artifact);
                 }
             }
         }
@@ -184,7 +195,14 @@ pub(crate) async fn chat(
             .map_err(|_| StorageError::ScopeDenied)?;
         }
         let prepared = begin(tx, &live, connector.as_ref(), HostedAgentPurpose::Chat)?;
-        Ok(Some((prepared, prompt.join("\n"))))
+        Ok(Some((
+            prepared,
+            HostedPrompt {
+                text: text.join("\n"),
+                attachments,
+                uploader: Some(uploader),
+            },
+        )))
     })
     .await?;
     let Some((prepared, prompt)) = prepared else {

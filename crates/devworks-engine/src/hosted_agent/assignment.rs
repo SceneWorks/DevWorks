@@ -191,6 +191,6 @@ pub(crate) async fn child(
         Ok((owner, prepared))
     })
     .await?;
-    let end = drive(engine, owner, prepared, prompt, stop).await;
+    let end = drive(engine, owner, prepared, prompt.into(), stop).await;
     Ok(Some(child_launch_end(end)))
 }

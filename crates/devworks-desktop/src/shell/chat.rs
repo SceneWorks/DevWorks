@@ -1189,21 +1189,27 @@ impl ChatCtl<'_, '_> {
         if self.chat.sending.is_some() || draft.is_empty() || draft.busy() {
             return;
         }
-        let hosted = self.chat.hosted_state(&id).is_some();
-        if hosted && self.cx.selected_project() != session.project_id.as_ref().map(|p| p.0.as_str())
+        let hosted = self.chat.hosted_state(&id);
+        let (text, refs) = (draft.text.clone(), draft.stored());
+        if hosted.is_some()
+            && self.cx.selected_project() != session.project_id.as_ref().map(|p| p.0.as_str())
         {
             return;
         }
-        if hosted && !draft.attachments.is_empty() {
+        if hosted.is_some_and(|state| {
+            !devworks_core::services::sessions::hosted::accepts_chat_attachments(
+                &state.selection,
+                &refs,
+            )
+        }) {
             self.chat.notice = Some((
                 Tone::Attention,
-                "This project agent cannot send those attachments.".into(),
+                "Attach up to four PNG, JPEG, or UTF-8 text files totaling 384 KiB.".into(),
             ));
             return;
         }
-        let (text, refs) = (draft.text.clone(), draft.stored());
         let submitted = draft.submission();
-        if hosted {
+        if hosted.is_some() {
             let sid = id.clone();
             let revision = session.revision.get();
             if self.cx.command_in(
@@ -1211,7 +1217,7 @@ impl ChatCtl<'_, '_> {
                 ChatSlot::Append(id.clone()),
                 "Saving your message",
                 "sessions.append_message",
-                move |b| ops::append_managed_message(b, &sid, revision, &text, &[]),
+                move |b| ops::append_managed_message(b, &sid, revision, &text, &refs),
             ) {
                 self.chat.sending = Some(id);
                 self.chat.submitted = Some(submitted);
@@ -1259,7 +1265,7 @@ impl ChatCtl<'_, '_> {
         if self.online().is_err()
             || files.is_empty()
             || self.chat.input_block().is_some()
-            || !self.chat.native_routing()
+            || !self.chat.attachments_allowed()
         {
             return;
         }
@@ -1273,6 +1279,19 @@ impl ChatCtl<'_, '_> {
                 .unwrap_or("attachment")
                 .to_owned();
             let media = attachments::media_type(&path).to_owned();
+            if !self.chat.native_routing()
+                && devworks_core::services::sessions::hosted::chat_attachment_format(&media)
+                    .is_none()
+            {
+                self.chat.notice = Some((
+                    Tone::Attention,
+                    "Antigravity accepts PNG, JPEG, and UTF-8 text attachments.".into(),
+                ));
+                if owned {
+                    self.remove_owned(Some(&path));
+                }
+                continue;
+            }
             let note = (!attachments::previewable(&media)).then(|| {
                 "No preview. The file is stored, not analyzed: nothing has read its content yet."
                     .to_owned()
@@ -1313,7 +1332,7 @@ impl ChatCtl<'_, '_> {
     fn attach_pasted_image(&mut self, image: &egui::ColorImage) {
         if self.online().is_err()
             || self.chat.input_block().is_some()
-            || !self.chat.native_routing()
+            || !self.chat.attachments_allowed()
         {
             return;
         }

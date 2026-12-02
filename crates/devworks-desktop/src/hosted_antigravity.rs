@@ -569,7 +569,10 @@ impl ActiveTurn<'_> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ordinal = 0_u64;
         let mut response = String::new();
-        let content = vec![json!({"type": "text", "text": self.driver.turn.prompt})];
+        let content = match prompt_content(&self.driver.turn, &session.info().capabilities) {
+            Ok(content) => content,
+            Err(reason) => return HostedTurnEnd::Refused(reason.into()),
+        };
         let prompt = session.prompt(content);
         tokio::pin!(prompt);
         loop {
@@ -920,6 +923,40 @@ fn view_update(update: &Value, worktree: &Path) -> Option<Value> {
         }
         _ => None,
     }.filter(|view| view.to_string().len() <= 60 * 1024)
+}
+
+fn prompt_content(turn: &HostedTurn, caps: &Value) -> Result<Vec<Value>, &'static str> {
+    use base64::Engine as _;
+    use devworks_core::services::sessions::hosted::{
+        HostedAttachmentFormat, chat_attachment_format,
+    };
+    let mut content = Vec::with_capacity(turn.attachments.len() + 1);
+    if !turn.prompt.trim().is_empty() {
+        content.push(json!({"type":"text","text":turn.prompt}));
+    }
+    for attachment in &turn.attachments {
+        let mime = &attachment.reference.media_type;
+        let chunk = match chat_attachment_format(mime) {
+            Some(HostedAttachmentFormat::Image) if caps["promptCapabilities"]["image"] == true => {
+                let bytes = base64::engine::general_purpose::STANDARD.encode(&attachment.bytes);
+                json!({"type":"image","mimeType":mime,"data":bytes})
+            }
+            Some(HostedAttachmentFormat::EmbeddedText)
+                if caps["promptCapabilities"]["embeddedContext"] == true =>
+            {
+                let text = std::str::from_utf8(&attachment.bytes)
+                    .map_err(|_| "An attached text file is not UTF-8.")?;
+                let uri = format!(
+                    "devworks-artifact:///{}",
+                    attachment.reference.artifact_id.as_str()
+                );
+                json!({"type":"resource","resource":{"uri":uri,"mimeType":mime,"text":text}})
+            }
+            _ => return Err("Antigravity did not advertise support for this attachment type."),
+        };
+        content.push(chunk);
+    }
+    Ok(content)
 }
 
 async fn select_option(

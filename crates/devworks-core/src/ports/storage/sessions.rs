@@ -377,6 +377,8 @@ pub trait SessionRead {
     ) -> Result<Option<HostedTurnState>, StorageError>;
     fn hosted_session_has_history(&self, session: &Id) -> Result<bool, StorageError>;
     fn latest_hosted_turn(&self, session: &Id) -> Result<Option<HostedTurnState>, StorageError>;
+    /// Recent display-safe tool events from the selected session's latest hosted turn.
+    fn recent_hosted_activity(&self, session: &Id) -> Result<Vec<Value>, StorageError>;
     fn work_root(&self, root: &RootId) -> Result<Option<WorkRoot>, StorageError>;
     fn session(&self, id: &Id) -> Result<Option<StoredSession>, StorageError>;
     /// The explicit external agent bound at creation. Legacy and native sessions have none.

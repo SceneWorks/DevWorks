@@ -1128,6 +1128,22 @@ macro_rules! session_reads {
                 ).optional())?;
                 hosted_state(state)
             }
+            fn recent_hosted_activity(&self, session: &Id) -> Result<Vec<Value>, StorageError> {
+                let mut query = db(self.conn.prepare(
+                    "SELECT event_json FROM hosted_agent_events
+                     WHERE session_id=?1 AND turn_id=(
+                         SELECT turn_id FROM hosted_agent_turns WHERE session_id=?1
+                         ORDER BY rowid DESC LIMIT 1
+                     ) AND (json_type(event_json,'$.SessionUpdate')='object'
+                            OR json_type(event_json,'$.Permission')='object')
+                     ORDER BY ordinal DESC LIMIT 32",
+                ))?;
+                let rows = db(query.query_map([session.as_str()], |row| row.get::<_, String>(0)))?;
+                let mut activity = rows.map(|row| db(row).and_then(|raw| json_of(&raw)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                activity.reverse();
+                Ok(activity)
+            }
             fn hosted_agent(&self, session: &Id) -> Result<Option<HostedAgentSelection>, StorageError> {
                 let raw: Option<String> = db(self.conn.query_row(
                     "SELECT hosted_agent_json FROM sessions WHERE id=?1", [session.as_str()], |row| row.get(0),

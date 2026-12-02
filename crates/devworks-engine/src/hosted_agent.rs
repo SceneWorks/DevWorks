@@ -17,7 +17,7 @@ use devworks_core::ports::storage::{
     ActivationOutcome, ActivationPurpose, ApplicationStore, AssignmentState, HostedTurnState,
     StorageError, StoredHostedNativeSession, StoredSession, WriteOptions, WriteTransaction,
 };
-use devworks_core::protocol::provider::TranscriptBody;
+use devworks_core::protocol::provider::{ArtifactRef, TranscriptBody};
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{AttemptId, Id};
 use devworks_core::services::approvals::hosted_permission;
@@ -47,12 +47,72 @@ pub struct HostedTurn {
     pub id: Id,
     pub selection: HostedAgentSelection,
     pub prompt: String,
+    pub attachments: Vec<HostedPromptAttachment>,
     pub resume: bool,
     pub native_session_id: String,
     pub native_message_id: String,
     /// Present when the provider, rather than DevWorks, assigned the session ID.
     pub retained_native_session: Option<StoredHostedNativeSession>,
     pub events: HostedTurnEvents,
+}
+
+pub struct HostedPromptAttachment {
+    pub reference: ArtifactRef,
+    pub bytes: Vec<u8>,
+}
+
+struct HostedPrompt {
+    text: String,
+    attachments: Vec<ArtifactRef>,
+    uploader: Option<InvocationContext>,
+}
+
+impl From<String> for HostedPrompt {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            attachments: Vec::new(),
+            uploader: None,
+        }
+    }
+}
+
+impl HostedPrompt {
+    async fn exact_attachments(
+        &self,
+        engine: &TurnEngine,
+        selection: &HostedAgentSelection,
+    ) -> Result<Vec<HostedPromptAttachment>, &'static str> {
+        use devworks_core::services::sessions::hosted::{
+            MAX_CHAT_ATTACHMENT_BYTES, accepts_chat_attachments,
+        };
+        if self.attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !accepts_chat_attachments(selection, &self.attachments) {
+            return Err("The selected project agent cannot accept these attachments.");
+        }
+        let uploader = self
+            .uploader
+            .clone()
+            .ok_or("The attachment owner could not be verified.")?;
+        let artifacts = engine.artifacts().clone();
+        let store = engine.store().clone();
+        let references = self.attachments.clone();
+        tokio::task::spawn_blocking(move || {
+            references
+                .into_iter()
+                .map(|reference| {
+                    let (bytes, _) = artifacts
+                        .read_exact(&*store, &uploader, &reference, MAX_CHAT_ATTACHMENT_BYTES)
+                        .map_err(|_| "The exact project attachment is no longer available.")?;
+                    Ok(HostedPromptAttachment { reference, bytes })
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| "The project attachment read was interrupted.")?
+    }
 }
 
 #[derive(Debug)]
@@ -345,7 +405,7 @@ async fn drive(
     engine: &TurnEngine,
     owner: Owner,
     prepared: Begin,
-    prompt: String,
+    prompt: HostedPrompt,
     stop: watch::Receiver<bool>,
 ) -> HostedTurnEnd {
     let stop_fence = stop.clone();
@@ -366,24 +426,35 @@ async fn drive(
                 .hosted_agents
                 .as_ref()
                 .expect("admission used this connector");
-            let turn = HostedTurn {
-                native_session_id: native_uuid("hosted-session", &owner.ctx, owner.session()),
-                native_message_id: native_uuid("hosted-turn", &owner.ctx, &owner.turn),
-                retained_native_session: retained,
-                id: owner.turn.clone(),
-                selection,
-                prompt,
-                resume,
-                events: HostedTurnEvents {
-                    store: engine.store().clone(),
-                    owner: owner.clone(),
-                    live_text: owner
-                        .admission
-                        .is_none()
-                        .then(|| engine.hosted_chat_text.clone()),
-                },
-            };
-            connector.run(owner.ctx.clone(), turn, stop).await
+            let attachments = prompt.exact_attachments(engine, &selection).await;
+            match attachments {
+                Ok(attachments) => {
+                    let turn = HostedTurn {
+                        native_session_id: native_uuid(
+                            "hosted-session",
+                            &owner.ctx,
+                            owner.session(),
+                        ),
+                        native_message_id: native_uuid("hosted-turn", &owner.ctx, &owner.turn),
+                        retained_native_session: retained,
+                        id: owner.turn.clone(),
+                        selection,
+                        prompt: prompt.text,
+                        attachments,
+                        resume,
+                        events: HostedTurnEvents {
+                            store: engine.store().clone(),
+                            owner: owner.clone(),
+                            live_text: owner
+                                .admission
+                                .is_none()
+                                .then(|| engine.hosted_chat_text.clone()),
+                        },
+                    };
+                    connector.run(owner.ctx.clone(), turn, stop).await
+                }
+                Err(reason) => HostedTurnEnd::Refused(reason.into()),
+            }
         }
     };
     let chat_preview = owner

@@ -70,7 +70,7 @@ use crate::protocol::provider::{
     ArtifactRef, SessionCommandRequest, SessionQueryRequest, TranscriptBody, TranscriptEntry,
     TranscriptPage,
 };
-use crate::protocol::records::{ContextSource, SessionRecord};
+use crate::protocol::records::{ContextSource, HostedAgentSelection, SessionRecord};
 use crate::protocol::results::{DomainDecision, OperationResult};
 use crate::protocol::support::{BoundedList, BoundedText, Page};
 use crate::protocol::{
@@ -714,12 +714,11 @@ impl SessionService {
                 )
                 .into());
             }
-            if input.content.iter().any(|part| {
-                matches!(
-                    part,
-                    crate::protocol::provider::UserContent::Attachment { .. }
-                )
-            }) {
+            let attachments = input.content.iter().filter_map(|part| match part {
+                crate::protocol::provider::UserContent::Attachment { artifact } => Some(artifact),
+                _ => None,
+            });
+            if !hosted::accepts_chat_attachments(&selection, attachments.clone()) {
                 return Err(Refusal::new(
                     DomainErrorCode::UnsupportedCapability,
                     "hosted_chat_attachment",
@@ -727,12 +726,31 @@ impl SessionService {
                 )
                 .into());
             }
+            for reference in attachments {
+                if !tx
+                    .artifacts()
+                    .artifact(&reference.artifact_id)?
+                    .is_some_and(|artifact| artifact.scope.project() == Some(project))
+                {
+                    return Err(StorageError::ScopeDenied.into());
+                }
+            }
             if tx.sessions().latest_hosted_turn(&session.id)?
                 == Some(crate::ports::storage::HostedTurnState::Unresolved)
             {
                 return Err(Refusal::new(
                     DomainErrorCode::Conflict,
                     "hosted_turn_unresolved",
+                    Some(session.id.clone()),
+                )
+                .into());
+            }
+            if matches!(selection, HostedAgentSelection::Antigravity { .. })
+                && tx.sessions().hosted_native_session(&session.id)?.is_some()
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::UnsupportedCapability,
+                    "antigravity_fresh_session_required",
                     Some(session.id.clone()),
                 )
                 .into());
