@@ -116,3 +116,32 @@ fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
     assert!(authority.current_generation().is_none());
     assert!(authority.take_receipt(&p, &d, &a).is_none());
 }
+
+#[test]
+fn vendor_end_turn_after_denial_cannot_complete_an_auto_child() {
+    assert!(matches!(
+        turn_end(TurnStop::EndTurn, "Reply".into(), true),
+        HostedTurnEnd::Interrupted(_)
+    ));
+    assert!(
+        matches!(turn_end(TurnStop::EndTurn, "Reply".into(), false), HostedTurnEnd::Completed(text) if text == "Reply")
+    );
+}
+
+#[test]
+fn optional_edit_display_metadata_does_not_change_the_exact_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let worktree = temp.path().canonicalize().unwrap();
+    let edit = |path: &str| {
+        decision(tool(
+            "edit",
+            "write_file",
+            json!({"Path":path, "Content":"example"}),
+        ))
+    };
+    assert!(approved_option(&edit("./allowed.txt"), &worktree).is_some());
+    assert!(approved_option(&edit("./../outside.txt"), &worktree).is_none());
+    let mut disagree = edit("./allowed.txt");
+    disagree.params["toolCall"]["locations"] = json!([{"path":"different.txt"}]);
+    assert!(approved_option(&disagree, &worktree).is_none());
+}

@@ -568,6 +568,7 @@ impl ActiveTurn<'_> {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ordinal = 0_u64;
+        let mut human_denied = false;
         let mut response = String::new();
         let content = match prompt_content(&self.driver.turn, &session.info().capabilities) {
             Ok(content) => content,
@@ -590,18 +591,14 @@ impl ActiveTurn<'_> {
                     }
                 }
                 result = &mut prompt => return match result {
-                    Ok(result) => match result.stop {
-                        TurnStop::EndTurn => HostedTurnEnd::Completed(response),
-                        TurnStop::Cancelled => stopped(),
-                        TurnStop::Refusal => HostedTurnEnd::Unresolved("Antigravity refused the dispatched turn.".into()),
-                        _ => HostedTurnEnd::Unresolved("Antigravity reached a limit before completing the turn.".into()),
-                    },
+                    Ok(result) => turn_end(result.stop, response, human_denied && self.driver.context.assignment_id().is_some()),
                     Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => stopped(),
                     Err(fault) => ambiguous(fault),
                 },
                 _ = interval.tick(), if !pending.is_empty() => {
-                    if let Err(end) = self.poll_decisions(session, pending).await {
-                        return end;
+                    match self.poll_decisions(session, pending).await {
+                        Ok(denied) => human_denied |= denied,
+                        Err(end) => return end,
                     }
                 }
             }
@@ -695,7 +692,7 @@ impl ActiveTurn<'_> {
         &self,
         session: &AntigravitySession,
         pending: &mut BTreeMap<String, Pending>,
-    ) -> Result<(), HostedTurnEnd> {
+    ) -> Result<bool, HostedTurnEnd> {
         let ids: Vec<_> = pending
             .values()
             .map(|pending| {
@@ -711,9 +708,9 @@ impl ActiveTurn<'_> {
                 let mut ready = Vec::new();
                 for (ticket, proposal) in ids {
                     let row = snapshot.decisions().approval(&proposal)?;
-                    match row.as_ref().map(|row| row.state.as_str()) {
-                        Some("Pending") => {}
-                        state => ready.push((ticket, state == Some("Approved"))),
+                    let state = row.map(|row| row.state);
+                    if state.as_deref() != Some("Pending") {
+                        ready.push((ticket, state));
                     }
                 }
                 Ok(ready)
@@ -722,12 +719,14 @@ impl ActiveTurn<'_> {
         .await
         .map_err(|_| unsettled())?
         .map_err(|_| unsettled())?;
-        for (ticket, approved) in ready {
+        let mut human_denied = false;
+        for (ticket, state) in ready {
             if self.driver.owner.stopped() {
                 return Err(stopped());
             }
             let request = &pending[&ticket];
-            let allowed = approved
+            human_denied |= state.as_deref() == Some("Rejected");
+            let allowed = state.as_deref() == Some("Approved")
                 && approved_option(&request.decision, &self.path).as_deref()
                     == Some(&request.option);
             if self.driver.owner.stopped() {
@@ -774,7 +773,7 @@ impl ActiveTurn<'_> {
                 .await?;
             pending.remove(&ticket);
         }
-        Ok(())
+        Ok(human_denied)
     }
 
     async fn withdraw(&self, pending: &Pending) -> Result<(), HostedTurnEnd> {
@@ -850,11 +849,20 @@ fn approved_option(decision: &DecisionRequest, worktree: &Path) -> Option<String
         ("write_file", "edit") => {
             let path = edit_path(worktree, args.get("Path")?.as_str()?)?;
             args.get("Content")?.as_str()?;
-            args.get("Overwrite")?.as_bool()?;
-            let locations = tool["locations"].as_array()?;
-            if locations.len() != 1 || edit_path(worktree, locations[0]["path"].as_str()?)? != path
+            if args
+                .get("Overwrite")
+                .is_some_and(|value| !value.is_boolean())
             {
                 return None;
+            }
+            // ACP location metadata may be omitted for a pending edit. The exact Path and
+            // Content in both input copies remain required. Any rendered location must agree.
+            if let Some(locations) = tool.get("locations") {
+                for location in locations.as_array()? {
+                    if edit_path(worktree, location["path"].as_str()?)? != path {
+                        return None;
+                    }
+                }
             }
         }
         _ => return None,
@@ -877,7 +885,10 @@ fn edit_path(worktree: &Path, requested: &str) -> Option<PathBuf> {
     } else {
         requested
     };
-    let mut components = relative.components().peekable();
+    let mut components = relative
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .peekable();
     components.peek()?;
     let mut path = worktree.to_path_buf();
     while let Some(component) = components.next() {
@@ -978,6 +989,18 @@ async fn select_option(
         Ok(())
     } else {
         Err(RuntimeFault::UnsupportedCapability)
+    }
+}
+
+fn turn_end(reason: TurnStop, response: String, denied_assignment: bool) -> HostedTurnEnd {
+    match reason {
+        TurnStop::EndTurn if denied_assignment => HostedTurnEnd::Interrupted(
+            "The Antigravity child stopped after a human denied a tool request. Its assigned worktree is available to inspect.".into(),
+        ),
+        TurnStop::EndTurn => HostedTurnEnd::Completed(response),
+        TurnStop::Cancelled => stopped(),
+        TurnStop::Refusal => HostedTurnEnd::Unresolved("Antigravity refused the dispatched turn.".into()),
+        _ => HostedTurnEnd::Unresolved("Antigravity reached a limit before completing the turn.".into()),
     }
 }
 
