@@ -386,6 +386,11 @@ impl AntigravitySession {
             .await
     }
 
+    /// Whether the owned ACP process has not yet published its terminal result.
+    pub fn is_active(&self) -> bool {
+        self.completion.borrow().is_none() && self.completion.has_changed().is_ok()
+    }
+
     pub async fn interrupted(&self) -> Result<(), RuntimeFault> {
         let mut completion = self.completion.clone();
         let terminal = completion

@@ -66,14 +66,8 @@ impl NativeAntigravityHost {
         self.projects.locked().remove(&key);
         let deadline = Instant::now() + Duration::from_secs(90);
         let (_stop, stop) = watch::channel(false);
-        let owner = Arc::new(Authority {
-            generation: context.invocation_id().as_str().to_owned(),
-            stop,
-            deadline: OnceLock::from(deadline),
-            paid_session: OnceLock::new(),
-            dispatch: OnceLock::new(),
-            receipt: Mutex::new(None),
-        });
+        let owner = Arc::new(Authority::new(context.invocation_id().as_str().to_owned()));
+        owner.begin_turn(stop, deadline);
         let (launch, _pinned) = start_native(
             supervisor,
             context.clone(),

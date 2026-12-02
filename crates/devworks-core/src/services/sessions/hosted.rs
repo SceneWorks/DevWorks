@@ -1,6 +1,6 @@
 //! Project-scoped hosted agent selection. Offers come from the desktop host's qualified
 //! connector and must include the model and this use of it in the selected project.
-use crate::ports::storage::ConfigurationRead;
+use crate::ports::storage::{ConfigurationRead, StoredHostedNativeSession};
 use crate::protocol::provider::ArtifactRef;
 use crate::protocol::records::HostedAgentSelection;
 use crate::protocol::{DomainErrorCode, Id, ProjectId, Revision};
@@ -113,6 +113,16 @@ pub trait HostedAgentCatalog: Send + Sync {
     /// This is a local snapshot; the connector rechecks its live launch gates before sending.
     fn offers(&self, project: &ProjectId, purpose: HostedAgentPurpose)
     -> Vec<HostedAgentSelection>;
+
+    /// Whether this boot owns the exact live native session for the saved chat.
+    fn can_continue(
+        &self,
+        _project: &ProjectId,
+        _session: &Id,
+        _retained: &StoredHostedNativeSession,
+    ) -> bool {
+        false
+    }
 }
 
 pub fn require_delegation_enabled(

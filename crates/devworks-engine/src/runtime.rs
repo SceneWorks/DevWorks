@@ -4044,6 +4044,9 @@ impl Runtime {
         let loops_stopped = self.workers.join(deadline).await.is_empty();
         // In-flight deliveries.
         self.workers.drain(DrainAt::AfterJoin, deadline).await;
+        if let Some(hosted) = &self.turn.hosted_agents {
+            hosted.close_idle_chats();
+        }
         // Browser sessions close through the process owner (their records settle and profiles
         // are removed) before the remaining owned trees are stopped. Like every wait above, it
         // starts only after the run-control hold committed and is abandoned at the one deadline:

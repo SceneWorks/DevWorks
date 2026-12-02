@@ -35,6 +35,11 @@ use tokio::sync::watch;
 pub type HostedTurnFuture = Pin<Box<dyn Future<Output = HostedTurnEnd> + Send + 'static>>;
 
 pub trait HostedAgentConnector: HostedAgentCatalog + std::fmt::Debug {
+    /// Releases idle custody after the engine commits the exact Chat Stop.
+    fn close_idle_chat(&self, _session: &Id) {}
+    /// Releases idle custody before the app's owned-process shutdown.
+    fn close_idle_chats(&self) {}
+
     fn run(
         &self,
         context: InvocationContext,

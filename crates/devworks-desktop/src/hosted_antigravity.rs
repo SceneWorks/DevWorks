@@ -1,5 +1,7 @@
 //! ACP driver for an Antigravity turn admitted by the desktop host.
+mod custody;
 mod native;
+use custody::{ChatCustody, ChildSession, IdleChat};
 use devworks_adapters::antigravity::{
     AntigravitySession, DecisionRequest, HumanAnswer, RuntimeFault, SessionAuthority, SessionEvent,
     SessionOpen, SubscriptionAccess, TurnStop,
@@ -12,7 +14,8 @@ use devworks_core::authority::destructive::ProtectedRoots;
 use devworks_core::context::InvocationContext;
 use devworks_core::locks::LockExt;
 use devworks_core::ports::storage::{
-    ApplicationStore, ReadOptions, StorageError, WriteOptions, read_snapshot, run_write,
+    ApplicationStore, ReadOptions, StorageError, StoredHostedNativeSession, WriteOptions,
+    read_snapshot, run_write,
 };
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{Id, ProjectId};
@@ -62,6 +65,7 @@ pub struct AntigravityConnector {
     store: Arc<dyn ApplicationStore>,
     supervisor: Arc<OnceLock<Arc<ProcessSupervisor>>>,
     policy: Arc<dyn QualifiedAntigravityHost>,
+    custody: Arc<ChatCustody>,
 }
 
 impl AntigravityConnector {
@@ -83,6 +87,7 @@ impl AntigravityConnector {
             store,
             supervisor,
             policy,
+            custody: Arc::new(ChatCustody::default()),
         }
     }
 }
@@ -108,9 +113,26 @@ impl HostedAgentCatalog for AntigravityConnector {
             .filter(|offer| matches!(offer, HostedAgentSelection::Antigravity { model, .. } if model.as_str().starts_with("gemini-")))
             .collect()
     }
+
+    fn can_continue(
+        &self,
+        project: &ProjectId,
+        session: &Id,
+        retained: &StoredHostedNativeSession,
+    ) -> bool {
+        self.custody.can_continue(project, session, retained)
+    }
 }
 
 impl HostedAgentConnector for AntigravityConnector {
+    fn close_idle_chat(&self, session: &Id) {
+        self.custody.close_chat(session);
+    }
+
+    fn close_idle_chats(&self) {
+        self.custody.close();
+    }
+
     fn run(
         &self,
         context: InvocationContext,
@@ -120,25 +142,28 @@ impl HostedAgentConnector for AntigravityConnector {
         let store = self.store.clone();
         let supervisor = self.supervisor.clone();
         let policy = self.policy.clone();
+        let custody = self.custody.clone();
         Box::pin(async move {
             let Some(supervisor) = supervisor.get().cloned() else {
                 return refused(RuntimeFault::UnsupportedConfinement);
             };
-            let owner = Arc::new(Authority {
-                generation: turn.id.as_str().to_owned(),
-                stop,
-                deadline: OnceLock::new(),
-                paid_session: OnceLock::new(),
-                dispatch: OnceLock::new(),
-                receipt: Mutex::new(None),
-            });
+            let saved = if context.assignment_id().is_none() {
+                context.session_id().and_then(|id| custody.take(id))
+            } else {
+                None
+            };
+            let owner = match &saved {
+                Some(chat) => chat.owner.clone(),
+                None => Arc::new(Authority::new(turn.id.as_str().to_owned())),
+            };
             let driver = Driver {
                 store,
                 context,
                 turn,
                 owner,
+                stop,
             };
-            driver.run(supervisor, policy).await
+            driver.run(supervisor, policy, saved, custody).await
         })
     }
 }
@@ -160,23 +185,46 @@ struct LiveDispatch {
     path: PathBuf,
 }
 
+struct TurnControl {
+    stop: watch::Receiver<bool>,
+    deadline: Instant,
+}
+
 struct Authority {
     generation: String,
-    stop: watch::Receiver<bool>,
-    deadline: OnceLock<Instant>,
+    control: Mutex<Option<TurnControl>>,
     paid_session: OnceLock<String>,
-    dispatch: OnceLock<LiveDispatch>,
+    dispatch: Mutex<Option<LiveDispatch>>,
     receipt: Mutex<Option<Receipt>>,
 }
 
 impl Authority {
+    fn new(generation: String) -> Self {
+        Self {
+            generation,
+            control: Mutex::new(None),
+            paid_session: OnceLock::new(),
+            dispatch: Mutex::new(None),
+            receipt: Mutex::new(None),
+        }
+    }
+
+    fn begin_turn(&self, stop: watch::Receiver<bool>, deadline: Instant) {
+        *self.control.locked() = Some(TurnControl { stop, deadline });
+    }
+
+    fn idle(&self) {
+        self.receipt.locked().take();
+        self.dispatch.locked().take();
+        self.control.locked().take();
+    }
+
     fn stopped(&self) -> bool {
-        *self.stop.borrow()
-            || self.stop.has_changed().is_err()
-            || self
-                .deadline
-                .get()
-                .is_some_and(|deadline| Instant::now() >= *deadline)
+        self.control.locked().as_ref().is_some_and(|control| {
+            *control.stop.borrow()
+                || control.stop.has_changed().is_err()
+                || Instant::now() >= control.deadline
+        })
     }
 }
 
@@ -202,11 +250,12 @@ impl SessionAuthority for Authority {
     }
 
     fn authorize_prompt(&self, generation: &str) -> bool {
-        let (Some(dispatch), Some(native_session)) = (self.dispatch.get(), self.paid_session.get())
-        else {
+        let Some(dispatch) = self.dispatch.locked().clone() else {
             return false;
         };
-        let dispatch = dispatch.clone();
+        let Some(native_session) = self.paid_session.get() else {
+            return false;
+        };
         let store = dispatch.store.clone();
         let native_session = native_session.clone();
         generation == self.generation
@@ -232,7 +281,7 @@ impl SessionAuthority for Authority {
         decision: &DecisionRequest,
         answer: &HumanAnswer,
     ) -> bool {
-        let Some(dispatch) = self.dispatch.get() else {
+        let Some(dispatch) = self.dispatch.locked().clone() else {
             return false;
         };
         let Some(receipt) = self.take_receipt(proposal, decision, answer) else {
@@ -241,7 +290,6 @@ impl SessionAuthority for Authority {
         let Some(request) = receipt.request else {
             return false;
         };
-        let dispatch = dispatch.clone();
         let store = dispatch.store.clone();
         approved_option(decision, &dispatch.path).as_deref() == Some(&receipt.option)
             && run_write(&*store, WriteOptions::host_state(), move |tx| {
@@ -283,6 +331,7 @@ struct Driver {
     context: InvocationContext,
     turn: HostedTurn,
     owner: Arc<Authority>,
+    stop: watch::Receiver<bool>,
 }
 
 impl Driver {
@@ -290,74 +339,128 @@ impl Driver {
         &self,
         supervisor: Arc<ProcessSupervisor>,
         policy: Arc<dyn QualifiedAntigravityHost>,
+        saved: Option<IdleChat>,
+        custody: Arc<ChatCustody>,
     ) -> HostedTurnEnd {
-        if self.owner.stopped() {
-            return stopped();
+        if self.stop_requested() {
+            return self.close_saved(saved, stopped()).await;
         }
         let HostedAgentSelection::Antigravity {
             model, thinking, ..
         } = &self.turn.selection
         else {
-            return refused(RuntimeFault::UnsupportedCapability);
+            return self
+                .close_saved(saved, refused(RuntimeFault::UnsupportedCapability))
+                .await;
         };
         if !model.as_str().starts_with("gemini-") {
-            return refused(RuntimeFault::UnsupportedCapability);
+            return self
+                .close_saved(saved, refused(RuntimeFault::UnsupportedCapability))
+                .await;
         }
-        if self.turn.retained_native_session.is_some() {
-            return HostedTurnEnd::Refused(
-                "Antigravity cannot verify this saved session's account. Start a new project chat."
-                    .into(),
-            );
+        if saved.is_some() != self.turn.retained_native_session.is_some() {
+            return self.close_saved(saved, fresh_chat()).await;
         }
+
         let grant = match self.authorize(&*policy) {
             Ok(grant) => grant,
-            Err(fault) => return refused(fault),
+            Err(fault) => return self.close_saved(saved, refused(fault)).await,
         };
         let worktree = match self.worktree(&grant) {
             Ok(worktree) => worktree,
-            Err(_) => return refused(RuntimeFault::StaleScope),
+            Err(_) => {
+                return self
+                    .close_saved(saved, refused(RuntimeFault::StaleScope))
+                    .await;
+            }
         };
         let path = grant.worktree.clone();
         let deadline = grant.deadline;
-        let _ = self.owner.deadline.set(deadline);
-        let (launch, _pinned) =
-            match start_native(supervisor, self.context.clone(), grant, self.owner.clone()).await {
-                Ok(launch) => launch,
-                Err(RuntimeFault::StaleScope) if self.owner.stopped() => return stopped(),
-                Err(fault) if startup_uncertain(&fault) => return ambiguous(fault),
-                Err(fault) => return refused(fault),
-            };
-        let process = launch.process_id().clone();
-        let (send, mut feed) = mpsc::channel(128);
-        let opening = AntigravitySession::open(launch, SessionOpen::default(), send);
-        let recorded = self
-            .record(HostedEvent::ProcessStarted {
-                process: process.clone(),
-            })
-            .await;
-        let session = match opening.await {
-            Ok(session) => session,
-            Err(fault) if startup_uncertain(&fault) => return ambiguous(fault),
-            Err(RuntimeFault::StaleScope) if self.owner.stopped() => return stopped(),
-            Err(fault) => return recorded.err().unwrap_or_else(|| refused(fault)),
+        self.owner.begin_turn(self.stop.clone(), deadline);
+        let mut child = match saved {
+            Some(chat) => {
+                if Some(&chat.project) != self.context.project_id()
+                    || self.turn.retained_native_session.as_ref() != Some(&chat.binding)
+                    || chat.selection != self.turn.selection
+                    || chat.worktree != worktree
+                    || chat.path != path
+                    || !chat.child.session.is_active()
+                    || *chat.last_stop.borrow()
+                {
+                    return self.close_child(chat.child.session, fresh_chat()).await;
+                }
+                // Drain updates received while no durable turn owned the session. The ACP
+                // runner rejects callbacks while it has no active native prompt.
+                let mut child = chat.child;
+                for _ in 0..child.feed.len() {
+                    if child.feed.try_recv().is_err() {
+                        break;
+                    }
+                }
+                let record = self
+                    .record(HostedEvent::ProcessStarted {
+                        process: child.process.clone(),
+                    })
+                    .await;
+                if let Err(end) = record {
+                    return self.close_child(child.session, end).await;
+                }
+                child
+            }
+            None => match self.open_child(supervisor, grant).await {
+                Ok(child) => child,
+                Err(end) => return end,
+            },
         };
         let active = ActiveTurn {
             driver: self,
             worktree,
             path,
-            process,
+            process: child.process.clone(),
             deadline,
             permission_turn: self.turn.events.permission_turn(),
         };
-        let mut pending = BTreeMap::new();
-        let end = match recorded {
-            Err(end) => end,
-            Ok(()) => match active.prepare(&session, model, thinking.as_ref()).await {
-                Ok(()) => active.dispatch(&session, &mut feed, &mut pending).await,
-                Err(end) => end,
-            },
+        let binding = match active
+            .prepare(&child.session, model, thinking.as_ref())
+            .await
+        {
+            Ok(binding) => binding,
+            Err(end) => return self.close_child(child.session, end).await,
         };
-        let close = session.close().await;
+        let mut pending = BTreeMap::new();
+        let end = active
+            .dispatch(&child.session, &mut child.feed, &mut pending)
+            .await;
+        if let HostedTurnEnd::Completed(answer) = &end
+            && !answer.trim().is_empty()
+            && answer.len() <= 65536
+            && pending.is_empty()
+            && child.session.is_active()
+            && !self.owner.stopped()
+            && self.context.assignment_id().is_none()
+            && let (Some(project), Some(id)) =
+                (self.context.project_id(), self.context.session_id())
+        {
+            // No permission or prompt can be authorized between durable turns. The next turn
+            // must pass ordinary project admission and the exact stop/approval fences again.
+            self.owner.idle();
+            custody.retain(
+                id.clone(),
+                IdleChat {
+                    child,
+                    owner: self.owner.clone(),
+                    project: project.clone(),
+                    selection: self.turn.selection.clone(),
+                    worktree: active.worktree,
+                    path: active.path,
+                    binding,
+                    last_stop: self.stop.clone(),
+                },
+            );
+            return end;
+        }
+
+        let end = self.close_child(child.session, end).await;
         let mut unsettled = false;
         for request in pending.values() {
             if active.withdraw(request).await.is_err() {
@@ -366,20 +469,72 @@ impl Driver {
         }
         self.owner.receipt.locked().take();
         if unsettled {
-            return HostedTurnEnd::Unresolved(
+            HostedTurnEnd::Unresolved(
                 "Antigravity tool approvals still require reconciliation.".into(),
-            );
+            )
+        } else {
+            end
         }
-        match close {
+    }
+
+    fn stop_requested(&self) -> bool {
+        *self.stop.borrow() || self.stop.has_changed().is_err()
+    }
+
+    async fn close_saved(&self, saved: Option<IdleChat>, end: HostedTurnEnd) -> HostedTurnEnd {
+        match saved {
+            Some(chat) => self.close_child(chat.child.session, end).await,
+            None => end,
+        }
+    }
+
+    async fn close_child(&self, child: AntigravitySession, end: HostedTurnEnd) -> HostedTurnEnd {
+        match child.close().await {
             Ok(()) => end,
             Err(fault)
-                if self.owner.stopped()
+                if (self.stop_requested() || self.owner.stopped())
                     && !matches!(fault, RuntimeFault::StopUnverified { .. }) =>
             {
                 stopped()
             }
             Err(fault) => ambiguous(fault),
         }
+    }
+
+    async fn open_child(
+        &self,
+        supervisor: Arc<ProcessSupervisor>,
+        grant: AntigravityLaunch,
+    ) -> Result<ChildSession, HostedTurnEnd> {
+        let (launch, _pinned) =
+            match start_native(supervisor, self.context.clone(), grant, self.owner.clone()).await {
+                Ok(launch) => launch,
+                Err(RuntimeFault::StaleScope) if self.owner.stopped() => return Err(stopped()),
+                Err(fault) if startup_uncertain(&fault) => return Err(ambiguous(fault)),
+                Err(fault) => return Err(refused(fault)),
+            };
+        let process = launch.process_id().clone();
+        let (send, feed) = mpsc::channel(128);
+        let opening = AntigravitySession::open(launch, SessionOpen::default(), send);
+        let recorded = self
+            .record(HostedEvent::ProcessStarted {
+                process: process.clone(),
+            })
+            .await;
+        let session = match opening.await {
+            Ok(session) => session,
+            Err(fault) if startup_uncertain(&fault) => return Err(ambiguous(fault)),
+            Err(RuntimeFault::StaleScope) if self.owner.stopped() => return Err(stopped()),
+            Err(fault) => return Err(recorded.err().unwrap_or_else(|| refused(fault))),
+        };
+        if let Err(end) = recorded {
+            return Err(self.close_child(session, end).await);
+        }
+        Ok(ChildSession {
+            session,
+            feed,
+            process,
+        })
     }
 
     fn authorize(
@@ -418,8 +573,17 @@ impl Driver {
                 .work()
                 .work(&tree.work_id)?
                 .ok_or(StorageError::ScopeDenied)?;
+            let root = tree
+                .location
+                .as_ref()
+                .ok_or(StorageError::ScopeDenied)?
+                .root;
+            let actual = std::fs::symlink_metadata(&grant.worktree)
+                .map_err(|_| StorageError::ScopeDenied)?;
             if tree.removed
-                || tree.location.is_none()
+                || !actual.is_dir()
+                || actual.dev() != root.volume
+                || actual.ino() != root.file
                 || &work.project_id != project
                 || !snapshot
                     .projects()
@@ -510,11 +674,20 @@ impl ActiveTurn<'_> {
         session: &AntigravitySession,
         model: &Id,
         thinking: Option<&Id>,
-    ) -> Result<(), HostedTurnEnd> {
+    ) -> Result<StoredHostedNativeSession, HostedTurnEnd> {
         let info = session.info();
         let Some(plan) = info.personal_plan else {
             return Err(refused(RuntimeFault::SubscriptionUnverified));
         };
+        if self
+            .driver
+            .owner
+            .paid_session
+            .get()
+            .is_some_and(|id| id != &info.id)
+        {
+            return Err(fresh_chat());
+        }
         let _ = self.driver.owner.paid_session.set(info.id.clone());
         if self.driver.owner.stopped() {
             return Err(stopped());
@@ -527,32 +700,39 @@ impl ActiveTurn<'_> {
                 .await
                 .map_err(refused)?;
         }
-        // The runtime does not provide a stable account identity. Persist the native handle for
-        // this turn's permission fence, while marking the binding as unavailable for reattach.
+        // The plan label does not identify the account. The durable handle supports fencing,
+        // while the already authenticated process is the only owner allowed to continue it.
+        let native = StoredHostedNativeSession {
+            session_id: info.id,
+            binding: json!({
+                "provider": "antigravity", "version": info.runtime_version,
+                "personalPlan": format!("{plan:?}"), "processId": self.process, "reattach": false,
+            }),
+        };
+        if self
+            .driver
+            .turn
+            .retained_native_session
+            .as_ref()
+            .is_some_and(|prior| prior != &native)
+        {
+            return Err(fresh_chat());
+        }
         self.driver
             .turn
             .events
-            .bind_native_session(
-                &info.id,
-                json!({
-                    "provider": "antigravity", "version": info.runtime_version,
-                    "personalPlan": format!("{plan:?}"), "reattach": false,
-                }),
-            )
+            .bind_native_session(&native.session_id, native.binding.clone())
             .await
             .map_err(|_| unsettled())?;
-        self.driver
-            .owner
-            .dispatch
-            .set(LiveDispatch {
-                store: self.driver.store.clone(),
-                context: self.driver.context.clone(),
-                turn: self.permission_turn.clone(),
-                worktree: self.worktree.clone(),
-                process: self.process.clone(),
-                path: self.path.clone(),
-            })
-            .map_err(|_| unsettled())
+        *self.driver.owner.dispatch.locked() = Some(LiveDispatch {
+            store: self.driver.store.clone(),
+            context: self.driver.context.clone(),
+            turn: self.permission_turn.clone(),
+            worktree: self.worktree.clone(),
+            process: self.process.clone(),
+            path: self.path.clone(),
+        });
+        Ok(native)
     }
 
     async fn dispatch(
@@ -564,7 +744,7 @@ impl ActiveTurn<'_> {
         if self.driver.owner.stopped() {
             return stopped();
         }
-        let mut stop = self.driver.owner.stop.clone();
+        let mut stop = self.driver.stop.clone();
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ordinal = 0_u64;
@@ -1019,6 +1199,13 @@ fn refused(fault: RuntimeFault) -> HostedTurnEnd {
 
 fn ambiguous(fault: RuntimeFault) -> HostedTurnEnd {
     HostedTurnEnd::Unresolved(fault.guidance().into())
+}
+
+fn fresh_chat() -> HostedTurnEnd {
+    HostedTurnEnd::Refused(
+        "The authenticated Antigravity session is no longer running. Start a new project chat."
+            .into(),
+    )
 }
 
 fn stopped() -> HostedTurnEnd {

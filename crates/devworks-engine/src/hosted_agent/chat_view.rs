@@ -244,6 +244,7 @@ impl Runtime {
     ) -> Result<(), StorageError> {
         let store = &**self.store();
         human(&store.info(), ctx)?;
+        let id = stop.session.clone();
         let (ctx, stop) = (ctx.clone(), stop.clone());
         run_write(store, WriteOptions::host_state(), move |tx| {
             human(tx.store(), &ctx)?;
@@ -279,7 +280,11 @@ impl Runtime {
             }
             tx.queue().cancel(&entry.id)?;
             Ok(())
-        })
+        })?;
+        if let Some(agent) = &self.turn_engine().hosted_agents {
+            agent.close_idle_chat(&id);
+        }
+        Ok(())
     }
 }
 

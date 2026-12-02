@@ -86,14 +86,8 @@ fn consent_covers_only_an_exact_project_edit_without_indirection() {
 #[test]
 fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
     let (stop_tx, stop) = watch::channel(false);
-    let authority = Authority {
-        generation: "hosted-turn".into(),
-        stop,
-        deadline: OnceLock::new(),
-        paid_session: OnceLock::new(),
-        dispatch: OnceLock::new(),
-        receipt: Mutex::new(None),
-    };
+    let authority = Authority::new("hosted-turn".into());
+    authority.begin_turn(stop, Instant::now() + Duration::from_secs(30));
     let d = decision(tool("execute", "run_command", json!({"CommandLine":"pwd"})));
     let p = Id::new("proposal").unwrap();
     let a = HumanAnswer::Permission {
@@ -112,9 +106,27 @@ fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
     assert!(authority.take_receipt(&p, &d, &a).is_some());
     assert!(authority.take_receipt(&p, &d, &a).is_none());
     authority.receipt.locked().replace(receipt());
+    authority.idle();
     stop_tx.send_replace(true);
-    assert!(authority.current_generation().is_none());
+    assert_eq!(
+        authority.current_generation().as_deref(),
+        Some("hosted-turn")
+    );
     assert!(authority.take_receipt(&p, &d, &a).is_none());
+    assert!(!authority.authorize_prompt("hosted-turn"));
+
+    let (next_stop_tx, next_stop) = watch::channel(false);
+    authority.begin_turn(next_stop, Instant::now() + Duration::from_secs(30));
+    let mut next = d.clone();
+    next.turn_id = "next-provider-turn".into();
+    authority.receipt.locked().replace(Receipt {
+        decision: next.clone(),
+        ..receipt()
+    });
+    assert!(authority.take_receipt(&p, &d, &a).is_none());
+    assert!(authority.take_receipt(&p, &next, &a).is_some());
+    next_stop_tx.send_replace(true);
+    assert!(authority.current_generation().is_none());
 }
 
 #[test]

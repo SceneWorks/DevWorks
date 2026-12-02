@@ -63,6 +63,17 @@ impl HostedAgentCatalog for ScriptedAgent {
         }
         offers
     }
+
+    fn can_continue(
+        &self,
+        project: &ProjectId,
+        _session: &Id,
+        retained: &devworks_core::ports::storage::StoredHostedNativeSession,
+    ) -> bool {
+        self.antigravity
+            && project.0.as_str() == "project-a"
+            && retained.session_id == "agy-assigned-fixture-id"
+    }
 }
 impl HostedAgentConnector for ScriptedAgent {
     fn run(

@@ -195,7 +195,7 @@ impl Request {
     pub fn proposal_id(&self) -> Id {
         // Using the native handle makes a staging retry idempotent, including a lost
         // acknowledgement. Changed arguments for the same handle cannot create another row.
-        let digest = canonical_digest_or_text(&json!([self.process, self.ordinal]));
+        let digest = canonical_digest_or_text(&json!([self.process, self.message, self.ordinal]));
         Id::new(format!("hosted-permission-{digest}")).expect("fixed opaque ID")
     }
 }
