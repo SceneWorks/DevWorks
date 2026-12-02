@@ -8,7 +8,7 @@ use devworks_engine::trials::{FrozenTrial, TrialCase};
 const REVISION: u32 = 41;
 const FINISH: &str = r#"{"answer":"complete"}"#;
 
-fn seed_suite(f: &Fx) {
+fn seed_suite(f: &Fx, rubric_target: bool) {
     let source = json!({
         "source":"Scripted suite case",
         "capturedAtMs":T0,
@@ -23,7 +23,7 @@ fn seed_suite(f: &Fx) {
     let frozen = FrozenTrial::freeze(case).unwrap();
     let resource = seed_text_in(f, "suite-case-artifact", None, &source.to_string(), true);
     let doc = seed_text_in(f, "suite-doc-artifact", None, "# Suite", true);
-    let suite_source = json!({
+    let mut suite_source = json!({
         "checks":[{"id":"finish","ruleRef":"EVAL-10","measurement":"Proxy",
             "predicate":{"kind":"ToolSucceeded","operation":"skills.read"}}],
         "measures":[{"kind":"Role","name":"worker"}],
@@ -38,27 +38,69 @@ fn seed_suite(f: &Fx) {
                 "checkId":"finish","scorerDigest":frozen.measurement_digest(&id("finish"))}}
         }
     });
+    let mut resources = vec![json!({
+        "path":"cases/finish.json","artifact":resource,
+        "sha256":resource["sha256"],"byteCount":resource["byteLength"],"executable":false
+    })];
+    if rubric_target {
+        let rubric = json!({
+            "id":"quality","revision":"1","rule_reference":"EVAL-10","measurement":"Proxy",
+            "instructions":"Check whether each output gives the expected one-word answer.",
+            "judge":{"model":"watch-model","max_tokens":128,"temperature":null,"votes":3}
+        });
+        let rubric = seed_text_in(f, "suite-rubric-artifact", None, &rubric.to_string(), true);
+        resources.push(json!({
+            "path":"rubrics/quality.json","artifact":rubric,"sha256":rubric["sha256"],
+            "byteCount":rubric["byteLength"],"executable":false
+        }));
+        let comparison = &mut suite_source["comparison"];
+        comparison["targetMetric"] = json!("quality");
+        let mut metric = comparison["metrics"][0].clone();
+        metric["checkId"] = json!("quality");
+        // This fixture casts live scripted ballots, with no prior human calibration.
+        metric["source"] = json!({"kind":"calibrated_rubric","configuration":"d".repeat(64)});
+        comparison["metrics"].as_array_mut().unwrap().push(metric);
+    }
     let root = f.h.root.to_string_lossy().into_owned();
     let source_path = f.h.root.join("paid-suite").to_string_lossy().into_owned();
     f.tx(move |_, tx| {
         let suite = id("paid-suite");
         let mut item = StoredInstructionItem {
-            id: suite.clone(), kind: InstructionKind::Suite, name: "Paid fixture".into(),
-            scope: ConfigScope::Workspace, origin: InstructionOrigin::Harness,
-            root_path: Some(root), source_path: Some(source_path), latest_revision: 0, active_revision: None,
-            enabled: true, materialized_digest: None, observed_digest: None,
-            present: true, version: 1, created_at_ms: T0, updated_at_ms: T0, confined_project: None,
+            id: suite.clone(),
+            kind: InstructionKind::Suite,
+            name: "Paid fixture".into(),
+            scope: ConfigScope::Workspace,
+            origin: InstructionOrigin::Harness,
+            root_path: Some(root),
+            source_path: Some(source_path),
+            latest_revision: 0,
+            active_revision: None,
+            enabled: true,
+            materialized_digest: None,
+            observed_digest: None,
+            present: true,
+            version: 1,
+            created_at_ms: T0,
+            updated_at_ms: T0,
+            confined_project: None,
         };
         tx.instructions().insert_instruction_item(&item)?;
-        tx.instructions().insert_instruction_revision(&StoredInstructionRevision {
-            instruction_id: suite, revision: 1, content: doc,
-            content_digest: "a".repeat(64), state: InstructionRevisionState::Approved,
-            author: ActorId(id("user-a")), origin: json!({"kind":"HumanSaved","suite":suite_source}),
-            resources: json!([{"path":"cases/finish.json","artifact":resource,
-                "sha256":resource["sha256"],"byteCount":resource["byteLength"],"executable":false}]),
-            applicability: vec![], approval_id: None, created_at_ms: T0,
-            decided_at_ms: Some(T0), confined_project: None,
-        })?;
+        tx.instructions()
+            .insert_instruction_revision(&StoredInstructionRevision {
+                instruction_id: suite,
+                revision: 1,
+                content: doc,
+                content_digest: "a".repeat(64),
+                state: InstructionRevisionState::Approved,
+                author: ActorId(id("user-a")),
+                origin: json!({"kind":"HumanSaved","suite":suite_source}),
+                resources: json!(resources),
+                applicability: vec![],
+                approval_id: None,
+                created_at_ms: T0,
+                decided_at_ms: Some(T0),
+                confined_project: None,
+            })?;
         item.latest_revision = 1;
         item.active_revision = Some(1);
         item.version = 2;
@@ -101,6 +143,22 @@ fn seed_paid_model(f: &Fx) {
             1,
         )
     });
+}
+
+fn native_suite_ports(f: &Fx, wire: Arc<JobWire>) -> Composition {
+    let mut ports = job_ports(f, wire);
+    ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
+    ports.git = Some(devworks_engine::git::GitComposition {
+        config: devworks_core::services::git::GitConfig {
+            filesystem: Some(Arc::new(devworks_adapters::fs::NativeFilesystem::new())),
+            transport: Some(Arc::new(
+                devworks_adapters::git_transport::NativeGitTransportFiles,
+            )),
+            ..Default::default()
+        },
+        github_http: None,
+    });
+    ports
 }
 
 fn query(f: &Fx, app: &devworks_engine::Runtime, operation: &str, mut body: Value) -> Value {
@@ -192,7 +250,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
     let _native_case = native_runtime_case();
     let f = Fx::new();
     seed_paid_model(&f);
-    seed_suite(&f);
+    seed_suite(&f, false);
     let mut quoted_price = read(&*f.store, |read| {
         read.usage().price_override(&id("watch-model"))
     })
@@ -209,19 +267,7 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         Answer::Paid(FINISH),
     ]);
     runtime().block_on(async {
-        let mut ports = job_ports(&f, wire.clone());
-        ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
-        ports.git = Some(devworks_engine::git::GitComposition {
-            config: devworks_core::services::git::GitConfig {
-                filesystem: Some(Arc::new(devworks_adapters::fs::NativeFilesystem::new())),
-                transport: Some(Arc::new(
-                    devworks_adapters::git_transport::NativeGitTransportFiles,
-                )),
-                ..Default::default()
-            },
-            github_http: None,
-        });
-        let app = boot(ports).await.unwrap();
+        let app = boot(native_suite_ports(&f, wire.clone())).await.unwrap();
         let args = json!({"projectId":"project-a","suiteId":"paid-suite","suiteRevision":"1",
             "modelId":"watch-model","repetitions":"2","maxTokens":"128"});
         let mut estimate_args = args.clone();
@@ -483,6 +529,66 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert_eq!(completed["usage"]["attempts"], "1", "{completed}");
         assert_eq!(completed["usage"]["estimatedMicroUsd"], "128", "{completed}");
         assert_eq!(wire.requests().len(), 8);
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn proposal_trial_receipts_bind_the_case_check_separately_from_the_rubric_target() {
+    const BALLOT: &str = r#"[{"verdict":"pass","reason":"Contains the requested answer."},{"verdict":"pass","reason":"Contains the requested answer."}]"#;
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    seed_suite(&f, true);
+    let wire = JobWire::new(vec![
+        Answer::Text(FINISH),
+        Answer::Text(FINISH),
+        Answer::Text(BALLOT),
+        Answer::Text(BALLOT),
+        Answer::Text(BALLOT),
+    ]);
+    runtime().block_on(async {
+        let app = boot(native_suite_ports(&f, wire.clone())).await.unwrap();
+        job_command(
+            &f, &app, runs::CONFIGURE, "mixed-check-suite-policy", REVISION, json!({
+                "projectId":"project-a","suiteId":"paid-suite","expectedRevision":"1","enabled":true,
+                "autoRunProposals":true,"modelId":"watch-model","repetitions":"1",
+                "maxTokens":"128","limitMicroUsd":"4096"
+            }),
+        );
+        let proposal = stage_role_proposal(
+            &f, &app, "mixed-check-suite-proposal", "Return the answer using the approved fixture.",
+        );
+        let run = wait_proposal_run(&f, &proposal, "2").await;
+        let completed = wait_eval(&f, &app, &run).await;
+        assert_eq!(completed["state"], "Complete", "{completed}");
+        assert_eq!(completed["trialIds"].as_array().unwrap().len(), 2, "{completed}");
+        assert_eq!(completed["rubricRunIds"].as_array().unwrap().len(), 1, "{completed}");
+        assert_eq!(wire.requests().len(), 5);
+        for trial in completed["trialIds"].as_array().unwrap() {
+            let receipt = query(
+                &f, &app, "evals.suite_run_evidence",
+                json!({"projectId":"project-a","runId":run,"evidenceKind":"Trial","evidenceId":trial}),
+            );
+            assert_eq!(receipt["checkId"], "finish", "{receipt}");
+            assert_eq!(receipt["outcome"], "passed", "{receipt}");
+        }
+
+        let inspect = json!({
+            "protocol":PROTOCOL,"mode":"Query","queryId":"mixed-check-suite-review",
+            "schemaRevision":3,"body":{"kind":"approvals.inspect","proposalId":proposal}
+        });
+        let review = serde_json::to_value(
+            app.query(&f.user, "approvals.inspect", inspect.to_string().as_bytes()).unwrap()
+        ).unwrap();
+        let comparison = &review["result"]["value"]["reviewedContent"]["evaluation"]["subjects"][0]["suites"][0]["comparison"];
+        assert_eq!(comparison["targetMetric"], "quality", "{review}");
+        let deterministic = comparison["metrics"].as_array().unwrap().iter()
+            .find(|metric| metric["metric"] == "finish").unwrap();
+        assert_eq!(deterministic["baselineRuns"], 1, "{comparison}");
+        assert_eq!(deterministic["candidateRuns"], 1, "{comparison}");
+        assert_eq!(deterministic["baselineCoverage"]["graded"], "1", "{comparison}");
+        assert_eq!(deterministic["candidateCoverage"]["graded"], "1", "{comparison}");
         app.shutdown().await;
     });
 }

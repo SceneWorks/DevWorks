@@ -244,7 +244,7 @@ impl NativeTrials {
                     model: request.model.clone(),
                     max_tokens: request.max_tokens,
                     temperature: None,
-                    check_id: measurement.suite.target_metric.clone(),
+                    check_id: case.check.clone(),
                     measurement_binding: Some(binding.clone()),
                 };
                 let id = arm.id.clone();

@@ -19,6 +19,7 @@ pub struct MeasurementCase {
     pub path: String,
     pub id: Id,
     pub origin: CaseOrigin,
+    pub check: Id,
     pub frozen: FrozenTrial,
 }
 
@@ -90,13 +91,14 @@ impl FrozenMeasurement {
             let case: TrialCase = serde_json::from_slice(&bytes)
                 .map_err(|_| "The suite case lacks a frozen native trial fixture.")?;
             let frozen = FrozenTrial::freeze(case)?;
+            let check = expected
+                .check_id
+                .as_ref()
+                .ok_or("The approved suite case lacks an individual check.")?;
             if expected.case_identity != frozen.case_identity()
                 || expected.snapshot.as_ref().map(Digest::as_str) != Some(frozen.identity())
                 || expected.fixture.as_ref() != Some(&frozen.fixture_digest())
-                || !expected.permits(
-                    &suite.target_metric,
-                    &frozen.measurement_digest(&suite.target_metric),
-                )
+                || !expected.permits(check, &frozen.measurement_digest(check))
             {
                 return Err("The suite case differs from its approved snapshot.".into());
             }
@@ -109,6 +111,7 @@ impl FrozenMeasurement {
                 path: path.clone(),
                 id: Id::new(format!("case-{}", frozen.case_identity().as_str()))?,
                 origin,
+                check: check.clone(),
                 frozen,
             });
         }
@@ -129,9 +132,7 @@ impl FrozenMeasurement {
                     snapshot: Digest::try_from(case.frozen.identity().to_owned())?,
                     fixture: case.frozen.fixture_digest(),
                     case_identity: Some(case.frozen.case_identity()),
-                    trial_measurement: Some(
-                        case.frozen.measurement_digest(&self.suite.target_metric),
-                    ),
+                    trial_measurement: Some(case.frozen.measurement_digest(&case.check)),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
