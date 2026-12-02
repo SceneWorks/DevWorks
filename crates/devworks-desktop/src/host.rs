@@ -149,6 +149,9 @@ pub struct DesktopConfig {
     /// The hosted-agent port for network-free desktop integration tests.
     #[cfg(feature = "test-support")]
     pub hosted_agents_fixture: Option<Arc<dyn devworks_engine::hosted_agent::HostedAgentConnector>>,
+    /// Opt in only from a separate live qualification, before booting the installed runtime.
+    #[cfg(feature = "test-support")]
+    pub use_installed_antigravity: bool,
     /// The interval of the connection service's background tick (device-code polling, flow
     /// expiry, periodic connection checks, secret reconciliation); `None` disables it.
     pub connection_tick: Option<Duration>,
@@ -214,6 +217,8 @@ impl DesktopConfig {
             providers: None,
             #[cfg(feature = "test-support")]
             hosted_agents_fixture: None,
+            #[cfg(feature = "test-support")]
+            use_installed_antigravity: false,
             connection_tick: Some(CONNECTION_TICK),
             web: Arc::new(native_ports),
             indexing: IndexingConfig::default(),
@@ -617,14 +622,21 @@ async fn compose(
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let antigravity = {
-        let store = store.clone();
-        let data_root = config.data_root.clone();
-        let roots = protected_roots(config);
-        tokio::task::spawn_blocking(move || install_antigravity(store, data_root, roots))
-            .await
-            .unwrap_or(Err(
-                devworks_adapters::antigravity::RuntimeFault::LaunchRefused,
-            ))
+        use devworks_adapters::antigravity::RuntimeFault;
+        #[cfg(feature = "test-support")]
+        let discover = config.use_installed_antigravity && config.hosted_agents_fixture.is_none();
+        #[cfg(not(feature = "test-support"))]
+        let discover = true;
+        if discover {
+            let store = store.clone();
+            let data_root = config.data_root.clone();
+            let roots = protected_roots(config);
+            tokio::task::spawn_blocking(move || install_antigravity(store, data_root, roots))
+                .await
+                .unwrap_or(Err(RuntimeFault::LaunchRefused))
+        } else {
+            Err(RuntimeFault::MissingExecutable)
+        }
     };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Ok(installation) = &antigravity {
