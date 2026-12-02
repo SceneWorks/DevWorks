@@ -132,7 +132,8 @@ mod installation {
                 .env_clear()
                 .output()
                 .map_err(refuse)?;
-            if !build.status.success() || build.stdout != b"26A434\n" {
+            let sandbox_supported = Path::new("/usr/bin/sandbox-exec").is_file(); // dev-host: allow-path vendor sandbox primitive availability only
+            if !build.status.success() || build.stdout != b"26A434\n" || !sandbox_supported {
                 return Err(ProcessError::EnforcementUnavailable(
                     "Antigravity's tool sandbox is unverified on this macOS build".into(),
                 ));
@@ -227,6 +228,7 @@ pub struct ScopedAntigravityLaunch {
     stdio: OwnedStdio,
     worktree: PathBuf,
     authority: Arc<dyn SessionAuthority>,
+    live_vendor: bool,
 }
 
 impl ScopedAntigravityLaunch {
@@ -307,6 +309,7 @@ impl ScopedAntigravityLaunch {
             stdio,
             worktree: paths.worktree.to_owned(),
             authority,
+            live_vendor: true,
         })
     }
 
@@ -322,8 +325,8 @@ impl ScopedAntigravityLaunch {
         )
     }
 
-    pub(crate) fn into_parts(self) -> (OwnedStdio, PathBuf, Arc<dyn SessionAuthority>) {
-        (self.stdio, self.worktree, self.authority)
+    pub(crate) fn into_parts(self) -> (OwnedStdio, PathBuf, Arc<dyn SessionAuthority>, bool) {
+        (self.stdio, self.worktree, self.authority, self.live_vendor)
     }
 
     #[cfg(all(test, unix))]
@@ -336,6 +339,7 @@ impl ScopedAntigravityLaunch {
             stdio,
             worktree,
             authority,
+            live_vendor: false,
         }
     }
 }

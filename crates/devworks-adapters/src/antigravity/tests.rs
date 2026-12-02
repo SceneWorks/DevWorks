@@ -855,6 +855,7 @@ fn hosted_mode_and_config_options_cannot_enable_automatic_tool_approval() {
     )
     .unwrap();
     assert!(info.hosted_mode_is_safe());
+    assert!(info.reports_sandbox_availability());
     assert!(info.allows_option("thought_level", &json!("low")));
     assert!(!info.allows_option("mode", &json!("auto")));
     assert_eq!(
@@ -863,6 +864,8 @@ fn hosted_mode_and_config_options_cannot_enable_automatic_tool_approval() {
     );
     info.modes.as_mut().unwrap()["currentModeId"] = json!("auto");
     assert!(!info.hosted_mode_is_safe());
+    info.modes.as_mut().unwrap()["availableModes"] = json!([{"id":"default"}]);
+    assert!(!info.reports_sandbox_availability());
 }
 
 #[tokio::test]

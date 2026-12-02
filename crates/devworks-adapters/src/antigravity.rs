@@ -167,7 +167,7 @@ impl AntigravitySession {
         open: SessionOpen,
         events: mpsc::Sender<SessionEvent>,
     ) -> impl Future<Output = Result<Self, RuntimeFault>> {
-        let (owner, worktree, authority) = launch.into_parts();
+        let (owner, worktree, authority, live_vendor) = launch.into_parts();
         // Transfer ownership synchronously: dropping an unpolled startup future
         // requests cleanup without running the native stop bound on its caller.
         let pipes = owner.pipes();
@@ -236,7 +236,9 @@ impl AntigravitySession {
                     {
                         return Err(RuntimeFault::StaleScope);
                     }
-                    if !info.hosted_mode_is_safe() {
+                    if !info.hosted_mode_is_safe()
+                        || (live_vendor && !info.reports_sandbox_availability())
+                    {
                         return Err(RuntimeFault::UnsupportedConfinement);
                     }
                     info.personal_access = if personal {

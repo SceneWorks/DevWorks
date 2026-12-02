@@ -193,6 +193,16 @@ impl SessionInfo {
         Ok(())
     }
 
+    pub(super) fn reports_sandbox_availability(&self) -> bool {
+        // Antigravity removes Auto from the CLI modes when the terminal
+        // sandbox is unavailable. It is inspected here, never selected.
+        self.modes.as_ref().is_some_and(|modes| {
+            modes["availableModes"]
+                .as_array()
+                .is_some_and(|available| available.iter().any(|mode| mode["id"] == "auto"))
+        })
+    }
+
     pub(super) fn hosted_mode_is_safe(&self) -> bool {
         self.modes
             .as_ref()
