@@ -465,7 +465,18 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
                 std::slice::from_ref(&repository),
             )?;
             tx.work()
-                .set_work_repositories(&id("root-i"), &[repository])
+                .set_work_repositories(&id("root-i"), &[repository])?;
+            let mut card = tx.work().work(&id("root-i"))?.unwrap();
+            let prior_revision = card.revision;
+            card.revision += 1;
+            card.title = "Canonical card title".into();
+            card.brief = json!({
+                "description":"Canonical card description",
+                "goals":["Canonical card goal"],
+                "acceptance":[{"id":"criterion-a","text":"Work-card-only acceptance criterion",
+                    "evidenceIds":[],"state":"Unmet"}]
+            });
+            tx.work().update_work(&card, prior_revision)
         });
         ports.git = Some(devworks_engine::git::GitComposition {
             config: GitConfig {
@@ -535,18 +546,32 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
         ).unwrap());
         assert!(enabled(&project_a));
         assert!(!enabled(&project_b));
+        if antigravity && end == ChildEnd::Success {
+            let stopped = f.stop(&f.user, "root-i");
+            assert!(matches!(
+                stopped,
+                CommandReply::Recorded { receipt, .. } if matches!(
+                    receipt.decision, DomainDecision::Applied { .. } | DomainDecision::Accepted { .. }
+                )
+            ));
+            let historic_stop = f.control("root-i").stop_operation_id.expect("durable Stop");
+            applied(&f.resume(&f.user, "root-i"));
+            assert_eq!(f.control("root-i").stop_operation_id, Some(historic_stop));
+        } else {
+            let work_revision = read(&*f.store, |snapshot| snapshot.work().work(&id("root-i"))).unwrap().revision;
+            applied(
+                &app.command(
+                    &f.user,
+                    "runs.start",
+                    json!({"protocol":PROTOCOL,"requestKey":"start-hosted-parent",
+                "command":{"kind":"runs.start","rootId":"root-i","expectedWorkRevision":work_revision.to_string(),"expectedControlRevision":"1"}})
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap(),
+            );
+        }
         app.runs().install_launcher(Arc::new(AgentLauncher::new(f.store.clone(), f.h.ids.clone(), app.agents().clone(), Arc::new(NativeAgentTurnExecutor::new(&app))))).unwrap();
-        applied(
-            &app.command(
-                &f.user,
-                "runs.start",
-                json!({"protocol":PROTOCOL,"requestKey":"start-hosted-parent",
-            "command":{"kind":"runs.start","rootId":"root-i","expectedWorkRevision":"1","expectedControlRevision":"1"}})
-                .to_string()
-                .as_bytes(),
-            )
-            .unwrap(),
-        );
         let root = rid("root-i");
         within("first hosted child dispatch", async {
             while agent.calls.lock().unwrap().is_empty() {
@@ -652,6 +677,11 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
             assert_eq!(calls.len(), 1);
             assert!(calls[0].delegated && calls[0].prompt.contains("Verify the complete scoped issue."));
             assert!(calls[0].chat_worktree.is_none());
+            if antigravity {
+                for field in ["Canonical card title", "Canonical card description", "Canonical card goal", "Work-card-only acceptance criterion"] {
+                    assert!(calls[0].prompt.contains(field), "missing {field} in hosted provider prompt");
+                }
+            }
         }
         app.shutdown().await;
     });

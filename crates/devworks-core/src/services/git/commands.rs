@@ -1973,9 +1973,9 @@ impl GitService {
                 if let Some(control) = snapshot.runs().root_control(root)?
                     && ((control.desired == DesiredExecution::Paused
                         && job.cleanup_proof.is_none())
-                        || (control.stop_operation_id.is_some()
-                            && (job.cleanup_proof.is_none()
-                                || !auto_cleanup::stop_verified(snapshot.operations(), &control)?))
+                        || (job.cleanup_proof.is_some()
+                            && control.stop_operation_id.is_some()
+                            && !auto_cleanup::stop_verified(snapshot.operations(), &control)?)
                         || control.stop_epoch != *epoch)
                 {
                     return Ok(true);

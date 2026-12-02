@@ -3,10 +3,13 @@ use super::*;
 use crate::runs::LaunchEnd;
 use devworks_core::ports::storage::{
     ActivationPhase, ActivationPurpose, AssignmentPurpose, AssignmentState, DesiredExecution,
+    ReadOptions, StoredGitWorktree, StoredWork, read_snapshot,
 };
 use devworks_core::protocol::records::AgentRecord;
 use devworks_core::providers::context::ContentBlock;
 use devworks_core::services::runs::{Target, substrate::DispatchRequest};
+use devworks_core::services::work::model::WorkBrief;
+use std::fmt::Write as _;
 
 pub(super) fn current(
     tx: &mut dyn WriteTransaction,
@@ -48,6 +51,115 @@ pub(super) fn current(
     Ok(())
 }
 
+/// Witness only the items that may be sent to the hosted runtime. A card edit or ownership
+/// change during prompt rendering must be handled before any project text leaves DevWorks.
+struct WorkCard {
+    id: Id,
+    revision: i64,
+    scope_revision: i64,
+    checkout: StoredGitWorktree,
+}
+
+impl WorkCard {
+    fn read(
+        store: &dyn ApplicationStore,
+        ctx: &InvocationContext,
+    ) -> Result<(Self, String), StorageError> {
+        read_snapshot(store, &ReadOptions::default(), |snapshot| {
+            let binding = ctx.worktree().ok_or(StorageError::ScopeDenied)?;
+            let checkout = snapshot
+                .git()
+                .git_worktree(binding.id())?
+                .filter(|tree| Self::owns_checkout(ctx, tree))
+                .ok_or(StorageError::ScopeDenied)?;
+            let assignment = snapshot
+                .runs()
+                .assignment(ctx.assignment_id().ok_or(StorageError::ScopeDenied)?)?
+                .filter(|assignment| assignment.work_id.0 == checkout.work_id)
+                .ok_or(StorageError::ScopeDenied)?;
+            let work = snapshot
+                .work()
+                .work(&assignment.work_id.0)?
+                .filter(|work| Self::card_in_scope(ctx, work))
+                .ok_or(StorageError::ScopeDenied)?;
+            let brief = WorkBrief::of(&work)?;
+            let mut text = format!(
+                "Assigned work card {}\n\nTitle\n{}\n\nDescription\n{}",
+                work.id.as_str(),
+                work.title,
+                brief.description
+            );
+            if !brief.goals.is_empty() {
+                text.push_str("\n\nGoals");
+                for goal in brief.goals {
+                    write!(text, "\n- {goal}").expect("writing to String");
+                }
+            }
+            if !brief.acceptance.is_empty() {
+                text.push_str("\n\nAcceptance criteria");
+                for criterion in brief.acceptance {
+                    write!(text, "\n- {}. {}", criterion.id.as_str(), criterion.text.0)
+                        .expect("writing to String");
+                }
+            }
+            Ok((
+                Self {
+                    id: work.id,
+                    revision: work.revision,
+                    scope_revision: work.scope_revision,
+                    checkout,
+                },
+                text,
+            ))
+        })
+    }
+
+    fn owns_checkout(ctx: &InvocationContext, tree: &StoredGitWorktree) -> bool {
+        ctx.worktree().is_some_and(|binding| {
+            binding.id() == &tree.id
+                && binding.work_id() == &tree.work_id
+                && binding.repository_id() == &tree.repository_id
+                && binding.ownership_revision() == tree.ownership_revision
+        }) && &tree.owner == ctx.principal()
+            && tree.owner_assignment_id.as_ref() == ctx.assignment_id()
+            && tree.owner_root_id.as_ref() == ctx.root_id()
+            && !tree.removed
+            && tree.pending_operation_id.is_none()
+            && tree.location.is_some()
+    }
+
+    fn card_in_scope(ctx: &InvocationContext, work: &StoredWork) -> bool {
+        Some(&work.project_id) == ctx.project_id()
+            && !work.is_feature()
+            && ctx.root_id().is_some_and(|root| {
+                root.0 == work.id || work.parent_feature_id.as_ref() == Some(&root.0)
+            })
+    }
+
+    fn still_current(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        ctx: &InvocationContext,
+    ) -> Result<bool, StorageError> {
+        let unchanged = tx.work().work(&self.id)?.is_some_and(|work| {
+            Self::card_in_scope(ctx, &work)
+                && work.revision == self.revision
+                && work.scope_revision == self.scope_revision
+        });
+        Ok(unchanged
+            && tx.git().git_worktree(&self.checkout.id)?.as_ref() == Some(&self.checkout)
+            && tx
+                .work()
+                .work_repositories(&self.id)?
+                .contains(&self.checkout.repository_id)
+            && tx
+                .projects()
+                .repository_projects(&self.checkout.repository_id)?
+                .iter()
+                .any(|project| Some(project) == ctx.project_id()))
+    }
+}
+
 pub(crate) async fn child(
     engine: &TurnEngine,
     ctx: &InvocationContext,
@@ -81,7 +193,8 @@ pub(crate) async fn child(
         .await;
     };
     let bound;
-    let ctx = if matches!(selection, HostedAgentSelection::Antigravity { .. }) {
+    let antigravity = matches!(selection, HostedAgentSelection::Antigravity { .. });
+    let ctx = if antigravity {
         use super::checkout::CheckoutFailure;
         let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
         if require_offer(
@@ -120,7 +233,7 @@ pub(crate) async fn child(
     } else {
         ctx
     };
-    let prompt = {
+    let (prompt, work_card) = {
         let app = engine.store().clone();
         let (ctx, agent) = (ctx.clone(), agent.clone());
         store::blocking(move || {
@@ -130,6 +243,13 @@ pub(crate) async fn child(
                 .into_iter()
                 .map(|i| i.text)
                 .collect::<Vec<_>>();
+            let work_card = if antigravity {
+                let (witness, card) = WorkCard::read(&*app, &ctx)?;
+                text.push(card);
+                Some(witness)
+            } else {
+                None
+            };
             for message in input.messages {
                 for content in message.content {
                     let ContentBlock::Text { text: value, .. } = content else {
@@ -140,7 +260,7 @@ pub(crate) async fn child(
                     text.push(value);
                 }
             }
-            Ok::<_, StorageError>(text.join("\n\n"))
+            Ok::<_, StorageError>((text.join("\n\n"), work_card))
         })
         .await?
     };
@@ -158,12 +278,16 @@ pub(crate) async fn child(
         let admission = controls
             .begin_dispatch(tx, &request)?
             .map_err(|f| invalid(&format!("Hosted assignment dispatch fenced: {f:?}")))?;
-        // The brief, task list, and role were frozen when the assignment was created. Redirects
-        // are read while rendering. A concurrent redirect, stop, plan adoption, or assignment
-        // replacement invalidates that render even if the replacement is itself eligible.
+        // The assignment's instructions are frozen. The card and redirects are read for the
+        // prompt. Recheck each before it can be sent to the hosted runtime.
+        let work_card_current = match work_card {
+            Some(card) => card.still_current(tx, &context)?,
+            None => true,
+        };
         if admission.instruction_revision != prompt_control.instruction_revision
             || admission.generation != prompt_control.generation
             || admission.stop_epoch != prompt_control.stop_epoch
+            || !work_card_current
             || tx
                 .runs()
                 .assignment(context.assignment_id().ok_or(StorageError::ScopeDenied)?)?

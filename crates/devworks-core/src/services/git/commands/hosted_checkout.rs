@@ -335,7 +335,7 @@ fn current_hosted_work(
         || activation.owner_epoch != epoch
         || activation.lease_until_ms.is_none_or(|lease| lease <= now)
         || control.desired != DesiredExecution::Enabled
-        || control.stop_operation_id.is_some()
+        || control.generation != activation.generation
     {
         return Err(StorageError::ScopeDenied.into());
     }
