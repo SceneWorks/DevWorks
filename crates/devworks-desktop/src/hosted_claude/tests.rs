@@ -5,7 +5,9 @@ use devworks_adapters::process::NativeProcessHost;
 use devworks_adapters::storage::sqlite::{SqliteConfig, SqliteStore};
 use devworks_core::context::{HostIngress, PrincipalKind};
 use devworks_core::ports::process::ProcessSpec;
-use devworks_core::ports::storage::ProcessPhase;
+use devworks_core::ports::storage::{
+    ProcessPhase, StoredApproval, StoredHumanDecision, WriteOptions, run_write,
+};
 use devworks_core::protocol::{ActorId, Counter, Revision};
 use devworks_core::services::resources::ResourceService;
 use devworks_test_support::{FixedClock, TempRoot, TestIds, seed};
@@ -23,6 +25,7 @@ printf '%s\n' '{"type":"control_request","request_id":"read","request":{"subtype
 IFS= read -r answer || exit 4
 case "$answer" in
     *'"behavior":"deny"'*) answer=denied ;;
+    *'"behavior":"allow"'*'"file_path":"example.txt"'*) answer=allowed ;;
     *) exit 5 ;;
 esac
 printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false}}'
@@ -30,7 +33,15 @@ printf '{"type":"result","subtype":"success","uuid":"result","user_message_uuid"
 IFS= read -r final
 "#;
 
+#[derive(Clone, Copy)]
+enum Review {
+    Missing,
+    Exact,
+    DifferentInput,
+}
 struct FixturePolicy {
+    store: Arc<dyn ApplicationStore>,
+    review: Review,
     script: PathBuf,
     uncertain: bool,
 }
@@ -49,11 +60,66 @@ impl QualifiedClaudeHost for FixturePolicy {
     }
     fn stage_permission(
         &self,
-        _: &InvocationContext,
-        _: &Value,
+        context: &InvocationContext,
+        binding: &Value,
     ) -> Result<Option<Id>, StorageError> {
-        // A stager returning an ID cannot itself grant the request. No such decision exists.
-        Ok(Some(id("unrelated-approval")))
+        let proposal = id("fixture-approval");
+        if matches!(self.review, Review::Missing) {
+            return Ok(Some(proposal));
+        }
+        // Seed the existing owner’s decision and audit just as if its review had completed.
+        // This exercises the consuming driver and does not qualify human-decision staging.
+        let mut reviewed = binding.clone();
+        if matches!(self.review, Review::DifferentInput) {
+            reviewed["input"]["file_path"] = json!("a-different-file");
+        }
+        let context = context.clone();
+        let approval_id = proposal.clone();
+        run_write(&*self.store, WriteOptions::fixture(), move |tx| {
+            let scope_digest = canonical_digest_or_text(&json!(context.project_id()));
+            let digest = canonical_digest_or_text(&reviewed);
+            let human = ActorId(id("fixture-human"));
+            let mut row = StoredApproval {
+                id: approval_id.clone(),
+                scope: ConfigScope::Project(context.project_id().unwrap().clone()),
+                revision: 1,
+                state: "Pending".into(),
+                operation_kind: PERMISSION_OPERATION.into(),
+                target_id: id(reviewed["process"].as_str().unwrap()),
+                target_revision: 1,
+                content_digest: digest.clone(),
+                scope_digest: scope_digest.clone(),
+                summary: "Read fixture input".into(),
+                artifact: None,
+                payload: json!({"reviewed": reviewed}),
+                author: context.principal().clone(),
+                author_kind: context.principal_kind(),
+                created_at_ms: 1,
+                decided_by: None,
+                decided_at_ms: None,
+                rationale: None,
+                restore_epoch: context.restore_epoch().get(),
+            };
+            tx.decisions().put_approval(&row, None)?;
+            row.revision = 2;
+            row.state = "Approved".into();
+            row.decided_by = Some(human.clone());
+            row.decided_at_ms = Some(2);
+            tx.decisions().put_approval(&row, Some(1))?;
+            tx.decisions().insert_human_decision(&StoredHumanDecision {
+                source: ApprovalSource::Generic,
+                proposal_id: approval_id,
+                reviewed_proposal_revision: 1,
+                decision: "Approved".into(),
+                rationale: None,
+                actor: human,
+                at_ms: 2,
+                content_digest: digest,
+                scope_digest,
+                reviewed_snapshot: json!({"reviewedContent":reviewed}),
+            })
+        })?;
+        Ok(Some(proposal))
     }
 }
 impl ClaudeCodeHost for FixturePolicy {
@@ -95,13 +161,12 @@ fn id(s: &str) -> Id {
     Id::new(s).unwrap()
 }
 
-fn interaction(cancel: bool, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEvent>) {
+fn interaction(review: Review, cancel: bool, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEvent>) {
     let root = TempRoot::new("dw-hosted-claude").created();
     let work = root.path().canonicalize().unwrap();
     let script = work.join("peer");
     std::fs::write(&script, SCRIPT).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let fixture = Arc::new(FixturePolicy { script, uncertain });
     let clock = Arc::new(FixedClock);
     let ids = Arc::new(TestIds::new());
     let actor = ActorId(id("fixture-host"));
@@ -116,9 +181,29 @@ fn interaction(cancel: bool, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEvent
     );
     let project = ProjectId(id("fixture-project"));
     seed::projects(&*store, &[seed::ProjectSeed::new(project.0.as_str())]).unwrap();
+    let fixture = Arc::new(FixturePolicy {
+        script,
+        uncertain,
+        store: store.clone(),
+        review,
+    });
+    let agent = ActorId(id("fixture-agent"));
+    run_write(&*store, WriteOptions::fixture(), |tx| {
+        tx.actors().register(
+            &ActorId(id("fixture-agent")),
+            PrincipalKind::Agent,
+            "Fixture agent",
+        )?;
+        tx.actors().register(
+            &ActorId(id("fixture-human")),
+            PrincipalKind::Human,
+            "Fixture human",
+        )
+    })
+    .unwrap();
     let context = HostIngress::new(&*store)
         .context(
-            actor,
+            agent,
             PrincipalKind::Agent,
             id("invoke"),
             id("fixture"),
@@ -187,7 +272,7 @@ fn interaction(cancel: bool, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEvent
 
 #[test]
 fn real_child_denies_missing_human_decision_and_records_result_usage() {
-    let (end, events) = interaction(false, false);
+    let (end, events) = interaction(Review::Missing, false, false);
     assert!(matches!(end,HostedTurnEnd::Completed(answer) if answer=="denied"));
     assert!(matches!(
         events.as_slice(),
@@ -218,7 +303,7 @@ fn real_child_denies_missing_human_decision_and_records_result_usage() {
 
 #[test]
 fn cancellation_requires_verified_stop_and_never_publishes_a_late_result() {
-    let (end, events) = interaction(true, false);
+    let (end, events) = interaction(Review::Missing, true, false);
     assert!(matches!(end, HostedTurnEnd::Interrupted(_)));
     assert!(matches!(
         events.as_slice(),
@@ -227,7 +312,7 @@ fn cancellation_requires_verified_stop_and_never_publishes_a_late_result() {
             HostedEvent::TextDelta(_)
         ]
     ));
-    let (end, _) = interaction(true, true);
+    let (end, _) = interaction(Review::Missing, true, true);
     assert!(matches!(end, HostedTurnEnd::Unresolved(_)));
 }
 
@@ -243,4 +328,26 @@ fn uncertain_launch_retains_process_for_reconciliation_and_unqualified_hosts_off
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn only_the_audited_decision_for_the_exact_live_request_reaches_the_child() {
+    let (end, events) = interaction(Review::Exact, false, false);
+    assert!(matches!(end,HostedTurnEnd::Completed(answer) if answer=="allowed"));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        HostedEvent::Permission {
+            decision: HostedPermissionDecision::Granted,
+            ..
+        }
+    )));
+    let (end, events) = interaction(Review::DifferentInput, false, false);
+    assert!(matches!(end,HostedTurnEnd::Completed(answer) if answer=="denied"));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        HostedEvent::Permission {
+            decision: HostedPermissionDecision::Denied,
+            ..
+        }
+    )));
 }
