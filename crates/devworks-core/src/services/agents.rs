@@ -8,9 +8,10 @@ use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::OperationInput;
 use crate::operations::agents as ops;
 use crate::ports::storage::{
-    ActivationPhase, ActorRead, AssignmentState, BlockerFilter, NewPrincipalBinding, ReadSnapshot,
-    RunRead, StorageError, StoredAgentAssignmentContext, StoredAgentDelivery, StoredAgentMessage,
-    StoredAssignment, StoredSession, Unavailable, Wake, WriteTransaction,
+    ActivationPhase, ActorRead, AssignmentPurpose, AssignmentState, BlockerFilter, HostedTurnState,
+    NewPrincipalBinding, ReadSnapshot, RunRead, StorageError, StoredAgentAssignmentContext,
+    StoredAgentDelivery, StoredAgentMessage, StoredAssignment, StoredSession, Unavailable, Wake,
+    WriteTransaction,
 };
 use crate::ports::{
     CommandHandler, Decided, HandlerFailure, IdKind, IdSource, Preparation, QueryAnswer,
@@ -1136,6 +1137,31 @@ impl AgentService {
                     Some(task.clone()),
                 )
                 .into());
+            }
+        }
+        if !plan_review {
+            for child in runs::root_assignments(tx.runs(), &root.id, false)? {
+                let same_work = if input.task_ids.0.is_empty() {
+                    child.work_id == root.id
+                } else {
+                    input.task_ids.0.contains(&child.work_id.0)
+                };
+                if child.purpose == AssignmentPurpose::Child
+                    && same_work
+                    && tx.sessions().hosted_agent(&child.session_id)?.is_some()
+                    && (child.state.is_live()
+                        || matches!(
+                            tx.sessions().latest_hosted_turn(&child.session_id)?,
+                            Some(HostedTurnState::Started | HostedTurnState::Unresolved)
+                        ))
+                {
+                    return Err(Refusal::new(
+                        DomainErrorCode::Conflict,
+                        "hosted_assignment_requires_settlement",
+                        Some(child.id.0),
+                    )
+                    .into());
+                }
             }
         }
         if let Some(source) = &input.source_checkpoint_id {

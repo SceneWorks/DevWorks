@@ -96,6 +96,8 @@ pub enum ActivationFailure {
     },
     /// Repeating it cannot help: stop and raise one actionable blocker.
     Deterministic(String),
+    /// A hosted runtime may still have effects or descendants that require review.
+    ReconciliationRequired(String),
 }
 
 /// A new assignment of a root (root and assignment identity, AGENT-05/14).
@@ -638,6 +640,21 @@ impl ControlService {
         failure: ActivationFailure,
     ) -> Result<StoredActivation, StorageError> {
         let now = tx.now_ms();
+        if let ActivationFailure::ReconciliationRequired(detail) = &failure {
+            let actor = host(tx);
+            raise_blocker(
+                tx,
+                &actor,
+                root,
+                HoldSubject::default(),
+                HoldCause::Reconciliation,
+                a.id.as_str(),
+                1,
+                &detail.chars().take(4096).collect::<String>(),
+                json!({"kind": "HostedRuntimeSettlement", "executionId": a.id.as_str()}),
+            )?;
+            return self.stop_activation(tx, root, a, ActivationOutcome::Interrupted, Some(detail));
+        }
         if a.phase == ActivationPhase::Stopping {
             // A stop was requested: the failure ends it rather than scheduling a retry.
             let detail = format!("{failure:?}");
@@ -743,6 +760,7 @@ impl ControlService {
                 )
             }
             ActivationFailure::Deterministic(detail) => self.escalate(tx, root, a, &detail),
+            ActivationFailure::ReconciliationRequired(_) => unreachable!("handled before stop"),
         }
     }
 

@@ -9,7 +9,8 @@ use devworks_core::authority::destructive::ProtectedRoots;
 use devworks_core::context::InvocationContext;
 use devworks_core::fingerprint::canonical_digest_or_text;
 use devworks_core::ports::storage::{
-    ApplicationStore, ApprovalSource, ConfigScope, ReadOptions, StorageError, read_snapshot,
+    ApplicationStore, ApprovalSource, ConfigScope, ReadOptions, StorageError, StoredGitWorktree,
+    read_snapshot,
 };
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{Id, ProjectId};
@@ -23,6 +24,7 @@ use devworks_engine::hosted_agent::{
     HostedAgentConnector, HostedEvent, HostedPermissionDecision, HostedTurn, HostedTurnEnd,
     HostedTurnFuture,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,10 +37,33 @@ use tokio::sync::watch;
 pub struct ClaudeLaunch {
     pub host: Arc<dyn ClaudeCodeHost>,
     pub worktree: PathBuf,
+    pub worktree_id: Id,
     pub tools: Vec<String>,
     pub roots: ProtectedRoots,
     pub protected_branches: Vec<String>,
     pub deadline: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeScope {
+    id: Id,
+    repository: Id,
+    work: Id,
+    ownership_revision: i64,
+    path: String,
+}
+
+impl From<StoredGitWorktree> for WorktreeScope {
+    fn from(tree: StoredGitWorktree) -> Self {
+        Self {
+            id: tree.id,
+            repository: tree.repository_id,
+            work: tree.work_id,
+            ownership_revision: tree.ownership_revision,
+            path: tree.path,
+        }
+    }
 }
 
 /// Installed platform policy, never derived from the prompt, environment, or a tool call.
@@ -213,6 +238,35 @@ impl Driver {
             Ok(grant) => grant,
             Err(error) => return refused(error),
         };
+        let worktree = read_snapshot(&*self.installation.store, &ReadOptions::default(), |s| {
+            let tree = s
+                .git()
+                .git_worktree(&grant.worktree_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let work = s
+                .work()
+                .work(&tree.work_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if tree.removed
+                || tree.location.is_none()
+                || &work.project_id != project
+                || grant.worktree.as_path() != std::path::Path::new(&tree.path)
+                || self.context.assignment_id().is_some_and(|id| {
+                    tree.owner_assignment_id.as_ref() != Some(id)
+                        || tree.owner_root_id.as_ref() != self.context.root_id()
+                        || &tree.owner != self.context.principal()
+                })
+                || self.context.worktree().is_some_and(|bound| {
+                    bound.id() != &tree.id || bound.ownership_revision() != tree.ownership_revision
+                })
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(WorktreeScope::from(tree))
+        });
+        let Ok(worktree) = worktree else {
+            return refused(ClaudeError::LaunchRefused);
+        };
         if self.stopped() || Instant::now() >= grant.deadline {
             return interrupted();
         }
@@ -256,6 +310,7 @@ impl Driver {
             id: &self.turn.id,
             native_session: &self.turn.native_session_id,
             native_message: &self.turn.native_message_id,
+            worktree: &worktree,
             stopped: &stopped,
             record: &record,
         }
@@ -269,6 +324,7 @@ struct ActiveTurn<'a> {
     id: &'a Id,
     native_session: &'a str,
     native_message: &'a str,
+    worktree: &'a WorktreeScope,
     stopped: &'a dyn Fn() -> bool,
     record: &'a dyn Fn(HostedEvent) -> Result<(), HostedTurnEnd>,
 }
@@ -479,7 +535,7 @@ impl ActiveTurn<'_> {
             "principal": c.principal(), "principalKind": c.principal_kind().as_str(), "invocation": c.invocation_id(),
             "policyRevision": c.policy_revision(), "authority": c.authority_sources(), "activation": c.activation(),
             "root": c.root_id(), "assignment": c.assignment_id(), "session": c.session_id(),
-            "worktree": c.worktree().map(|w| (w.id(),w.repository_id(),w.work_id(),w.ownership_revision())),
+            "worktree": self.worktree,
             "turn": self.id, "nativeSession":self.native_session, "message":self.native_message,
             "process":process.id, "request": p.id.to_string(), "toolUse": p.tool_use_id, "tool":p.tool, "input":p.input,
         })

@@ -375,9 +375,6 @@ async fn drive(
                     BatchOutcome::Accepted(_) => {}
                     _ => return Err(invalid("hosted transcript append refused")),
                 }
-                if owner.admission.is_some() {
-                    assignment::report(tx, &owner.ctx, text)?;
-                }
                 HostedTurnState::Completed
             }
             HostedTurnEnd::Refused(_) => HostedTurnState::Refused,

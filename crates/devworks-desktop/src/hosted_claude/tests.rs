@@ -67,6 +67,8 @@ impl QualifiedClaudeHost for FixturePolicy {
         binding: &Value,
     ) -> Result<Option<Id>, StorageError> {
         let proposal = id("fixture-approval");
+        assert_eq!(binding["worktree"]["id"], "fixture-worktree");
+        assert_eq!(binding["worktree"]["ownershipRevision"], 2);
         if matches!(self.review, Review::Missing) {
             return Ok(Some(proposal));
         }
@@ -295,6 +297,13 @@ fn interaction(review: Review, cancel: bool, uncertain: bool) -> (HostedTurnEnd,
         id: &id("turn"),
         native_session: SESSION,
         native_message: MESSAGE,
+        worktree: &WorktreeScope {
+            id: id("fixture-worktree"),
+            repository: id("fixture-repository"),
+            work: id("fixture-work"),
+            ownership_revision: 2,
+            path: work.to_string_lossy().into_owned(),
+        },
         stopped: &|| {
             stop.get()
                 || (matches!(review, Review::Pending { .. })

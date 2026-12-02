@@ -1,13 +1,11 @@
 //! A delegated runtime receives the native child assignment and reports through its parent inbox.
 use super::*;
 use crate::runs::LaunchEnd;
-use devworks_core::operations::agents::MessagesInput;
 use devworks_core::ports::storage::{
     ActivationOutcome, ActivationPhase, ActivationPurpose, AssignmentPurpose, AssignmentState,
     DesiredExecution,
 };
-use devworks_core::protocol::records::{AgentRecord, MessageClass};
-use devworks_core::protocol::support::{BoundedList, BoundedText};
+use devworks_core::protocol::records::AgentRecord;
 use devworks_core::providers::context::ContentBlock;
 use devworks_core::services::runs::{
     Target,
@@ -51,30 +49,6 @@ pub(super) fn current(
     {
         return Err(StorageError::ScopeDenied);
     }
-    Ok(())
-}
-
-pub(super) fn report(
-    tx: &mut dyn WriteTransaction,
-    ctx: &InvocationContext,
-    text: &str,
-) -> Result<(), StorageError> {
-    let parent = tx
-        .runs()
-        .assignment(ctx.assignment_id().ok_or(StorageError::ScopeDenied)?)?
-        .and_then(|a| a.parent_id)
-        .ok_or(StorageError::ScopeDenied)?;
-    devworks_core::services::agents::post_assignment(
-        tx,
-        ctx,
-        &MessagesInput {
-            recipient_assignment_id: parent,
-            message_class: MessageClass::Evidence,
-            content: BoundedText(text.into()),
-            attachments: BoundedList(Vec::new()),
-        },
-    )
-    .map_err(|e| e.into_storage())?;
     Ok(())
 }
 
@@ -165,7 +139,10 @@ pub(crate) async fn child(
             outcome: ActivationOutcome::Interrupted,
             detail: Some(detail),
         },
-        HostedTurnEnd::Unresolved(detail) | HostedTurnEnd::Refused(detail) => {
+        HostedTurnEnd::Unresolved(detail) => {
+            LaunchEnd::Failed(ActivationFailure::ReconciliationRequired(detail))
+        }
+        HostedTurnEnd::Refused(detail) => {
             LaunchEnd::Failed(ActivationFailure::Deterministic(detail))
         }
     }))
