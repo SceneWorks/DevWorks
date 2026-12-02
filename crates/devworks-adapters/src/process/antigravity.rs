@@ -85,55 +85,108 @@ fn profile_agent(profile: &str) -> String {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn prepare_private_agent(profile: &Path) -> Result<(), ProcessError> {
-    use std::io::{ErrorKind, Write};
-    use std::os::unix::fs::DirBuilderExt;
+fn private_profile_error(_: std::io::Error) -> ProcessError {
+    ProcessError::EnforcementUnavailable(
+        "Antigravity could not verify its DevWorks-owned permissions profile".into(),
+    )
+}
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn private_agent(profile: &Path) -> Result<(PathBuf, String), ProcessError> {
     let name = profile_agent(absolute(profile)?);
     let definition = format!(
         "---\nname: {name}\ndescription: DevWorks hosted workspace agent\nmainAgent: true\nsubagent: false\ninheritMcp: false\ninheritCustomizations: false\ncommandExecutionPolicy: sandbox\ntools: [read_file, write_file, edit_file, run_command]\n---\n\n# System Prompt\n\nUse the assigned worktree for the task. Ask questions in chat. Use the terminal sandbox for commands and wait for the client’s permission when requested.\n"
     );
-    let refuse = |_| {
-        ProcessError::EnforcementUnavailable(
-            "Antigravity could not verify its DevWorks-owned permissions profile".into(),
-        )
+    Ok((
+        profile
+            .join("config")
+            .join("agents")
+            .join(format!("{name}.md")),
+        definition,
+    ))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn read_profile_file(file: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, ProcessError> {
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    let input = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file)
+    {
+        Ok(input) => input,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(private_profile_error(error)),
     };
+    if !input.metadata().map_err(private_profile_error)?.is_file() {
+        return Err(private_profile_error(std::io::Error::other(
+            "profile entry is not a file",
+        )));
+    }
+    let mut contents = Vec::new();
+    input
+        .take(max_bytes + 1)
+        .read_to_end(&mut contents)
+        .map_err(private_profile_error)?;
+    if contents.len() as u64 > max_bytes {
+        return Err(private_profile_error(std::io::Error::other(
+            "profile entry exceeds the checked size",
+        )));
+    }
+    Ok(Some(contents))
+}
+
+/// Read the managed definition without creating or repairing it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn verify_private_agent(profile: &Path) -> Result<String, ProcessError> {
+    let (file, definition) = private_agent(profile)?;
+    for directory in [
+        profile.join("config"),
+        profile.join("config").join("agents"),
+    ] {
+        canonical_directory(&directory)?;
+    }
+    let actual = read_profile_file(&file, definition.len() as u64)?;
+    if actual.as_deref() != Some(definition.as_bytes()) {
+        return Err(private_profile_error(std::io::Error::other(
+            "managed agent definition changed or is missing",
+        )));
+    }
+    Ok(devworks_core::fingerprint::sha256_hex(
+        definition.as_bytes(),
+    ))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn prepare_private_agent(profile: &Path) -> Result<(), ProcessError> {
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::DirBuilderExt;
+
     let config = profile.join("config");
     let agents = config.join("agents");
     for folder in [&config, &agents] {
         match std::fs::DirBuilder::new().mode(0o700).create(folder) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                if !folder
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_dir())
-                {
-                    return Err(refuse(error));
-                }
+                canonical_directory(folder)?;
             }
-            Err(error) => return Err(refuse(error)),
+            Err(error) => return Err(private_profile_error(error)),
         }
     }
-    let file = agents.join(format!("{name}.md"));
+    let (file, definition) = private_agent(profile)?;
     if !file.exists() {
-        let mut stage = tempfile::NamedTempFile::new_in(&agents).map_err(refuse)?;
-        stage.write_all(definition.as_bytes()).map_err(refuse)?;
+        let mut stage = tempfile::NamedTempFile::new_in(&agents).map_err(private_profile_error)?;
+        stage
+            .write_all(definition.as_bytes())
+            .map_err(private_profile_error)?;
         if let Err(error) = stage.persist_noclobber(&file)
             && error.error.kind() != ErrorKind::AlreadyExists
         {
-            return Err(refuse(error.error));
+            return Err(private_profile_error(error.error));
         }
     }
-    if !file
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == definition.len() as u64)
-        || std::fs::read(&file).map_err(refuse)? != definition.as_bytes()
-    {
-        return Err(refuse(std::io::Error::other(
-            "managed agent definition changed",
-        )));
-    }
-    Ok(())
+    verify_private_agent(profile).map(|_| ())
 }
 
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
@@ -282,6 +335,137 @@ pub(crate) fn workspace_allows_hosted_launch(worktree: &Path) -> bool {
         })
 }
 
+/// Evidence of the exact settings and paths applied to a supervised native launch.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Clone)]
+pub struct AntigravityProfileStamp {
+    binary: PathBuf,
+    worktree: PathBuf,
+    profile: PathBuf,
+    account_home: PathBuf,
+    temp: PathBuf,
+    fingerprint: String,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl AntigravityProfileStamp {
+    fn capture(
+        binary: &Path,
+        paths: &AntigravityPaths<'_>,
+        spec: &ProcessSpec,
+    ) -> Result<Self, ProcessError> {
+        let fingerprint = Self::fingerprint(binary, paths, spec)?;
+        Ok(Self {
+            binary: binary.to_owned(),
+            worktree: paths.worktree.to_owned(),
+            profile: paths.profile.to_owned(),
+            account_home: paths.account_home.to_owned(),
+            temp: paths.temp.to_owned(),
+            fingerprint,
+        })
+    }
+
+    fn fingerprint(
+        binary: &Path,
+        paths: &AntigravityPaths<'_>,
+        spec: &ProcessSpec,
+    ) -> Result<String, ProcessError> {
+        use std::os::unix::fs::MetadataExt;
+        let definition = verify_private_agent(paths.profile)?;
+        let executable = binary.symlink_metadata().map_err(private_profile_error)?;
+        if !executable.is_file() {
+            return Err(private_profile_error(std::io::Error::other(
+                "pinned executable changed",
+            )));
+        }
+        let executable = (
+            executable.len(),
+            executable.mtime(),
+            executable.mtime_nsec(),
+        );
+        let config = paths.profile.join("config");
+        let agents = config.join("agents");
+        let mut identity = Vec::new();
+        for path in [
+            binary,
+            paths.worktree,
+            paths.profile,
+            paths.account_home,
+            paths.temp,
+            &config,
+            &agents,
+        ] {
+            let attributes = path.symlink_metadata().map_err(private_profile_error)?;
+            if attributes.file_type().is_symlink()
+                || ([paths.profile, paths.temp, &config, &agents].contains(&path)
+                    && attributes.mode() & 0o077 != 0)
+            {
+                return Err(private_profile_error(std::io::Error::other(
+                    "profile identity or permissions changed",
+                )));
+            }
+            identity.push((attributes.dev(), attributes.ino(), attributes.mode()));
+        }
+        let cli = paths.profile.join("antigravity-cli");
+        if cli.symlink_metadata().is_ok() {
+            canonical_directory(&cli)?;
+        }
+        let settings = [config.join("settings.json"), cli.join("settings.json")];
+        let mut digests = Vec::new();
+        for file in settings {
+            let bytes = read_profile_file(&file, 32 * 1024)?;
+            digests.push(bytes.as_deref().map(devworks_core::fingerprint::sha256_hex));
+        }
+        Ok(devworks_core::fingerprint::canonical_digest_or_text(
+            &json!({
+                "program":spec.program, "args":spec.args, "cwd":spec.cwd, "env":spec.env,
+                "worktree":paths.worktree, "entryIdentities":identity, "executable":executable,
+                "definition":definition,
+                "settings":digests
+            }),
+        ))
+    }
+
+    /// Read the live launch's profile. This never prepares or rewrites provider configuration.
+    pub fn verify(&self) -> Result<(), crate::antigravity::RuntimeFault> {
+        let paths = AntigravityPaths {
+            worktree: &self.worktree,
+            profile: &self.profile,
+            account_home: &self.account_home,
+            temp: &self.temp,
+        };
+        self.verify_paths(&self.binary, &paths)
+    }
+
+    /// Reconcile a new desktop grant with the original launch before retaining its process.
+    pub fn verify_grant(
+        &self,
+        pinned: &PinnedAntigravity,
+        paths: &AntigravityPaths<'_>,
+    ) -> Result<(), crate::antigravity::RuntimeFault> {
+        self.verify_paths(pinned.path(), paths)
+    }
+
+    fn verify_paths(
+        &self,
+        binary: &Path,
+        paths: &AntigravityPaths<'_>,
+    ) -> Result<(), crate::antigravity::RuntimeFault> {
+        use crate::antigravity::RuntimeFault;
+        if !workspace_allows_hosted_launch(paths.worktree) {
+            return Err(RuntimeFault::WorkspaceCustomization);
+        }
+        let spec = hosted_spec(binary, paths).map_err(|_| RuntimeFault::UnsupportedConfinement)?;
+        let fingerprint = Self::fingerprint(binary, paths, &spec)
+            .map_err(|_| RuntimeFault::UnsupportedConfinement)?;
+        if fingerprint == self.fingerprint {
+            Ok(())
+        } else {
+            Err(RuntimeFault::UnsupportedConfinement)
+        }
+    }
+}
+
 /// The host binds the process and its worktree to the same current authorization
 /// after verifying the effective Antigravity sandbox and permission profile.
 pub struct ScopedAntigravityLaunch {
@@ -289,6 +473,8 @@ pub struct ScopedAntigravityLaunch {
     worktree: PathBuf,
     authority: Arc<dyn SessionAuthority>,
     live_vendor: bool,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    profile_stamp: Option<AntigravityProfileStamp>,
 }
 
 impl ScopedAntigravityLaunch {
@@ -333,6 +519,8 @@ impl ScopedAntigravityLaunch {
             }
         }
         prepare_private_agent(paths.profile).map_err(|_| RuntimeFault::UnsupportedConfinement)?;
+        let stamp = AntigravityProfileStamp::capture(pinned.path(), &paths, &spec)
+            .map_err(|_| RuntimeFault::UnsupportedConfinement)?;
         let process = supervisor
             .launch(
                 context,
@@ -371,7 +559,13 @@ impl ScopedAntigravityLaunch {
             worktree: paths.worktree.to_owned(),
             authority,
             live_vendor: true,
+            profile_stamp: Some(stamp),
         })
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn profile_stamp(&self) -> Option<&AntigravityProfileStamp> {
+        self.profile_stamp.as_ref()
     }
 
     pub fn process_id(&self) -> &devworks_core::protocol::Id {
@@ -401,6 +595,8 @@ impl ScopedAntigravityLaunch {
             worktree,
             authority,
             live_vendor: false,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            profile_stamp: None,
         }
     }
 }
@@ -423,6 +619,60 @@ mod tests {
             .join(format!("{agent}.md"));
         std::fs::write(definition, "changed").unwrap();
         assert!(prepare_private_agent(&profile).is_err());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn retained_profile_refuses_drift_without_editing_or_recreating_configuration() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = |name| {
+            let directory = root.join(name);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            directory
+        };
+        let worktree = folder("checkout");
+        let profile = folder("profile");
+        let temp = folder("temp");
+        let binary = root.join("staged-agy");
+        std::fs::write(&binary, "fixture executable").unwrap();
+        let paths = AntigravityPaths {
+            worktree: &worktree,
+            profile: &profile,
+            account_home: &root,
+            temp: &temp,
+        };
+        let (definition, managed) = private_agent(&profile).unwrap();
+        assert!(verify_private_agent(&profile).is_err());
+        assert!(!definition.exists());
+
+        prepare_private_agent(&profile).unwrap();
+        let spec = hosted_spec(&binary, &paths).unwrap();
+        let seal = AntigravityProfileStamp::capture(&binary, &paths, &spec).unwrap();
+        assert!(seal.verify().is_ok());
+
+        let config = profile.join("config").join("settings.json");
+        std::fs::write(&config, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        assert!(seal.verify().is_err());
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            r#"{"toolPermission":"always-proceed"}"#
+        );
+        std::fs::remove_file(&config).unwrap();
+
+        std::fs::write(&definition, "changed").unwrap();
+        assert!(seal.verify().is_err());
+        assert_eq!(std::fs::read_to_string(&definition).unwrap(), "changed");
+        std::fs::write(&definition, managed).unwrap();
+        assert!(seal.verify().is_ok());
+        std::fs::remove_file(&definition).unwrap();
+        assert!(seal.verify().is_err());
+        assert!(!definition.exists());
     }
 
     #[test]

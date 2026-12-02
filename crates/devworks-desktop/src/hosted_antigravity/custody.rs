@@ -1,5 +1,6 @@
 //! Same-boot ownership of idle, running Antigravity Chat sessions.
 use super::{AntigravitySession, Authority, HostedAgentSelection, Id, ProjectId, SessionEvent};
+use devworks_adapters::process::antigravity::AntigravityProfileStamp;
 use devworks_core::locks::LockExt;
 use devworks_core::ports::storage::{StorageError, StoredHostedNativeSession};
 use devworks_core::services::approvals::hosted_permission::Worktree;
@@ -18,6 +19,7 @@ pub(super) struct ChildSession {
     pub(super) session: AntigravitySession,
     pub(super) feed: mpsc::Receiver<SessionEvent>,
     pub(super) process: Id,
+    pub(super) profile: AntigravityProfileStamp,
 }
 
 pub(super) struct IdleChat {

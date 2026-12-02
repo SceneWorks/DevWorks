@@ -8,7 +8,7 @@ use devworks_adapters::antigravity::{
 };
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_adapters::process::antigravity::{
-    AntigravityPaths, PinnedAntigravity, ScopedAntigravityLaunch,
+    AntigravityPaths, AntigravityProfileStamp, PinnedAntigravity, ScopedAntigravityLaunch,
 };
 use devworks_core::authority::destructive::ProtectedRoots;
 use devworks_core::context::InvocationContext;
@@ -53,6 +53,17 @@ pub struct AntigravityLaunch {
     pub roots: ProtectedRoots,
     pub protected_branches: Vec<String>,
     pub deadline: Instant,
+}
+
+impl AntigravityLaunch {
+    fn paths(&self) -> AntigravityPaths<'_> {
+        AntigravityPaths {
+            worktree: &self.worktree,
+            profile: &self.profile,
+            account_home: &self.account_home,
+            temp: &self.temp,
+        }
+    }
 }
 
 pub trait QualifiedAntigravityHost: HostedAgentCatalog {
@@ -219,6 +230,7 @@ struct LiveDispatch {
     worktree: hosted_permission::Worktree,
     process: Id,
     path: PathBuf,
+    profile: AntigravityProfileStamp,
 }
 
 struct TurnControl {
@@ -296,6 +308,7 @@ impl SessionAuthority for Authority {
         let native_session = native_session.clone();
         generation == self.generation
             && !self.stopped()
+            && dispatch.profile.verify().is_ok()
             && run_write(&*store, WriteOptions::observed(), move |tx| {
                 hosted_permission::authorize_dispatch(
                     tx,
@@ -424,6 +437,13 @@ impl Driver {
                 {
                     return self.close_child(chat.child.session, fresh_chat()).await;
                 }
+                if let Err(fault) = chat
+                    .child
+                    .profile
+                    .verify_grant(&grant.pinned, &grant.paths())
+                {
+                    return self.close_child(chat.child.session, refused(fault)).await;
+                }
                 let content = match prompt_content(
                     &self.turn,
                     chat.child.session.attachment_capabilities(),
@@ -483,6 +503,7 @@ impl Driver {
             worktree,
             path,
             process: child.process.clone(),
+            profile: child.profile.clone(),
             deadline,
             permission_turn: self.turn.events.permission_turn(),
         };
@@ -586,6 +607,11 @@ impl Driver {
                 Err(fault) => return Err(refused(fault)),
             };
         let process = launch.process_id().clone();
+        let profile = launch.profile_stamp().cloned().ok_or_else(|| {
+            ambiguous(RuntimeFault::StopUnverified {
+                cause: Some(Box::new(RuntimeFault::UnsupportedConfinement)),
+            })
+        })?;
         let (send, feed) = mpsc::channel(128);
         let opening = AntigravitySession::open(launch, SessionOpen::default(), send);
         let recorded = self
@@ -606,6 +632,7 @@ impl Driver {
             session,
             feed,
             process,
+            profile,
         })
     }
 
@@ -717,12 +744,7 @@ async fn start_native(
             &context,
             &policy,
             &grant.pinned,
-            AntigravityPaths {
-                worktree: &grant.worktree,
-                profile: &grant.profile,
-                account_home: &grant.account_home,
-                temp: &grant.temp,
-            },
+            grant.paths(),
             authority,
         )
         .map(|launch| (launch, grant.pinned))
@@ -736,6 +758,7 @@ struct ActiveTurn<'a> {
     worktree: hosted_permission::Worktree,
     path: PathBuf,
     process: Id,
+    profile: AntigravityProfileStamp,
     deadline: Instant,
     permission_turn: hosted_permission::Turn,
 }
@@ -796,6 +819,7 @@ impl ActiveTurn<'_> {
             .bind_native_session(&native.session_id, native.binding.clone())
             .await
             .map_err(|_| unsettled())?;
+        self.profile.verify().map_err(refused)?;
         *self.driver.owner.dispatch.locked() = Some(LiveDispatch {
             store: self.driver.store.clone(),
             context: self.driver.context.clone(),
@@ -803,6 +827,7 @@ impl ActiveTurn<'_> {
             worktree: self.worktree.clone(),
             process: self.process.clone(),
             path: self.path.clone(),
+            profile: self.profile.clone(),
         });
         Ok(native)
     }
@@ -844,7 +869,8 @@ impl ActiveTurn<'_> {
         } else {
             HostedAgentPurpose::Chat
         };
-        let mut steering_slot = if self.driver.context.assignment_id().is_none()
+        let mut steering_slot = if session.supports_turn_bound_steering()
+            && self.driver.context.assignment_id().is_none()
             && let (Some(project), Some(id)) = (
                 self.driver.context.project_id(),
                 self.driver.context.session_id(),
