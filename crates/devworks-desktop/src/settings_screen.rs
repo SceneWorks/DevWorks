@@ -293,7 +293,11 @@ impl SettingsScreen {
                         }
                     } else {
                         let label = format!("Help for {}", st.0.page.title());
-                        if widgets::secondary_button(ui, &label).clicked() {
+                        let b = widgets::secondary_button(ui, "Help");
+                        b.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+                        });
+                        if b.clicked() {
                             st.1.push(SettingsAction::OpenHelp(st.0.help_topic().into()));
                         }
                     }

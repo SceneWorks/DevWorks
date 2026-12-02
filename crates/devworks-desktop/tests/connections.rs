@@ -906,6 +906,41 @@ fn a_model_offers_save_only_while_it_is_edited_and_fits_a_narrow_page() {
 }
 
 #[test]
+fn a_row_keeps_room_for_its_title_on_a_narrow_page() {
+    let chat = record(
+        serde_json::json!({"id": "a", "revision": "1", "name": "A connection",
+        "profile": "CodexSubscriptionResponses", "state": "Enabled", "subscriptionRiskAccepted": false,
+        "credentialRef": "h-a", "endpoint": "https://chatgpt.com/backend-api/codex",
+        "lifecycle": "Connected", "discoveredModelCount": "12"}),
+    );
+    let mut h = panel(vec![chat], None);
+    let rect = |h: &egui_kittest::Harness<'_, Panel>, label: &str| h.get_by_label(label).rect();
+    let view = "View models of A connection";
+    let height = rect(&h, "A connection").height();
+    assert!(rect(&h, view).left() > rect(&h, "A connection").right());
+    assert!(rect(&h, view).top() < rect(&h, "Codex subscription · 12 models").bottom());
+
+    // The page at the smallest window.
+    h.set_size(eframe::egui::vec2(262.0, 400.0)).run();
+    assert_eq!(
+        rect(&h, "A connection").height(),
+        height,
+        "the name stays on one line"
+    );
+    assert!(rect(&h, view).top() >= rect(&h, "Codex subscription · 12 models").bottom());
+    for label in [view, "Connected", "Details of A connection"] {
+        assert!(rect(&h, label).right() <= 262.0, "{label}");
+    }
+    // Every width settles in one of the two layouts, also when widening.
+    for width in (262..=520).chain((262..=520).rev()) {
+        h.set_size(eframe::egui::vec2(width as f32, 400.0)).run();
+        assert_eq!(rect(&h, "A connection").height(), height, "at {width}");
+    }
+    h.set_size(eframe::egui::vec2(1200.0, 400.0)).run();
+    assert!(rect(&h, view).top() < rect(&h, "Codex subscription · 12 models").bottom());
+}
+
+#[test]
 fn a_connection_that_needs_the_user_shows_its_details_by_itself() {
     let fine = record(
         serde_json::json!({"id": "a", "revision": "1", "name": "Fine",

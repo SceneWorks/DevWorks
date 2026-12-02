@@ -281,7 +281,10 @@ pub fn section_title(ui: &mut Ui, title: &str, note: &str) {
     }
 }
 
-/// The bordered surface [`row`]s stand in. Returns what `rows` returns.
+/// The least width a [`Row`] gives its title beside the controls.
+const TITLE_ROOM: f32 = 150.0;
+
+/// The bordered surface [`Row`]s stand in. Returns what `rows` returns.
 pub fn row_group<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(theme::BG)
@@ -295,7 +298,8 @@ pub fn row_group<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// One thing in a [`row_group`]: its title and a line under it, with `controls` on the right and
+/// One thing in a [`row_group`]: its title and a line under it, with `controls` on the right (or
+/// below, where there is no room) and
 /// `details` below while `open` is true. `None` is a row without details. The arrow flips `open`
 /// and is named for `title`; a row whose details must stay visible passes `pinned`.
 pub struct Row<'a> {
@@ -322,7 +326,25 @@ impl Row<'_> {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
-                egui::Sides::new().shrink_left().wrap().show(
+                // Controls that would leave the title too little room go below it. Their width is
+                // known from the last time they were drawn; it differs by a few points between
+                // the two places, so going back beside the title takes some room to spare.
+                let id = ui.make_persistent_id(("row-controls", self.title));
+                let (width, below): (f32, bool) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+                let arrow = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+                let room = ui.available_width() - arrow - TITLE_ROOM;
+                let fits = |width: f32, below: bool| width + if below { 24.0 } else { 0.0 } <= room;
+                let beside = fits(width, below);
+                let mut controls = Some(controls);
+                let mut draw = |ui: &mut Ui| {
+                    let Some(controls) = controls.take() else {
+                        return 0.0;
+                    };
+                    let before = ui.min_rect().width();
+                    controls(ui);
+                    ui.min_rect().width() - before
+                };
+                let (_, drawn) = egui::Sides::new().shrink_left().wrap().show(
                     ui,
                     |ui| {
                         ui.vertical(|ui| {
@@ -339,9 +361,19 @@ impl Row<'_> {
                         {
                             *open = !shown;
                         }
-                        controls(ui);
+                        if beside { draw(ui) } else { 0.0 }
                     },
                 );
+                let drawn = if beside {
+                    drawn
+                } else {
+                    ui.horizontal(|ui| draw(ui)).inner
+                };
+                ui.data_mut(|d| d.insert_temp(id, (drawn, !beside)));
+                if fits(drawn, !beside) != beside {
+                    ui.ctx()
+                        .request_discard("a settings row moved its controls");
+                }
                 if shown {
                     ui.add_space(2.0);
                     details(ui);
