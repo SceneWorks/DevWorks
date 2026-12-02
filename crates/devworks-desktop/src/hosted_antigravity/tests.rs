@@ -1,0 +1,111 @@
+use super::*;
+
+fn decision(tool: Value) -> DecisionRequest {
+    DecisionRequest {
+        ticket: "provider-callback".into(),
+        session_id: "provider-session".into(),
+        turn_id: "provider-turn".into(),
+        generation: "hosted-turn".into(),
+        method: "session/request_permission".into(),
+        params: json!({
+            "toolCall": tool,
+            "options":[{"kind":"allow_once", "optionId":"once"},
+                       {"kind":"reject_once", "optionId":"deny"}],
+        }),
+    }
+}
+
+fn tool(kind: &str, name: &str, args: Value) -> Value {
+    json!({"kind":kind,"name":name,"args":args,"rawInput":args,"toolCallId":"native-tool"})
+}
+
+#[test]
+fn consent_covers_the_exact_sandboxed_command_only() {
+    let worktree = tempfile::tempdir().unwrap();
+    let mut terminal = tool("execute", "run_command", json!({"CommandLine":"pwd"}));
+    let mut d = decision(terminal.clone());
+    assert_eq!(
+        approved_option(&d, worktree.path()).as_deref(),
+        Some("once")
+    );
+    d.params["options"][0]["kind"] = json!("allow_always");
+    assert!(approved_option(&d, worktree.path()).is_none());
+    terminal["rawInput"]["CommandLine"] = json!("other command");
+    assert!(approved_option(&decision(terminal), worktree.path()).is_none());
+    for bypass in [json!(true), json!("false"), Value::Null] {
+        let terminal = tool(
+            "execute",
+            "run_command",
+            json!({"CommandLine":"pwd", "BypassSandbox":bypass}),
+        );
+        assert!(approved_option(&decision(terminal), worktree.path()).is_none());
+    }
+}
+
+#[test]
+fn consent_covers_only_an_exact_project_edit_without_indirection() {
+    let root = tempfile::tempdir().unwrap();
+    let worktree = root.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("protected.txt"), "outside fixture").unwrap();
+    std::os::unix::fs::symlink(&outside, worktree.join("linked")).unwrap();
+    std::os::unix::fs::symlink(outside.join("protected.txt"), worktree.join("linked.txt")).unwrap();
+    let write = |path: &str, location: &str| {
+        let mut request = tool(
+            "edit",
+            "write_file",
+            json!({"Path":path, "Content":"example", "Overwrite":false}),
+        );
+        request["locations"] = json!([{"path":location}]);
+        decision(request)
+    };
+    assert!(approved_option(&write("allowed.txt", "allowed.txt"), &worktree).is_some());
+    for path in [
+        "linked.txt",
+        "linked/protected.txt",
+        "../outside/protected.txt",
+        ".git/config",
+        ".agents/hooks.json",
+        ".agent/hooks.json",
+        "_agents/hooks.json",
+        "_agent/hooks.json",
+        ".gemini/settings.json",
+    ] {
+        assert!(approved_option(&write(path, path), &worktree).is_none());
+    }
+    assert!(approved_option(&write("allowed.txt", "other.txt"), &worktree).is_none());
+}
+
+#[test]
+fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
+    let (stop_tx, stop) = watch::channel(false);
+    let authority = Authority {
+        generation: "hosted-turn".into(),
+        stop,
+        deadline: OnceLock::new(),
+        paid_session: OnceLock::new(),
+        receipt: Mutex::new(None),
+    };
+    let d = decision(tool("execute", "run_command", json!({"CommandLine":"pwd"})));
+    let p = Id::new("proposal").unwrap();
+    let a = HumanAnswer::Permission {
+        option_id: "once".into(),
+    };
+    let receipt = || Receipt {
+        proposal: p.clone(),
+        decision: d.clone(),
+        option: "once".into(),
+    };
+    authority.receipt.locked().replace(receipt());
+    let mut changed = d.clone();
+    changed.params["toolCall"]["rawInput"]["CommandLine"] = json!("other command");
+    assert!(!authority.consume_human_decision(&p, &changed, &a));
+    assert!(authority.consume_human_decision(&p, &d, &a));
+    assert!(!authority.consume_human_decision(&p, &d, &a));
+    authority.receipt.locked().replace(receipt());
+    stop_tx.send_replace(true);
+    assert!(authority.current_generation().is_none());
+    assert!(!authority.consume_human_decision(&p, &d, &a));
+}
