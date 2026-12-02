@@ -565,24 +565,25 @@ async fn run_case(
         )),
         f.h.ids.clone(),
     );
+    // The scenario driver awaits this large native future at several independent points.
+    // Box each open so the debug test driver does not reserve repeated inline copies.
     let profile = Arc::new(
-        profiles
-            .open(
-                &human,
-                campaign.clone(),
-                id("managed-proposal"),
-                primary.assignment_id.clone(),
-                &case,
-                id("check"),
-                if baseline {
-                    Arm::Baseline
-                } else {
-                    Arm::Candidate
-                },
-                1,
-            )
-            .await
-            .unwrap(),
+        Box::pin(profiles.open(
+            &human,
+            campaign.clone(),
+            id("managed-proposal"),
+            primary.assignment_id.clone(),
+            &case,
+            id("check"),
+            if baseline {
+                Arm::Baseline
+            } else {
+                Arm::Candidate
+            },
+            1,
+        ))
+        .await
+        .unwrap(),
     );
     profile
         .revalidate()
@@ -687,19 +688,18 @@ async fn run_case(
                 let initial_session = profile.actor().session_id().unwrap().clone();
                 drop(profile);
                 let reopened = Arc::new(
-                    profiles
-                        .open(
-                            &human,
-                            campaign.clone(),
-                            id("managed-proposal"),
-                            primary.assignment_id.clone(),
-                            &case,
-                            id("check"),
-                            Arm::Baseline,
-                            1,
-                        )
-                        .await
-                        .unwrap(),
+                    Box::pin(profiles.open(
+                        &human,
+                        campaign.clone(),
+                        id("managed-proposal"),
+                        primary.assignment_id.clone(),
+                        &case,
+                        id("check"),
+                        Arm::Baseline,
+                        1,
+                    ))
+                    .await
+                    .unwrap(),
                 );
                 let restart = reopened.restart_request().await.unwrap();
                 let resumed = Arc::new(
@@ -824,19 +824,18 @@ async fn run_case(
             }
             drop(profile);
             let reopened = Arc::new(
-                profiles
-                    .open(
-                        &human,
-                        campaign.clone(),
-                        id("managed-proposal"),
-                        primary.assignment_id.clone(),
-                        &case,
-                        id("check"),
-                        Arm::Baseline,
-                        1,
-                    )
-                    .await
-                    .unwrap(),
+                Box::pin(profiles.open(
+                    &human,
+                    campaign.clone(),
+                    id("managed-proposal"),
+                    primary.assignment_id.clone(),
+                    &case,
+                    id("check"),
+                    Arm::Baseline,
+                    1,
+                ))
+                .await
+                .unwrap(),
             );
             if scenario == Scenario::FinalReceiptFirst {
                 let result = owner
@@ -1164,19 +1163,18 @@ async fn run_case(
         assert!(read(&*f.store, |s| s.usage().attempt_balance(&prior.attempt)).is_some());
         drop(profile);
         let reopened = Arc::new(
-            profiles
-                .open(
-                    &human,
-                    campaign.clone(),
-                    id("managed-proposal"),
-                    primary.assignment_id.clone(),
-                    &case,
-                    id("check"),
-                    Arm::Candidate,
-                    1,
-                )
-                .await
-                .unwrap(),
+            Box::pin(profiles.open(
+                &human,
+                campaign.clone(),
+                id("managed-proposal"),
+                primary.assignment_id.clone(),
+                &case,
+                id("check"),
+                Arm::Candidate,
+                1,
+            ))
+            .await
+            .unwrap(),
         );
         let restart = reopened.restart_request().await.unwrap();
         assert!(
@@ -1234,19 +1232,18 @@ async fn run_case(
         });
         drop(profile);
         let reopened = Arc::new(
-            profiles
-                .open(
-                    &human,
-                    campaign,
-                    id("managed-proposal"),
-                    primary.assignment_id.clone(),
-                    &case,
-                    id("check"),
-                    Arm::Candidate,
-                    1,
-                )
-                .await
-                .unwrap(),
+            Box::pin(profiles.open(
+                &human,
+                campaign,
+                id("managed-proposal"),
+                primary.assignment_id.clone(),
+                &case,
+                id("check"),
+                Arm::Candidate,
+                1,
+            ))
+            .await
+            .unwrap(),
         );
         assert_ne!(reopened.store().info().boot_id, old);
         let restart = reopened.restart_request().await.unwrap();
@@ -1293,19 +1290,18 @@ async fn run_case(
     if scenario == Scenario::ReceiptRestart {
         drop(profile);
         let reopened = Arc::new(
-            profiles
-                .open(
-                    &human,
-                    campaign.clone(),
-                    id("managed-proposal"),
-                    primary.assignment_id.clone(),
-                    &case,
-                    id("check"),
-                    Arm::Candidate,
-                    1,
-                )
-                .await
-                .unwrap(),
+            Box::pin(profiles.open(
+                &human,
+                campaign.clone(),
+                id("managed-proposal"),
+                primary.assignment_id.clone(),
+                &case,
+                id("check"),
+                Arm::Candidate,
+                1,
+            ))
+            .await
+            .unwrap(),
         );
         let restart = reopened.restart_request().await.unwrap();
         assert!(
