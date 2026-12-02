@@ -817,9 +817,19 @@ fn live_devworks_auto_stop_fences_the_pending_antigravity_tool_decision() {
         path,
     } = begin_live_auto();
     let control = fixture.read(|s| s.runs().root_control(&root)).unwrap();
-    fixture.command("runs.stop", frame(1, "stop-live-auto", json!({
-        "kind":"runs.stop", "rootId":root, "expectedControlRevision":control.revision.to_string(),
-    })));
+    let stop = frame(
+        1,
+        "stop-live-auto",
+        json!({
+            "kind":"runs.stop", "rootId":root, "expectedControlRevision":control.revision.to_string(),
+        }),
+    );
+    let reply = fixture
+        .app()
+        .command(fixture.engine.host().user(), "runs.stop", &bytes(&stop))
+        .unwrap();
+    assert!(matches!(reply, CommandReply::Recorded { receipt, .. }
+        if matches!(receipt.decision, DomainDecision::Accepted { .. })));
     verify_unfinished_child(&fixture, &wire, &root, &row, &child, &path);
     assert!(
         matches!(fixture.decision(&row, "Approve", "late-after-auto-stop"),
