@@ -13,7 +13,7 @@ eval "$(dev-host env --format sh)"
 python3 tools/validation/probe_claude_code_macos.py
 ```
 
-The probe checks the pinned bytes before execution, denies direct network access and restricts file writes to a temporary directory. Within that directory, all three status probes use the same binary, flags, working directory and native account configuration. Each competing credential is an invalid sentinel supplied only to its child. The receipt reports a small set of known classifications. It discards raw command output.
+The probe stages and verifies one private copy of the executable before it starts any child. All children use the same copy. The sandbox denies direct network access and restricts file writes to a separate scratch directory. All three status probes use the same flags, working directory and native account configuration. Each competing credential is an invalid sentinel supplied only to its child. The receipt reports a small set of known classifications. It discards raw command output.
 
 | Probe | Observed result |
 | --- | --- |

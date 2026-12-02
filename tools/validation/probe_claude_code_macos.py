@@ -105,20 +105,31 @@ def probe(binary, scratch):
                 model_turn_started=False, product_admission="unavailable")
 
 
+def stage_binary(source, directory):
+    """Bind every launch to the same privately staged release bytes."""
+    binary = directory / "claude"
+    digest = hashlib.sha256()
+    with source.open("rb") as reader, binary.open("xb") as writer:
+        for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+            digest.update(chunk)
+            writer.write(chunk)
+    if digest.hexdigest() != SHA256:
+        sys.exit("Binary differs from the pinned signed release. No probe was started.")
+    binary.chmod(0o500)
+    return binary
+
+
 def main():
     found = shutil.which("claude")
     if (sys.platform, platform.machine()) != ("darwin", "arm64") or found is None:
         sys.exit("This probe requires the official macOS arm64 Claude Code 2.1.317 binary.")
-    binary = Path(found).resolve(strict=True)
-    digest = hashlib.sha256()
-    with binary.open("rb") as reader:
-        for chunk in iter(lambda: reader.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != SHA256:
-        sys.exit("Binary differs from the pinned signed release. No probe was started.")
     try:
         with tempfile.TemporaryDirectory(prefix="dw554-") as temporary:
-            report = probe(binary, Path(temporary).resolve())
+            directory = Path(temporary).resolve()
+            binary = stage_binary(Path(found), directory)
+            scratch = directory / "scratch"
+            scratch.mkdir()
+            report = probe(binary, scratch)
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         # Neither stderr nor invalid JSON is safe to include in a qualification receipt.
         sys.exit("Offline probe failed. Funding remains unverified and admission unavailable.")
