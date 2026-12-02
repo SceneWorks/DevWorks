@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,11 +22,18 @@ POLICY = """
 (deny network*)
 (deny file-write*)
 (allow file-write* (subpath (param "SCRATCH")))
+(deny file-read* (subpath (param "DEFAULT_ANTHROPIC")))
 (deny process-exec*)
-(allow process-exec* (literal (param "CLI")) (literal "/usr/bin/security"))
+(allow process-exec* (literal (param "CLI")))
 """
-COMMON = ["--safe-mode", "--restricted", "--strict-mcp-config", "--tools", "",
-          "--no-session-persistence"]
+NATIVE_LOGIN = POLICY + '(allow process-exec* (literal "/usr/bin/security"))'
+NO_NATIVE_LOGIN = POLICY + """
+(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.SecurityServer"))
+(deny file-read* (literal (param "DEFAULT_CREDENTIALS")))
+"""
+COMMON = ["--restricted", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+          "--tools", "", "--no-session-persistence", "--no-chrome", "--setting-sources", ""]
+SENTINEL = "invalid-qualification-sentinel"
 
 
 def login_observation(status):
@@ -47,61 +55,167 @@ def login_observation(status):
     return "unknown"
 
 
+def initialized_observation(account):
+    """Accept only known metadata. First-party routing alone gives no plan evidence."""
+    if account.get("apiProvider") != "firstParty":
+        return "unknown"
+    token, key = account.get("tokenSource"), account.get("apiKeySource")
+    if token == "none" and key is None:
+        return "signed_out"
+    if token == "ANTHROPIC_AUTH_TOKEN" and key is None:
+        return "gateway_bearer"
+    if token == key == "apiKeyHelper":
+        return "api_key_helper"
+    plan = account.get("subscriptionType")
+    if token is None and key is None and plan in (
+        "Claude Pro", "Claude Max", "Claude Ultra", "Claude Team", "Claude Enterprise"
+    ):
+        return "reported_" + plan.split()[-1].lower() + "_login"
+    return "unknown"
+
+
+def control_observations(stdout, control_ids):
+    replies = {}
+    for line in stdout.splitlines():
+        frame = json.loads(line)
+        if frame.get("type") == "system":
+            continue
+        if frame.get("type") != "control_response":
+            raise ValueError("unexpected control frame")
+        reply = frame["response"]
+        request_id = reply["request_id"]
+        if reply["subtype"] != "success" or request_id not in control_ids or request_id in replies:
+            raise ValueError("unexpected control reply")
+        replies[request_id] = reply.get("response")
+    if set(replies) != set(control_ids):
+        raise ValueError("incomplete control exchange")
+    return initialized_observation(replies["initialize"]["account"])
+
+
+def run_offline(command, project, env, data):
+    with subprocess.Popen(command, cwd=project, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                          encoding="utf-8", start_new_session=True) as child:
+        try:
+            stdout, _ = child.communicate(data, timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.communicate()
+            raise
+        return child.returncode, stdout
+
+
 def probe(binary, scratch):
-    prefix = ["/usr/bin/sandbox-exec", "-D", f"CLI={binary}", "-D", f"SCRATCH={scratch}",
-              "-p"]
+    home = Path.home().resolve()  # dev-host: allow-path sandbox denies the existing credential paths
+    empty_native = scratch / "empty-native"
+    empty_anthropic = scratch / "empty-anthropic"
+    federation = scratch / "sentinel-federation"
     project = scratch / "project"
-    project.mkdir()
-    env = {key: os.environ[key] for key in ("HOME", "USER") if key in os.environ}
-    env.update(PATH=os.defpath, TMPDIR=str(scratch), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+    for path in (empty_native, empty_anthropic, federation, project):
+        path.mkdir()
+    prefix = ["/usr/bin/sandbox-exec", "-D", f"CLI={binary}", "-D", f"SCRATCH={scratch}",
+              "-D", f"DEFAULT_ANTHROPIC={home / '.config' / 'anthropic'}",
+              "-D", f"DEFAULT_CREDENTIALS={home / '.claude' / '.credentials.json'}",
+              "-D", f"SENTINEL_PROFILE={federation}", "-p"]
+    env = dict(HOME=str(home), PATH=os.defpath, TMPDIR=str(scratch), CI="1",
+               ANTHROPIC_CONFIG_DIR=str(empty_anthropic), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
                CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL="1")
+    if "USER" in os.environ:
+        env["USER"] = os.environ["USER"]
 
-    def run(args, child_env, data="", policy=POLICY):
-        command = prefix + [policy, str(binary), *COMMON, *args]
-        return subprocess.run(command, cwd=project, env=child_env, input=data,
-                              capture_output=True, text=True, encoding="utf-8", timeout=10)
+    def run(args, extra, policy, data="", safe_mode=True):
+        isolation = ["--safe-mode"] if safe_mode else []
+        command = [*prefix, policy, str(binary), *COMMON, *isolation, *args]
+        return run_offline(command, project, {**env, **extra}, data)
 
-    def auth(extra):
-        child = run(["auth", "status", "--json"], {**env, **extra})
-        status = json.loads(child.stdout)
-        if not isinstance(status, dict):
-            raise ValueError("invalid auth status")
-        observation = login_observation(status)
-        if child.returncode != 0 and (child.returncode != 1 or observation != "signed_out"):
+    def auth(extra, policy, settings=(), safe_mode=True):
+        exit_code, stdout = run([*settings, "auth", "status", "--json"], extra, policy,
+                                safe_mode=safe_mode)
+        observation = login_observation(json.loads(stdout))
+        expected_exit = 1 if observation == "signed_out" else 0
+        if exit_code != expected_exit:
             raise ValueError("auth status unavailable")
         return observation
 
-    observed = auth({})
-    key = auth({"ANTHROPIC_API_KEY": "invalid-qualification-sentinel"})
-    bearer = auth({"ANTHROPIC_AUTH_TOKEN": "invalid-qualification-sentinel"})
-    if key != "api_key" or bearer != "unverified_oauth_token":
+    def initialize(extra, policy, settings=(), safe_mode=True, control_ids=("initialize",)):
+        # Only these control requests reach the child's stdin. No user message is sent.
+        messages = [dict(type="control_request", request_id=kind, request=dict(subtype=kind))
+                    for kind in control_ids]
+        data = "".join(json.dumps(message) + "\n" for message in messages)
+        exit_code, stdout = run([*settings, "-p", "--input-format", "stream-json",
+                                 "--output-format", "stream-json", "--verbose",
+                                 "--permission-prompt-tool", "stdio"], extra, policy, data,
+                                safe_mode=safe_mode)
+        if exit_code != 0:
+            raise ValueError("control exchange failed")
+        return control_observations(stdout, control_ids)
+
+    observed = auth({}, NATIVE_LOGIN)
+    initialized = initialize({}, NATIVE_LOGIN)
+    controls = ("initialize", "interrupt")
+    if (auth({}, NO_NATIVE_LOGIN), initialize({}, NO_NATIVE_LOGIN, control_ids=controls)) != (
+        "signed_out", "signed_out"
+    ):
+        raise ValueError("native credential was reachable in the unavailable-account control")
+
+    native_override = {"CLAUDE_CONFIG_DIR": str(empty_native)}
+    host_routing = {"CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "1"}
+    if any((auth(extra, NATIVE_LOGIN), initialize(extra, NATIVE_LOGIN)) != ("signed_out", "signed_out")
+           for extra in (native_override, host_routing)):
+        raise ValueError("native login isolation differs from the pinned observation")
+
+    key = auth({"ANTHROPIC_API_KEY": SENTINEL}, NO_NATIVE_LOGIN)
+    bearer_env = {"ANTHROPIC_AUTH_TOKEN": SENTINEL}
+    bearer = auth(bearer_env, NO_NATIVE_LOGIN)
+    bearer_initialized = initialize(bearer_env, NO_NATIVE_LOGIN)
+    # Deliberately load an inline helper to test detection. The sandbox denies shell execution.
+    helper = ["--settings", json.dumps({"apiKeyHelper": f"printf {SENTINEL}"})]
+    helper_status = auth({}, NO_NATIVE_LOGIN, helper, safe_mode=False)
+    helper_initialized = initialize({}, NO_NATIVE_LOGIN, helper, safe_mode=False)
+    if (key, bearer, bearer_initialized, helper_status, helper_initialized) != (
+        "api_key", "unverified_oauth_token", "gateway_bearer", "api_key_helper", "api_key_helper"
+    ):
         raise ValueError("credential precedence differs from the pinned observation")
 
-    # Only control requests. An empty account directory keeps this handshake independent of
-    # the operator's native sign-in. An interrupt acknowledgement here covers an idle turn.
-    isolated = {**env, "HOME": str(scratch / "home"), "CLAUDE_CONFIG_DIR": str(scratch / "config")}
-    for name in ("home", "config"):
-        (scratch / name).mkdir()
-    control_ids = ("initialize", "interrupt")
-    messages = [dict(type="control_request", request_id=kind, request=dict(subtype=kind))
-                for kind in control_ids]
-    child = run(["-p", "--input-format", "stream-json", "--output-format", "stream-json",
-                 "--verbose", "--permission-prompt-tool", "stdio"], isolated,
-                "".join(json.dumps(message) + "\n" for message in messages),
-                POLICY + '(deny process-fork) (deny mach-lookup (global-name "com.apple.securityd"))')
-    replies = []
-    for line in child.stdout.splitlines():
-        frame = json.loads(line)
-        if frame["type"] == "system":
-            continue
-        if frame["type"] != "control_response" or frame["response"]["subtype"] != "success":
-            raise ValueError("unexpected control frame")
-        replies.append(frame["response"]["request_id"])
-    if child.returncode != 0 or sorted(replies) != sorted(control_ids):
-        raise ValueError("incomplete control exchange")
+    # The fake active profile uses no real identity, and the kernel denies all network access.
+    configs = federation / "configs"
+    configs.mkdir()
+    identity = federation / "fake-identity"
+    identity.write_text(SENTINEL, encoding="utf-8")
+    (configs / "default.json").write_text(json.dumps({
+        "version": "1.0",
+        "organization_id": "00000000-0000-4000-8000-000000000000",
+        "workspace_id": "wrkspc_dw554_sentinel",
+        "authentication": {
+            "type": "oidc_federation",
+            "federation_rule_id": "fdrl_dw554_sentinel",
+            "service_account_id": "svac_dw554_sentinel",
+            "identity_token": {"source": "file", "path": str(identity)},
+        },
+    }), encoding="utf-8")
+    federation_env = {"ANTHROPIC_CONFIG_DIR": str(federation)}
+    federation_status = auth(federation_env, NO_NATIVE_LOGIN)
+    federation_initialized = initialize(federation_env, NO_NATIVE_LOGIN)
+    deny_federation = NO_NATIVE_LOGIN + '(deny file-read* (subpath (param "SENTINEL_PROFILE")))'
+    if (federation_status, federation_initialized,
+        auth(federation_env, deny_federation), initialize(federation_env, deny_federation)) != (
+        "unverified_oauth_token", "unknown", "signed_out", "signed_out"
+    ):
+        raise ValueError("federation profile isolation differs from the pinned observation")
+
     return dict(runtime=VERSION, sha256=SHA256, platform="darwin-arm64",
-                reported_login=observed, competing_api_key=key, competing_gateway_bearer=bearer,
-                acknowledged_controls=list(control_ids), funding="unverified",
+                reported_login=observed, initialized_login=initialized,
+                native_credential_unavailable="signed_out",
+                empty_native_profile="signed_out", host_managed_routing="signed_out",
+                competing_api_key=key, competing_gateway_bearer=bearer,
+                initialized_gateway_bearer=bearer_initialized,
+                competing_helper=helper_status, initialized_helper=helper_initialized,
+                competing_federation=federation_status,
+                initialized_federation=federation_initialized, denied_federation="signed_out",
+                acknowledged_controls=list(controls), funding="unverified",
                 model_turn_started=False, product_admission="unavailable")
 
 
@@ -130,7 +244,7 @@ def main():
             scratch = directory / "scratch"
             scratch.mkdir()
             report = probe(binary, scratch)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
         # Neither stderr nor invalid JSON is safe to include in a qualification receipt.
         sys.exit("Offline probe failed. Funding remains unverified and admission unavailable.")
     print(json.dumps(report, indent=2))

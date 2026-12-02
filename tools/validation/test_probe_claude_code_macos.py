@@ -1,12 +1,14 @@
 """Regression cases for the offline Claude Code account observation."""
 
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from probe_claude_code_macos import login_observation, stage_binary
+from probe_claude_code_macos import (control_observations, initialized_observation,
+                                     login_observation, stage_binary)
 
 
 class LoginObservation(unittest.TestCase):
@@ -32,6 +34,44 @@ class LoginObservation(unittest.TestCase):
                 self.assertEqual(login_observation(status), expected)
         self.assertEqual(login_observation({}), "unknown")
         self.assertEqual(login_observation(dict(loggedIn=False, authMethod="none")), "signed_out")
+
+
+class InitializationObservation(unittest.TestCase):
+    def test_only_consistent_native_plan_metadata_reports_a_plan(self):
+        account = dict(apiProvider="firstParty", subscriptionType="Claude Ultra")
+        self.assertEqual(initialized_observation(account), "reported_ultra_login")
+        for supplied, expected in (
+            ({"tokenSource": "none"}, "signed_out"),
+            ({"tokenSource": "ANTHROPIC_AUTH_TOKEN"}, "gateway_bearer"),
+            ({"tokenSource": "apiKeyHelper", "apiKeySource": "apiKeyHelper"}, "api_key_helper"),
+            ({"tokenSource": "apiKeyHelper"}, "unknown"),
+            ({"apiKeySource": "ANTHROPIC_API_KEY"}, "unknown"),
+            ({"tokenSource": "private value"}, "unknown"),
+            ({"apiProvider": "gateway"}, "unknown"),
+            ({"subscriptionType": None}, "unknown"),
+        ):
+            with self.subTest(supplied=supplied):
+                self.assertEqual(initialized_observation({**account, **supplied}), expected)
+
+    def test_control_exchange_requires_one_success_per_request_and_no_turn_frames(self):
+        init = dict(type="control_response", response=dict(
+            request_id="initialize", subtype="success",
+            response=dict(account=dict(apiProvider="firstParty", tokenSource="none")),
+        ))
+        interrupt = dict(type="control_response", response=dict(
+            request_id="interrupt", subtype="success",
+        ))
+        self.assertEqual(control_observations(
+            "\n".join(map(json.dumps, (init, interrupt))),
+            ("initialize", "interrupt"),
+        ), "signed_out")
+
+        for invalid in ((init,), (init, init, interrupt), (init, interrupt, {"type": "assistant"}),
+                        (init, interrupt, {"type": "rate_limit_event"})):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    control_observations("\n".join(map(json.dumps, invalid)),
+                                         ("initialize", "interrupt"))
 
 
 class PinnedBinary(unittest.TestCase):
