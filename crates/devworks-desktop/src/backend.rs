@@ -14,8 +14,10 @@ use devworks_core::locks::LockExt;
 use devworks_core::ports::secrets::Secret;
 use devworks_core::protocol::CommandReply;
 use devworks_core::protocol::helpers::ControlEpoch;
-use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::protocol::{Id, ProjectId, records::EvalSuiteRunEstimate};
 use devworks_core::settings::view::Health;
+use devworks_engine::evals::rubric::{DirectEvaluation, DirectJudgeApproval};
+use devworks_engine::trials::native::DreamingComparison;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -26,13 +28,14 @@ use tokio::sync::watch;
 /// Wakes the frame loop from another thread (egui `request_repaint`).
 pub type Waker = Box<dyn Fn() + Send + Sync>;
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct BuildEvaluationInput {
     pub project: ProjectId,
     pub model: Id,
     pub suite: Option<Id>,
     pub repetitions: u16,
     pub max_output_tokens: u32,
+    pub judge_approval: Option<DirectJudgeApproval>,
 }
 
 pub enum EvalRollbackOutcome {
@@ -171,9 +174,9 @@ pub trait Backend: Send + Sync {
     }
     fn evaluate_dreaming(
         &self,
-        _request: devworks_engine::trials::native::DreamingComparison,
+        _request: DreamingComparison,
         _received: ControlEpoch,
-    ) -> Result<(), String> {
+    ) -> Result<DirectEvaluation<()>, String> {
         Err("Dreaming trials are unavailable.".into())
     }
     fn evaluate_app_update(
@@ -181,7 +184,7 @@ pub trait Backend: Send + Sync {
         _proposal: &Id,
         _input: BuildEvaluationInput,
         _received: ControlEpoch,
-    ) -> Result<devworks_core::services::update::UpdateStatus, String> {
+    ) -> Result<DirectEvaluation<devworks_core::services::update::UpdateStatus>, String> {
         Err("Build evaluation is unavailable.".into())
     }
     fn review_app_update(
@@ -688,6 +691,8 @@ pub enum TaskOutput {
     },
     WorkspaceArchive(Box<crate::settings_screen::archives::Status>),
     AppUpdateStatus(Box<devworks_core::services::update::UpdateStatus>),
+    BuildEvaluationEstimate(Box<((Id, BuildEvaluationInput), EvalSuiteRunEstimate)>),
+    DreamingEvaluationEstimate(Box<(DreamingComparison, EvalSuiteRunEstimate)>),
     WorkspaceBackupFolder(Id, i64),
     WorkspaceEffectObserved(bool),
     /// A prepared command frame (attachment, provider or package), not admitted yet.

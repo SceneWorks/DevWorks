@@ -1,5 +1,4 @@
 use super::*;
-use devworks_core::ports::usage::PublishedTariff;
 use devworks_core::protocol::results::DomainDecision;
 use devworks_core::services::evals::runs;
 use devworks_core::services::jobs::{argument_schema, capability_id};
@@ -105,43 +104,6 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
         item.active_revision = Some(1);
         item.version = 2;
         tx.instructions().update_instruction_item(&item)
-    });
-}
-
-fn seed_paid_model(f: &Fx) {
-    seed_local_route(f);
-    f.tx(|_, tx| {
-        let mut connection = tx.router().connection(&id("watch-connection"))?.unwrap();
-        connection.local_free = false;
-        connection.revision += 1;
-        tx.router().put_connection(&connection, Some(1))?;
-        tx.usage().put_price_override(
-            &StoredPriceOverride {
-                model_id: id("watch-model"),
-                revision: 2,
-                mode: "Set".into(),
-                tariffs: ["Input", "Output"]
-                    .into_iter()
-                    .map(|charge| PublishedTariff {
-                        upstream_model_id: "fixture-model".into(),
-                        service_tier: "Standard".into(),
-                        context_lower_exclusive: None,
-                        context_upper_inclusive: None,
-                        modality: "Text".into(),
-                        charge_kind: charge.into(),
-                        cache_ttl_seconds: None,
-                        unit: "Token".into(),
-                        units: 1_000_000,
-                        amount_usd: if charge == "Output" { "1" } else { "0" }.into(),
-                        region: None,
-                        endpoint_profile: None,
-                    })
-                    .collect(),
-                updated_by: ActorId(id("user-a")),
-                updated_at_ms: T0,
-            },
-            1,
-        )
     });
 }
 

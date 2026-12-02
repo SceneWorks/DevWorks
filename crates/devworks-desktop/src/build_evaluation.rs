@@ -15,7 +15,10 @@ use devworks_core::{
 };
 use devworks_engine::{
     Runtime,
-    evals::runs::SuiteBuildSource,
+    evals::{
+        rubric::{DirectEvaluation, DirectJudgingAdmission, DirectTrialRequest},
+        runs::SuiteBuildSource,
+    },
     trials::{
         build::{AuthorizedPair, BuildTrials, BundledManagedWorker, public_case},
         measurement::FrozenMeasurement,
@@ -144,7 +147,7 @@ pub(super) fn run(
     proposal: &Id,
     experiment: crate::backend::BuildEvaluationInput,
     source: &SignedBuildSource,
-) -> Result<(), String> {
+) -> Result<DirectEvaluation<()>, String> {
     let stage = source
         .selection(proposal)
         .map_err(|error| error.to_string())?;
@@ -179,6 +182,26 @@ pub(super) fn run(
     if cases.len() * usize::from(experiment.repetitions) > 1000 {
         return Err("The paired comparison supports up to 1,000 trials per arm.".into());
     }
+    let grading = match handle
+        .block_on(runtime.prepare_direct_judging(
+            ctx,
+            suite.as_ref(),
+            DirectTrialRequest {
+                proposal,
+                preparation: stage.preparation(),
+                model: &experiment.model,
+                repetitions: experiment.repetitions,
+                max_tokens: experiment.max_output_tokens,
+                approval: experiment.judge_approval.as_ref(),
+            },
+        ))
+        .map_err(|error| error.to_string())?
+    {
+        DirectJudgingAdmission::Ready(grading) => grading,
+        DirectJudgingAdmission::Estimate(estimate) => {
+            return Ok(DirectEvaluation::Estimate(estimate));
+        }
+    };
     let (builds, images) = source
         .prepare_verified(ctx, proposal, &stage)
         .map_err(|error| error.to_string())?;
@@ -206,6 +229,8 @@ pub(super) fn run(
         .map_err(|e| e.to_string())?;
     handle.block_on(async {
         let mut pairs = Vec::new();
+        let mut rubrics = Vec::new();
+        let cancel = Cancellation::new();
         let mut settings = None;
         let mut unavailable = None;
         for (case_id, check, case) in &cases {
@@ -236,21 +261,32 @@ pub(super) fn run(
                 .map_err(|e| e.to_string())?;
             for index in 1..=experiment.repetitions {
                 let baseline = service
-                    .repetition(ctx, &campaigns[0], index, Cancellation::new())
+                    .repetition(ctx, &campaigns[0], index, cancel.clone())
                     .await
                     .map_err(|e| e.to_string())?;
                 let candidate = service
-                    .repetition(ctx, &campaigns[1], index, Cancellation::new())
+                    .repetition(ctx, &campaigns[1], index, cancel.clone())
                     .await
                     .map_err(|e| e.to_string())?;
-                settings.get_or_insert(baseline.settings);
-                if let Some(reason) = baseline.unavailable.or(candidate.unavailable) {
+                if let Some(reason) = baseline
+                    .unavailable
+                    .as_deref()
+                    .or(candidate.unavailable.as_deref())
+                {
                     unavailable = Some(format!(
                         "Build evaluation unavailable. {reason}. Project trial records {} and {}.",
                         baseline.id.as_str(),
                         candidate.id.as_str()
                     ));
+                } else if let Some(grading) = &grading {
+                    rubrics.extend(
+                        grading
+                            .grade_pair([&baseline, &candidate], &cancel)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                    );
                 }
+                settings.get_or_insert(baseline.settings);
                 pairs.push(NativeTrialPair {
                     case_id: case_id.clone(),
                     baseline_run: baseline.id,
@@ -282,7 +318,7 @@ pub(super) fn run(
                     project,
                     definition,
                     pairs,
-                    vec![],
+                    rubrics,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -314,6 +350,6 @@ pub(super) fn run(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(DirectEvaluation::Complete(()))
     })
 }

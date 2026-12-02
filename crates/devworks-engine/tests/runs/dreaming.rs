@@ -1139,10 +1139,14 @@ fn source_proof_requires_the_final_native_page_of_the_selected_capture() {
     });
 }
 
+#[path = "../common/rubric_calibration.rs"]
+mod rubric_calibration;
+
 struct DraftWire {
     claim: Mutex<Option<Id>>,
     round: AtomicUsize,
     materials: Mutex<Vec<Value>>,
+    judgments: AtomicUsize,
 }
 
 impl StreamingHttp for DraftWire {
@@ -1153,6 +1157,25 @@ impl StreamingHttp for DraftWire {
         _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let request: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        if request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["content"]
+                    .as_str()
+                    .or_else(|| message["content"][0]["text"].as_str())
+                    .is_some_and(|text| text.contains("Apply the rubric to the anonymous outputs"))
+            })
+        {
+            self.judgments.fetch_add(1, Ordering::SeqCst);
+            let ballot =
+                vec![json!({"verdict":"pass","reason":"The fixture reports completion."}); 2];
+            return Ok(source_stream(
+                json!({"content":json!(ballot).to_string()}),
+                "stop",
+            ));
+        }
         if let Some(material) = request["messages"]
             .as_array()
             .into_iter()
@@ -1198,11 +1221,12 @@ impl StreamingHttp for DraftWire {
 fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_authorize_them() {
     let _case = native_runtime_case();
     let fx = Fx::new();
-    seed_local_route(&fx);
+    seed_paid_model(&fx);
     let wire = Arc::new(DraftWire {
         claim: Mutex::new(None),
         round: AtomicUsize::default(),
         materials: Default::default(),
+        judgments: AtomicUsize::default(),
     });
     let mut ports = dream_ports(&fx, wire.clone());
     ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
@@ -1259,12 +1283,17 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
             assert_eq!(saved.state,"Pending");
             if n == 2 {
                 let candidate=read(&*fx.store,|r|devworks_core::services::dreaming::evaluation_candidate(r,&fx.user,id));
-                let suite=seed_authoring_suite(&app,&fx,candidate.change.subject.clone());
+                let rubric = serde_json::from_value(json!({"id":"quality","revision":"1","rule_reference":"release task",
+                    "measurement":"Proxy","instructions":"Require the release completion answer.",
+                    "judge":{"model":"watch-model","max_tokens":256,"temperature":null,"votes":3}})).unwrap();
+                let judge = fx.user.clone().with_lineage(Some(ProjectId(super::id("project-a"))), None, None);
+                let configuration = rubric_calibration::calibrate_pair(&app, &judge, &rubric, "release reviewed").await;
+                let suite=seed_authoring_suite(&app,&fx,candidate.change.subject.clone(),rubric,configuration);
                 let git=devworks_core::services::process::executables::PathExecutables::from_settings(fx.store.clone()).lookup("git").unwrap();
                 let executor=app.trial_executor(git.canonical,Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles)).unwrap();
                 let prepared=read(&*fx.store,|r|devworks_core::services::dreaming::evaluation_candidate(r,&fx.user,id)).preparation;
                 let request=devworks_engine::trials::native::DreamingComparison{
-                    project:ProjectId(super::id("project-a")),proposal:id.clone(),subject:claim.clone(),suite,model:super::id("watch-model"),repetitions:1,max_tokens:64,max_pairs:2,expected_preparation:prepared
+                    project:ProjectId(super::id("project-a")),proposal:id.clone(),subject:claim.clone(),suite,model:super::id("watch-model"),repetitions:1,max_tokens:64,max_pairs:2,expected_preparation:prepared,judge_approval:None
                 };
                 let mut over_budget=request.clone();
                 over_budget.max_pairs=1;
@@ -1272,9 +1301,46 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 let mut stale_request=request.clone();
                 stale_request.expected_preparation=candidate.preparation.clone();
                 assert!(executor.compare_dreaming(app.clone(),&fx.user,stale_request,Default::default()).await.is_err());
+                use devworks_engine::evals::rubric::{DirectEvaluation, DirectJudgeApproval};
+                use devworks_core::protocol::provider::Digest;
+                let DirectEvaluation::Estimate(estimate) = executor
+                    .compare_dreaming(app.clone(), &fx.user, request.clone(), Default::default())
+                    .await.unwrap()
+                else { panic!("rubric comparison must show a cost estimate before spending"); };
+                assert_eq!(estimate.expected_trials.get(), 4);
+                assert_eq!(estimate.expected_votes.get(), 6);
+                assert!(estimate.monetary_complete);
+                let total = estimate.estimated_micro_usd.unwrap().get();
+                assert_eq!(total, 1536);
+                let mut stale_quote = request.clone();
+                stale_quote.judge_approval = Some(DirectJudgeApproval {
+                    fingerprint: Digest::try_from("0".repeat(64)).unwrap(), limit_micro_usd: total,
+                });
+                let DirectEvaluation::Estimate(current) = executor
+                    .compare_dreaming(app.clone(), &fx.user, stale_quote, Default::default()).await.unwrap()
+                else { panic!("an outdated quote must refresh before spending"); };
+                assert_eq!(current.fingerprint, estimate.fingerprint);
                 assert!(wire.materials.lock().unwrap().is_empty());
-                executor.compare_dreaming(app.clone(),&fx.user,request.clone(),Default::default()).await.unwrap();
-                executor.compare_dreaming(app.clone(),&fx.user,request.clone(),Default::default()).await.unwrap();
+                assert_eq!(wire.judgments.load(Ordering::SeqCst), 3, "only calibration may have spent");
+                let mut limited = request.clone();
+                limited.judge_approval = Some(DirectJudgeApproval {
+                    fingerprint: estimate.fingerprint.clone(), limit_micro_usd: total / 6,
+                });
+                let pause = executor
+                    .compare_dreaming(app.clone(), &fx.user, limited, Default::default()).await.unwrap_err();
+                assert!(pause.to_string().contains("paused at the spending limit"), "{pause:?}");
+                assert_eq!(wire.judgments.load(Ordering::SeqCst), 4, "only the first vote can reserve its cost");
+                let mut request = request;
+                request.judge_approval = Some(DirectJudgeApproval {
+                    fingerprint: estimate.fingerprint, limit_micro_usd: total,
+                });
+                for _ in 0..2 {
+                    let result = executor
+                        .compare_dreaming(app.clone(), &fx.user, request.clone(), Default::default())
+                        .await.unwrap();
+                    assert!(matches!(result, DirectEvaluation::Complete(())));
+                }
+                assert_eq!(wire.judgments.load(Ordering::SeqCst), 9, "calibration and two exact pairs are judged once each");
                 let inspect=json!({"mode":"Query","protocol":PROTOCOL,"queryId":"inspection-after-trial","schemaRevision":3,"body":{"kind":"approvals.inspect","proposalId":id}});
                 let DomainQueryReply::Result{result,..}=app.query(&fx.user,"approvals.inspect",inspect.to_string().as_bytes()).unwrap() else {panic!("approval inspection")};
                 let measured=serde_json::to_value(result).unwrap();
@@ -1310,6 +1376,11 @@ fn recurrent_effective_rule_opens_drafts_and_only_exact_human_eval_decisions_aut
                 assert_eq!(metric["candidateRuns"],2);
                 assert_eq!(metric["baselineRate"],1.0);
                 assert_eq!(metric["candidateRate"],1.0);
+                let rubric = &comparison["metrics"][1];
+                assert_eq!(rubric["metric"], "quality");
+                assert_eq!(rubric["label"], "inconclusive");
+                assert_eq!(rubric["baselineCoverage"]["graded"], "2");
+                assert_eq!(rubric["candidateCoverage"]["graded"], "2");
                 assert_eq!(read(&*fx.store,|s|s.decisions().approval(id)).unwrap().state,"Pending");
                 fx.tx(|_, tx| {
                     tx.configuration().append_revision(&ConfigScope::Workspace, "eval.routing.inputs", 1, 1, json!({"changed":true}))?;
@@ -1368,6 +1439,8 @@ fn seed_authoring_suite(
     app: &devworks_engine::Runtime,
     fx: &Fx,
     subject: devworks_core::protocol::records::EvalSubjectRef,
+    rubric: devworks_core::services::evals::rubric::Rubric,
+    configuration: devworks_core::protocol::provider::Digest,
 ) -> Id {
     use devworks_core::ports::storage::{
         ArtifactScope, InstructionKind, InstructionOrigin, InstructionRevisionState,
@@ -1377,6 +1450,14 @@ fn seed_authoring_suite(
     use devworks_engine::trials::{FrozenTrial, TrialCase};
     let project = ProjectId(id("project-a"));
     let artifacts = app.artifacts().clone();
+    let staged_rubric = artifacts
+        .stage_host_bytes(
+            &*fx.store,
+            &serde_json::to_vec(&rubric).unwrap(),
+            json!({"kind":"rubric"}),
+        )
+        .unwrap()
+        .unwrap();
     let mut cases = Vec::new();
     for (path, task) in [
         (
@@ -1411,13 +1492,21 @@ fn seed_authoring_suite(
             projects.insert(path.into(),json!({"project":project,"caseIdentity":frozen.case_identity(),"snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),"checkId":"completion","scorerDigest":frozen.measurement_digest(&id("completion"))}));
             resources.push(json!({"path":path,"sha256":file.sha256,"artifact":file}));
         }
+        let rubric = version_ref(&artifacts.commit_host_bytes_in_scope(tx, &staged_rubric, HostArtifactPublication {
+            title:"Release rubric",media_type:"application/json",
+            provenance:json!({"kind":devworks_core::services::artifacts::derivation::DerivedKind::Instruction.as_str(),"instructionId":"release-authoring","path":"rubrics/quality.json"}),
+            scope:ArtifactScope::Workspace,owner:owner.clone(),
+        })?);
+        resources.push(json!({"path":"rubrics/quality.json","sha256":rubric.sha256,"artifact":rubric}));
         let mut item=StoredInstructionItem{
             id:id("release-authoring"),kind:InstructionKind::Suite,name:"Release authoring".into(),scope:ConfigScope::Workspace,
             origin:InstructionOrigin::Harness,root_path:Some("evals".into()),source_path:Some("evals/release".into()),latest_revision:0,active_revision:None,enabled:true,
             materialized_digest:None,observed_digest:None,present:true,version:1,created_at_ms:0,updated_at_ms:0,confined_project:None};
         tx.instructions().insert_instruction_item(&item)?;
         let parsed=json!({"description":null,"comparison":{"targetMetric":"completion","metrics":[{"checkId":"completion","direction":"higher_is_better",
-            "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.1,"minimumSample":2,"minimumCoverage":1.0,"provisional":false}],
+            "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.1,"minimumSample":2,"minimumCoverage":1.0,"provisional":false},
+            {"checkId":"quality","source":{"kind":"calibrated_rubric","configuration":configuration},"direction":"higher_is_better",
+             "method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding","confidence":0.95,"minimumEffect":0.1,"minimumSample":2,"minimumCoverage":1.0,"provisional":false}],
             "caseProjects":projects},
             "measures":[subject],"checks":[{"id":"completion","ruleRef":"release task","measurement":"Proxy","predicate":{"kind":"TranscriptContains","entryKind":"UserMessage","text":"release"}}],"exceptions":[]});
         let revision=StoredInstructionRevision{instruction_id:item.id.clone(),revision:1,content:json!({}),content_digest:devworks_core::fingerprint::canonical_digest(&parsed).unwrap(),

@@ -179,11 +179,17 @@ def main():
 
                 wait_for(app, entered, f"evaluation field {index + 1} received its exact value", 10)
             activate(name("Run paired evaluation"))
-            name("completion (target) · inconclusive", 160)
+            name("8 trial runs · 12 judge votes")
+            name("Estimated judge cost $0.000000")
+            activate(name("Confirm and run paired evaluation"))
+            name("quality (target) · inconclusive", 160)
+            name("completion · inconclusive")
             name("file-name · inconclusive")
             for arm in ["Baseline", "Candidate"]:
                 wait_for(app, lambda nodes: any(n.get_name() == arm + " · 4 runs · 2 of 4 eligible observations graded"
                                                 for n in nodes), arm + " coverage")
+                wait_for(app, lambda nodes: any(n.get_name() == arm + " · 4 runs · 4 of 4 eligible observations graded"
+                                                for n in nodes), arm + " rubric coverage")
         elif mode == "replacement":
             click(name("Review update"))
             name("DevWorks · unvalidated")

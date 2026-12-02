@@ -56,6 +56,9 @@ struct DreamingControls {
     repetitions: u16,
     max_pairs: u16,
     max_tokens: u32,
+    estimate: Option<
+        crate::evals_screen::DirectJudgeReview<devworks_engine::trials::native::DreamingComparison>,
+    >,
 }
 impl Default for DreamingControls {
     fn default() -> Self {
@@ -65,6 +68,7 @@ impl Default for DreamingControls {
             repetitions: 1,
             max_pairs: 10,
             max_tokens: 512,
+            estimate: None,
         }
     }
 }
@@ -127,32 +131,65 @@ impl DreamingControls {
                     let Some(id) = suite["id"].as_str().and_then(|s| Id::new(s).ok()) else {
                         continue;
                     };
-                    let run = ui.add_enabled(
-                        enabled && project.is_some() && model.is_some(),
-                        egui::Button::new(format!("Evaluate with {}", id.as_str())),
-                    );
-                    if run.clicked()
-                        && let (Some(project), Some(model)) = (project.clone(), model.clone())
-                    {
-                        actions.push(Action::EvaluateDreaming(
-                            devworks_engine::trials::native::DreamingComparison {
-                                project,
-                                proposal: p.id.clone(),
-                                subject: subject.clone(),
-                                suite: id,
-                                model,
-                                repetitions: self.repetitions,
-                                max_pairs: self.max_pairs,
-                                expected_preparation: preparation.into(),
-                                max_tokens: self.max_tokens,
-                            },
-                        ));
+
+                    if let (Some(project), Some(model)) = (project.clone(), model.clone()) {
+                        let mut request = devworks_engine::trials::native::DreamingComparison {
+                            project,
+                            proposal: p.id.clone(),
+                            subject: subject.clone(),
+                            suite: id,
+                            model,
+                            repetitions: self.repetitions,
+                            max_pairs: self.max_pairs,
+                            expected_preparation: preparation.into(),
+                            max_tokens: self.max_tokens,
+                            judge_approval: None,
+                        };
+                        let mut label = "Evaluate with";
+                        if let Some(review) = self
+                            .estimate
+                            .as_mut()
+                            .filter(|review| review.request == request)
+                        {
+                            request.judge_approval = review.show(ui);
+                            label = if request.judge_approval.is_some() {
+                                "Confirm and evaluate with"
+                            } else {
+                                "Refresh estimate for"
+                            };
+                        }
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::Button::new(format!("{label} {}", request.suite.as_str())),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::EvaluateDreaming(request));
+                        }
+                    } else {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(format!("Evaluate with {}", id.as_str())),
+                        );
                     }
                 }
             });
     }
 }
 impl DecisionsUi {
+    pub(crate) fn set_dreaming_estimate(
+        &mut self,
+        result: Option<(
+            devworks_engine::trials::native::DreamingComparison,
+            devworks_core::protocol::records::EvalSuiteRunEstimate,
+        )>,
+    ) {
+        self.trial.estimate = result.map(|(request, estimate)| {
+            crate::evals_screen::DirectJudgeReview::new(request, estimate)
+        });
+    }
+
     pub(crate) fn purge_owned(
         &mut self,
         scope: &devworks_core::ports::storage::ProjectPurgeClientScope,
@@ -170,6 +207,14 @@ impl DecisionsUi {
         self.approvals.reset();
         self.reviews.reset();
         self.failure_editor = Default::default();
+        if self
+            .trial
+            .estimate
+            .as_ref()
+            .is_some_and(|review| review.request.project == scope.project_id)
+        {
+            self.trial.estimate = None;
+        }
         self.regression = None;
         self.regression_id = None;
         self.notifications.reset();

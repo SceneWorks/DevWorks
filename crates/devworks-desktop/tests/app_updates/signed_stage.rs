@@ -2,16 +2,20 @@
 //! evaluation and review. This process never acts as an installed application.
 #[path = "../../../devworks-engine/tests/common/build_suite.rs"]
 mod build_suite;
+#[path = "../../../devworks-engine/tests/common/rubric_calibration.rs"]
+mod rubric_calibration;
 use super::common;
 
 use common::config;
+use devworks_core::services::evals::rubric;
 use devworks_core::{
     ports::{
         storage::{ArtifactScope, WriteOptions, run_write},
         update::{DownloadedUpdate, ReleaseSource, StagedRelease},
     },
     protocol::{
-        Id, OperationState, Revision,
+        Id, OperationState, ProjectId, Revision,
+        provider::Digest,
         records::{EvalSubjectKind, EvalSubjectRef, UpdateChannel, UpdateRecord},
         support::BoundedText,
     },
@@ -21,7 +25,7 @@ use devworks_desktop::{host::Engine, ops};
 use serde_json::json;
 use std::fs;
 
-fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
+fn seed_suite_and_model(engine: &Engine, endpoint: &str, calibrate: bool) -> String {
     let host = engine.host();
     let backend = engine.backend();
     let project = ops::project_changed(backend.command(
@@ -62,6 +66,7 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
         *snapshot.files.get_mut("example.txt").unwrap() = format!("Public fixture {index}.\n");
         devworks_engine::trials::FrozenTrial::freeze(snapshot).unwrap()
     };
+    let calibrated = calibrate.then(|| calibrate_rubric(engine, &project));
     let approved = build_suite::approved_suite(
         store,
         EvalSubjectRef {
@@ -75,6 +80,7 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
             (&variant(4), "file-name"),
         ],
         true,
+        calibrated,
         |bytes| {
             host.runtime()
                 .artifacts()
@@ -99,7 +105,10 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
                 .0
         },
     );
-    assert_eq!(approved.target_metric.as_str(), "completion");
+    assert_eq!(
+        approved.target_metric.as_str(),
+        if calibrate { "quality" } else { "completion" }
+    );
     let mut checks: Vec<_> = approved
         .case_projects
         .values()
@@ -111,6 +120,40 @@ fn seed_suite_and_model(engine: &Engine, endpoint: &str) -> String {
         ["completion", "completion", "file-name", "file-name"]
     );
     project.0.as_str().to_owned()
+}
+
+fn calibrate_rubric(engine: &Engine, project: &ProjectId) -> (rubric::Rubric, Digest) {
+    use rubric::{Judge, Rubric};
+    let host = engine.host();
+    let runtime = host.runtime();
+    let owner = host
+        .user()
+        .clone()
+        .with_lineage(Some(project.clone()), None, None);
+    let rubric = Rubric {
+        id: Id::new("quality").unwrap(),
+        revision: Revision::new(1).unwrap(),
+        rule_reference: "public fixture filename".into(),
+        measurement: devworks_core::protocol::records::EvalMeasurementKind::Proxy,
+        instructions: "Pass an output that reports example.txt.".into(),
+        judge: Judge {
+            model: Id::new("build-qualification-model").unwrap(),
+            max_tokens: 256,
+            temperature: None,
+            votes: 3,
+        },
+    };
+    let config = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(rubric_calibration::calibrate_pair(
+            runtime,
+            &owner,
+            &rubric,
+            "example.txt",
+        ));
+    (rubric, config)
 }
 
 #[test]
@@ -126,7 +169,7 @@ fn seed_signed_desktop_stage() {
             .unwrap()
             .parse()
             .unwrap();
-        let id = seed_suite_and_model(&engine, &format!("http://127.0.0.1:{port}/v1"));
+        let id = seed_suite_and_model(&engine, &format!("http://127.0.0.1:{port}/v1"), true);
         fs::write(project_file, id).unwrap();
     }
     select(&engine, stage);
@@ -191,7 +234,15 @@ fn qualification_seeds_approved_case_and_ordinary_local_model() {
     let _serial = common::native_runtime_case();
     let root = common::Root::new("approved-stage-probe");
     let engine = Engine::start(config(&root.0)).unwrap();
-    assert!(!seed_suite_and_model(&engine, "http://127.0.0.1:9/v1").is_empty());
+    let scripted = std::env::var("DEVWORKS_STAGE_RUBRIC_ENDPOINT").ok();
+    assert!(
+        !seed_suite_and_model(
+            &engine,
+            scripted.as_deref().unwrap_or("http://127.0.0.1:9/v1"),
+            scripted.is_some(),
+        )
+        .is_empty()
+    );
     assert!(engine.shutdown().is_some());
 }
 

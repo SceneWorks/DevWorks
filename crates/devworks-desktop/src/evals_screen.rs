@@ -26,6 +26,70 @@ use devworks_core::{
 use eframe::egui::{self, Ui};
 use std::path::PathBuf;
 
+/// Render the exact estimate returned by the owning proposal operation and
+/// collect the operator's spending limit for its judge votes.
+pub(crate) struct DirectJudgeReview<T> {
+    pub(crate) request: T,
+    estimate: EvalSuiteRunEstimate,
+    limit: String,
+}
+
+impl<T> DirectJudgeReview<T> {
+    pub(crate) fn new(request: T, estimate: EvalSuiteRunEstimate) -> Self {
+        let limit = estimate
+            .estimated_micro_usd
+            .as_ref()
+            .map(|cost| cost.get().to_string())
+            .unwrap_or_default();
+        Self {
+            request,
+            estimate,
+            limit,
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+    ) -> Option<devworks_engine::evals::rubric::DirectJudgeApproval> {
+        ui.label(format!(
+            "{} trial runs · {} judge votes",
+            self.estimate.expected_trials.get(),
+            self.estimate.expected_votes.get()
+        ));
+        let Some(cost) = self
+            .estimate
+            .estimated_micro_usd
+            .as_ref()
+            .filter(|_| self.estimate.monetary_complete)
+        else {
+            ui.label(
+                "Judge prices are incomplete. Refresh the estimate after pricing is available.",
+            );
+            return None;
+        };
+        ui.label(format!(
+            "Estimated judge cost ${:.6}",
+            cost.get() as f64 / 1_000_000.0
+        ));
+        ui.horizontal(|ui| {
+            let label = ui.label("Judge spending limit in USD millionths");
+            ui.text_edit_singleline(&mut self.limit)
+                .labelled_by(label.id);
+        });
+        let limit_micro_usd = self
+            .limit
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|amount| *amount >= 0)?;
+        Some(devworks_engine::evals::rubric::DirectJudgeApproval {
+            fingerprint: self.estimate.fingerprint.clone(),
+            limit_micro_usd,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EvalsSlot {
     Suites(u64),

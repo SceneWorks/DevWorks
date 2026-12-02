@@ -12,6 +12,8 @@ use devworks_core::{
         adoption::{self, Change},
         comparison::*,
         measurement::{self, ResolvedSuite},
+        rubric::Rubric,
+        runs::load_rubrics,
     },
 };
 
@@ -26,6 +28,7 @@ pub struct MeasurementCase {
 pub struct FrozenMeasurement {
     pub suite: ResolvedSuite,
     pub cases: Vec<MeasurementCase>,
+    pub(crate) rubrics: Vec<Rubric>,
 }
 impl FrozenMeasurement {
     pub fn load(
@@ -115,7 +118,32 @@ impl FrozenMeasurement {
                 frozen,
             });
         }
-        Ok(Some(Self { suite, cases }))
+        let rubric_metrics: Vec<_> = suite
+            .metrics
+            .iter()
+            .filter(|metric| matches!(metric.source, MetricSource::CalibratedRubric { .. }))
+            .map(|metric| &metric.check_id)
+            .collect();
+        let mut rubrics = Vec::new();
+        if !rubric_metrics.is_empty() {
+            rubrics = load_rubrics(store, runtime.artifacts(), ctx, revision)
+                .map_err(|error| error.to_string())?;
+            rubrics.retain(|rubric| rubric_metrics.contains(&&rubric.id));
+            if let Some(metric) = rubric_metrics
+                .into_iter()
+                .find(|metric| !rubrics.iter().any(|rubric| &rubric.id == *metric))
+            {
+                return Err(format!(
+                    "The approved suite has no executable rubric for check {}.",
+                    metric.as_str()
+                ));
+            }
+        }
+        Ok(Some(Self {
+            suite,
+            cases,
+            rubrics,
+        }))
     }
     pub fn definition(
         &self,

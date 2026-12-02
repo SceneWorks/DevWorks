@@ -114,10 +114,17 @@ class Fixture(BaseHTTPRequestHandler):
         if request["model"] != "qualification" or not request.get("stream") or self.headers.get("Authorization"):
             self.send_error(400)
             return
+        judgment = any(message.get("role") == "system" and
+                       "Apply the rubric to the anonymous outputs" in message.get("content", "")
+                       for message in request["messages"])
         with self.server.lock:
-            index = len(self.server.requests)
-            self.server.requests.append(request)
-        action = {"describe": "process.execute"} if index % 2 == 0 else {"answer": "example.txt"}
+            if judgment:
+                self.server.judge_requests.append(request)
+                action = [{"verdict": "pass", "reason": "The output names the exact fixture file."}] * 2
+            else:
+                index = len(self.server.trial_requests)
+                self.server.trial_requests.append(request)
+                action = {"describe": "process.execute"} if index % 2 == 0 else {"answer": "example.txt"}
         message = {"choices": [{"index": 0, "delta": {"content": json.dumps(action)}, "finish_reason": "stop"}]}
         self.send("text/event-stream", f"data: {json.dumps(message)}\n\ndata: [DONE]\n\n".encode())
 
@@ -166,15 +173,41 @@ def check_receipts(root, images, commits, selection):
         assert len(reports) == 1
         report = reports[0]
         assert report["preparation"] == receipts[0]["proposalPreparation"]
-        assert len(bytes.fromhex(report["evidenceDigest"])) == 32 and report["targetMetric"] == "completion"
-        assert {metric["metric"] for metric in report["metrics"]} == checks
+        assert len(bytes.fromhex(report["evidenceDigest"])) == 32 and report["targetMetric"] == "quality"
+        assert {metric["metric"] for metric in report["metrics"]} == checks | {"quality"}
         for metric in report["metrics"]:
             assert metric["label"] == "inconclusive", metric
+            graded = "4" if metric["metric"] == "quality" else "2"
             for arm in ["baseline", "candidate"]:
                 assert metric[arm + "Runs"] == 4 and metric[arm + "Rate"] == 1.0
                 coverage = metric[arm + "Coverage"]
-                assert coverage["graded"] == coverage["passed"] == "2"
+                assert coverage["graded"] == coverage["passed"] == graded
                 assert coverage["eligible"] == "4"
+        rows = db.execute("SELECT run_id, body FROM eval_evidence WHERE project_id=? AND evidence_key='manifest'",
+                          (project,)).fetchall()
+        pairs = []
+        vote_attempts = set()
+        for identifier, body in rows:
+            manifest = json.loads(body)["run"]
+            if manifest.get("proposal") != "trial-proposal":
+                continue
+            assert manifest["rubric"]["id"] == "quality"
+            sample, = manifest["sample"]
+            assert sample["source_blind"] is True
+            pair = sample["outputs"]
+            assert {output["arm"] for output in pair} == {"baseline", "candidate"}
+            pairs.extend(output["id"] for output in pair)
+            votes = db.execute(
+                "SELECT body FROM eval_evidence WHERE project_id=? AND run_id=? AND evidence_key LIKE 'vote/0/%'",
+                (project, identifier)).fetchall()
+            assert len(votes) == 3
+            for vote, in votes:
+                recorded = json.loads(vote)
+                assert recorded["blind"] and recorded["grader_error"] is None
+                assert [result["verdict"] for result in recorded["judgments"]] == ["pass", "pass"]
+                vote_attempts.add(recorded["attempt"])
+        assert sorted(pairs) == sorted(receipt["id"] for receipt in receipts)
+        assert len(vote_attempts) == 12
         print("DW-75 report used by the signed-stage approval", json.dumps(report), flush=True)
 
 
@@ -270,7 +303,7 @@ def main():
                        "NO_PROXY": "127.0.0.1,localhost", "HTTP_PROXY": "http://127.0.0.1:9",
                        "HTTPS_PROXY": "http://127.0.0.1:9"}
         server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
-        server.requests, server.lock = [], threading.Lock()
+        server.trial_requests, server.judge_requests, server.lock = [], [], threading.Lock()
         (root / "port").write_text(str(server.server_port))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cleanup.callback(server.server_close)
@@ -282,7 +315,8 @@ def main():
             (root / "selection.json").write_text(json.dumps(selection))
             fixture("seed_signed_desktop_stage")
             run_desktop(installed, root, mode, desktop_env)
-            assert digest(installed) == images["baseline"] and len(server.requests) == 16
+            assert digest(installed) == images["baseline"]
+            assert len(server.trial_requests) == 16 and len(server.judge_requests) == 15
             if mode == "evaluate":
                 check_receipts(root, images, commits, selection)
             else:
@@ -298,7 +332,8 @@ def main():
         assert digest(rollback_image) == images["candidate"]
         fixture("seed_signed_rollback", rollback)
         run_desktop(rollback_image, rollback, "rollback", {**desktop_env, "HOME": str(rollback_home)})
-        assert digest(rollback_image) == predecessor_image and len(server.requests) == 16
+        assert digest(rollback_image) == predecessor_image
+        assert len(server.trial_requests) == 16 and len(server.judge_requests) == 15
         with closing(sqlite3.connect((rollback / "profile/workspace.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             preserved = (rollback / "preserved-project-id").read_text()
             assert db.execute("SELECT title FROM projects WHERE id=?", (preserved,)).fetchone() == (

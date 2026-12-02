@@ -1,6 +1,10 @@
 use devworks_core::{
     ports::storage::*,
-    protocol::{Id, provider::ArtifactRef},
+    protocol::{
+        Id,
+        provider::{ArtifactRef, Digest},
+    },
+    services::evals::rubric::Rubric,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -16,6 +20,7 @@ pub(super) fn approved_suite(
     subject: devworks_core::protocol::records::EvalSubjectRef,
     cases: &[(&devworks_engine::trials::FrozenTrial, &str)],
     share_with_build_workers: bool,
+    calibrated_rubric: Option<(Rubric, Digest)>,
     publish: impl Fn(&[u8]) -> ArtifactRef,
 ) -> devworks_core::services::evals::measurement::ResolvedSuite {
     use devworks_core::protocol::support::Probability;
@@ -36,7 +41,7 @@ pub(super) fn approved_suite(
         .enumerate()
         .map(|(index, (case, check))| (format!("cases/disposable-{index}.json"), case, check))
         .collect();
-    let criteria = measurement::SuiteCriteria {
+    let mut criteria = measurement::SuiteCriteria {
         target_metric: id("completion"),
         metrics: checks
             .iter()
@@ -80,6 +85,16 @@ pub(super) fn approved_suite(
             })
             .collect(),
     };
+    if let Some((rubric, configuration)) = &calibrated_rubric {
+        let mut metric = criteria.metrics[0].clone();
+        metric.check_id = rubric.id.clone();
+        metric.source = MetricSource::CalibratedRubric {
+            configuration: configuration.clone(),
+        };
+        metric.minimum_coverage = Probability::new(1.).unwrap();
+        criteria.target_metric = rubric.id.clone();
+        criteria.metrics.push(metric);
+    }
     let mut docs =
         "# Build evaluation\n## What it measures\nA disposable task.\n## Graders\n".to_owned();
     for check in checks {
@@ -95,6 +110,12 @@ pub(super) fn approved_suite(
             serde_json::to_vec(&criteria).unwrap(),
         ),
     ];
+    if let Some((rubric, _)) = calibrated_rubric {
+        files.push((
+            format!("rubrics/{}.json", rubric.id.as_str()),
+            serde_json::to_vec(&rubric).unwrap(),
+        ));
+    }
     files.extend(
         cases
             .into_iter()

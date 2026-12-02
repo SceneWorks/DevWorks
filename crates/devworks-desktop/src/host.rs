@@ -1424,7 +1424,7 @@ impl Backend for DesktopBackend {
         &self,
         request: devworks_engine::trials::native::DreamingComparison,
         received: ControlEpoch,
-    ) -> Result<(), String> {
+    ) -> Result<devworks_engine::evals::rubric::DirectEvaluation<()>, String> {
         let runtime = &self.host.runtime;
         if !runtime.control_quiet_since(received) {
             return Err("Running a proposal trial requires direct desktop input.".into());
@@ -1462,7 +1462,7 @@ impl Backend for DesktopBackend {
         proposal: &Id,
         input: crate::backend::BuildEvaluationInput,
         received: ControlEpoch,
-    ) -> Result<UpdateStatus, String> {
+    ) -> Result<devworks_engine::evals::rubric::DirectEvaluation<UpdateStatus>, String> {
         if !self.host.runtime.control_quiet_since(received) {
             return Err("Starting an evaluation requires direct desktop input.".into());
         }
@@ -1476,15 +1476,20 @@ impl Backend for DesktopBackend {
             .ctx
             .clone()
             .with_lineage(Some(input.project.clone()), None, None);
-        crate::build_evaluation::run(
+        use devworks_engine::evals::rubric::DirectEvaluation;
+        match crate::build_evaluation::run(
             &self.host.runtime,
             &self.host.async_runtime,
             &ctx,
             proposal,
             input,
             source,
-        )?;
-        self.review_app_update(proposal)
+        )? {
+            DirectEvaluation::Estimate(estimate) => Ok(DirectEvaluation::Estimate(estimate)),
+            DirectEvaluation::Complete(()) => self
+                .review_app_update(proposal)
+                .map(DirectEvaluation::Complete),
+        }
     }
 
     fn review_app_update(&self, proposal: &Id) -> Result<UpdateStatus, String> {

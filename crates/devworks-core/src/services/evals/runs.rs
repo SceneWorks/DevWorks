@@ -255,6 +255,34 @@ struct Quote {
     complete: bool,
 }
 
+impl Quote {
+    fn recheck(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
+        if tx.usage().price_revision()? != self.price_generation
+            || tx.usage().price_override_revision(&self.model)? != self.price_override_revision
+            || tx
+                .router()
+                .route_model(&self.model)?
+                .is_none_or(|m| m.revision != self.model_revision)
+            || tx.router().connection(&self.connection)?.is_none_or(|c| {
+                c.revision != self.connection_revision
+                    || c.account_revision != self.account_revision
+            })
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(())
+    }
+
+    fn matches(&self, admitted: &crate::services::usage::accounting::AdmittedSnapshot) -> bool {
+        admitted.query.catalog_model_id == self.model
+            && admitted.query.connection_id == self.connection
+            && admitted.query.endpoint_profile == self.profile
+            && admitted.quoted_provider_model_id.as_deref() == Some(self.upstream.as_str())
+            && admitted.price_generation == self.price_generation
+            && admitted.override_revision == self.price_override_revision
+    }
+}
+
 fn quote(
     read: &dyn ReadSnapshot,
     router: &InferenceRouter,
@@ -370,20 +398,7 @@ impl Plan {
             return Ok(());
         }
         for quote in &self.quotes {
-            if tx.usage().price_revision()? != quote.price_generation
-                || tx.usage().price_override_revision(&quote.model)?
-                    != quote.price_override_revision
-                || tx
-                    .router()
-                    .route_model(&quote.model)?
-                    .is_none_or(|m| m.revision != quote.model_revision)
-                || tx.router().connection(&quote.connection)?.is_none_or(|c| {
-                    c.revision != quote.connection_revision
-                        || c.account_revision != quote.account_revision
-                })
-            {
-                return Err(StorageError::ScopeDenied);
-            }
+            quote.recheck(tx)?;
         }
         Ok(())
     }
@@ -402,6 +417,118 @@ fn add_cost(total: &mut Option<i64>, quote: &Quote, count: i64) -> Result<(), St
         );
     }
     Ok(())
+}
+
+/// Price only the votes added to a direct proposal comparison. Trial execution
+/// keeps its existing request and accounting; queued suite runs quote both.
+pub struct DirectRubricPlan {
+    request: Request,
+    content: Digest,
+    archive_epoch: i64,
+    quotes: Vec<Quote>,
+    pub estimate: EvalSuiteRunEstimate,
+}
+
+pub struct DirectRubricInput<'a> {
+    pub measurement: &'a super::comparison::MeasurementRevision,
+    pub experiment: &'a Id,
+    pub pairs: usize,
+    pub rubrics: &'a [super::rubric::Rubric],
+}
+
+impl DirectRubricPlan {
+    pub fn prepare(
+        read: &dyn ReadSnapshot,
+        router: &InferenceRouter,
+        ctx: &InvocationContext,
+        request: Request,
+        input: DirectRubricInput<'_>,
+    ) -> Result<Self, StorageError> {
+        let DirectRubricInput {
+            measurement,
+            experiment,
+            pairs,
+            rubrics,
+        } = input;
+        request.check()?;
+        visible(ctx, &request.project_id, read.projects())?;
+        let archive_epoch = read
+            .projects()
+            .project(&request.project_id)?
+            .ok_or(StorageError::ScopeDenied)?
+            .archive_epoch;
+        let (_, active) = active_revision(read.instructions(), &request)?;
+        if active.content_digest != measurement.suite_content.as_str() {
+            return Err(StorageError::ScopeDenied);
+        }
+        if pairs == 0
+            || pairs > MAX_TRIALS / 2
+            || rubrics.len() > MAX_RUBRICS
+            || rubrics.len() * pairs > MAX_TRIALS
+        {
+            return Err(super::invalid("too many paired trials or rubric instances"));
+        }
+        let mut estimated = Some(0);
+        let mut expected_votes = 0;
+        let mut quotes = Vec::new();
+        for rubric in rubrics {
+            let route = quote(read, router, &rubric.judge.model, rubric.judge.max_tokens)?;
+            let votes = pairs * usize::from(rubric.judge.votes);
+            add_cost(&mut estimated, &route, votes as i64)?;
+            expected_votes += votes;
+            quotes.push(route);
+        }
+        let complete = quotes.iter().all(|quote| quote.complete);
+        let fingerprint = canonical_digest(&json!([
+            experiment,
+            measurement,
+            request,
+            archive_epoch,
+            pairs,
+            rubrics,
+            quotes
+        ]))
+        .map_err(|_| super::invalid("rubric estimate identity"))?;
+        Ok(Self {
+            request,
+            content: measurement.suite_content.clone(),
+            archive_epoch,
+            quotes,
+            estimate: EvalSuiteRunEstimate {
+                fingerprint: Digest(fingerprint),
+                expected_trials: counter((2 * pairs) as i64),
+                expected_votes: counter(expected_votes as i64),
+                expected_recorded_runs: counter(0),
+                estimated_micro_usd: estimated.map(counter),
+                monetary_complete: complete,
+                package: None,
+            },
+        })
+    }
+
+    pub fn authorize_attempt(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        let (_, active) = active_revision(tx.instructions(), &self.request)?;
+        if active.content_digest != self.content.as_str()
+            || !tx
+                .projects()
+                .project(&self.request.project_id)?
+                .is_some_and(|project| {
+                    project.lifecycle == ACTIVE && project.archive_epoch == self.archive_epoch
+                })
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let admitted = crate::services::usage::accounting::snapshot(attempt)?;
+        self.quotes
+            .iter()
+            .find(|quote| quote.matches(&admitted))
+            .ok_or(StorageError::ScopeDenied)?
+            .recheck(tx)
+    }
 }
 
 pub struct Service {
@@ -1028,6 +1155,37 @@ pub fn usage_summary(
         monetary_incomplete_attempts: counter(totals.monetary_incomplete_attempts),
         unknown_tail_attempts: counter(totals.unknown_tail_attempts),
     })
+}
+
+pub struct Spending {
+    pub spent: i64,
+    pub reserved: i64,
+    pub current_reservation: i64,
+}
+
+pub fn covered_spending(
+    usage: &dyn UsageRead,
+    session: &Id,
+    attempt: &StoredInferenceAttempt,
+) -> Result<Option<Spending>, StorageError> {
+    let totals = usage_summary(usage, session)?;
+    let balance = usage
+        .attempt_balance(&attempt.attempt_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    let current = crate::services::usage::accounting::snapshot(attempt)?.reservation_micro_usd;
+    let missing = crate::services::usage::accounting::summary(&balance)?.unknown_components;
+    Ok(current
+        .filter(|_| {
+            missing.is_empty()
+                && totals.monetary_incomplete_attempts.get()
+                    <= i64::from(!balance.monetary_complete)
+                && totals.unknown_tail_attempts.get() == 0
+        })
+        .map(|current_reservation| Spending {
+            spent: totals.spent_micro_usd.get(),
+            reserved: totals.reserved_micro_usd.get(),
+            current_reservation,
+        }))
 }
 
 fn enqueue(

@@ -906,6 +906,7 @@ fn desktop_build_evaluation_refuses_unsupported_host_and_keeps_both_receipts() {
         suite: None,
         repetitions: 1,
         max_output_tokens: 256,
+        judge_approval: None,
     };
     let unavailable = backend
         .evaluate_app_update(&proposal, input, backend.control_epoch())

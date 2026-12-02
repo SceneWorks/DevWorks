@@ -486,7 +486,14 @@ impl DecisionsCtl<'_, '_> {
                     .is_some_and(|p| p.id.as_str() == id)
                 {
                     match result {
-                        Ok(_) => self.inspect_approval(id),
+                        Ok(crate::backend::TaskOutput::DreamingEvaluationEstimate(result)) => {
+                            self.decisions.set_dreaming_estimate(Some(*result));
+                            self.decisions.decision_error = None;
+                        }
+                        Ok(_) => {
+                            self.decisions.set_dreaming_estimate(None);
+                            self.inspect_approval(id);
+                        }
                         Err(e) => self.decisions.decision_error = Some(e),
                     }
                 }
@@ -741,16 +748,25 @@ impl DecisionsCtl<'_, '_> {
                 }
                 Action::Inspect(id) => self.inspect_approval(id),
                 Action::Decide(approve) => self.decide(approve),
-                Action::EvaluateDreaming(request) => {
+                Action::EvaluateDreaming(mut request) => {
                     if let Some(client) = &mut self.client {
                         let received = client.control_epoch();
                         client.network_task(
                             DecisionsSlot::EvaluateDreaming(request.proposal.as_str().into())
                                 .into(),
-                            "Running proposal trials",
+                            "Checking the proposal evaluation",
                             move |backend| {
-                                backend.evaluate_dreaming(request, received)?;
-                                Ok(crate::backend::TaskOutput::Refreshed)
+                                use crate::backend::TaskOutput;
+                                use devworks_engine::evals::rubric::DirectEvaluation;
+                                match backend.evaluate_dreaming(request.clone(), received)? {
+                                    DirectEvaluation::Complete(()) => Ok(TaskOutput::Refreshed),
+                                    DirectEvaluation::Estimate(estimate) => {
+                                        request.judge_approval = None;
+                                        Ok(TaskOutput::DreamingEvaluationEstimate(Box::new((
+                                            request, *estimate,
+                                        ))))
+                                    }
+                                }
                             },
                         );
                     }
