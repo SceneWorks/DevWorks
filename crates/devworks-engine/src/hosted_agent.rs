@@ -104,22 +104,32 @@ impl HostedTurnEvents {
     pub async fn record(&self, event: HostedEvent) -> Result<(), StorageError> {
         let value = serde_json::to_value(&event).map_err(|_| invalid("hosted event"))?;
         let owner = self.owner.clone();
-        let epoch = store::write(&self.store, WriteOptions::observed(), move |tx| {
-            let session = owner.current(tx)?;
-            tx.sessions()
-                .append_hosted_event(owner.session(), &owner.turn, &value)?;
-            Ok(session.context_epoch)
-        })
+        let delta = match (&self.live_text, event) {
+            (Some(preview), HostedEvent::TextDelta(text)) => Some((preview.clone(), text)),
+            _ => None,
+        };
+        let may_publish = delta.is_some();
+        let session_id = owner.session().clone();
+        let attempt = AttemptId(owner.turn.clone());
+        store::write_then(
+            &self.store,
+            WriteOptions::observed(),
+            move |tx| {
+                let session = owner.current(tx)?;
+                let current =
+                    may_publish && chat::live_reply_current(tx.queue(), &session.id, &owner.turn)?;
+                tx.sessions()
+                    .append_hosted_event(owner.session(), &owner.turn, &value)?;
+                Ok(current.then_some(session.context_epoch))
+            },
+            move |epoch| {
+                if let (Some((preview, text)), Some(epoch)) = (delta, *epoch) {
+                    // Presentation capacity cannot fail a hosted turn.
+                    let _ = preview.text(&session_id, &attempt, epoch, &text);
+                }
+            },
+        )
         .await?;
-        if let (Some(preview), HostedEvent::TextDelta(text)) = (&self.live_text, event) {
-            // The journal is authoritative. Presentation capacity cannot fail a hosted turn.
-            let _ = preview.text(
-                self.owner.session(),
-                &AttemptId(self.owner.turn.clone()),
-                epoch,
-                &text,
-            );
-        }
         Ok(())
     }
 }

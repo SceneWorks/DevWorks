@@ -3,7 +3,7 @@ use super::*;
 use crate::dispatch::EffectResult;
 use devworks_core::context::HostIngress;
 use devworks_core::ports::storage::{
-    Cancellation, NewPrincipalBinding, OperationRecord, QueueRead, Wake,
+    Cancellation, NewPrincipalBinding, OperationRecord, QueueRead, QueueState, Wake,
 };
 use devworks_core::protocol::provider::{TranscriptBody, UserContent};
 use devworks_core::protocol::{Counter, OperationId, Revision};
@@ -53,6 +53,21 @@ pub(crate) fn stop_requested(
         .partition_head(CONSUMER, session.as_str())?
         .is_some_and(|entry| {
             entry.operation_id.as_ref().is_some_and(|op| &op.0 == turn) && entry.cancel_requested
+        }))
+}
+
+pub(super) fn live_reply_current(
+    queue: &dyn QueueRead,
+    session: &Id,
+    turn: &Id,
+) -> Result<bool, StorageError> {
+    use devworks_core::services::sessions::workspace_reply::CONSUMER;
+    Ok(queue
+        .partition_head(CONSUMER, session.as_str())?
+        .is_some_and(|entry| {
+            entry.state == QueueState::Claimed
+                && !entry.cancel_requested
+                && entry.operation_id.as_ref().is_some_and(|op| &op.0 == turn)
         }))
 }
 

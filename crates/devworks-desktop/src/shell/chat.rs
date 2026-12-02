@@ -187,7 +187,7 @@ impl Screen for Chat {
             self.hosted_menu.sessions.clear();
             self.hosted_menu.next = None;
             self.hosted_menu.generation += 1;
-            self.hosted_menu.history_generation += 1;
+            self.hosted_menu.history_error = false;
         }
         self.routing.status.retain(|id, _| !session(id));
         self.routing.rechecked.retain(|id, _| !session(id));
@@ -300,6 +300,11 @@ impl Chat {
             chat.selected = Some(session.clone());
             chat.linked_selected = true;
             chat.workspace_selection = memory.selected_session.clone();
+            chat.selected_hosted_project = memory
+                .linked_hosted_project
+                .as_deref()
+                .and_then(|id| Id::new(id).ok())
+                .map(ProjectId);
         } else {
             chat.restored_selection = memory.selected_session.clone();
         }
@@ -319,6 +324,11 @@ impl Chat {
             .linked_selected
             .then(|| self.selected.clone())
             .flatten();
+        m.linked_hosted_project = self
+            .selected_hosted_project
+            .as_ref()
+            .filter(|_| m.linked_session.is_some())
+            .map(|project| project.0.as_str().to_owned());
         m.sidebar_tab = self.tab;
         m.history_query = self.history_query.clone();
         m.drafts = self
@@ -394,6 +404,9 @@ impl Chat {
         let route = cx.route();
         let visible = self.visible(route);
         let mut ctl = ChatCtl { chat: self, cx };
+        if visible {
+            ctl.leave_other_hosted_project();
+        }
         if visible
             && let Some(id) = ctl.chat.selected.clone()
             && !ctl.pending(&ChatSlot::Transcript(id.clone()))
@@ -669,27 +682,33 @@ impl ChatCtl<'_, '_> {
         );
     }
 
+    fn leave_other_hosted_project(&mut self) {
+        if self
+            .chat
+            .selected_hosted_project
+            .as_ref()
+            .is_some_and(|project| self.cx.selected_project() != Some(project.0.as_str()))
+        {
+            let workspace = self.chat.workspace_selection.take();
+            self.chat.select_workspace(workspace);
+            self.chat.notice = None;
+            self.chat.text_preview = None;
+            self.reconcile_selection();
+        }
+    }
+
     fn sync_hosted_project(&mut self, refresh: bool) {
+        self.leave_other_hosted_project();
         let project = self
             .cx
             .selected_project()
             .and_then(|id| Id::new(id).ok())
             .map(ProjectId);
-        if self.chat.selected_session().is_some_and(|session| {
-            self.chat.hosted_state(session.id.as_str()).is_some()
-                && session.project_id != project
-        }) {
-            let workspace = self.chat.workspace_selection.take();
-            self.chat.select_workspace(workspace);
-            self.chat.notice = None;
-            self.reconcile_selection();
-        }
         if self.chat.hosted_menu.project != project {
             let menu = &mut self.chat.hosted_menu;
             *menu = chat::HostedChatMenu {
                 project,
                 generation: menu.generation + 1,
-                history_generation: menu.history_generation + 1,
                 ..Default::default()
             };
         }
@@ -705,22 +724,16 @@ impl ChatCtl<'_, '_> {
             });
         }
         if !self.chat.hosted_menu.history_loaded {
-            self.load_hosted_history(false);
+            self.load_hosted_history();
         }
     }
 
-    fn load_hosted_history(&mut self, reset: bool) {
-        let menu = &mut self.chat.hosted_menu;
+    fn load_hosted_history(&mut self) {
+        let menu = &self.chat.hosted_menu;
         let Some(project) = menu.project.clone() else {
             return;
         };
-        if reset {
-            menu.history_generation += 1;
-            menu.history_loaded = false;
-            menu.sessions.clear();
-            menu.next = None;
-        }
-        let slot = ChatSlot::HostedHistory(menu.history_generation);
+        let slot = ChatSlot::HostedHistory(menu.generation);
         let after = menu.next.clone();
         if !self.pending(&slot) {
             self.task(slot, "Reading project Chat history", move |b| {
@@ -770,7 +783,7 @@ impl ChatCtl<'_, '_> {
             return;
         }
         let id = session.as_str().to_owned();
-        self.chat.select_linked(id.clone());
+        self.chat.select_hosted(id.clone(), project.clone());
         self.chat.notice = None;
         self.load_session_record(&id);
         self.load_transcript(&id);
@@ -1598,7 +1611,7 @@ impl ChatCtl<'_, '_> {
                 }
                 ChatAction::MoreHosted(project) => {
                     if self.cx.selected_project() == Some(project.0.as_str()) {
-                        self.load_hosted_history(false);
+                        self.load_hosted_history();
                     }
                 }
                 ChatAction::StopHosted(stop) => self.stop_hosted_reply(stop),
@@ -1731,6 +1744,7 @@ impl ChatCtl<'_, '_> {
     }
 
     fn coordinator_sidebar(&mut self, ui: &mut Ui) {
+        self.leave_other_hosted_project();
         let online = self.online().map_err(str::to_owned);
         let mut actions = Vec::new();
         // The screen beside it keeps at least MIN_SCREEN of the width, down to the minimum
@@ -2233,17 +2247,20 @@ impl ChatCtl<'_, '_> {
                         self.chat.notice = None;
                         let id = record.id.as_str().to_owned();
                         if reason == Some(StartReason::HostedChat) {
-                            if record
-                                .project_id
-                                .as_ref()
-                                .is_some_and(|p| self.cx.selected_project() == Some(p.0.as_str()))
+                            if let Some(project) = record.project_id.clone()
+                                && self.cx.selected_project() == Some(project.0.as_str())
                             {
-                                self.chat.select_linked(id.clone());
+                                self.chat.select_hosted(id.clone(), project.clone());
+                                let menu = &mut self.chat.hosted_menu;
+                                if menu.project.as_ref() == Some(&project)
+                                    && !menu.sessions.iter().any(|old| old.id == record.id)
+                                {
+                                    menu.sessions.insert(0, record.clone());
+                                }
                                 self.chat.update_linked(record);
                                 self.load_session_record(&id);
                                 self.load_transcript(&id);
                                 self.refresh_hosted_state(&id);
-                                self.load_hosted_history(true);
                             }
                             self.announce("New Claude Code project conversation started.");
                             return None;
@@ -2372,10 +2389,11 @@ impl ChatCtl<'_, '_> {
             }
             (ChatSlot::HostedHistory(generation), Reply::Task(result)) => {
                 let menu = &mut self.chat.hosted_menu;
-                if menu.history_generation == generation {
+                if menu.generation == generation {
                     menu.history_loaded = true;
                     match result {
                         Ok(TaskOutput::HostedChatHistory(page)) => {
+                            menu.history_error = false;
                             for session in page.sessions {
                                 if !menu.sessions.iter().any(|s| s.id == session.id) {
                                     menu.sessions.push(session);
@@ -2383,7 +2401,7 @@ impl ChatCtl<'_, '_> {
                             }
                             menu.next = page.next;
                         }
-                        _ => menu.next = None,
+                        _ => menu.history_error = true,
                     }
                 }
             }
@@ -2396,7 +2414,16 @@ impl ChatCtl<'_, '_> {
                         Err(e) => Err(e),
                         _ => Err("Unexpected project Chat result.".into()),
                     };
+                    if matches!(state, Ok(Some(_)))
+                        && self.chat.selected.as_deref() == Some(id.as_str())
+                    {
+                        self.chat.selected_hosted_project = self
+                            .chat
+                            .session(&id)
+                            .and_then(|record| record.project_id.clone());
+                    }
                     self.chat.hosted_states.insert(id, state);
+                    self.chat.reconcile_text_preview();
                 }
             }
             (ChatSlot::HostedStop(id), Reply::Task(result)) => {
@@ -2407,6 +2434,7 @@ impl ChatCtl<'_, '_> {
                                 state.stop = None;
                                 state.stop_requested = true;
                             }
+                            self.chat.reconcile_text_preview();
                         }
                         Err(e) => {
                             self.chat.notice = Some((Tone::Attention, format!("Stop reply: {e}")))

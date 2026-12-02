@@ -212,6 +212,9 @@ pub struct Memory {
     /// A linked conversation open in the shared center pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_session: Option<String>,
+    /// The project of an open hosted conversation, kept with its linked session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_hosted_project: Option<String>,
     /// The project the navigation selected (dropped if it no longer exists).
     #[serde(default)]
     pub selected_project: Option<String>,
@@ -245,6 +248,7 @@ impl Default for Memory {
             coordinator_open: false,
             selected_session: None,
             linked_session: None,
+            linked_hosted_project: None,
             selected_project: None,
             sidebar_tab: SidebarTab::Current,
             history_query: String::new(),

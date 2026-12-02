@@ -298,8 +298,8 @@ pub enum StartReason {
 pub(crate) struct HostedChatMenu {
     pub project: Option<ProjectId>,
     pub generation: u64,
-    pub history_generation: u64,
     pub history_loaded: bool,
+    pub history_error: bool,
     pub models_loaded: bool,
     pub models: Vec<HostedAgentSelection>,
     pub sessions: Vec<SessionRecord>,
@@ -317,6 +317,8 @@ pub struct Chat {
     pub selected: Option<String>,
     /// Linked navigation cannot be replaced by a late workspace list result.
     pub(crate) linked_selected: bool,
+    /// The project of the selected hosted conversation, independently of its current turn.
+    pub(crate) selected_hosted_project: Option<ProjectId>,
     /// The workspace chat to restore when switching from a linked conversation to the sidebar.
     pub(crate) workspace_selection: Option<String>,
     pub tab: SidebarTab,
@@ -384,6 +386,7 @@ impl Chat {
             unavailable_sessions: Default::default(),
             selected: None,
             linked_selected: false,
+            selected_hosted_project: None,
             workspace_selection: None,
             tab: SidebarTab::Current,
             current_summary: None,
@@ -446,10 +449,19 @@ impl Chat {
             t.and_then(|t| t.entries.last())
                 .is_some_and(|e| e.sequence.get() >= through)
         });
+        let hosted_stop = turn.finalized_through.is_none()
+            && self
+                .hosted_state(turn.session_id.as_str())
+                .is_some_and(|state| {
+                    use devworks_engine::WorkspaceReplyStatus::{Cancelled, NeedsReconciliation};
+                    state.stop_requested
+                        || matches!(state.status, Some(Cancelled | NeedsReconciliation))
+                });
         if self.selected.as_deref() != Some(turn.session_id.as_str())
             || epoch > turn.context_epoch
             || changed_epoch
             || caught_up
+            || hosted_stop
         {
             self.text_preview = None;
         }
@@ -518,6 +530,7 @@ impl Chat {
         }
         self.selected = id;
         self.linked_selected = false;
+        self.selected_hosted_project = None;
         self.workspace_selection = None;
     }
 
@@ -525,6 +538,9 @@ impl Chat {
         if self.sessions.items.iter().any(|s| s.id.as_str() == id) {
             self.select_workspace(Some(id));
             return;
+        }
+        if self.selected.as_deref() != Some(id.as_str()) {
+            self.selected_hosted_project = None;
         }
         if !self.linked_selected {
             self.workspace_selection = self
@@ -534,6 +550,11 @@ impl Chat {
         }
         self.selected = Some(id);
         self.linked_selected = true;
+    }
+
+    pub(crate) fn select_hosted(&mut self, id: String, project: ProjectId) {
+        self.select_linked(id);
+        self.selected_hosted_project = Some(project);
     }
 
     pub(crate) fn managed(&self) -> bool {
@@ -547,7 +568,8 @@ impl Chat {
     }
 
     pub(crate) fn native_routing_for(&self, id: &str) -> bool {
-        !self.may_be_hosted(id) || matches!(self.hosted_states.get(id), Some(Ok(None)))
+        !(self.selected.as_deref() == Some(id) && self.selected_hosted_project.is_some())
+            && (!self.may_be_hosted(id) || matches!(self.hosted_states.get(id), Some(Ok(None))))
     }
 
     pub(crate) fn native_routing(&self) -> bool {
@@ -583,7 +605,8 @@ impl Chat {
                 match self.hosted_states.get(s.id.as_str()) {
                     None => Some("Checking this project conversation."),
                     Some(Err(_)) => Some("This project conversation is unavailable."),
-                    Some(Ok(None)) => None,
+                    Some(Ok(None)) if self.selected_hosted_project.is_none() => None,
+                    Some(Ok(None)) => Some("This project conversation is unavailable."),
                     Some(Ok(Some(state))) => {
                         use devworks_engine::WorkspaceReplyStatus::*;
                         match state.status {
@@ -1638,7 +1661,7 @@ pub(crate) fn project_chat_actions(
 ) {
     let menu = &chat.hosted_menu;
     let Some(project) = &menu.project else { return };
-    if menu.models.is_empty() && menu.sessions.is_empty() {
+    if menu.models.is_empty() && menu.sessions.is_empty() && !menu.history_error {
         return;
     }
     ui.menu_button("Project Chat", |ui| {
@@ -1676,7 +1699,15 @@ pub(crate) fn project_chat_actions(
                         ui.close();
                     }
                 }
-                if menu.next.is_some() && ui.button("Older project chats").clicked() {
+                if menu.history_error {
+                    widgets::caption(ui, "Project Chat history unavailable.");
+                    if ui
+                        .add_enabled(online, egui::Button::new("Retry project Chat history"))
+                        .clicked()
+                    {
+                        actions.push(ChatAction::MoreHosted(project.clone()));
+                    }
+                } else if menu.next.is_some() && ui.button("Older project chats").clicked() {
                     actions.push(ChatAction::MoreHosted(project.clone()));
                 }
             });

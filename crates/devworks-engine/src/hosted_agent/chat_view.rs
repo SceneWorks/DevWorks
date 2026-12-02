@@ -211,12 +211,18 @@ impl Runtime {
             {
                 return Ok(Some(None));
             }
-            Ok(Some(
-                self.turn_engine()
-                    .hosted_chat_text
-                    .snapshot(id)
-                    .filter(|turn| turn.context_epoch == session.context_epoch),
-            ))
+            let mut preview = self
+                .turn_engine()
+                .hosted_chat_text
+                .snapshot(id)
+                .filter(|turn| turn.context_epoch == session.context_epoch);
+            if let Some(turn) = &preview
+                && turn.finalized_through.is_none()
+                && !super::chat::live_reply_current(read.queue(), id, &turn.attempt_id.0)?
+            {
+                preview = None;
+            }
+            Ok(Some(preview))
         })
     }
 

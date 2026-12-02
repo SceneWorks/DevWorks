@@ -18,6 +18,7 @@ use devworks_engine::hosted_agent::{
 };
 use eframe::egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,8 @@ struct ChatScript {
     project: Mutex<Option<ProjectId>>,
     calls: Mutex<Vec<(String, String, bool)>>,
     first: Arc<tokio::sync::Notify>,
+    late_delta: Arc<AtomicBool>,
+    settle_stop: Arc<tokio::sync::Notify>,
 }
 
 impl HostedAgentCatalog for ChatScript {
@@ -62,6 +65,8 @@ impl HostedAgentConnector for ChatScript {
             calls.len()
         };
         let first = self.first.clone();
+        let late_delta = self.late_delta.clone();
+        let settle_stop = self.settle_stop.clone();
         Box::pin(async move {
             match number {
                 1 => {
@@ -80,6 +85,15 @@ impl HostedAgentConnector for ChatScript {
                         .await
                         .unwrap();
                     let _ = stop.wait_for(|requested| *requested).await;
+                    turn.events
+                        .record(HostedEvent::TextDelta(
+                            "Late text after durable stop".into(),
+                        ))
+                        .await
+                        .unwrap();
+                    late_delta.store(true, Ordering::SeqCst);
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(20), settle_stop.notified()).await;
                     HostedTurnEnd::Interrupted("Stopped".into())
                 }
                 3 => HostedTurnEnd::Completed("Saved resumed reply".into()),
@@ -214,6 +228,14 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
     );
     h.get_by_role_and_label(Role::Button, "Stop reply")
         .click_accesskit();
+    wait_for(
+        &mut h,
+        "the stopped connector's late event and hidden preview",
+        |h| script.late_delta.load(Ordering::SeqCst) && !has_text(h, "Partial second reply"),
+    );
+    assert!(backend.text_preview(&session).unwrap().is_none());
+    assert!(!has_text(&h, "Late text after durable stop"));
+    script.settle_stop.notify_one();
     wait_for(&mut h, "durable cancellation", |h| {
         has_text(h, "Claude Code reply cancelled.")
     });
@@ -279,12 +301,33 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
     .save(&root.memory())
     .unwrap();
     let engine = start(&root);
-    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1000.0);
+    let history_gate = Gate::new("hosted_chat_history");
+    history_gate.fail_next_query();
+    let mut h = harness(
+        shell_with(
+            Ok(history_gate.over(engine.backend())),
+            &root,
+            Script::default(),
+            None,
+        ),
+        1440.0,
+        1000.0,
+    );
     settle(&mut h);
     h.get_by_role_and_label(Role::Button, "Project Chat")
         .click_accesskit();
     h.step();
     h.step();
+    h.get_by_role_and_label(Role::Button, "Retry project Chat history")
+        .click_accesskit();
+    settle(&mut h);
+    assert_eq!(history_gate.calls(), 2);
+    if !has_text(&h, "Claude Code · chat-fixture") {
+        h.get_by_role_and_label(Role::Button, "Project Chat")
+            .click_accesskit();
+        h.step();
+        h.step();
+    }
     assert!(!has_text(&h, "New Claude Code chat"));
     h.get_by_label("Claude Code · chat-fixture")
         .click_accesskit();
@@ -306,6 +349,47 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
     );
     assert_eq!(h.state().chat.selected_session().unwrap().id, session);
     assert!(!has_text(&h, ROUTE_LABEL));
+    drop(h);
+
+    // Keep the durable transcript visible while the hosted state read fails. A project switch
+    // must lose that selection from its independently known scope.
+    Memory {
+        selected_project: Some(offered.0.as_str().into()),
+        ..Memory::default()
+    }
+    .save(&root.memory())
+    .unwrap();
+    let state_gate = Gate::new("hosted_chat_state").refusing_queries();
+    let mut h = harness(
+        shell_with(
+            Ok(state_gate.over(engine.backend())),
+            &root,
+            Script::default(),
+            None,
+        ),
+        1440.0,
+        1000.0,
+    );
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Project Chat")
+        .click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("Claude Code · chat-fixture")
+        .click_accesskit();
+    wait_for(
+        &mut h,
+        "the existing transcript and a failed hosted state lookup",
+        |h| state_gate.calls() > 0 && has_text(h, "Saved resumed reply"),
+    );
+    assert_eq!(
+        h.state().memory().linked_hosted_project.as_deref(),
+        Some(offered.0.as_str())
+    );
+    h.state_mut().select_project(Some(other.0.as_str().into()));
+    h.step();
+    assert!(!has_text(&h, "Saved resumed reply"));
+    assert!(h.state().chat.selected.as_deref() != Some(session.as_str()));
     drop(h);
     engine.shutdown();
 }
