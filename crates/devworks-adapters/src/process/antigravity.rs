@@ -146,6 +146,7 @@ mod installation {
             }
             let directory = tempfile::Builder::new()
                 .prefix("agy-")
+                .permissions(Permissions::from_mode(0o700))
                 .tempdir_in(private_parent)
                 .map_err(refuse)?;
             let binary = directory.path().join("agy");
@@ -244,7 +245,12 @@ impl ScopedAntigravityLaunch {
         use devworks_core::services::process::{LaunchRefusal, LaunchRequest};
         use std::os::unix::fs::PermissionsExt;
 
-        if context.project_id().is_none() || context.session_id().is_none() {
+        use devworks_core::context::PrincipalKind;
+        let can_discover = matches!(
+            context.principal_kind(),
+            PrincipalKind::Human | PrincipalKind::Host
+        );
+        if context.project_id().is_none() || (context.session_id().is_none() && !can_discover) {
             return Err(RuntimeFault::StaleScope);
         }
         let generation = authority

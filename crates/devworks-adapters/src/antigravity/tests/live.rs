@@ -11,6 +11,7 @@ use devworks_core::protocol::{ActorId, Counter, ProjectId, Revision};
 use devworks_core::services::process::{LaunchPolicy, ProcessSupervisor};
 use devworks_core::services::resources::ResourceService;
 use devworks_test_support::{FixedClock, TestIds};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -137,8 +138,14 @@ async fn supervised_live_antigravity_allows_denies_and_stops() {
     let root = disposable.path().canonicalize().unwrap();
     let worktree = root.join("worktree");
     std::fs::create_dir(&worktree).unwrap();
-    let profile = tempfile::tempdir_in(&root).unwrap();
-    let temporary = tempfile::tempdir_in(&root).unwrap();
+    let private = || {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&root)
+            .unwrap()
+    };
+    let profile = private();
+    let temporary = private();
     let install = PinnedAntigravity::stage(&binary, &root).unwrap();
     let clock = Arc::new(FixedClock);
     let ids = Arc::new(TestIds::new());
