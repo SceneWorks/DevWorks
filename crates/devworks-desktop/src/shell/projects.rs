@@ -2,7 +2,7 @@
 //! `repositories.*` or `settings.*` command an agent tool submits; nothing here decides what a
 //! use case decides. A command whose outcome is not known keeps its exact frame (Confirm
 //! outcomes, and the next launch, resubmit it).
-use crate::backend::{Reply, Unresolved};
+use crate::backend::{Reply, TaskOutput, Unresolved};
 use crate::memory::RouteMemory;
 use crate::ops::{self, Failure, LifecycleChange};
 use crate::paged::{Applied, Fetch, Paged};
@@ -188,8 +188,39 @@ impl ProjectsCtl<'_, '_> {
             ProjectsSlot::ProjectSettings(project.to_owned()),
             "Reading project settings",
             "settings.read_effective",
-            move |b| ops::project_settings_read(b, &p, &[BASE_DIRECTORY, CONTAINER_RUNTIME]),
+            move |b| {
+                ops::project_settings_read(
+                    b,
+                    &p,
+                    &[
+                        BASE_DIRECTORY,
+                        CONTAINER_RUNTIME,
+                        devworks_core::settings::catalog::ANTIGRAVITY_DELEGATION_KEY,
+                    ],
+                )
+            },
         );
+        self.check_antigravity_delegation(project);
+    }
+    fn check_antigravity_delegation(&mut self, project: &str) {
+        let Ok(id) = Id::new(project.to_owned()) else {
+            return;
+        };
+        if self.cx.task(
+            ProjectsSlot::AntigravityDelegationAvailability(project.to_owned()),
+            "Checking Antigravity availability",
+            move |backend| {
+                backend
+                    .antigravity_delegation_available(&ProjectId(id))
+                    .map(|()| TaskOutput::Refreshed)
+            },
+        ) {
+            self.projects
+                .base
+                .entry(project.to_owned())
+                .or_default()
+                .antigravity_delegation = None;
+        }
     }
     fn load_delivery(&mut self, project: &str, repository: &str) {
         self.projects
@@ -372,6 +403,7 @@ impl ProjectsCtl<'_, '_> {
                     self.navigate(Route::Overview);
                 }
                 Action::LoadBase(p) => self.load_base(&p),
+                Action::CheckAntigravityDelegation(p) => self.check_antigravity_delegation(&p),
                 Action::LoadDelivery(p, r) => self.load_delivery(&p, &r),
                 Action::SaveDelivery(p, r) => {
                     let Some(b) = self.backend() else { continue };
@@ -420,13 +452,23 @@ impl ProjectsCtl<'_, '_> {
                 }
                 Action::SaveBase(p) => {
                     let Some(b) = self.backend() else { continue };
-                    let Some(frame) = self
-                        .projects
-                        .base
-                        .get(&p)
-                        .and_then(|x| x.view.as_ref())
-                        .and_then(|v| ops::settings_submit(&*b, v, false))
-                    else {
+                    let Some(settings) = self.projects.base.get(&p) else {
+                        continue;
+                    };
+                    let Some(view) = settings.view.as_ref() else {
+                        continue;
+                    };
+                    let enabling_delegation = view
+                        .item(devworks_core::settings::catalog::ANTIGRAVITY_DELEGATION_KEY)
+                        .and_then(|item| item.draft.as_ref())
+                        .and_then(|value| value.as_bool())
+                        == Some(true);
+                    if enabling_delegation
+                        && !matches!(&settings.antigravity_delegation, Some(Ok(())))
+                    {
+                        continue;
+                    }
+                    let Some(frame) = ops::settings_submit(&*b, view, false) else {
                         continue;
                     };
                     if let Some(x) = self.projects.base.get_mut(&p) {
@@ -434,12 +476,21 @@ impl ProjectsCtl<'_, '_> {
                         x.submitted = Some(x.buffer.trim().to_owned());
                     }
                     if let Some(c) = &mut self.cx.client {
-                        c.command(
-                            ProjectsSlot::ProjectSettingsSave(p).into(),
-                            "Saving project settings",
-                            "settings.save_revision",
-                            frame,
-                        );
+                        let slot = ProjectsSlot::ProjectSettingsSave(p).into();
+                        if enabling_delegation {
+                            c.confirm_hosted_delegation(
+                                slot,
+                                "Enabling Antigravity delegation",
+                                frame,
+                            );
+                        } else {
+                            c.command(
+                                slot,
+                                "Saving project settings",
+                                "settings.save_revision",
+                                frame,
+                            );
+                        }
                     }
                 }
                 Action::InspectGit(r) => self.load_git(&r),
@@ -717,6 +768,16 @@ impl ProjectsCtl<'_, '_> {
                 }
                 self.check_base_health(&p);
             }
+            (ProjectsSlot::AntigravityDelegationAvailability(p), Reply::Task(result)) => {
+                self.projects
+                    .base
+                    .entry(p)
+                    .or_default()
+                    .antigravity_delegation = Some(result.and_then(|outcome| match outcome {
+                    TaskOutput::Refreshed => Ok(()),
+                    _ => Err("Antigravity availability could not be checked.".into()),
+                }));
+            }
             (ProjectsSlot::ProjectSettingsHealth(p), Reply::Query(q)) => {
                 if let (Ok(report), Some(v)) = (
                     ops::settings_report(q),
@@ -739,13 +800,12 @@ impl ProjectsCtl<'_, '_> {
                         if let Some(b) = self.projects.base.get_mut(&p) {
                             b.after_save = true;
                         }
-                        self.announce("The repository base directory was saved.");
+                        self.announce("Project settings were saved.");
                         self.load_base(&p);
                     }
                     Err(Failure::Unknown) => {
                         self.announce(
-                            "The repository base directory: outcome not confirmed. Use Confirm \
-                             outcomes to check again.",
+                            "Project settings could not be confirmed. Use Confirm outcomes to check again.",
                         );
                     }
                     Err(e) => {

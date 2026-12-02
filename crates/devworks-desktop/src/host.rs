@@ -2084,6 +2084,42 @@ impl Backend for DesktopBackend {
             .runtime
             .confirm_project_purge_received(&self.host.ctx, frame, received)
     }
+    fn antigravity_delegation_available(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<(), String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use devworks_core::protocol::records::HostedAgentSelection;
+
+            self.host
+                .antigravity
+                .as_ref()
+                .map_err(|fault| fault.guidance().to_owned())?;
+            let offers = self
+                .host
+                .runtime
+                .hosted_chat_models(&self.host.ctx, project)
+                .map_err(|error| error.to_string())?;
+            if offers
+                .iter()
+                .any(|offer| matches!(offer, HostedAgentSelection::Antigravity { .. }))
+            {
+                return Ok(());
+            }
+            Err("Open project Chat and check Antigravity for a worktree before enabling delegation.".into())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = project;
+            Err("Antigravity task delegation is unavailable on this platform.".into())
+        }
+    }
+    fn confirm_hosted_delegation(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
+        self.host
+            .runtime
+            .confirm_hosted_delegation_received(&self.host.ctx, frame, received)
+    }
     fn capture_release_build(
         &self,
         request: devworks_core::services::releases::BuildArtifactRequest,

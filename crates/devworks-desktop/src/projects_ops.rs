@@ -21,6 +21,7 @@ pub enum ProjectsSlot {
     ProjectSettings(String),
     ProjectSettingsHealth(String),
     ProjectSettingsSave(String),
+    AntigravityDelegationAvailability(String),
     /// A repository's delivery settings in one project (project ID, repository ID): the read,
     /// and the save.
     RepositoryDelivery(String, String),
