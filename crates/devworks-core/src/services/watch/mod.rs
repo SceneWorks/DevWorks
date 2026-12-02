@@ -1076,14 +1076,26 @@ impl WatchService {
             watcher.tail_bytes = 0;
             watcher.expires_at_ms = Some(now.saturating_add(lifetime));
         } else if let Some(id) = &input.assignment_id {
-            if let Err(error) = bind_delegation(
+            match bind_delegation(
                 tx,
                 ctx,
                 &mut watcher,
                 id,
                 input.max_lifetime_ms.as_ref().map(|ms| ms.get()),
             ) {
-                return decided(tx, Err(error));
+                Ok(Some(existing)) => {
+                    let event = tx.watchers().watch_event_for_watcher(&existing.id)?;
+                    return decided(
+                        tx,
+                        Ok(DomainDecision::NoChange {
+                            result: OperationResult::WatchCreate {
+                                value: record_of(&existing, event.as_ref(), now, None),
+                            },
+                        }),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => return decided(tx, Err(error)),
             }
         } else if let Some(attached) = &input.attached_process {
             let lifetime = match input.max_lifetime_ms.as_ref() {
@@ -2607,8 +2619,17 @@ fn bind_delegation(
     watcher: &mut StoredWatcher,
     id: &AssignmentId,
     lifetime: Option<i64>,
-) -> Result<(), crate::services::kernel::Failure> {
+) -> Result<Option<StoredWatcher>, crate::services::kernel::Failure> {
     let source = delegated::bind(tx, ctx, id)?;
+    // Hosted delegation already starts the parent's handoff. Reuse it even after settlement
+    // so an explicit watch cannot publish a second result for the same child.
+    if tx.sessions().hosted_agent(&source.session_id)?.is_some()
+        && let Some(existing) = tx
+            .watchers()
+            .watcher_for_assignment(&watcher.session_id, &source)?
+    {
+        return Ok(Some(existing));
+    }
     let lifetime = match lifetime {
         Some(value) => value,
         None => max_lifetime_default(tx.configuration(), ctx.project_id())?,
@@ -2617,7 +2638,7 @@ fn bind_delegation(
     watcher.source_kind = "Assignment".into();
     watcher.tail_bytes = 0;
     watcher.assignment = Some(source);
-    Ok(())
+    Ok(None)
 }
 
 /// The hosted delegation command starts the parent's ordinary assignment watcher in the
@@ -2629,8 +2650,13 @@ pub(crate) fn watch_hosted_child(
 ) -> Result<(), StorageError> {
     let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?.clone();
     let mut watcher = new_watcher(tx, ctx, session);
-    bind_delegation(tx, ctx, &mut watcher, id, None).map_err(|e| e.into_storage())?;
-    record_new_watcher(tx, &watcher)
+    if bind_delegation(tx, ctx, &mut watcher, id, None)
+        .map_err(|e| e.into_storage())?
+        .is_none()
+    {
+        record_new_watcher(tx, &watcher)?;
+    }
+    Ok(())
 }
 
 fn available_at(watcher: &StoredWatcher, revision: u32) -> bool {

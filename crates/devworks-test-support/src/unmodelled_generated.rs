@@ -4542,6 +4542,13 @@ impl WatcherRead for Unmodelled {
     fn watcher_for_process(&self, _: &OperationId) -> Result<Option<StoredWatcher>, StorageError> {
         unmodelled()
     }
+    fn watcher_for_assignment(
+        &self,
+        _: &Id,
+        _: &StoredWatchAssignment,
+    ) -> Result<Option<StoredWatcher>, StorageError> {
+        unmodelled()
+    }
     fn watchers(
         &self,
         _: &WatcherFilter,

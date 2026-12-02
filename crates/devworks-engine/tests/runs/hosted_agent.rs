@@ -595,6 +595,23 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
             .with_lineage(session.project_id, Some(root.clone()), Some(parent))
             .with_session(session.id)
             .with_activation(activation.id, activation.owner_epoch);
+        let source = read(&*f.store, |r| r.runs().assignment(&child)).unwrap();
+        let parent_session = parent.session_id().unwrap();
+        let canonical = read(&*f.store, |r| r.watchers().watchers(
+            &devworks_core::ports::storage::WatcherFilter::Session(parent_session.clone()), &[], None, 10));
+        let [canonical] = canonical.as_slice() else { panic!("expected one automatic watcher"); };
+        for key in ["watch-hosted-explicit", "watch-hosted-again"] {
+            let explicit = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":18,"requestKey":key,
+                "body":{"kind":"watch.create","assignmentId":child,"maxLifetimeMs":"60000"}});
+            let reply = app.command(&parent, "watch.create", explicit.to_string().as_bytes()).unwrap();
+            let DomainDecision::NoChange { result } = decision(&reply) else {
+                panic!("expected the existing hosted watcher, got {reply:?}");
+            };
+            let watcher = &serde_json::to_value(result).unwrap()["value"];
+            assert_eq!(watcher["id"], json!(canonical.id));
+            assert_eq!(watcher["assignment"]["sessionId"], json!(source.session_id));
+            assert_eq!(watcher["expiresAtMs"], json!(canonical.expires_at_ms.unwrap().to_string()));
+        }
         let duplicate = json!({
             "mode":"Command","protocol":PROTOCOL,"schemaRevision":42,"requestKey":"distinct-delegate-key",
             "body":{"kind":"agents.delegate","rootId":root,"expectedControlRevision":revision.to_string(),

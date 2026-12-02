@@ -303,6 +303,24 @@ macro_rules! watcher_reads {
                         .next(),
                 )
             }
+            fn watcher_for_assignment(
+                &self,
+                parent_session: &Id,
+                child: &StoredWatchAssignment,
+            ) -> Result<Option<StoredWatcher>, StorageError> {
+                Ok(watchers_where(
+                    self.conn,
+                    "session_id=?1 AND assignment_id=?2 AND child_session_id=?3
+                     AND phase<>'Cancelled' ORDER BY created_at,id LIMIT 1",
+                    params![
+                        parent_session.as_str(),
+                        child.id.0.as_str(),
+                        child.session_id.as_str()
+                    ],
+                )?
+                .into_iter()
+                .next())
+            }
             fn watchers(
                 &self,
                 filter: &WatcherFilter,
