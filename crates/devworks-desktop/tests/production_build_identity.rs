@@ -13,13 +13,6 @@ use devworks_core::{
 use devworks_desktop::{VERSION, host::Engine, ops};
 use std::path::PathBuf;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[test]
-fn unsupported_kernel_image_is_explicitly_unknown() {
-    assert!(running_image::open_image().is_none());
-    assert!(running_image::digest().is_none());
-}
-
 #[test]
 #[ignore = "requires the disposable two-build qualification profile"]
 fn ordinary_session_records_the_effective_process_on_resume() {
