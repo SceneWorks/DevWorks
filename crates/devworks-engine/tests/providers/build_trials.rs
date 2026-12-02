@@ -376,6 +376,7 @@ async fn exercise_pair(native: Option<&std::path::Path>, release_fixture: bool) 
         subject.clone(),
         &[(&case, "completion")],
         release_fixture,
+        None,
         artifact,
     );
     let measurement = suite.measurement;

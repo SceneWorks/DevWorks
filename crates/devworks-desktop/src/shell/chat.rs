@@ -2244,6 +2244,8 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::RepositoryDeleted(_)
                         | TaskOutput::WorkspaceArchive(_)
                         | TaskOutput::AppUpdateStatus(_)
+                        | TaskOutput::BuildEvaluationEstimate(_)
+                        | TaskOutput::DreamingEvaluationEstimate(_)
                         | TaskOutput::WorkspaceBackupFolder(_, _)
                         | TaskOutput::WorkspaceEffectObserved(_)
                         | TaskOutput::ScreenContextNoticed
@@ -2341,6 +2343,8 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::RepositoryDeleted(_)
                             | TaskOutput::WorkspaceArchive(_)
                             | TaskOutput::AppUpdateStatus(_)
+                            | TaskOutput::BuildEvaluationEstimate(_)
+                            | TaskOutput::DreamingEvaluationEstimate(_)
                             | TaskOutput::WorkspaceBackupFolder(_, _)
                             | TaskOutput::WorkspaceEffectObserved(_)
                             | TaskOutput::ScreenContextNoticed

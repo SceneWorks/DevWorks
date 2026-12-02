@@ -19,14 +19,14 @@ use devworks_core::protocol::{AssignmentId, Id, ProjectId};
 use devworks_core::services::artifacts::ArtifactService;
 use devworks_core::services::effect::{EffectOutcome, JournaledEffect};
 use devworks_core::services::evals::comparison::{
-    self, CaseOrigin, ComparisonCohorts, NativeTrialPair, RubricSelection, WorkSource,
+    self, CaseOrigin, ComparisonCohorts, NativeTrialPair, RubricSelection,
 };
 use devworks_core::services::evals::{
     EvalService,
     managed_profile::assignment::FrozenAssignment,
     rubric,
     runs::{self, Run, Selection, Terminal},
-    trial::{BuildArm, TrialReceipt, load_step},
+    trial::{BuildArm, TrialReceipt},
 };
 use devworks_core::services::router::InferenceRouter;
 use devworks_core::services::usage::host::AttemptCustody;
@@ -310,9 +310,12 @@ impl Worker {
                     return Err(StorageError::Cancelled);
                 }
                 quality.record(&receipt, end);
-                let outputs = self
-                    .outputs(&run.plan.request.project_id, &[&receipt])
-                    .await?;
+                let outputs = super::rubric::trial_outputs(
+                    &self.store,
+                    &run.plan.request.project_id,
+                    &[&receipt],
+                )
+                .await?;
                 let _ = self
                     .judge(
                         run,
@@ -495,7 +498,9 @@ impl Worker {
                 }
                 quality.record(&candidate, end);
                 settings.get_or_insert(baseline.settings.clone());
-                let outputs = self.outputs(project, &[&baseline, &candidate]).await?;
+                let outputs =
+                    super::rubric::trial_outputs(&self.store, project, &[&baseline, &candidate])
+                        .await?;
                 let managed_judges = if managed.is_some()
                     && !outputs.is_empty()
                     && !prepared.rubrics.is_empty()
@@ -562,6 +567,7 @@ impl Worker {
         let frozen = FrozenMeasurement {
             suite: prepared.suite,
             cases,
+            rubrics: prepared.rubrics,
         };
         selections.retain(|selection| {
             frozen.suite.metrics.iter().any(|metric| {
@@ -696,49 +702,6 @@ impl Worker {
         .map_err(|_| unavailable("suite input preparation task failed"))?
     }
 
-    async fn outputs(
-        &self,
-        project: &ProjectId,
-        receipts: &[&TrialReceipt],
-    ) -> Result<Vec<rubric::Output>, StorageError> {
-        let project = project.clone();
-        let receipts: Vec<_> = receipts.iter().map(|r| (*r).clone()).collect();
-        store::read(&self.store, move |read| {
-            let mut outputs = Vec::new();
-            let paired = receipts.len() == 2;
-            for (index, receipt) in receipts.into_iter().enumerate() {
-                if receipt.unavailable.is_some() || !receipt.isolation_verified {
-                    return Ok(Vec::new());
-                }
-                let mut text = None;
-                for step in receipt.steps.iter().rev() {
-                    if let Some(evidence) = load_step(read.evals(), &project, &receipt.id, step)?
-                        && let Some(value) = evidence.visible_output()
-                    {
-                        text = Some((step.clone(), value.to_owned()));
-                        break;
-                    }
-                }
-                let Some((step, text)) = text else {
-                    return Ok(Vec::new());
-                };
-                outputs.push(rubric::Output {
-                    id: receipt.id.clone(),
-                    source: Some(rubric::OutputSource::Trial {
-                        run: receipt.id,
-                        step,
-                    }),
-                    arm: paired.then(|| if index == 0 { "baseline" } else { "candidate" }.into()),
-                    revision: Some(receipt.subject_revision.revision.get().to_string()),
-                    subject_digest: Some(receipt.subject_revision.content),
-                    text,
-                });
-            }
-            Ok(outputs)
-        })
-        .await
-    }
-
     #[allow(
         clippy::too_many_arguments,
         reason = "A judge uses the same run, authority, budget and cancellation"
@@ -760,49 +723,25 @@ impl Worker {
         let mut selections = Vec::new();
         for rubric in rubrics {
             self.check_next(custody, cancel).await?;
-            let output_ids: Vec<_> = outputs.iter().map(|o| &o.id).collect();
-            let id = identity("suite-rubric", &json!([run.id, rubric.id, output_ids]))?;
             let proposal = match &run.trigger {
                 EvalSuiteRunTrigger::Proposal { proposal_id, .. } => Some(proposal_id.clone()),
                 _ => None,
             };
-            let manifest = judges
-                .begin(
-                    ctx,
-                    rubric::Run {
-                        id: id.clone(),
-                        project: run.plan.request.project_id.clone(),
-                        suite_run: run.id.clone(),
-                        proposal,
-                        rubric: rubric.clone(),
-                        population: "Frozen suite trials".into(),
-                        population_size: 1,
-                        sample: vec![rubric::Instance {
-                            id: id.clone(),
-                            source_blind: true,
-                            outputs: outputs.clone(),
-                        }],
-                    },
-                )
-                .await?;
+            let (judging_run, evidence) = super::rubric::trial_rubric(
+                &run.id,
+                &run.plan.request.project_id,
+                proposal,
+                rubric,
+                &outputs,
+            )?;
+            let id = judging_run.id.clone();
+            let manifest = judges.begin(ctx, judging_run).await?;
             end.rubric_run_ids.push(id.clone());
             for vote in 0..manifest.run.rubric.judge.votes {
                 self.check_next(custody, cancel).await?;
                 judges.vote(ctx, &id, 0, vote, cancel.clone()).await?;
             }
-            for output in &outputs {
-                selections.push(RubricSelection {
-                    source: WorkSource::NativeTrial {
-                        project_id: run.plan.request.project_id.clone(),
-                        run_id: output.id.clone(),
-                    },
-                    metric_id: rubric.id.clone(),
-                    project_id: run.plan.request.project_id.clone(),
-                    rubric_run: id.clone(),
-                    sample_index: 0,
-                    output_id: output.id.clone(),
-                });
-            }
+            selections.extend(evidence);
         }
         Ok(selections)
     }
@@ -1031,7 +970,7 @@ fn identity_for_managed_arm(run: &Run, case: &Case) -> Result<Id, StorageError> 
     identity("suite-managed-arm", &json!([run.id, case.path]))
 }
 
-fn identity(prefix: &str, payload: &serde_json::Value) -> Result<Id, StorageError> {
+pub(super) fn identity(prefix: &str, payload: &serde_json::Value) -> Result<Id, StorageError> {
     let digest =
         canonical_digest(payload).map_err(|_| unavailable("invalid suite evidence identity"))?;
     Id::new(format!("{prefix}-{digest}")).map_err(unavailable)
@@ -1125,31 +1064,14 @@ impl Custody {
         let Some(limit) = self.run.plan.request.limit_micro_usd else {
             return Ok(());
         };
-        let usage = runs::usage_summary(tx.usage(), &self.run.usage_session())?;
-        let balance = tx
-            .usage()
-            .attempt_balance(&attempt.attempt_id)?
-            .ok_or(StorageError::ScopeDenied)?;
-        let reservation =
-            devworks_core::services::usage::accounting::snapshot(attempt)?.reservation_micro_usd;
-        let missing_current =
-            devworks_core::services::usage::accounting::summary(&balance)?.unknown_components;
-        let prior_incomplete =
-            usage.monetary_incomplete_attempts.get() > i64::from(!balance.monetary_complete);
-        if reservation.is_none()
-            || !missing_current.is_empty()
-            || prior_incomplete
-            || usage.unknown_tail_attempts.get() > 0
-        {
+        let Some(spending) =
+            runs::covered_spending(tx.usage(), &self.run.usage_session(), attempt)?
+        else {
             self.uncovered.store(true, Ordering::SeqCst);
             self.paused.store(true, Ordering::SeqCst);
             return Err(StorageError::ScopeDenied);
-        }
-        if exceeds_limit(
-            usage.spent_micro_usd.get(),
-            usage.reserved_micro_usd.get(),
-            limit,
-        ) {
+        };
+        if exceeds_limit(spending.spent, spending.reserved, limit) {
             self.paused.store(true, Ordering::SeqCst);
             return Err(StorageError::ScopeDenied);
         }

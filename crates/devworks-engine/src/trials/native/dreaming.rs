@@ -1,7 +1,12 @@
 //! Run a prospective authoring comparison against the exact native proposal. Every turn
 //! receives the selected material as data. Trial tools never install the proposed draft.
 use super::*;
-use crate::trials::measurement::FrozenMeasurement;
+use crate::{
+    evals::rubric::{
+        DirectEvaluation, DirectJudgeApproval, DirectJudgingAdmission, DirectTrialRequest,
+    },
+    trials::measurement::FrozenMeasurement,
+};
 use devworks_core::{
     ports::storage::{ConfigScope, ReadOptions, read_snapshot},
     protocol::provider::ArtifactRef,
@@ -23,7 +28,7 @@ pub(super) struct Witness {
     material_digest: Digest,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DreamingComparison {
     pub project: ProjectId,
     pub proposal: Id,
@@ -34,6 +39,7 @@ pub struct DreamingComparison {
     pub max_pairs: u16,
     pub expected_preparation: String,
     pub max_tokens: u32,
+    pub judge_approval: Option<DirectJudgeApproval>,
 }
 
 impl NativeTrials {
@@ -164,7 +170,7 @@ impl NativeTrials {
         publisher: &InvocationContext,
         request: DreamingComparison,
         cancel: Cancellation,
-    ) -> Result<(), StorageError> {
+    ) -> Result<DirectEvaluation<()>, StorageError> {
         if publisher.root_id().is_some()
             || publisher.assignment_id().is_some()
             || publisher
@@ -220,8 +226,29 @@ impl NativeTrials {
                 "case count and repetitions exceed the selected maximum trial pairs",
             ));
         }
+        let grading = match runtime
+            .prepare_direct_judging(
+                ctx,
+                Some(&measurement),
+                DirectTrialRequest {
+                    proposal: &request.proposal,
+                    preparation: &source.preparation,
+                    model: &request.model,
+                    repetitions: request.repetitions,
+                    max_tokens: request.max_tokens,
+                    approval: request.judge_approval.as_ref(),
+                },
+            )
+            .await?
+        {
+            DirectJudgingAdmission::Ready(grading) => grading,
+            DirectJudgingAdmission::Estimate(estimate) => {
+                return Ok(DirectEvaluation::Estimate(estimate));
+            }
+        };
         let binding = measurement.suite.measurement.binding()?;
         let mut pairs = Vec::new();
+        let mut rubrics = Vec::new();
         let mut settings = None;
         for case in &measurement.cases {
             let mut arms = Vec::new();
@@ -275,6 +302,9 @@ impl NativeTrials {
                 let candidate = self
                     .execute_repetition(ctx, publisher, &arms[1], &case.frozen, n, cancel.clone())
                     .await?;
+                if let Some(grading) = &grading {
+                    rubrics.extend(grading.grade_pair([&baseline, &candidate], &cancel).await?);
+                }
                 settings.get_or_insert(baseline.settings);
                 pairs.push(NativeTrialPair {
                     case_id: case.id.clone(),
@@ -304,7 +334,7 @@ impl NativeTrials {
                 project,
                 definition,
                 pairs,
-                vec![],
+                rubrics,
                 move |tx, change, evidence| {
                     dreaming::require_trial_source(tx, &request.proposal, change)?;
                     let key = format!(
@@ -324,6 +354,7 @@ impl NativeTrials {
                     put(tx, &trial_project, &request.proposal, key, run_links)
                 },
             )
-            .await
+            .await?;
+        Ok(DirectEvaluation::Complete(()))
     }
 }

@@ -1,10 +1,13 @@
 //! Native update controls. The sidebar and Settings share the same observed update state.
-use crate::backend::{Client, Reply, Slot, TaskOutput};
+use crate::backend::{BuildEvaluationInput, Client, Reply, Slot, TaskOutput};
+use crate::evals_screen::DirectJudgeReview;
 use crate::frame::{self, Negotiate};
 use devworks_core::operations::{OperationInput, workspace};
 use devworks_core::ports::update::DownloadedUpdate;
+use devworks_core::protocol::Id;
 use devworks_core::protocol::records::UpdateChannel;
 use devworks_core::services::update::{Progress, UpdateStatus};
+use devworks_engine::evals::rubric::DirectEvaluation;
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -26,6 +29,7 @@ pub(super) struct Panel {
     confirm: Option<(DownloadedUpdate, serde_json::Value)>,
     rationale: String,
     evaluation_project: String,
+    evaluation_estimate: Option<DirectJudgeReview<(Id, BuildEvaluationInput)>>,
     model: String,
     suite: String,
     repetitions: Option<u16>,
@@ -121,12 +125,20 @@ impl Panel {
 
     pub fn apply(&mut self, slot: UpdateSlot, reply: Reply) -> bool {
         match reply {
+            Reply::Task(Ok(TaskOutput::BuildEvaluationEstimate(result))) => {
+                let (input, estimate) = *result;
+                self.evaluation_estimate = Some(DirectJudgeReview::new(input, estimate));
+                self.error = None;
+            }
             Reply::Task(Ok(TaskOutput::AppUpdateStatus(status)))
                 if matches!(
                     slot,
                     UpdateSlot::ReviewAppUpdate | UpdateSlot::EvaluateAppUpdate
                 ) =>
             {
+                if slot == UpdateSlot::EvaluateAppUpdate {
+                    self.evaluation_estimate = None;
+                }
                 self.confirm = status.current.zip(status.evaluation);
                 self.rationale.clear();
                 self.error = None;
@@ -152,6 +164,7 @@ impl Panel {
     pub fn window(&mut self, client: Option<&mut Client>, ctx: &egui::Context, version: &str) {
         if !self.open {
             self.confirm = None;
+            self.evaluation_estimate = None;
             return;
         }
         let mut client = client;
@@ -199,18 +212,40 @@ impl Panel {
                             ui.add(egui::DragValue::new(repetitions).range(1..=1000).prefix("Repetitions  "));
                             let max_output_tokens = self.output_tokens.get_or_insert(256);
                             ui.add(egui::DragValue::new(max_output_tokens).range(1..=4096).prefix("Output tokens  "));
-                            use devworks_core::protocol::{Id, ProjectId};
+                            use devworks_core::protocol::ProjectId;
                             let project = Id::new(self.evaluation_project.trim()).map(ProjectId);
                             let model = Id::new(self.model.trim());
                             let suite = (!self.suite.trim().is_empty()).then(|| Id::new(self.suite.trim())).transpose();
-                            if let (Ok(project), Ok(model), Ok(suite), Some(client)) = (project, model, suite, client.as_deref_mut())
-                                && ui.add_enabled(!client.is_pending(&Slot::Updates(UpdateSlot::EvaluateAppUpdate)), egui::Button::new("Run paired evaluation")).clicked() {
+
+                            if let (Ok(project), Ok(model), Ok(suite), Some(client)) = (project, model, suite, client.as_deref_mut()) {
                                 let proposal = update.proposal_id.clone();
-                                let epoch = client.control_epoch();
-                                let input = crate::backend::BuildEvaluationInput { project, model, suite, repetitions: *repetitions, max_output_tokens: *max_output_tokens };
-                                client.network_task(UpdateSlot::EvaluateAppUpdate.into(), "Evaluating the staged DevWorks build", move |backend|
-                                    backend.evaluate_app_update(&proposal, input, epoch)
-                                        .map(|status| TaskOutput::AppUpdateStatus(Box::new(status))));
+                                let mut input = BuildEvaluationInput {
+                                    project, model, suite, repetitions: *repetitions,
+                                    max_output_tokens: *max_output_tokens, judge_approval: None,
+                                };
+                                let review = self.evaluation_estimate.as_mut().filter(|review|
+                                    review.request.0 == proposal && review.request.1 == input);
+                                let mut label = "Run paired evaluation";
+                                if let Some(review) = review {
+                                    input.judge_approval = review.show(ui);
+                                    label = if input.judge_approval.is_some() {
+                                        "Confirm and run paired evaluation"
+                                    } else {
+                                        "Refresh paired evaluation estimate"
+                                    };
+                                }
+                                if ui.add_enabled(!client.is_pending(&Slot::Updates(UpdateSlot::EvaluateAppUpdate)), egui::Button::new(label)).clicked() {
+                                    let epoch = client.control_epoch();
+                                    client.network_task(UpdateSlot::EvaluateAppUpdate.into(), "Checking the staged DevWorks build evaluation", move |backend| {
+                                        match backend.evaluate_app_update(&proposal, input.clone(), epoch)? {
+                                            DirectEvaluation::Complete(status) => Ok(TaskOutput::AppUpdateStatus(Box::new(status))),
+                                            DirectEvaluation::Estimate(estimate) => {
+                                                input.judge_approval = None;
+                                                Ok(TaskOutput::BuildEvaluationEstimate(Box::new(((proposal, input), *estimate))))
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         });
                     }
