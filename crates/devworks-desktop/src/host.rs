@@ -291,8 +291,82 @@ impl std::fmt::Display for StartError {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub type AntigravityModelProbe = tokio::task::JoinHandle<
+    Result<
+        Vec<devworks_core::protocol::records::HostedAgentSelection>,
+        devworks_adapters::antigravity::RuntimeFault,
+    >,
+>;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct AntigravityInstallation {
+    host: Arc<crate::hosted_antigravity::NativeAntigravityHost>,
+    supervisor: Arc<std::sync::OnceLock<Arc<devworks_core::services::process::ProcessSupervisor>>>,
+    _profile_root: tempfile::TempDir,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn install_antigravity(
+    store: Arc<dyn ApplicationStore>,
+    data_root: PathBuf,
+    roots: devworks_core::authority::destructive::ProtectedRoots,
+) -> Result<AntigravityInstallation, devworks_adapters::antigravity::RuntimeFault> {
+    use crate::hosted_antigravity::{NativeAntigravityHost, NativeAntigravitySettings};
+    use devworks_adapters::antigravity::RuntimeFault;
+    use devworks_adapters::process::antigravity::PinnedAntigravity;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let home = std::env::var_os("HOME")
+        .and_then(|home| PathBuf::from(home).canonicalize().ok())
+        .ok_or(RuntimeFault::MissingExecutable)?;
+    let binary = home.join(".local").join("bin").join("agy");
+    if !binary.is_file() {
+        return Err(RuntimeFault::MissingExecutable);
+    }
+    let data_root = data_root
+        .canonicalize()
+        .map_err(|_| RuntimeFault::LaunchRefused)?;
+    let private = tempfile::Builder::new()
+        .prefix("hosted-antigravity-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(data_root)
+        .map_err(|_| RuntimeFault::LaunchRefused)?;
+    let pinned = PinnedAntigravity::stage(&binary, private.path())
+        .map_err(|_| RuntimeFault::UnsupportedConfinement)?;
+    let private_directory = |name| {
+        let path = private.path().join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map(|()| path)
+            .map_err(|_| RuntimeFault::LaunchRefused)
+    };
+    let profile = private_directory("profile")?;
+    let temp = private_directory("tmp")?;
+    let host = Arc::new(NativeAntigravityHost::new(
+        store,
+        NativeAntigravitySettings {
+            pinned: Arc::new(pinned),
+            profile,
+            account_home: home,
+            temp,
+            roots,
+            protected_branches: Vec::new(),
+            turn_limit: Duration::from_secs(30 * 60),
+        },
+    ));
+    Ok(AntigravityInstallation {
+        host,
+        supervisor: Arc::default(),
+        _profile_root: private,
+    })
+}
+
 /// The booted host: the runtime handle and the host-bound user identity.
 pub struct Host {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    antigravity: Result<AntigravityInstallation, devworks_adapters::antigravity::RuntimeFault>,
     signed_build_source: Option<Arc<crate::build_evaluation::SignedBuildSource>>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
@@ -519,6 +593,28 @@ async fn compose(
         .with_store(&*store),
     );
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let antigravity = {
+        let store = store.clone();
+        let data_root = config.data_root.clone();
+        let roots = protected_roots(config);
+        tokio::task::spawn_blocking(move || install_antigravity(store, data_root, roots))
+            .await
+            .unwrap_or(Err(
+                devworks_adapters::antigravity::RuntimeFault::LaunchRefused,
+            ))
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Ok(installation) = &antigravity {
+        runtime_config.hosted_agents = Some(Arc::new(
+            crate::hosted_antigravity::AntigravityConnector::from_boot(
+                store.clone(),
+                installation.supervisor.clone(),
+                installation.host.clone(),
+            ),
+        ));
+    }
+
     runtime_config.managed_worker =
         crate::build_evaluation::bundled_managed_worker(config.running_image.clone());
     runtime_config.managed_profiles = Some(Arc::new(
@@ -808,6 +904,11 @@ async fn compose(
     };
     // Recovery and every required consumer start here, before any request below is admitted.
     let runtime = Arc::new(boot(composition).await.map_err(StartError::Boot)?);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Ok(installation) = &antigravity {
+        let _ = installation.supervisor.set(runtime.processes().clone());
+    }
+
     runtime.attach_suite_managed_runtime();
     let web = runtime
         .web()
@@ -904,6 +1005,8 @@ async fn compose(
         &config.data_root,
     );
     Ok(Host {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        antigravity,
         signed_build_source,
         runtime,
         navigation,
@@ -1269,6 +1372,28 @@ pub struct DesktopBackend {
     host: Arc<Host>,
 }
 impl DesktopBackend {
+    /// Qualify the official runtime and model options for the user's selected worktree.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn antigravity_models_for_worktree(
+        &self,
+        project: devworks_core::protocol::ProjectId,
+        worktree: Id,
+    ) -> Result<AntigravityModelProbe, devworks_adapters::antigravity::RuntimeFault> {
+        let installation = self.host.antigravity.as_ref().map_err(Clone::clone)?;
+        let antigravity = installation.host.clone();
+        let supervisor = self.host.runtime.processes().clone();
+        let context = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(project), None, None);
+        Ok(self.host.async_runtime.spawn(async move {
+            antigravity
+                .discover_project(supervisor, &context, &worktree)
+                .await
+        }))
+    }
+
     fn archive_service(
         &self,
         received: ControlEpoch,
