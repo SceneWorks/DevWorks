@@ -3,6 +3,7 @@
 //! encrypted destination on a shared provider front end.
 
 use super::stdio::OwnedStdio;
+use crate::antigravity::SessionAuthority;
 use crate::browser::egress_proxy::EgressProxy;
 use devworks_core::kernel::egress::{AddressClass, classify};
 use devworks_core::ports::browser::{BrowserFault, ConnectPolicy, RunningProxy};
@@ -62,6 +63,7 @@ impl AntigravityEgress {
 pub struct ScopedAntigravityLaunch {
     stdio: OwnedStdio,
     worktree: PathBuf,
+    authority: Arc<dyn SessionAuthority>,
 }
 
 impl ScopedAntigravityLaunch {
@@ -73,15 +75,21 @@ impl ScopedAntigravityLaunch {
         )
     }
 
-    #[allow(dead_code)] // The ACP adapter takes this when its branch is integrated.
-    pub(crate) fn into_parts(self) -> (OwnedStdio, PathBuf) {
-        (self.stdio, self.worktree)
+    pub(crate) fn into_parts(self) -> (OwnedStdio, PathBuf, Arc<dyn SessionAuthority>) {
+        (self.stdio, self.worktree, self.authority)
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)] // Used by the ACP adapter's owned-process fixtures.
-    pub(crate) fn fixture(stdio: OwnedStdio, worktree: PathBuf) -> Self {
-        Self { stdio, worktree }
+    #[cfg(all(test, unix))]
+    pub(crate) fn fixture(
+        stdio: OwnedStdio,
+        worktree: PathBuf,
+        authority: Arc<dyn SessionAuthority>,
+    ) -> Self {
+        Self {
+            stdio,
+            worktree,
+            authority,
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use devworks_core::framing::MAX_FRAME_BYTES;
 use devworks_core::protocol::Id;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -317,10 +318,9 @@ async fn owned_stdio_reports_startup_crash_and_settles_on_close_and_host_shutdow
     let (events, mut receiver) = mpsc::channel(32);
     let scoped_open = |owner, options, authority: Arc<Authority>| {
         AntigravitySession::open(
-            ScopedAntigravityLaunch::fixture(owner, cwd.clone()),
+            ScopedAntigravityLaunch::fixture(owner, cwd.clone(), authority),
             options,
             events.clone(),
-            authority,
         )
     };
     let open = |owner| {
@@ -449,6 +449,45 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":%s}}\n' "$id" '{result}'
         .unwrap()
         .unwrap();
     assert!(matches!(result, Err(RuntimeFault::StaleScope)));
+    assert!(supervisor.owned().is_empty());
+
+    let mut backpressured = step("initialize", "", advertised());
+    let updates = r#"i=0
+while [ "$i" -lt 40 ]; do
+  printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed"}}}}'
+  i=$((i + 1))
+done"#;
+    backpressured.push_str(&step("session/new", updates, json!({"sessionId":"s"})));
+    let session = open(bind(&backpressured)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while receiver.len() != 32 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replay filled the consumer queue");
+    tokio::time::timeout(Duration::from_secs(2), session.close())
+        .await
+        .expect("close is independent of replay backpressure")
+        .unwrap();
+    assert!(supervisor.owned().is_empty());
+    while receiver.try_recv().is_ok() {}
+
+    let mut unowned_close = step("initialize", "", cap.clone());
+    unowned_close.push_str(&step("session/new", "", json!({"sessionId":"s"})));
+    unowned_close.push_str(
+        r#"read -r request || exit 2
+id=${request#*\"id\":\"}
+id=${id%%\"*}
+(sleep 0.15; printf '{"jsonrpc":"2.0","id":"%s","result":{}}\n' "$id"; sleep 60) &
+exit 19
+"#,
+    );
+    let session = open(launch(&unowned_close)).await.unwrap();
+    assert_eq!(
+        session.close().await,
+        Err(RuntimeFault::SessionClosureUnresolved)
+    );
     assert!(supervisor.owned().is_empty());
 
     script.push_str(&step("initialize", "", cap));

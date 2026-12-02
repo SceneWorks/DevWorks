@@ -1,6 +1,7 @@
 //! One worker owns and settles the native tree. A protocol future or a session
 //! can be dropped on an async executor without waiting for the stop bound.
-use super::{OwnedStdio, RuntimeFault, StopOutcome};
+use super::{RuntimeFault, StopOutcome};
+use crate::process::stdio::OwnedStdio;
 use std::sync::mpsc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};

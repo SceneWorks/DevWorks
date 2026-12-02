@@ -21,7 +21,6 @@ pub(super) enum Command {
     Mode(String, Reply<()>),
     Cancel(Reply<()>),
     Decide(String, Option<(Id, HumanAnswer)>, Reply<()>),
-    Close,
 }
 
 enum Pending {
@@ -81,33 +80,43 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
         mut self,
         mut monitor: Monitor,
         mut commands: mpsc::Receiver<Command>,
+        mut shutdown: watch::Receiver<bool>,
         replay: Vec<Value>,
     ) -> Result<(), RuntimeFault> {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut close_acknowledged = false;
         let operation = async {
-            for update in replay {
-                if !self.current() {
-                    return Err(RuntimeFault::StaleScope);
+            let mut closing = tokio::select! {
+                biased;
+                () = monitor.exited() => return Err(RuntimeFault::Disconnected),
+                _ = shutdown.wait_for(|stopping| *stopping) => true,
+                result = tokio::time::timeout(Duration::from_secs(5), self.replay(replay)) => {
+                    result.map_err(|_| RuntimeFault::EventDeliveryFailed)??;
+                    false
                 }
-                self.events.send_timeout(SessionEvent::Update(update), Duration::from_secs(5))
-                    .await.map_err(|_| RuntimeFault::EventDeliveryFailed)?;
-            }
-            let mut closing = false;
+            };
             loop {
                 if !self.current() {
                     return Err(RuntimeFault::StaleScope);
                 }
                 if closing && self.turn.is_none() && self.calls.is_empty() {
-                    close_acknowledged = self.close_wire().await?;
+                    close_acknowledged = monitor
+                        .while_running(self.close_wire(), RuntimeFault::SessionClosureUnresolved)
+                        .await?;
                     return Ok(());
                 }
                 tokio::select! {
                     () = monitor.exited() => return Err(RuntimeFault::Disconnected),
+                    _ = shutdown.wait_for(|stopping| *stopping), if !closing => {
+                        closing = true;
+                        if self.turn.is_some() {
+                            self.cancel_turn().await?;
+                        }
+                    }
                     _ = tick.tick() => self.check_deadlines().await?,
                     command = commands.recv(), if !closing => match command {
-                        None | Some(Command::Close) => {
+                        None => {
                             closing = true;
                             if self.turn.is_some() {
                                 self.cancel_turn().await?;
@@ -169,6 +178,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 .try_send(SessionEvent::DecisionCancelled(ticket));
         }
         result
+    }
+
+    async fn replay(&mut self, updates: Vec<Value>) -> Result<(), RuntimeFault> {
+        for update in updates {
+            let permit = self
+                .events
+                .reserve()
+                .await
+                .map_err(|_| RuntimeFault::EventDeliveryFailed)?;
+            if !self.current() {
+                return Err(RuntimeFault::StaleScope);
+            }
+            if self.info.borrow().personal_access == PersonalAccess::VerifiedPersonalCache
+                && !self.authority.has_verified_personal_cache(&self.generation)
+            {
+                return Err(RuntimeFault::PersonalAccountUnverified);
+            }
+            permit.send(SessionEvent::Update(update));
+        }
+        Ok(())
     }
 
     async fn check_deadlines(&mut self) -> Result<(), RuntimeFault> {
@@ -360,7 +389,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 self.wire.answer(&decision.rpc_id, result).await?;
                 let _ = reply.send(Ok(()));
             }
-            Command::Close => unreachable!("handled by owner"),
         }
         Ok(())
     }

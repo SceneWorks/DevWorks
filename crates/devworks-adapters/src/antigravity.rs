@@ -7,12 +7,10 @@ use self::driver::{Command, Driver};
 use self::monitor::Monitor;
 use self::wire::{Wire, response};
 use crate::process::antigravity::ScopedAntigravityLaunch;
-use crate::process::stdio::OwnedStdio;
 use devworks_core::protocol::Id;
 use devworks_core::services::process::StopOutcome;
 use serde_json::{Value, json};
 pub use session::*;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -136,31 +134,21 @@ pub struct TurnResult {
 
 pub struct AntigravitySession {
     commands: mpsc::Sender<Command>,
+    shutdown: watch::Sender<bool>,
     state: watch::Receiver<SessionInfo>,
     completion: watch::Receiver<Option<Result<(), RuntimeFault>>>,
     retained: Option<RetainedSession>,
 }
 
 impl AntigravitySession {
-    /// Only the native execution boundary can create a launch. Its worktree and
-    /// stdio already belong to the supervised, confined vendor process.
+    /// The native execution boundary binds the worktree and session authority
+    /// to the same supervised process before handing it to the ACP session.
     pub fn open(
         launch: ScopedAntigravityLaunch,
         open: SessionOpen,
         events: mpsc::Sender<SessionEvent>,
-        authority: Arc<dyn SessionAuthority>,
     ) -> impl Future<Output = Result<Self, RuntimeFault>> {
-        let (owner, worktree) = launch.into_parts();
-        Self::from_owned(owner, worktree, open, events, authority)
-    }
-
-    fn from_owned(
-        owner: OwnedStdio,
-        worktree: std::path::PathBuf,
-        open: SessionOpen,
-        events: mpsc::Sender<SessionEvent>,
-        authority: Arc<dyn SessionAuthority>,
-    ) -> impl Future<Output = Result<Self, RuntimeFault>> {
+        let (owner, worktree, authority) = launch.into_parts();
         // Transfer ownership synchronously: dropping an unpolled startup future
         // requests cleanup without running the native stop bound on its caller.
         let pipes = owner.pipes();
@@ -247,13 +235,15 @@ impl AntigravitySession {
             };
             let (info, state) = watch::channel(info);
             let (commands, requests) = mpsc::channel(32);
+            let (shutdown, stopping) = watch::channel(false);
             let (finished, completion) = watch::channel(None);
             let driver = Driver::new(wire, info, events, authority, generation);
             tokio::spawn(async move {
-                finished.send_replace(Some(driver.run(monitor, requests, updates).await));
+                finished.send_replace(Some(driver.run(monitor, requests, stopping, updates).await));
             });
             Ok(Self {
                 commands,
+                shutdown,
                 state,
                 completion,
                 retained,
@@ -330,7 +320,7 @@ impl AntigravitySession {
         terminal.as_ref().expect("terminal result").clone()
     }
     pub async fn close(self) -> Result<(), RuntimeFault> {
-        let _ = self.commands.send(Command::Close).await;
+        self.shutdown.send_replace(true);
         self.interrupted().await
     }
 }
