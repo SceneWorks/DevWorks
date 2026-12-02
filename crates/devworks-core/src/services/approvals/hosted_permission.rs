@@ -11,6 +11,7 @@ use crate::protocol::records::RevisionedRef;
 use crate::protocol::{ActorId, AssignmentId, Counter, Id, Revision, RootId, StoreId};
 use crate::services::kernel::{Failure, content, label};
 use crate::services::runs::{control_of, substrate::Admission};
+use crate::services::sessions::workspace_reply::CONSUMER;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -73,22 +74,43 @@ impl Turn {
         &self,
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Option<ChatDelivery>, StorageError> {
         let (Some((id, epoch)), Some(fence), Some(assignment_id), Some(root)) = (
             &self.activation,
             &self.assignment,
             ctx.assignment_id(),
             ctx.root_id(),
         ) else {
-            return if self.activation.is_none()
-                && self.assignment.is_none()
-                && ctx.assignment_id().is_none()
-                && ctx.root_id().is_none()
+            if self.activation.is_some()
+                || self.assignment.is_some()
+                || ctx.assignment_id().is_some()
+                || ctx.root_id().is_some()
             {
-                Ok(())
-            } else {
-                Err(StorageError::ScopeDenied)
-            };
+                return Err(StorageError::ScopeDenied);
+            }
+            // Stop commits to the queue first. A cooperative process notification can
+            // arrive later, so both human approval and native consumption check the
+            // durable claim in their own transaction.
+            let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+            let entry = tx
+                .queue()
+                .partition_head(CONSUMER, session.as_str())?
+                .ok_or(StorageError::ScopeDenied)?;
+            if entry.operation_id.as_ref().map(|op| &op.0) != Some(&self.id)
+                || entry.state != QueueState::Claimed
+                || entry.cancel_requested
+                || entry.claim_boot_id != tx.store().boot_id
+                || entry
+                    .lease_until_ms
+                    .is_none_or(|until| until <= tx.now_ms())
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            return Ok(Some(ChatDelivery {
+                id: entry.id,
+                generation: entry.generation,
+                cancellation_epoch: entry.cancellation_epoch,
+            }));
         };
         let control = control_of(tx.runs(), root)?;
         let activation = tx.runs().activation(id)?.ok_or(StorageError::ScopeDenied)?;
@@ -119,7 +141,7 @@ impl Turn {
         {
             return Err(StorageError::ScopeDenied);
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -172,6 +194,14 @@ impl Request {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ChatDelivery {
+    id: Id,
+    generation: i64,
+    cancellation_epoch: i64,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Fence {
     store: StoreId,
     restore_epoch: Counter,
@@ -179,6 +209,7 @@ struct Fence {
     root: Option<RootId>,
     assignment: Option<AssignmentId>,
     turn: Turn,
+    chat_delivery: Option<ChatDelivery>,
     session: Id,
     session_context_epoch: i64,
     boot: Id,
@@ -234,7 +265,7 @@ fn live_fence(
     {
         return Err(StorageError::ScopeDenied);
     }
-    turn.current(tx, ctx)?;
+    let chat_delivery = turn.current(tx, ctx)?;
     let process = tx
         .resources()
         .process(&request.process)?
@@ -287,6 +318,7 @@ fn live_fence(
         root: ctx.root_id().cloned(),
         assignment: ctx.assignment_id().cloned(),
         turn: turn.clone(),
+        chat_delivery,
         session: session_id.clone(),
         session_context_epoch: session.context_epoch,
         boot,

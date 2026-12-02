@@ -9,16 +9,18 @@ use devworks_core::context::{HostIngress, PrincipalKind};
 use devworks_core::gateway::Gateway;
 use devworks_core::ports::process::ProcessSpec;
 use devworks_core::ports::storage::{
-    ApprovalSource, ApprovalSourceFilter, ConfigScope, GitWorktreeLocation, NewPrincipalBinding,
-    ProcessPhase, StoredApproval, StoredGitWorktree, StoredRepository, StoredSession,
+    ApprovalSource, ApprovalSourceFilter, AttemptBinding, ClaimRequest, ConfigScope,
+    GitWorktreeLocation, NewEvent, NewOperation, NewPrincipalBinding, NewQueueEntry, ProcessPhase,
+    StoredApproval, StoredGitWorktree, StoredRepository, StoredSession,
 };
 use devworks_core::protocol::data::{GitOid, ObjectFormat};
-use devworks_core::protocol::{ActorId, Counter, Revision};
+use devworks_core::protocol::{ActorId, Counter, EventId, OperationId, OperationState, Revision};
 use devworks_core::services::UseCases;
 use devworks_core::services::approvals::ApprovalService;
 use devworks_core::services::process::OwnedProcess;
 use devworks_core::services::resources::ResourceService;
 use devworks_core::services::runs::ControlService;
+use devworks_core::services::sessions::workspace_reply::{CAPABILITY, CONSUMER};
 use devworks_core::settings::catalog::AgentRole;
 use devworks_test_support::{FixedClock, TempRoot, TestIds, seed};
 use serde_json::{Value, json};
@@ -51,6 +53,7 @@ enum Review {
     Cancel,
     WithdrawApproved,
     RevokeAuthority,
+    StopDelivery,
     ChangeWorktree,
 }
 
@@ -307,6 +310,64 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
             session_id,
             &HostedAgentSelection::ClaudeCode { model: id("haiku") },
         )?;
+        let operation = OperationId(turn.clone());
+        let intent = tx.operations().record_intent(NewOperation {
+            id: operation.clone(),
+            root_id: None,
+            assignment_id: None,
+            capability: CAPABILITY.into(),
+            schema_version: 1,
+            args_digest: "a".repeat(64),
+            payload: json!({}),
+        })?;
+        let event = EventId(id("fixture-reply-event"));
+        tx.history().append(NewEvent {
+            id: event.clone(),
+            actor: owner.principal().clone(),
+            project_id: Some(project_id.clone()),
+            root_id: None,
+            operation_id: Some(operation.clone()),
+            aggregate_kind: "Session".into(),
+            aggregate_id: session_id.as_str().into(),
+            aggregate_revision: 1,
+            kind: "WorkspaceReplyRequested".into(),
+            payload: json!({}),
+        })?;
+        let ready_at_ms = tx.now_ms();
+        tx.queue().enqueue(NewQueueEntry {
+            id: id("fixture-reply-delivery"),
+            consumer: CONSUMER.into(),
+            event_id: event,
+            root_id: None,
+            operation_id: Some(operation.clone()),
+            partition: Some(session_id.as_str().into()),
+            priority: 0,
+            ready_at_ms,
+            payload: json!({}),
+        })?;
+        assert_eq!(
+            tx.queue()
+                .claim_ready(&ClaimRequest {
+                    consumer: CONSUMER.into(),
+                    owner: id("fixture-queue-owner"),
+                    lease_ms: 60_000,
+                    limit: 1,
+                })?
+                .len(),
+            1
+        );
+        let attempt = tx.operations().begin_attempt(
+            &operation,
+            intent.revision,
+            AttemptBinding::default(),
+        )?;
+        tx.operations().transition(
+            &operation,
+            intent.revision + 1,
+            Some(&attempt.fence()),
+            OperationState::Dispatching,
+            None,
+        )?;
         tx.sessions().start_hosted_turn(session_id, &turn, &digest)
     })
     .unwrap();
@@ -516,6 +577,11 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
                 hosted_permission::withdraw(tx, &ctx, &turn, &request)?;
                 assert!(!hosted_permission::consume(tx, &ctx, &turn, &request)?);
             }
+            if matches!(review, Review::StopDelivery) {
+                let stopped = tx.queue().cancel(&id("fixture-reply-delivery"))?;
+                assert!(stopped.cancel_requested);
+                assert!(!hosted_permission::consume(tx, &ctx, &turn, &request)?);
+            }
             if matches!(review, Review::RevokeAuthority) {
                 service::revoke_principal(tx, &auth, ctx.principal(), 1).unwrap();
                 assert!(!hosted_permission::consume(tx, &ctx, &turn, &request)?);
@@ -596,6 +662,7 @@ fn rejection_withdrawal_and_revocation_deny_the_supervised_native_request() {
         Review::Reject,
         Review::WithdrawApproved,
         Review::RevokeAuthority,
+        Review::StopDelivery,
     ] {
         let (end, events) = interaction(review, false);
         assert!(
