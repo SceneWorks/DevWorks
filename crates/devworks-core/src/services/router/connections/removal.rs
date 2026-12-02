@@ -1,35 +1,11 @@
 //! Preview and verify the catalog deletion authorized by a connection removal.
+use super::health::discovery_identity;
 use super::*;
 use crate::protocol::records::ConnectionRemovalPreview;
 
 pub(super) struct RemovalPlan {
     pub preview: ConnectionRemovalPreview,
     pub models: Vec<(Id, i64)>,
-}
-
-/// Discovery generates its own IDs, with a positive suffix if the canonical ID was occupied.
-/// Manual writes through router.configure always append a global RouteModelConfigured event,
-/// including for a manually chosen discovery-shaped ID. Initial seeds use known fixed IDs.
-fn discovery_identity(model: &StoredRouteModel, connection: &StoredConnection) -> bool {
-    if model.endpoint_profile != connection.profile {
-        return false;
-    }
-    let canonical = discovered_model_id(
-        &connection.profile,
-        &connection.id,
-        &model.upstream_model_id,
-    );
-    model.id == canonical
-        || model
-            .id
-            .as_str()
-            .strip_prefix(canonical.as_str())
-            .and_then(|rest| rest.strip_prefix('_'))
-            .is_some_and(|suffix| {
-                suffix
-                    .parse::<u64>()
-                    .is_ok_and(|n| n > 0 && n.to_string() == suffix)
-            })
 }
 
 pub(super) fn plan(

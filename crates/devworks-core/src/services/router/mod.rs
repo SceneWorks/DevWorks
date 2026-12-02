@@ -544,7 +544,16 @@ impl Facts {
         let tier = matches!(intent, RouteIntent::Tier { .. });
         for slot in self.pool(intent) {
             let family = Self::family_slot(&slot, tier);
-            let targets = family.map(|f| latest::scoped_targets(f, &self.models, connections));
+            let targets = family.map(|family| {
+                if tier {
+                    latest::scoped_versions(family, &self.models, connections)
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                } else {
+                    latest::scoped_targets(family, &self.models, connections)
+                }
+            });
             let undiscovered = targets.as_ref().is_some_and(Vec::is_empty);
             let ids = match (family, targets) {
                 (Some(_), Some(targets)) if !targets.is_empty() => targets
@@ -575,43 +584,41 @@ impl Facts {
                 }
                 _ => vec![(slot, None)],
             };
-            let mut assessed: Vec<Assessed> = ids
-                .into_iter()
-                .map(|(id, target_connection)| {
-                    // A globally configured model may be latest only on one connection.
-                    // A preference would permit fallback and lose that identity constraint.
-                    let scope: Option<Vec<_>> = target_connection.as_ref().map(|target| {
-                        connections
-                            .iter()
-                            .filter(|c| &c.id == target)
-                            .cloned()
-                            .collect()
-                    });
-                    let conn = target_connection
-                        .as_ref()
-                        .or_else(|| preferred.filter(|(m, _)| *m == &id).map(|(_, c)| c));
-                    let mut a = select::assess(
-                        &id,
-                        self.models.get(id.as_str()),
-                        scope.as_deref().unwrap_or(connections),
-                        &self.cooling,
-                        need,
-                        conn,
-                    );
-                    if undiscovered && a.eligible() {
-                        a.connection = None;
-                        a.blocks.push(select::Block::NotDiscovered);
-                    }
-                    a
-                })
-                .collect();
+            let mut assessed = Vec::new();
             // Each configured family is one round-robin slot, regardless of how many
             // connections expose it. Scope ordering is stable, and only eligible scopes
             // compete. Preserve every reason when no scope is usable.
-            if family.is_some()
-                && let Some(at) = assessed.iter().position(Assessed::eligible)
-            {
-                assessed = vec![assessed.remove(at)];
+            for (id, target_connection) in ids {
+                // A family version belongs to the exact scope that listed it.
+                let scope = match target_connection.as_ref() {
+                    Some(target) => connections
+                        .iter()
+                        .find(|c| &c.id == target)
+                        .map(std::slice::from_ref)
+                        .unwrap_or_default(),
+                    None => connections,
+                };
+                let conn = target_connection
+                    .as_ref()
+                    .or_else(|| preferred.filter(|(m, _)| *m == &id).map(|(_, c)| c));
+                let mut candidate = select::assess(
+                    &id,
+                    self.models.get(id.as_str()),
+                    scope,
+                    &self.cooling,
+                    need,
+                    conn,
+                );
+                if undiscovered && candidate.eligible() {
+                    candidate.connection = None;
+                    candidate.blocks.push(select::Block::NotDiscovered);
+                }
+                if family.is_some() && candidate.eligible() {
+                    assessed.clear();
+                    assessed.push(candidate);
+                    break;
+                }
+                assessed.push(candidate);
             }
             for a in assessed {
                 if !out.iter().any(|old: &Assessed| {
