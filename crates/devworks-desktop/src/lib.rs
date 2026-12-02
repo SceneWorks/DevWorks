@@ -64,6 +64,7 @@ pub mod graph_screen;
 pub mod help_ops;
 pub mod help_screen;
 pub mod host;
+pub mod hosted_claude;
 pub mod indexing_ops;
 pub mod indexing_screen;
 pub mod instructions_ops;
