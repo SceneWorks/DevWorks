@@ -290,8 +290,13 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
 
     h.state_mut().select_project(Some(other.0.as_str().into()));
     settle(&mut h);
-    assert!(!has_text(&h, "Project Chat"));
+    assert!(has_text(&h, "Project Chat"));
     assert!(!has_text(&h, HOSTED_COMPOSER_LABEL));
+    h.get_by_role_and_label(Role::Button, "Project Chat")
+        .click_accesskit();
+    h.step();
+    assert!(!has_text(&h, "New Claude Code chat"));
+    assert!(!has_text(&h, "Claude Code · chat-fixture"));
     drop(h);
     drop(backend);
     engine.shutdown();
