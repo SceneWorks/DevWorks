@@ -2273,6 +2273,7 @@ impl Backend for DesktopBackend {
                 return Err("Preparing Antigravity Chat requires direct desktop input.".into());
             }
             let probe = self
+                .host
                 .antigravity_models_for_worktree(project, worktree)
                 .map_err(|fault| fault.guidance().to_owned())?;
             self.host
