@@ -68,7 +68,11 @@ DEVWORKS_TEST_CLAUDE_BINARY="$(command -v claude)" cargo test -p devworks-adapte
 
 Native DevWorks tests open a scoped project Chat, persist two replies, reuse the native session on the second turn and reject duplicate dispatch. An Auto coordinator delegates the whole work item via its existing tool and resumes when the child returns its evidence. A separate case verifies that an uncertain result holds later prompts for reconciliation. These tests use a controlled hosted connector.
 
-Desktop connector fixtures use a supervised local subprocess and the real SQLite store to exercise streamed output, usage, exact human audit matching, proposal withdrawal, and verified or unresolved stop. The native desktop composition has no production Claude host enabled. The direct Claude subscription option continues to use its existing route.
+The headless desktop test uses the standard project Chat controls to select an offered model, display streamed text and saved history, stop a specific turn and resume. It also exercises a late update after Stop, a failed history read and retry, and a project switch with unavailable state. Its connector does not contact Claude.
+
+Desktop connector fixtures use a supervised local subprocess, the native approval gateway and SQLite to exercise streamed output, usage, one exact human decision, proposal withdrawal, and verified or unresolved stop. The fixture commits Stop before delivering the in-memory signal and verifies that a prior approval can no longer be used. The normal Auto assignment test enables the project setting through trusted native ingress. The same setting save is refused through generic ingress and when desktop control is held or unknown.
+
+The native desktop composition enables the hosted route only after the live native host is qualified. The direct Claude subscription option continues to use its existing route.
 
 ## Outstanding acceptance
 
