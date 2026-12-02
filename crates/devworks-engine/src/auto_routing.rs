@@ -129,53 +129,57 @@ pub(crate) async fn assign(
     cancel: &Cancellation,
     capacity: Option<&mut EffectCapacity<'_>>,
 ) -> Result<(), TurnError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?.clone();
     check_cancel(cancel)?;
 
-    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-        auxiliary::ownership(read, &engine.store().info(), ctx)
-            .map_err(|_| StorageError::ScopeDenied)
-            .map(|_| ())
-    })?;
-    let material = classifier_material(engine.store().as_ref(), ctx, material)?;
-    let source = capture_source(
-        engine.store().as_ref(),
-        engine.artifacts(),
-        ctx,
-        origin,
-        material,
-        cancel,
-    )?;
-    let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-        read.router()
-            .auto_route(session)?
-            .ok_or(StorageError::ScopeDenied)
-    })?;
-    if record.decision.is_some() {
+    let (source, bytes) = {
+        let (engine, ctx, cancel) = (engine.clone(), ctx.clone(), cancel.clone());
+        crate::store::blocking(move || {
+            read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+                auxiliary::ownership(read, &engine.store().info(), &ctx)
+                    .map_err(|_| StorageError::ScopeDenied)
+                    .map(|_| ())
+            })?;
+            let material = classifier_material(engine.store().as_ref(), &ctx, material)?;
+            let source = capture_source(
+                engine.store().as_ref(),
+                engine.artifacts(),
+                &ctx,
+                origin,
+                material,
+                &cancel,
+            )?;
+            let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+                read.router()
+                    .auto_route(&session)?
+                    .ok_or(StorageError::ScopeDenied)
+            })?;
+            if record.decision.is_some() {
+                return Ok::<_, StorageError>((source, None));
+            }
+            let (bytes, _) = engine
+                .artifacts()
+                .read_exact(
+                    engine.store().as_ref(),
+                    &ctx,
+                    &source.material,
+                    8 * 1024 * 1024,
+                )
+                .map_err(|_| StorageError::ScopeDenied)?;
+            Ok((source, Some(bytes)))
+        })
+        .await?
+    };
+    let Some(bytes) = bytes else {
         return check_cancel(cancel);
-    }
-    let (bytes, _) = engine
-        .artifacts()
-        .read_exact(
-            engine.store().as_ref(),
-            ctx,
-            &source.material,
-            8 * 1024 * 1024,
-        )
-        .map_err(|_| StorageError::ScopeDenied)?;
+    };
     let material: ProviderContext = serde_json::from_slice(&bytes).map_err(invalid)?;
     let (text, media) = material_for_decision(&material)?;
 
     if let Some(classification) =
         classify_systemone(engine, ctx, &source, &text, &media, cancel, capacity).await?
     {
-        return commit_assignment(
-            engine.store().as_ref(),
-            ctx,
-            &source,
-            classification,
-            cancel,
-        );
+        return commit_assignment(engine.store(), ctx, &source, classification, cancel).await;
     }
     let router = engine
         .inference_router
@@ -328,7 +332,7 @@ pub(crate) async fn assign_low(
                 .await?
             {
                 LowResult::Assigned(classification) => {
-                    return commit_assignment(store.as_ref(), ctx, source, classification, cancel);
+                    return commit_assignment(store, ctx, source, classification, cancel).await;
                 }
                 LowResult::Cooling(until) if candidate.ordinal == 0 => {
                     cooling.insert(candidate.model_id, until);
@@ -337,12 +341,15 @@ pub(crate) async fn assign_low(
             }
         }
     }
-    if read_snapshot(store.as_ref(), &ReadOptions::default(), |read| {
+    let session = session.clone();
+    if crate::store::read(store, move |read| {
         Ok(read
             .router()
-            .auto_route(session)?
+            .auto_route(&session)?
             .is_some_and(|record| record.decision.is_some()))
-    })? {
+    })
+    .await?
+    {
         return check_cancel(cancel);
     }
     Err(failure(
@@ -739,17 +746,18 @@ pub(crate) fn assignment(
     }
 }
 
-pub(crate) fn commit_assignment(
-    store: &dyn ApplicationStore,
+async fn commit_assignment(
+    store: &Arc<dyn ApplicationStore>,
     ctx: &InvocationContext,
     source: &Source,
     decision: Assignment,
     cancel: &Cancellation,
 ) -> Result<(), TurnError> {
     let (ctx, source, cancelling) = (ctx.clone(), source.clone(), cancel.clone());
-    run_write(store, WriteOptions::observed(), move |tx| {
+    crate::store::write(store, WriteOptions::observed(), move |tx| {
         commit_assignment_in(tx, &ctx, &source, &decision, &cancelling)
-    })?;
+    })
+    .await?;
     // Cancellation after the decision commits must still stop the generation of this request.
     check_cancel(cancel)
 }
