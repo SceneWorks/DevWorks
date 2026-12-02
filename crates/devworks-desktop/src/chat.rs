@@ -17,6 +17,7 @@ use crate::routing::{self, Routing, Selection};
 use crate::theme;
 use crate::virtual_list::{self, Blocks, Scrolls};
 use crate::widgets::{self, Tone, ViewState, chip};
+use devworks_core::ports::storage::SessionPosition;
 use devworks_core::protocol::helpers::WATCHER_NOTICE_MEDIA_TYPE;
 use devworks_core::protocol::provider::{
     ArtifactRef, TranscriptBody, TranscriptEntry, TranscriptPage, UserContent,

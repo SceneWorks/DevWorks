@@ -82,7 +82,16 @@ impl HostedAgentConnector for ChatScript {
                     let _ = stop.wait_for(|requested| *requested).await;
                     HostedTurnEnd::Interrupted("Stopped".into())
                 }
-                _ => HostedTurnEnd::Completed("Saved resumed reply".into()),
+                3 => HostedTurnEnd::Completed("Saved resumed reply".into()),
+                4 => {
+                    turn.events
+                        .record(HostedEvent::TextDelta("Uncertain fourth reply".into()))
+                        .await
+                        .unwrap();
+                    let _ = stop.wait_for(|requested| *requested).await;
+                    HostedTurnEnd::Unresolved("Process settlement could not be verified.".into())
+                }
+                _ => panic!("a held chat admitted an extra prompt"),
             }
         })
     }
@@ -234,6 +243,27 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
         );
     }
 
+    wait_for(&mut h, "the idle resumed conversation", |h| {
+        !h.get_by_role_and_label(Role::TextInput, HOSTED_COMPOSER_LABEL)
+            .accesskit_node()
+            .is_disabled()
+    });
+    send(&mut h, "request a stop with an uncertain outcome");
+    wait_for(&mut h, "the fourth partial reply", |h| {
+        has_text(h, "Uncertain fourth reply") && has_text(h, "Stop reply")
+    });
+    h.get_by_role_and_label(Role::Button, "Stop reply")
+        .click_accesskit();
+    wait_for(&mut h, "a visible hold", |h| {
+        has_text(h, "The Claude Code reply needs reconciliation")
+    });
+    assert!(
+        h.get_by_role_and_label(Role::Button, SEND_LABEL)
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert_eq!(script.calls.lock().unwrap().len(), 4);
+
     h.state_mut().select_project(Some(other.0.as_str().into()));
     settle(&mut h);
     assert!(!has_text(&h, "Project Chat"));
@@ -260,11 +290,19 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
         .click_accesskit();
     wait_for(
         &mut h,
-        "the saved chat and unavailable model after restart",
+        "the saved chat and unreconciled stop after restart",
         |h| {
             has_text(h, "Saved resumed reply")
-                && has_text(h, "This Claude Code model is unavailable for this project.")
+                && has_text(h, "The Claude Code reply needs reconciliation")
         },
+    );
+    assert!(
+        !engine
+            .backend()
+            .hosted_chat_state(&session)
+            .unwrap()
+            .unwrap()
+            .available
     );
     assert_eq!(h.state().chat.selected_session().unwrap().id, session);
     assert!(!has_text(&h, ROUTE_LABEL));
