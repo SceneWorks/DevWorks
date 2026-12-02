@@ -529,7 +529,9 @@ impl RouterRepository for Unit<'_> {
                 current.revision,
             ));
         }
-        db(self.conn.execute("DELETE FROM router_models WHERE id=?1", [id.as_str()]))?;
+        db(self
+            .conn
+            .execute("DELETE FROM router_models WHERE id=?1", [id.as_str()]))?;
         self.clear_cooldown(id)?;
         Ok(())
     }

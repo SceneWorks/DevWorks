@@ -320,7 +320,11 @@ pub trait RouterRepository: RouterRead + super::EmbeddingRepository {
         expected_revision: Option<i64>,
     ) -> Result<StoredRouteModel, StorageError>;
     /// Removes one catalog row and its live cooldown at the reviewed revision.
-    fn delete_route_model(&mut self, model: &Id, expected_revision: i64) -> Result<(), StorageError>;
+    fn delete_route_model(
+        &mut self,
+        model: &Id,
+        expected_revision: i64,
+    ) -> Result<(), StorageError>;
     /// Takes one round-robin turn of `tier` whose cursor is at `expected`, returning the new
     /// value; a cursor that moved is [`StorageError::RevisionConflict`].
     fn advance_tier_cursor(&mut self, tier: &str, expected: i64) -> Result<i64, StorageError>;

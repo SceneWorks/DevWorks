@@ -16986,6 +16986,32 @@
         {
           "additionalProperties": false,
           "properties": {
+            "bindingDigest": {
+              "$ref": "#/$defs/Digest"
+            },
+            "connectionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "$ref": "#/$defs/Revision"
+            },
+            "kind": {
+              "const": "RemoveConnectionWithDiscoveredModels",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "connectionId",
+            "expectedRevision",
+            "bindingDigest"
+          ],
+          "type": "object",
+          "x-since": 5
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "accepted": {
               "type": "boolean"
             },

@@ -869,8 +869,9 @@ impl ConnectionService {
             value: page.try_into_page(|c| {
                 let mut record = self.record(c, &live, restore, now, human)?;
                 if let Some((tiers, decisions)) = &removal_inputs {
-                    record.removal_preview =
-                        Some(removal::plan(snapshot.router(), c, restore, tiers, decisions)?.preview);
+                    record.removal_preview = Some(
+                        removal::plan(snapshot.router(), c, restore, tiers, decisions)?.preview,
+                    );
                 }
                 Ok::<_, StorageError>(record)
             })?,

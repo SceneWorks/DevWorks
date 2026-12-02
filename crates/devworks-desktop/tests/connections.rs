@@ -273,7 +273,8 @@ fn connection_removal_confirms_the_discovered_count_and_cancels_without_a_comman
         "discoveredModelCount": "11", "protectedModelCount": "0", "bindingDigest": "d".repeat(64)
     });
     let mut h = panel(vec![record(reviewed)], None);
-    h.get_by_role_and_label(Role::Button, "Remove connection").click();
+    h.get_by_role_and_label(Role::Button, "Remove connection")
+        .click();
     h.run();
     assert!(h.state().actions.is_empty());
     h.get_by_label("11 discovered models are still bound to this connection. Removing this connection will remove those models. Are you sure?");
@@ -282,7 +283,8 @@ fn connection_removal_confirms_the_discovered_count_and_cancels_without_a_comman
     assert!(h.state().actions.is_empty());
     assert!(!button(&h, "Remove connection and models"));
 
-    h.get_by_role_and_label(Role::Button, "Remove connection").click();
+    h.get_by_role_and_label(Role::Button, "Remove connection")
+        .click();
     h.run();
     let sent = press(&mut h, "Remove connection and models");
     assert_eq!(sent["kind"], "RemoveConnectionWithDiscoveredModels");
