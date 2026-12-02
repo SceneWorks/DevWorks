@@ -597,9 +597,11 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
         "Inspect the linked file",
         &[foreign.artifact],
     );
+    let invalid_result = ops::appended(backend.command("sessions.append_message", &invalid));
     assert!(
-        matches!(ops::appended(backend.command("sessions.append_message", &invalid)),
-        Err(ops::Failure::Refused(fault)) if fault.code == devworks_core::protocol::DomainErrorCode::PermissionDenied)
+        matches!(&invalid_result, Err(ops::Failure::Refused(fault))
+            if fault.code == devworks_core::protocol::DomainErrorCode::PermissionDenied),
+        "cross-project attachment admission returned {invalid_result:?}"
     );
     let image_bytes = b"image fixture bytes";
     let image_path = root.file("unsupported.png", image_bytes);
@@ -626,9 +628,12 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
         "Inspect the image",
         &[image.artifact],
     );
+    let unsupported_result =
+        ops::appended(backend.command("sessions.append_message", &unsupported));
     assert!(
-        matches!(ops::appended(backend.command("sessions.append_message", &unsupported)),
-        Err(ops::Failure::Refused(fault)) if fault.code == devworks_core::protocol::DomainErrorCode::UnsupportedCapability)
+        matches!(&unsupported_result, Err(ops::Failure::Refused(fault))
+            if fault.code == devworks_core::protocol::DomainErrorCode::UnsupportedCapability),
+        "unadvertised image admission returned {unsupported_result:?}"
     );
     let scheduled = ops::append_message(
         backend.as_ref(),
@@ -637,9 +642,11 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
         "/schedule later",
         &[],
     );
+    let scheduled_result = ops::appended(backend.command("sessions.append_message", &scheduled));
     assert!(
-        matches!(ops::appended(backend.command("sessions.append_message", &scheduled)),
-        Err(ops::Failure::Refused(fault)) if fault.code == devworks_core::protocol::DomainErrorCode::UnsupportedCapability)
+        matches!(&scheduled_result, Err(ops::Failure::Refused(fault))
+            if fault.code == devworks_core::protocol::DomainErrorCode::UnsupportedCapability),
+        "background command admission returned {scheduled_result:?}"
     );
     assert!(connector.received.lock().unwrap().is_empty());
     h.get_by_role_and_label(Role::Button, ATTACH_LABEL)

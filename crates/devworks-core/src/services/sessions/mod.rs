@@ -771,7 +771,12 @@ impl SessionService {
                     .artifact(&reference.artifact_id)?
                     .is_some_and(|artifact| artifact.scope.project() == Some(project))
                 {
-                    return Err(StorageError::ScopeDenied.into());
+                    return Err(Refusal::new(
+                        DomainErrorCode::PermissionDenied,
+                        "hosted_chat_attachment_scope",
+                        None,
+                    )
+                    .into());
                 }
             }
             if tx.sessions().latest_hosted_turn(&session.id)?
