@@ -82,29 +82,28 @@ async fn edit(
         assert!(!target.exists());
         return;
     }
-    let kind = match scenario {
-        Scenario::Approve => "allow_once",
-        Scenario::Deny => "reject_once",
-        Scenario::Stop => unreachable!(),
-    };
-    let option_id = request.params["options"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|option| option["kind"] == kind)
-        .unwrap()["optionId"]
-        .as_str()
-        .unwrap()
-        .into();
-    *authority.approval.lock().unwrap() = Some(request.ticket.clone());
-    session
-        .decide(
-            request.ticket,
-            Id::new("exercise-one-time-decision").unwrap(),
-            HumanAnswer::Permission { option_id },
-        )
-        .await
-        .unwrap();
+    if matches!(scenario, Scenario::Deny) {
+        session.reject(request.ticket).await.unwrap();
+    } else {
+        let option_id = request.params["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["kind"] == "allow_once")
+            .unwrap()["optionId"]
+            .as_str()
+            .unwrap()
+            .into();
+        *authority.approval.lock().unwrap() = Some(request.ticket.clone());
+        session
+            .decide(
+                request.ticket,
+                Id::new("exercise-one-time-decision").unwrap(),
+                HumanAnswer::Permission { option_id },
+            )
+            .await
+            .unwrap();
+    }
     // Drain progress until the turn terminates. Refuse any unexpected extra tool.
     let result = loop {
         tokio::select! {
