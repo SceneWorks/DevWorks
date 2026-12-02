@@ -294,6 +294,28 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     let _ = reply.send(Err(RuntimeFault::InvalidInput));
                     return Ok(());
                 }
+                let advertised =
+                    {
+                        use devworks_core::services::sessions::hosted::chat_slash_command;
+                        let text = content
+                            .iter()
+                            .find(|block| block["type"] == "text")
+                            .and_then(|block| block["text"].as_str())
+                            .unwrap_or_default();
+                        match chat_slash_command(text) {
+                            Ok(None) => true,
+                            Ok(Some(command)) => {
+                                self.info.borrow().hosted_commands.as_ref().is_some_and(
+                                    |commands| commands.iter().any(|offered| offered == command),
+                                )
+                            }
+                            Ok(Some(_)) | Err(_) => false,
+                        }
+                    };
+                if !advertised {
+                    let _ = reply.send(Err(RuntimeFault::CommandUnavailable));
+                    return Ok(());
+                }
                 let session_id = self.session_id();
                 let funding_fault = match self
                     .authority
@@ -557,7 +579,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 let kind = update["sessionUpdate"]
                     .as_str()
                     .ok_or(RuntimeFault::InvalidFrame)?;
-                if matches!(kind, "config_option_update" | "current_mode_update") {
+                if matches!(
+                    kind,
+                    "config_option_update" | "current_mode_update" | "available_commands_update"
+                ) {
                     let mut info = self.info.borrow().clone();
                     info.apply_update(update)?;
                     self.info.send_replace(info);

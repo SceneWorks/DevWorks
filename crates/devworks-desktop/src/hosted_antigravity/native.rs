@@ -26,6 +26,7 @@ pub struct NativeAntigravityHost {
 struct ProjectOffer {
     worktree: StoredGitWorktree,
     models: Vec<HostedAgentSelection>,
+    commands: Vec<String>,
 }
 
 impl NativeAntigravityHost {
@@ -82,12 +83,17 @@ impl NativeAntigravityHost {
         let result = match opened {
             Ok(session) => {
                 let result = discover_models(&session, &tree).await;
-                session.close().await.and(result)
+                let commands = hosted_session_commands(&session).await;
+                session
+                    .close()
+                    .await
+                    .and(result)
+                    .map(|models| (models, commands))
             }
             Err(fault) => Err(fault),
         };
         feed_task.abort();
-        let models = result?;
+        let (models, commands) = result?;
         if !same_checkout(&tree, &self.read_tree(project, worktree)?) {
             return Err(RuntimeFault::StaleScope);
         }
@@ -96,6 +102,7 @@ impl NativeAntigravityHost {
             ProjectOffer {
                 worktree: tree,
                 models: models.clone(),
+                commands,
             },
         );
         Ok(models)
@@ -134,6 +141,12 @@ impl HostedAgentCatalog for NativeAntigravityHost {
         purpose: HostedAgentPurpose,
     ) -> Vec<HostedAgentSelection> {
         project_offers(&self.projects.locked(), project, purpose)
+    }
+
+    fn chat_commands(&self, project: &ProjectId, selection: &HostedAgentSelection) -> Vec<String> {
+        chat_offer(&self.projects.locked(), project, selection)
+            .map(|offer| offer.commands.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -295,6 +308,17 @@ fn scope_tree(
     Ok(tree)
 }
 
+pub(super) async fn hosted_session_commands(session: &AntigravitySession) -> Vec<String> {
+    let mut info = session.info_changes();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        info.wait_for(|state| state.hosted_commands.is_some()),
+    )
+    .await;
+    let commands = info.borrow().hosted_commands.clone().unwrap_or_default();
+    commands
+}
+
 async fn discover_models(
     session: &AntigravitySession,
     tree: &StoredGitWorktree,
@@ -397,7 +421,11 @@ mod tests {
             worktree: Some(id),
             worktree_revision: Some(Revision::new(ownership_revision).unwrap()),
         }];
-        ProjectOffer { worktree, models }
+        ProjectOffer {
+            worktree,
+            models,
+            commands: Vec::new(),
+        }
     }
 
     #[test]

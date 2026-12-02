@@ -1208,6 +1208,25 @@ impl ChatCtl<'_, '_> {
             ));
             return;
         }
+        if let Some(state) = hosted
+            && matches!(
+                state.selection,
+                devworks_core::protocol::records::HostedAgentSelection::Antigravity { .. }
+            )
+        {
+            use devworks_core::services::sessions::hosted::chat_slash_command;
+            let fault = match chat_slash_command(&text) {
+                Ok(Some(command)) if !state.commands.iter().any(|offered| offered == command) => {
+                    Some("The active Antigravity session did not offer this slash command.")
+                }
+                Err(fault) => Some(fault),
+                _ => None,
+            };
+            if let Some(fault) = fault {
+                self.chat.notice = Some((Tone::Attention, fault.into()));
+                return;
+            }
+        }
         let submitted = draft.submission();
         if hosted.is_some() {
             let sid = id.clone();
@@ -1690,6 +1709,26 @@ impl ChatCtl<'_, '_> {
                     }
                 }
                 ChatAction::StopHosted(stop) => self.stop_hosted_reply(stop),
+                ChatAction::InsertHostedCommand(name) => {
+                    if self.chat.input_block().is_none()
+                        && self
+                            .chat
+                            .selected
+                            .as_deref()
+                            .and_then(|id| self.chat.hosted_state(id))
+                            .is_some_and(|state| state.commands.contains(&name))
+                    {
+                        let draft = self.chat.draft_mut();
+                        if draft.text.trim_start().starts_with('/') {
+                            self.chat.notice = Some((
+                                Tone::Attention,
+                                "Clear the current slash command first.".into(),
+                            ));
+                        } else {
+                            draft.text.insert_str(0, &format!("/{name} "));
+                        }
+                    }
+                }
                 ChatAction::Select(id) => {
                     self.chat.select_workspace(Some(id.clone()));
                     self.chat.notice = None;

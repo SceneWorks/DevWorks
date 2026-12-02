@@ -41,6 +41,7 @@ pub enum RuntimeFault {
     InvalidInput,
     Busy,
     UnsupportedCapability,
+    CommandUnavailable,
     TurnUnresolved,
     TurnInterrupted { cause: Box<RuntimeFault> },
     CancellationUnconfirmed,
@@ -60,6 +61,9 @@ impl RuntimeFault {
             Self::Busy => "Wait for the current Antigravity operation to settle.",
             Self::UnsupportedCapability => {
                 "This Antigravity runtime did not negotiate the requested capability."
+            }
+            Self::CommandUnavailable => {
+                "The active Antigravity session did not offer this slash command."
             }
             Self::TurnUnresolved | Self::TurnInterrupted { .. } => {
                 "Antigravity may have acted before the turn ended. Inspect the worktree and session before retrying."
@@ -199,7 +203,10 @@ impl AntigravitySession {
                         }
                     };
                     let (version, caps) = monitor
-                        .while_running(wire.initialize(personal), RuntimeFault::Disconnected)
+                        .while_running(
+                            wire.initialize_with_forms(personal, false),
+                            RuntimeFault::Disconnected,
+                        )
                         .await?;
                     if authority.current_generation().as_deref() != Some(&generation) {
                         return Err(RuntimeFault::StaleScope);
@@ -406,14 +413,27 @@ impl AntigravitySession {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
+    #[cfg(test)]
     async fn initialize(
         &mut self,
         personal_sign_in: bool,
     ) -> Result<(String, Value), RuntimeFault> {
+        self.initialize_with_forms(personal_sign_in, true).await
+    }
+
+    async fn initialize_with_forms(
+        &mut self,
+        personal_sign_in: bool,
+        forms: bool,
+    ) -> Result<(String, Value), RuntimeFault> {
+        let mut caps = json!({"session":{"configOptions":{"boolean":{}}}});
+        if forms {
+            caps["elicitation"] = json!({"form":{}});
+        }
         let init = self
             .call(
                 "initialize",
-                json!({"protocolVersion":1, "clientCapabilities":{"elicitation":{"form":{}},"session":{"configOptions":{"boolean":{}}}},
+                json!({"protocolVersion":1, "clientCapabilities":caps,
             "clientInfo":{"name":"DevWorks","version":env!("CARGO_PKG_VERSION")}}),
                 Duration::from_secs(20),
             )

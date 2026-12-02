@@ -108,6 +108,34 @@ pub fn accepts_chat_attachments<'a>(
     })
 }
 
+/// Hosted Chat permits these foreground commands when Antigravity advertises them.
+pub const ANTIGRAVITY_CHAT_COMMANDS: [&str; 3] = ["compact", "plan", "grill-me"];
+
+fn slash_name(word: &str) -> Option<&str> {
+    word.strip_prefix('/').filter(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    })
+}
+
+/// The provider can expand consecutive leading slash commands in one prompt. DevWorks
+/// admits one at a time and uses the actual session's advertised options at dispatch.
+pub fn chat_slash_command(text: &str) -> Result<Option<&str>, &'static str> {
+    let mut words = text.split_whitespace();
+    let Some(command) = words.next().and_then(slash_name) else {
+        return Ok(None);
+    };
+    if !ANTIGRAVITY_CHAT_COMMANDS.contains(&command) {
+        return Err("This slash command is unavailable in Antigravity project Chat.");
+    }
+    if words.next().and_then(slash_name).is_some() {
+        return Err("Send one Antigravity slash command at a time.");
+    }
+    Ok(Some(command))
+}
+
 pub trait HostedAgentCatalog: Send + Sync {
     /// Current eligible models under this project's opt-in and the effective account policy.
     /// This is a local snapshot; the connector rechecks its live launch gates before sending.
@@ -122,6 +150,14 @@ pub trait HostedAgentCatalog: Send + Sync {
         _retained: &StoredHostedNativeSession,
     ) -> bool {
         false
+    }
+
+    fn chat_commands(
+        &self,
+        _project: &ProjectId,
+        _selection: &HostedAgentSelection,
+    ) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -164,5 +200,34 @@ pub fn require_offer(
             Some(selection.model().clone()),
         )
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_slash_command;
+
+    #[test]
+    fn hosted_slash_commands_exclude_settings_background_actions_and_chains() {
+        assert_eq!(
+            chat_slash_command("/plan inspect the tests"),
+            Ok(Some("plan"))
+        );
+        assert_eq!(chat_slash_command(" /compact"), Ok(Some("compact")));
+        assert_eq!(
+            chat_slash_command("/grill-me clarify the goal"),
+            Ok(Some("grill-me"))
+        );
+        assert_eq!(chat_slash_command("Explain /schedule as text"), Ok(None));
+        assert_eq!(chat_slash_command("/src/lib.rs"), Ok(None));
+        for command in [
+            "/schedule later",
+            "/config",
+            "/browser",
+            "/teamwork",
+            "/plan /schedule now",
+        ] {
+            assert!(chat_slash_command(command).is_err(), "{command}");
+        }
     }
 }

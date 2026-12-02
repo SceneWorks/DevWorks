@@ -123,6 +123,7 @@ pub struct SessionInfo {
     pub config_options: Vec<Value>,
     pub modes: Option<Value>,
     pub models: Option<Value>,
+    pub hosted_commands: Option<Vec<String>>,
     has_model_selector: bool,
 }
 impl SessionInfo {
@@ -153,6 +154,7 @@ impl SessionInfo {
             config_options: options,
             modes: result.get("modes").filter(|v| !v.is_null()).cloned(),
             models: result.get("models").filter(|v| !v.is_null()).cloned(),
+            hosted_commands: None,
         })
     }
 
@@ -174,6 +176,24 @@ impl SessionInfo {
                         .cloned()
                         .ok_or(RuntimeFault::InvalidFrame)?,
                 );
+            }
+            Some("available_commands_update") => {
+                use devworks_core::services::sessions::hosted::ANTIGRAVITY_CHAT_COMMANDS;
+                let commands = update["availableCommands"]
+                    .as_array()
+                    .ok_or(RuntimeFault::InvalidFrame)?;
+                let mut hosted = Vec::new();
+                for name in commands
+                    .iter()
+                    .filter_map(|command| command["name"].as_str())
+                {
+                    if ANTIGRAVITY_CHAT_COMMANDS.contains(&name)
+                        && !hosted.iter().any(|known| known == name)
+                    {
+                        hosted.push(name.to_owned());
+                    }
+                }
+                self.hosted_commands = Some(hosted);
             }
             Some("current_mode_update") => {
                 let mode = update["currentModeId"]

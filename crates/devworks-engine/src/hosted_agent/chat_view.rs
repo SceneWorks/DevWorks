@@ -24,7 +24,9 @@ pub struct ChatState {
     pub available: bool,
     pub fresh_session_required: bool,
     pub activity: Vec<serde_json::Value>,
+    pub commands: Vec<String>,
     pub status: Option<crate::WorkspaceReplyStatus>,
+    pub outcome_detail: Option<String>,
     pub stop_requested: bool,
     pub stop: Option<ChatStop>,
 }
@@ -170,7 +172,8 @@ impl Runtime {
             let stop_requested = head
                 .as_ref()
                 .is_some_and(|entry| entry.cancel_requested && reply_outstanding(entry));
-            let status = crate::workspace_reply::status_in(read, &session, head.as_ref())?;
+            let (status, outcome_detail) =
+                crate::workspace_reply::status_detail_in(read, &session, head.as_ref())?;
             let stop = match head {
                 Some(entry)
                     if active
@@ -186,12 +189,20 @@ impl Runtime {
                 }
                 _ => None,
             };
+            let commands = self
+                .turn_engine()
+                .hosted_agents
+                .as_ref()
+                .map(|catalog| catalog.chat_commands(project, &selection))
+                .unwrap_or_default();
             Ok(Some(ChatState {
                 selection,
                 available,
                 fresh_session_required,
                 activity: read.sessions().recent_hosted_activity(&session.id)?,
+                commands,
                 status,
+                outcome_detail,
                 stop_requested,
                 stop,
             }))

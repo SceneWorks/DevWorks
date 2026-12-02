@@ -714,6 +714,29 @@ impl SessionService {
                 )
                 .into());
             }
+            if matches!(selection, HostedAgentSelection::Antigravity { .. })
+                && let Some(text) = input.content.iter().find_map(|part| match part {
+                    crate::protocol::provider::UserContent::Text { text } => Some(text),
+                    _ => None,
+                })
+                && match hosted::chat_slash_command(text) {
+                    Ok(None) => false,
+                    Ok(Some(command)) => !self.hosted.as_deref().is_some_and(|catalog| {
+                        catalog
+                            .chat_commands(project, &selection)
+                            .iter()
+                            .any(|name| name == command)
+                    }),
+                    Err(_) => true,
+                }
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::UnsupportedCapability,
+                    "antigravity_slash_command",
+                    None,
+                )
+                .into());
+            }
             let attachments = input.content.iter().filter_map(|part| match part {
                 crate::protocol::provider::UserContent::Attachment { artifact } => Some(artifact),
                 _ => None,

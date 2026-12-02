@@ -674,7 +674,7 @@ impl Chat {
                     }
             })
     }
-    pub fn coordinator_reply_notice(&self) -> Option<(Tone, &'static str)> {
+    pub fn coordinator_reply_notice(&self) -> Option<(Tone, &str)> {
         use devworks_engine::WorkspaceReplyStatus::*;
         let id = self.selected.as_ref()?;
         let status = self.reply_status.get(id);
@@ -692,7 +692,10 @@ impl Chat {
                 Some(Cancelled) => Some((Tone::Neutral, "Project agent reply cancelled.")),
                 Some(Unavailable | BillingLimit) => Some((
                     Tone::Attention,
-                    "The project agent could not finish the reply.",
+                    state
+                        .outcome_detail
+                        .as_deref()
+                        .unwrap_or("The project agent could not finish the reply."),
                 )),
                 _ if state.fresh_session_required => Some((
                     Tone::Attention,
@@ -935,6 +938,7 @@ pub enum ChatAction {
     },
     RefreshHostedWorktrees(ProjectId),
     StopHosted(ChatStop),
+    InsertHostedCommand(String),
     Select(String),
     Send,
     AttachDialog,
@@ -1460,6 +1464,24 @@ fn composer(
                 .inner_rect
                 .height();
             ui.horizontal_wrapped(|ui| {
+                if let Some(state) = chat
+                    .selected
+                    .as_deref()
+                    .and_then(|id| chat.hosted_state(id))
+                    && !state.commands.is_empty()
+                {
+                    ui.menu_button("Slash commands", |ui| {
+                        for name in &state.commands {
+                            if ui
+                                .add_enabled(accepts_input, egui::Button::new(format!("/{name}")))
+                                .clicked()
+                            {
+                                actions.push(ChatAction::InsertHostedCommand(name.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 if chat.attachments_allowed()
                     && widgets::icon_button(
                         ui,

@@ -122,6 +122,10 @@ impl HostedAgentCatalog for AntigravityConnector {
     ) -> bool {
         self.custody.can_continue(project, session, retained)
     }
+
+    fn chat_commands(&self, project: &ProjectId, selection: &HostedAgentSelection) -> Vec<String> {
+        self.policy.chat_commands(project, selection)
+    }
 }
 
 impl HostedAgentConnector for AntigravityConnector {
@@ -750,6 +754,21 @@ impl ActiveTurn<'_> {
         let mut ordinal = 0_u64;
         let mut human_denied = false;
         let mut response = String::new();
+        use devworks_core::services::sessions::hosted::chat_slash_command;
+        match chat_slash_command(&self.driver.turn.prompt) {
+            Ok(Some(command)) => {
+                if self.driver.context.assignment_id().is_some()
+                    || !native::hosted_session_commands(session)
+                        .await
+                        .iter()
+                        .any(|offered| offered == command)
+                {
+                    return refused(RuntimeFault::CommandUnavailable);
+                }
+            }
+            Err(reason) => return HostedTurnEnd::Refused(reason.into()),
+            Ok(None) => {}
+        }
         let content = match prompt_content(&self.driver.turn, &session.info().capabilities) {
             Ok(content) => content,
             Err(reason) => return HostedTurnEnd::Refused(reason.into()),
