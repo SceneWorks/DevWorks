@@ -198,6 +198,7 @@ fn source_review_launches_while_the_only_worker_waits_for_its_queued_effect() {
             let agents = app.agents().clone();
             let coordinator = coordinator.clone();
             let request = DelegateInput {
+                hosted_agent: None,
                 root_id: rid("root-f"),
                 expected_control_revision: Revision::new(fx.control("root-f").revision).unwrap(),
                 task_ids: BoundedList(vec![]),

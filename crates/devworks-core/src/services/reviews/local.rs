@@ -279,6 +279,7 @@ pub fn schedule_local(
         tx,
         coordinator,
         &crate::operations::agents::DelegateInput {
+            hosted_agent: None,
             root_id: root.clone(),
             expected_control_revision: rev(control.revision),
             task_ids: BoundedList(tasks),

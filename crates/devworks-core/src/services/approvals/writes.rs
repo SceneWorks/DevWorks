@@ -295,6 +295,9 @@ impl ApprovalService {
                             return Err(conflict(id));
                         }
                     }
+                    None if p.operation_kind == super::hosted_permission::OPERATION => {
+                        super::hosted_permission::validate_approval(tx, &p)?;
+                    }
                     Some("DreamingProposal") => {
                         crate::services::dreaming::proposals::decide_effect(tx, ctx, &p, true)?;
                     }
@@ -569,7 +572,7 @@ pub(crate) fn stage_saved_as(
         id,
     )
 }
-fn stage_generic(
+pub(super) fn stage_generic(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
     i: &ops::ProposeInput,

@@ -184,6 +184,7 @@ fn check_managed_assignment(probe: AssignmentProbe) {
                     tx,
                     &coordinator,
                     &devworks_core::operations::agents::DelegateInput {
+                        hosted_agent: None,
                         root_id: rid("root-i"),
                         expected_control_revision: Revision::new(control.revision).unwrap(),
                         task_ids: BoundedList(vec![id("root-i")]),
@@ -243,6 +244,7 @@ fn check_managed_assignment(probe: AssignmentProbe) {
             .unwrap();
             let control = devworks_core::services::runs::control_of(tx.runs(), &rid("root-i"))?;
             let mut input = devworks_core::operations::agents::DelegateInput {
+                hosted_agent: None,
                 root_id: rid("root-i"),
                 expected_control_revision: Revision::new(control.revision).unwrap(),
                 task_ids: BoundedList(vec![id("root-f")]),

@@ -8,9 +8,10 @@ use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::OperationInput;
 use crate::operations::agents as ops;
 use crate::ports::storage::{
-    ActivationPhase, ActorRead, AssignmentState, BlockerFilter, NewPrincipalBinding, ReadSnapshot,
-    RunRead, StorageError, StoredAgentAssignmentContext, StoredAgentDelivery, StoredAgentMessage,
-    StoredAssignment, StoredSession, Unavailable, Wake, WriteTransaction,
+    ActivationPhase, ActorRead, AssignmentPurpose, AssignmentState, BlockerFilter, HostedTurnState,
+    NewPrincipalBinding, ReadSnapshot, RunRead, StorageError, StoredAgentAssignmentContext,
+    StoredAgentDelivery, StoredAgentMessage, StoredAssignment, StoredSession, Unavailable, Wake,
+    WriteTransaction,
 };
 use crate::ports::{
     CommandHandler, Decided, HandlerFailure, IdKind, IdSource, Preparation, QueryAnswer,
@@ -419,6 +420,7 @@ const UNSIGNALLED_RECHECK: Duration = Duration::from_secs(5);
 
 /// One service for the agent-family gateway; composition registers only qualified operations.
 pub struct AgentService {
+    hosted: Option<Arc<dyn crate::services::sessions::hosted::HostedAgentCatalog>>,
     ids: Arc<dyn IdSource>,
     runs: Arc<ControlService>,
     clock: Arc<dyn crate::ports::MonotonicClock>,
@@ -434,8 +436,17 @@ impl AgentService {
             runs,
             clock: Arc::new(crate::ports::SystemMonotonicClock),
             receive_waits: std::sync::atomic::AtomicU64::new(0),
+            hosted: None,
             delivery_wake: Wake::new(),
         }
+    }
+
+    pub fn with_hosted_agents(
+        mut self,
+        catalog: Option<Arc<dyn crate::services::sessions::hosted::HostedAgentCatalog>>,
+    ) -> Self {
+        self.hosted = catalog;
+        self
     }
 
     pub fn with_monotonic_clock(mut self, clock: Arc<dyn crate::ports::MonotonicClock>) -> Self {
@@ -952,6 +963,7 @@ impl AgentService {
         let root_id = ctx.root_id().ok_or(StorageError::ScopeDenied)?.clone();
         let control = runs::control_of(tx.runs(), &root_id)?;
         let input = ops::DelegateInput {
+            hosted_agent: None,
             root_id,
             expected_control_revision: rev(control.revision),
             task_ids: crate::protocol::support::BoundedList(Vec::new()),
@@ -1045,6 +1057,44 @@ impl AgentService {
             )
             .into());
         }
+        if let Some(selection) = &input.hosted_agent {
+            use crate::services::sessions::hosted::{
+                HostedAgentPurpose, require_delegation_enabled, require_offer,
+            };
+            if ctx.principal_kind() != PrincipalKind::Agent
+                || !matches!(
+                    parent_role,
+                    AgentRole::IssueCoordinator | AgentRole::FeatureCoordinator
+                )
+                || role != AgentRole::Worker
+                || plan_review
+                || input.task_ids.0.len() > 1
+                || root.kind == "feature" && input.task_ids.0.is_empty()
+            {
+                return Err(denied("hosted_delegation_scope").into());
+            }
+            require_delegation_enabled(tx.configuration(), &root.project_id, selection)?;
+            require_offer(
+                self.hosted.as_deref(),
+                &root.project_id,
+                HostedAgentPurpose::Delegation,
+                selection,
+            )?;
+            let parent_session = ctx.session_id().ok_or_else(|| denied("parent_session"))?;
+            let pin = tx
+                .router()
+                .session_pin(parent_session)?
+                .ok_or_else(|| denied("auto_coordinator"))?;
+            let intent: crate::protocol::records::RouteIntent =
+                serde_json::from_str(&pin.intent)
+                    .map_err(|_| corrupt("parent session route intent"))?;
+            if !matches!(
+                intent,
+                crate::protocol::records::RouteIntent::DevWorksAuto {}
+            ) {
+                return Err(denied("auto_coordinator").into());
+            }
+        }
         let role_id = crate::protocol::Id::new(role.as_str()).map_err(|_| denied("role_id"))?;
         if input.instruction.0.trim().is_empty() {
             return Err(Refusal::new(DomainErrorCode::InvalidArgument, "instruction", None).into());
@@ -1090,6 +1140,31 @@ impl AgentService {
                     Some(task.clone()),
                 )
                 .into());
+            }
+        }
+        if !plan_review {
+            for child in runs::root_assignments(tx.runs(), &root.id, false)? {
+                let same_work = if input.task_ids.0.is_empty() {
+                    child.work_id == root.id
+                } else {
+                    input.task_ids.0.contains(&child.work_id.0)
+                };
+                if child.purpose == AssignmentPurpose::Child
+                    && same_work
+                    && tx.sessions().hosted_agent(&child.session_id)?.is_some()
+                    && (child.state.is_live()
+                        || matches!(
+                            tx.sessions().latest_hosted_turn(&child.session_id)?,
+                            Some(HostedTurnState::Started | HostedTurnState::Unresolved)
+                        ))
+                {
+                    return Err(Refusal::new(
+                        DomainErrorCode::Conflict,
+                        "hosted_assignment_requires_settlement",
+                        Some(child.id.0),
+                    )
+                    .into());
+                }
             }
         }
         if let Some(source) = &input.source_checkpoint_id {
@@ -1155,6 +1230,9 @@ impl AgentService {
             checkpoint_sequence: 0,
         };
         tx.sessions().insert_session(&session)?;
+        if let Some(selection) = &input.hosted_agent {
+            tx.sessions().bind_hosted_agent(&session.id, selection)?;
+        }
         if !plan_review {
             retained::handover_direct(tx, &session.id)?;
         }
@@ -1196,6 +1274,9 @@ impl AgentService {
                 &assignment.session_id,
             )?;
             retained::handover_item(tx, &assignment.id)?;
+        }
+        if input.hosted_agent.is_some() {
+            crate::services::watch::watch_hosted_child(tx, ctx, &assignment.id)?;
         }
         Ok(agent_record(tx.runs(), &assignment)?)
     }

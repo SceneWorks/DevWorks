@@ -135,17 +135,29 @@ pub struct StartInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<RootId>,
     pub title: Label,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "HostedAgentSelection", extend("x-since" = 42))]
+    pub hosted_agent: Option<HostedAgentSelection>,
 }
 impl Check for StartInput {
     fn check(&self) -> Result<(), String> {
         self.scope.check()?;
         self.root_id.check()?;
         self.title.check()?;
+        self.hosted_agent.check()?;
         Ok(())
     }
 }
 impl Revisioned for StartInput {
-    fn retain_revision(&mut self, _: u32) {}
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 42 {
+            self.hosted_agent = None;
+        }
+    }
 }
 
 /// `sessions.end` Command input.

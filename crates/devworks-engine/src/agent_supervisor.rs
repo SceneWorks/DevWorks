@@ -166,6 +166,9 @@ impl AgentLauncher {
             );
             let stop_watch = stop.clone();
             let end = executor.run(context, child.clone(), stop).await;
+            if end.requires_reconciliation() {
+                return ChildLaunch::End(end);
+            }
             if *stop_watch.borrow() {
                 return ChildLaunch::End(stopped());
             }
@@ -451,7 +454,11 @@ async fn supervise_children(
                             ChildLaunch::End(end) => Some(end),
                         };
                         if let Some(failure) = failure {
-                            fatal.get_or_insert(failure);
+                            if fatal.as_ref().is_none_or(|earlier: &LaunchEnd| {
+                                !earlier.requires_reconciliation() && failure.requires_reconciliation()
+                            }) {
+                                fatal = Some(failure);
+                            }
                             let _ = stop_all.send(true);
                         }
                     }
@@ -552,10 +559,9 @@ impl ActivationLauncher for AgentLauncher {
             }
             let child_result = children.await;
             bridge.abort();
-            if *launch.stop.borrow() {
-                return stopped();
-            }
             match child_result {
+                Ok(Err(end)) if end.requires_reconciliation() => return end,
+                _ if *launch.stop.borrow() => return stopped(),
                 Ok(Ok(())) => {}
                 Ok(Err(end)) => return end,
                 Err(error) => {

@@ -1082,6 +1082,7 @@ fn a_restart_before_the_provider_terminal_frame_redelivers_the_watcher() {
 fn delegate(fx: &Fx, parent: &InvocationContext) -> StoredAssignment {
     let agents = AgentService::new(fx.h.ids.clone(), fx.service.clone());
     let request = devworks_core::operations::agents::DelegateInput {
+        hosted_agent: None,
         root_id: parent.root_id().unwrap().clone(),
         expected_control_revision: Revision::new(fx.control("root-i").revision).unwrap(),
         task_ids: devworks_core::protocol::support::BoundedList(Vec::new()),

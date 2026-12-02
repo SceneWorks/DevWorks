@@ -1063,34 +1063,10 @@ impl WatchService {
                 tx,
             )
         };
-        let mut watcher = StoredWatcher {
-            id: tx.new_id(IdKind::Watcher),
-            revision: 1,
-            phase: WatcherPhase::Active,
-            source_kind: String::new(),
-            project_id: ctx.project_id().cloned(),
-            session_id,
-            actor: ctx.principal().clone(),
-            process_operation_id: None,
-            executable_ref: None,
-            tail_bytes: i64::from(tail_bytes),
-            outcome: None,
-            duration_ms: None,
-            output_tail: None,
-            output_truncated: false,
-            stop_requested: false,
-            created_at_ms: now,
-            updated_at_ms: now,
-            settled_at_ms: None,
-            probe: None,
-            due_at_ms: None,
-            expires_at_ms: None,
-            matching,
-            file_path: None,
-            attached_process: None,
-            assignment: None,
-            github: github_source,
-        };
+        let mut watcher = new_watcher(tx, ctx, session_id);
+        watcher.github = github_source;
+        watcher.matching = matching;
+        watcher.tail_bytes = i64::from(tail_bytes);
         if watcher.github.is_some() {
             let lifetime = match &input.max_lifetime_ms {
                 Some(ms) => ms.get(),
@@ -1100,18 +1076,15 @@ impl WatchService {
             watcher.tail_bytes = 0;
             watcher.expires_at_ms = Some(now.saturating_add(lifetime));
         } else if let Some(id) = &input.assignment_id {
-            let source = match delegated::bind(tx, ctx, id) {
-                Ok(source) => source,
-                Err(error) => return decided(tx, Err(error)),
-            };
-            let lifetime = match input.max_lifetime_ms.as_ref() {
-                Some(ms) => ms.get(),
-                None => max_lifetime_default(tx.configuration(), ctx.project_id())?,
-            };
-            watcher.expires_at_ms = Some(now.saturating_add(lifetime));
-            watcher.source_kind = "Assignment".into();
-            watcher.tail_bytes = 0;
-            watcher.assignment = Some(source);
+            if let Err(error) = bind_delegation(
+                tx,
+                ctx,
+                &mut watcher,
+                id,
+                input.max_lifetime_ms.as_ref().map(|ms| ms.get()),
+            ) {
+                return decided(tx, Err(error));
+            }
         } else if let Some(attached) = &input.attached_process {
             let lifetime = match input.max_lifetime_ms.as_ref() {
                 Some(ms) => ms.get(),
@@ -1174,21 +1147,7 @@ impl WatchService {
         } else {
             return refuse(tx, DomainErrorCode::InvalidArgument, "watcher_source");
         }
-        tx.watchers().insert_watcher(&watcher)?;
-        let operation = watcher.process_operation_id.clone();
-        history(
-            tx,
-            &watcher,
-            operation.as_ref(),
-            "WatcherCreated",
-            json!({
-                "sourceKind": watcher.source_kind,
-                "processId": operation.as_ref().map(|o| o.0.as_str()),
-                "assignmentId": watcher.assignment.as_ref().map(|a| a.id.0.as_str()),
-                "dueAtMs": watcher.due_at_ms,
-                "expiresAtMs": watcher.expires_at_ms,
-            }),
-        )?;
+        record_new_watcher(tx, &watcher)?;
         decided(
             tx,
             Ok(DomainDecision::Applied {
@@ -2582,6 +2541,96 @@ fn assignment_of(
             _ => return Ok(latest),
         }
     }
+}
+
+fn new_watcher(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    session_id: Id,
+) -> StoredWatcher {
+    let now = tx.now_ms();
+    StoredWatcher {
+        id: tx.new_id(IdKind::Watcher),
+        revision: 1,
+        phase: WatcherPhase::Active,
+        source_kind: String::new(),
+        project_id: ctx.project_id().cloned(),
+        session_id,
+        actor: ctx.principal().clone(),
+        process_operation_id: None,
+        executable_ref: None,
+        tail_bytes: 0,
+        outcome: None,
+        duration_ms: None,
+        output_tail: None,
+        output_truncated: false,
+        stop_requested: false,
+        created_at_ms: now,
+        updated_at_ms: now,
+        settled_at_ms: None,
+        probe: None,
+        due_at_ms: None,
+        expires_at_ms: None,
+        matching: None,
+        file_path: None,
+        attached_process: None,
+        assignment: None,
+        github: None,
+    }
+}
+
+fn record_new_watcher(
+    tx: &mut dyn WriteTransaction,
+    watcher: &StoredWatcher,
+) -> Result<(), StorageError> {
+    tx.watchers().insert_watcher(watcher)?;
+    let operation = watcher.process_operation_id.clone();
+    history(
+        tx,
+        watcher,
+        operation.as_ref(),
+        "WatcherCreated",
+        json!({
+            "sourceKind": watcher.source_kind,
+            "processId": operation.as_ref().map(|o| o.0.as_str()),
+            "assignmentId": watcher.assignment.as_ref().map(|a| a.id.0.as_str()),
+            "dueAtMs": watcher.due_at_ms,
+            "expiresAtMs": watcher.expires_at_ms,
+        }),
+    )?;
+    Ok(())
+}
+
+fn bind_delegation(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    watcher: &mut StoredWatcher,
+    id: &AssignmentId,
+    lifetime: Option<i64>,
+) -> Result<(), crate::services::kernel::Failure> {
+    let source = delegated::bind(tx, ctx, id)?;
+    let lifetime = match lifetime {
+        Some(value) => value,
+        None => max_lifetime_default(tx.configuration(), ctx.project_id())?,
+    };
+    watcher.expires_at_ms = Some(watcher.created_at_ms.saturating_add(lifetime));
+    watcher.source_kind = "Assignment".into();
+    watcher.tail_bytes = 0;
+    watcher.assignment = Some(source);
+    Ok(())
+}
+
+/// The hosted delegation command starts the parent's ordinary assignment watcher in the
+/// same transaction as the child. Its terminal notice re-enters the existing native turn.
+pub(crate) fn watch_hosted_child(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    id: &AssignmentId,
+) -> Result<(), StorageError> {
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?.clone();
+    let mut watcher = new_watcher(tx, ctx, session);
+    bind_delegation(tx, ctx, &mut watcher, id, None).map_err(|e| e.into_storage())?;
+    record_new_watcher(tx, &watcher)
 }
 
 fn available_at(watcher: &StoredWatcher, revision: u32) -> bool {

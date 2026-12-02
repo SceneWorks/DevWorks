@@ -228,6 +228,7 @@ pub mod github;
 pub mod github_triage;
 pub mod github_verify;
 pub mod help;
+pub mod hosted_agent;
 pub mod indexing;
 mod instruction_guard;
 pub mod jobs;

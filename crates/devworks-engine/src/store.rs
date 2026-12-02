@@ -33,10 +33,28 @@ where
     T: Send + 'static,
     F: FnOnce(&mut dyn WriteTransaction) -> Result<T, StorageError> + Send + 'static,
 {
+    write_then(store, options, work, |_| {}).await
+}
+
+/// Publishes bounded in-memory state on the writer after commit and before the next write.
+pub(crate) async fn write_then<T, F, P>(
+    store: &Arc<dyn ApplicationStore>,
+    options: WriteOptions,
+    work: F,
+    publish: P,
+) -> Result<T, StorageError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut dyn WriteTransaction) -> Result<T, StorageError> + Send + 'static,
+    P: FnOnce(&T) + Send + 'static,
+{
     let (tx, rx) = tokio::sync::oneshot::channel();
     store.submit_write(
         options,
         write_job(work, move |r| {
+            if let Ok(value) = &r {
+                publish(value);
+            }
             let _ = tx.send(r);
         }),
     )?;

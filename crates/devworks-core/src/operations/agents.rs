@@ -45,6 +45,13 @@ pub struct DelegateInput {
     pub instruction: Content,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_checkpoint_id: Option<Id>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "HostedAgentSelection", extend("x-since" = 42))]
+    pub hosted_agent: Option<HostedAgentSelection>,
 }
 impl Check for DelegateInput {
     fn check(&self) -> Result<(), String> {
@@ -54,11 +61,16 @@ impl Check for DelegateInput {
         self.role_id.check()?;
         self.instruction.check()?;
         self.source_checkpoint_id.check()?;
+        self.hosted_agent.check()?;
         Ok(())
     }
 }
 impl Revisioned for DelegateInput {
-    fn retain_revision(&mut self, _: u32) {}
+    fn retain_revision(&mut self, revision: u32) {
+        if revision < 42 {
+            self.hosted_agent = None;
+        }
+    }
 }
 
 /// `agents.messages` Command input.
