@@ -1,90 +1,130 @@
-name: Native PDF worker qualification
+name: DW-547 native release builds
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/dw-f8]
-    paths:
-      - '.github/workflows/pdf-worker-qualification.yml'
-      - 'tools/ci/package-pdf-qualification.py'
-      - 'packaging/pdf/**'
-      - 'crates/devworks-adapters/src/documents/pdf.rs'
-      - 'crates/devworks-core/src/services/documents/pdf.rs'
-      - 'crates/devworks-desktop/src/bin/devworks-pdf-worker.rs'
-      - 'crates/devworks-desktop/src/document_extraction.rs'
-      - 'crates/devworks-desktop/tests/document_extraction.rs'
-      - 'crates/devworks-desktop/tests/pdf_worker.rs'
-      - 'crates/devworks-engine/src/documents/pdf.rs'
 
 permissions:
   contents: read
 
-concurrency:
-  group: native-pdf-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  qualify:
-    name: Native PDF worker (${{ matrix.target }})
+  build:
+    name: Package ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 55 }}
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-26
-            target: aarch64-apple-darwin
           - runner: macos-26-intel
             target: x86_64-apple-darwin
-            # The cold release build alone exhausted the original 55-minute job limit.
-            timeout: 110
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            # The cold release build took 35 minutes before the separate test build.
-            timeout: 75
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
+            arch: x64
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            arch: x64
+            deb: amd64
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            arch: arm64
+            deb: arm64
     env:
+      DEVWORKS_RELEASE_BUILD: f667c0ae13632d6c0141fc08266922502b1a3e12
+      DEVWORKS_RELEASE_PUBLIC_KEYS: ${{ vars.DEVWORKS_RELEASE_PUBLIC_KEY }}
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      DEB_ARCH: ${{ matrix.deb }}
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
       CARGO_PROFILE_RELEASE_LTO: "false"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install and verify native Rust toolchain
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: recipe
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f667c0ae13632d6c0141fc08266922502b1a3e12
+          path: candidate
+          persist-credentials: false
+      - name: Verify native toolchain and source identity
+        working-directory: candidate
         shell: bash
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$DEVWORKS_RELEASE_BUILD"
+          [[ $DEVWORKS_RELEASE_PUBLIC_KEYS =~ ^[0-9a-f]{64}$ ]]
           channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$channel-${{ matrix.target }}" --profile minimal
-          rustup override set "$channel-${{ matrix.target }}"
-          rustc -vV | tee rustc-target.txt
-          grep -Fx 'host: ${{ matrix.target }}' rustc-target.txt
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
-        with:
-          shared-key: native-pdf-${{ matrix.target }}
-          cache-targets: "false"
-      - name: Build distribution and attest installed files
+          rustup toolchain install "$channel-$TARGET" --profile minimal
+          rustup override set "$channel-$TARGET"
+          rustc -vV | grep -Fx "host: $TARGET"
+          if [[ $RUNNER_OS == Linux ]]; then
+            test "$(dpkg --print-architecture)" = "$DEB_ARCH"
+            command -v dpkg-deb openssl
+          else
+            command -v codesign xcrun
+            printf '%s\n' 'DEVWORKS_SIGNING_TEAM=R2526H7YN9' 'MACOSX_DEPLOYMENT_TARGET=26.2' >> "$GITHUB_ENV"
+          fi
+      - name: Build and attest the native application
+        working-directory: candidate
         shell: bash
         run: |
-          cargo build --locked -p devworks-desktop --release --bins
-          cargo_target="$(cargo metadata --no-deps --locked --format-version 1 | python -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
-          python tools/ci/package-pdf-qualification.py --binaries "$cargo_target/release" --output "$RUNNER_TEMP/pdf-worker" --target "${{ matrix.target }}"
-      - name: Exercise the packaged worker and native Documents processor
+          set -euo pipefail
+          target_dir="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+          if [[ $TARGET == x86_64-unknown-linux-gnu ]]; then
+            cargo build --locked --release -p devworks-engine --bin devworks-trial-worker
+            export DEVWORKS_BUNDLED_MANAGED_WORKER="$target_dir/release/devworks-trial-worker"
+            printf 'DEVWORKS_BUNDLED_MANAGED_WORKER=%s\n' "$DEVWORKS_BUNDLED_MANAGED_WORKER" >> "$GITHUB_ENV"
+          fi
+          cargo build --locked --release -p devworks-desktop --bins
+          work="$RUNNER_TEMP/devworks-native"
+          mkdir -p "$work/transport"
+          python3 tools/ci/package-pdf-qualification.py --binaries "$target_dir/release" --output "$work/pdf" --target "$TARGET"
+          if [[ $RUNNER_OS == macOS ]]; then
+            bin_dir="$work/pdf/installed/DevWorks.app/Contents/MacOS"
+          else
+            bin_dir="$work/pdf/installed"
+            ldd "$bin_dir/devworks-desktop"
+            ldd "$bin_dir/devworks-pdf-worker"
+          fi
+          "$bin_dir/devworks-desktop" --release-evidence > "$work/transport/release-evidence.json"
+          jq -e --arg sha "$DEVWORKS_RELEASE_BUILD" --arg target "$TARGET" \
+            '.build == $sha and .target == $target and .version == "0.1.0" and (.migrations | length) == 87' \
+            "$work/transport/release-evidence.json" >/dev/null
+          cp "$work/pdf/qualification.json" "$work/transport/"
+          if [[ $RUNNER_OS == macOS ]]; then
+            sw_vers > "$work/transport/platform.txt"
+            cp "$work/pdf/"*.zip "$work/transport/qualification-app.zip"
+          else
+            uname -a > "$work/transport/platform.txt"
+            bash "$GITHUB_WORKSPACE/recipe/.github/devworks-rc-linux.sh" "$work"
+          fi
+      - name: Run packaged PDF and Documents tests
+        working-directory: candidate
         shell: bash
         run: |
-          set -o pipefail
-          test -f "$DEVWORKS_PDF_PACKAGED_DESKTOP" || exit 1
-          cargo test --locked --release -p devworks-desktop --test pdf_worker --test document_extraction -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pdf-worker/test.log"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
+          set -euo pipefail
+          test -f "$DEVWORKS_PDF_PACKAGED_DESKTOP"
+          cargo test --locked --release -p devworks-desktop --test pdf_worker --test document_extraction \
+            -- --nocapture 2>&1 | tee "$RUNNER_TEMP/devworks-native/transport/tests.log"
+      - name: Encrypt the candidate for owner review
+        shell: bash
+        run: |
+          set -euo pipefail
+          transport="$RUNNER_TEMP/devworks-native/transport"
+          if [[ $RUNNER_OS == macOS ]]; then
+            openssl_bin="$(brew --prefix openssl@3)/bin/openssl"
+          else
+            openssl_bin=openssl
+          fi
+          (cd "$transport" && shasum -a 256 ./* > SHA256SUMS)
+          tar -czf "$RUNNER_TEMP/native.tar.gz" -C "$transport" .
+          "$openssl_bin" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in "$RUNNER_TEMP/native.tar.gz" -out "$RUNNER_TEMP/native.cms" \
+            recipe/.github/devworks-rc-transport.pem
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: devworks-native-pdf-${{ matrix.target }}
-          path: |
-            ${{ runner.temp }}/pdf-worker/qualification.json
-            ${{ runner.temp }}/pdf-worker/test.log
-            ${{ runner.temp }}/pdf-worker/*.zip
-            ${{ runner.temp }}/pdf-worker/*.tar.gz
+          name: dw547-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
