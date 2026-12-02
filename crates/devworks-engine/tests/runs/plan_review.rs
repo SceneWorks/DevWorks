@@ -387,15 +387,13 @@ fn native_plan_review_routing(managed_auto: bool) {
                 name: None,
             }, None, 1)
         }).pop().unwrap();
-        let revision=read(&*fx.store,|s|s.instructions().instruction_revision(&skill.id,skill.latest_revision)).unwrap();
-        let proposal=applied(&app.command(&fx.user,"skills.propose",json!({"mode":"Command","protocol":PROTOCOL,"requestKey":fx.key(),"body":{
-            "kind":"skills.propose","instructionId":skill.id,"expectedRevision":skill.latest_revision.to_string(),"contentDigest":revision.content_digest
-        }}).to_string().as_bytes()).unwrap());
-        let DomainQueryReply::Result{result:devworks_core::protocol::results::OperationResult::ApprovalsInspect{value},..}=app.query(&fx.user,"approvals.inspect",json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":3,"queryId":fx.key(),"body":{"kind":"approvals.inspect","proposalId":proposal["id"]}}).to_string().as_bytes()).unwrap() else{panic!("inspect marker skill")};
-        let detail=json!(value);
-        let eval=&detail["reviewedContent"]["evaluation"];
-        let reason=devworks_core::services::evals::adoption::decision_reason(eval,"Use this exact shared skill marker to test reviewer isolation.",eval["overrideRequired"]==true).unwrap();
-        applied(&app.record_human_decision(&fx.user,json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":fx.key(),"body":{"kind":"approvals.record_human_decision","proposalId":proposal["id"],"expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],"decision":"Approve","rationale":reason}}).to_string().as_bytes()).unwrap());
+        approve_observed_skill(
+            &fx,
+            &app,
+            &skill,
+            "Use this exact shared skill marker to test reviewer isolation.",
+        )
+        .await;
         let reference = app.artifacts().publish_evidence(
             &*fx.store,
             Evidence {

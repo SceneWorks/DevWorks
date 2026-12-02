@@ -619,6 +619,67 @@ fn applied(r: &DomainCommandReply) -> Value {
         other => panic!("not applied: {other:?}"),
     }
 }
+async fn approve_observed_skill(
+    fx: &Fx,
+    app: &devworks_engine::Runtime,
+    skill: &StoredInstructionItem,
+    rationale: &str,
+) {
+    let revision = read(&*fx.store, |snapshot| {
+        snapshot
+            .instructions()
+            .instruction_revision(&skill.id, skill.latest_revision)
+    })
+    .expect("observed skill revision");
+    let propose = json!({
+        "mode":"Command","protocol":PROTOCOL,"requestKey":fx.key(),"body":{
+            "kind":"skills.propose","instructionId":skill.id,
+            "expectedRevision":skill.latest_revision.to_string(),"contentDigest":revision.content_digest
+        }
+    });
+    let proposal = applied(
+        &app.command(&fx.user, "skills.propose", propose.to_string().as_bytes())
+            .unwrap(),
+    );
+    let inspect = json!({
+        "mode":"Query","protocol":PROTOCOL,"schemaRevision":3,"queryId":fx.key(),
+        "body":{"kind":"approvals.inspect","proposalId":proposal["id"]}
+    });
+    let DomainQueryReply::Result {
+        result: devworks_core::protocol::results::OperationResult::ApprovalsInspect { value },
+        ..
+    } = app
+        .query(
+            &fx.user,
+            "approvals.inspect",
+            inspect.to_string().as_bytes(),
+        )
+        .unwrap()
+    else {
+        panic!("inspect observed skill approval");
+    };
+    let detail = json!(value);
+    let evaluation = &detail["reviewedContent"]["evaluation"];
+    let reason = devworks_core::services::evals::adoption::decision_reason(
+        evaluation,
+        rationale,
+        evaluation["overrideRequired"] == true,
+    )
+    .expect("bound evaluation rationale");
+    let approve = json!({
+        "mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":fx.key(),"body":{
+            "kind":"approvals.record_human_decision","proposalId":proposal["id"],
+            "expectedRevision":proposal["revision"],"contentDigest":proposal["contentDigest"],
+            "decision":"Approve","rationale":reason
+        }
+    });
+    applied(
+        &app.record_human_decision(&fx.user, approve.to_string().as_bytes())
+            .unwrap(),
+    );
+    app.approval_resumes().tick().await.unwrap();
+}
+
 fn unchanged(r: &DomainCommandReply) -> Value {
     match decision(r) {
         DomainDecision::NoChange { result } => {
@@ -1774,16 +1835,13 @@ fn agent_first_context_publishes_the_assignment_brief_and_recovers_exactly() {
         })
         .pop()
         .expect("alpha observed");
-        let frame = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":1,
-            "requestKey":fx.key(),"body":{"kind":"skills.rollback","instructionId":alpha.id.as_str(),
-            "expectedRevision":"1","targetRevision":"1"}});
-        let confirmed = app
-            .command(&fx.user, "skills.rollback", frame.to_string().as_bytes())
-            .unwrap();
-        assert!(
-            matches!(&confirmed, CommandReply::Recorded { receipt, .. } if matches!(receipt.decision, DomainDecision::Applied { .. })),
-            "{confirmed:?}"
-        );
+        approve_observed_skill(
+            &fx,
+            &app,
+            &alpha,
+            "Use this shared skill in the assignment context.",
+        )
+        .await;
         applied(&fx.start(&fx.user, "root-i", 1, 1));
         let activation = fx.launch("coordinator-first-prompt");
         let host = principal(&*fx.store, "first-prompt-host", PrincipalKind::Host);
