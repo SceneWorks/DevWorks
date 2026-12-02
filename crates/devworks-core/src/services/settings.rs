@@ -453,7 +453,7 @@ fn save(
         return Err(plan_refusal(&blocking, &scope).into());
     }
     if enables_hosted_delegation(&planned) && !ctx.hosted_delegation_save_matches(input) {
-        return Err(denied("native_hosted_delegation_confirmation").into());
+        return Err(denied("native_hosted_delegation_confirmation"));
     }
     let keys: Vec<&str> = input
         .entries

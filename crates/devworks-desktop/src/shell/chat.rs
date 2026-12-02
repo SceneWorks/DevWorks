@@ -1141,7 +1141,8 @@ impl ChatCtl<'_, '_> {
             return;
         }
         let hosted = self.chat.hosted_state(&id).is_some();
-        if hosted && self.cx.selected_project() != session.project_id.as_ref().map(|p| p.0.as_str()) {
+        if hosted && self.cx.selected_project() != session.project_id.as_ref().map(|p| p.0.as_str())
+        {
             return;
         }
         if hosted && !draft.attachments.is_empty() {
