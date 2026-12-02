@@ -129,40 +129,50 @@ pub(crate) async fn assign(
     cancel: &Cancellation,
     capacity: Option<&mut EffectCapacity<'_>>,
 ) -> Result<(), TurnError> {
-    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
+    let session = ctx.session_id().ok_or(StorageError::ScopeDenied)?.clone();
     check_cancel(cancel)?;
 
-    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-        auxiliary::ownership(read, &engine.store().info(), ctx)
-            .map_err(|_| StorageError::ScopeDenied)
-            .map(|_| ())
-    })?;
-    let material = classifier_material(engine.store().as_ref(), ctx, material)?;
-    let source = capture_source(
-        engine.store().as_ref(),
-        engine.artifacts(),
-        ctx,
-        origin,
-        material,
-        cancel,
-    )?;
-    let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
-        read.router()
-            .auto_route(session)?
-            .ok_or(StorageError::ScopeDenied)
-    })?;
-    if record.decision.is_some() {
+    let (source, bytes) = {
+        let (engine, ctx, cancel) = (engine.clone(), ctx.clone(), cancel.clone());
+        crate::store::blocking(move || {
+            read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+                auxiliary::ownership(read, &engine.store().info(), &ctx)
+                    .map_err(|_| StorageError::ScopeDenied)
+                    .map(|_| ())
+            })?;
+            let material = classifier_material(engine.store().as_ref(), &ctx, material)?;
+            let source = capture_source(
+                engine.store().as_ref(),
+                engine.artifacts(),
+                &ctx,
+                origin,
+                material,
+                &cancel,
+            )?;
+            let record = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+                read.router()
+                    .auto_route(&session)?
+                    .ok_or(StorageError::ScopeDenied)
+            })?;
+            if record.decision.is_some() {
+                return Ok::<_, StorageError>((source, None));
+            }
+            let (bytes, _) = engine
+                .artifacts()
+                .read_exact(
+                    engine.store().as_ref(),
+                    &ctx,
+                    &source.material,
+                    8 * 1024 * 1024,
+                )
+                .map_err(|_| StorageError::ScopeDenied)?;
+            Ok((source, Some(bytes)))
+        })
+        .await?
+    };
+    let Some(bytes) = bytes else {
         return check_cancel(cancel);
-    }
-    let (bytes, _) = engine
-        .artifacts()
-        .read_exact(
-            engine.store().as_ref(),
-            ctx,
-            &source.material,
-            8 * 1024 * 1024,
-        )
-        .map_err(|_| StorageError::ScopeDenied)?;
+    };
     let material: ProviderContext = serde_json::from_slice(&bytes).map_err(invalid)?;
     let (text, media) = material_for_decision(&material)?;
 
