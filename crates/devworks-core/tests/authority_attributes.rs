@@ -118,8 +118,8 @@ fn old_input_check(op: &str) -> InputCheck {
                 | "knowledge.diagnostics"
                 | "knowledge.import_user_data"
         )
-        // DW-55 retention maintenance is checked like the other assignment-denied operations.
         || F12_ASSIGNMENT_DENIED.contains(&op)
+        || F13_ASSIGNMENT_DENIED.contains(&op)
     {
         InputCheck::Assignment
     } else {
@@ -163,10 +163,22 @@ const NEWLY_NATIVE: [&str; 12] = [
 
 /// DW-37 gives only a human administrator control of database sensitive-column policy.
 const HUMAN_DATABASE_POLICY: &str = "database.edit_sensitive_column_rules";
-/// DW-72: an agent's suite activation needs the exact human approval, and only a person accepts
-/// an eval exception.
+/// DW-72: an agent's suite activation needs the exact human approval.
 const SUITE_ACTIVATION: &str = "evals.activate_suite";
-const SUITE_EXCEPTION: &str = "evals.accept_exception";
+
+/// A person accepts exceptions and owns scheduled evaluation policy.
+const F13_HUMAN_ONLY: [&str; 3] = [
+    "evals.accept_exception",
+    "evals.suite_run_policy",
+    "evals.configure_suite_runs",
+];
+
+/// An assignment cannot dispatch a scheduled suite run or administer its policy.
+const F13_ASSIGNMENT_DENIED: [&str; 3] = [
+    "evals.suite_run_policy",
+    "evals.schedule_suite_run",
+    "evals.configure_suite_runs",
+];
 
 /// DW-F12 lets only a human administrator approve a signed application update install.
 const HUMAN_UPDATE_APPROVAL: &str = "workspace.approve_install";
@@ -221,7 +233,7 @@ fn descriptor_attributes_reproduce_the_former_name_lists() {
             OLD_HUMAN_ONLY.contains(&op)
                 || op == HUMAN_DATABASE_POLICY
                 || F12_HUMAN_ONLY.contains(&op)
-                || op == SUITE_EXCEPTION
+                || F13_HUMAN_ONLY.contains(&op)
                 || matches!(
                     op,
                     "mcp_server.status"
@@ -239,7 +251,9 @@ fn descriptor_attributes_reproduce_the_former_name_lists() {
         );
         assert_eq!(
             scope == AssignmentScope::AssignmentDenied,
-            old_assignment_denied(op) || F12_ASSIGNMENT_DENIED.contains(&op),
+            old_assignment_denied(op)
+                || F12_ASSIGNMENT_DENIED.contains(&op)
+                || F13_ASSIGNMENT_DENIED.contains(&op),
             "{op} assignment denied"
         );
         assert_eq!(
