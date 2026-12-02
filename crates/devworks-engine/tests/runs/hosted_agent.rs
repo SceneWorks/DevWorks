@@ -400,6 +400,75 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
         resumed: false.into(),
     });
     let mut ports = workspace_reply::workspace_ports(&f, wire.clone());
+    let source = antigravity.then(|| {
+        use devworks_core::ports::storage::StoredRepository;
+        use devworks_core::services::git::{GitConfig, RegisteredGitRoot};
+        let source = f.h.root.join("hosted-source");
+        let owned = f.h.root.join("hosted-owned");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&owned).unwrap();
+        let source = source.canonicalize().unwrap();
+        let owned = owned.canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&source)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(source.join("README.md"), "base").unwrap();
+        git(&["add", "README.md"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Base",
+        ]);
+        let registration = source.clone();
+        f.tx(move |_, tx| {
+            let repository = id("hosted-repository");
+            tx.projects().insert_repository(&StoredRepository {
+                id: repository.clone(),
+                location: registration.to_string_lossy().into_owned(),
+                name: "Hosted fixture".into(),
+                remote_url: None,
+                primary: true,
+                lifecycle: "Active".into(),
+                languages: Vec::new(),
+                revision: 1,
+                registered_at_ms: T0,
+            })?;
+            tx.projects().set_members(
+                &ProjectId(id("project-a")),
+                std::slice::from_ref(&repository),
+            )?;
+            tx.work()
+                .set_work_repositories(&id("root-i"), &[repository])
+        });
+        ports.git = Some(devworks_engine::git::GitComposition {
+            config: GitConfig {
+                roots: vec![RegisteredGitRoot {
+                    id: id("hosted-owned"),
+                    path: owned.clone(),
+                }],
+                filesystem: Some(Arc::new(NativeFilesystem::new())),
+                ..GitConfig::default()
+            },
+            github_http: None,
+        });
+        (source, owned)
+    });
     ports.config.hosted_agents = Some(agent.clone());
     ports.application.settings = Some(devworks_engine::SettingsPorts {
         roles: Arc::new(devworks_core::authority::HostRoles {
@@ -548,6 +617,18 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
         assert_eq!(child.state, if end == ChildEnd::Refusal { AssignmentState::Failed } else { AssignmentState::Completed });
         assert_eq!(terminal, Some(if end == ChildEnd::Refusal { HostedTurnState::Refused } else { HostedTurnState::Completed }));
         assert!(child.parent_id.is_some());
+        if let Some((source, owned)) = source {
+            let checkouts = read(&*f.store, |read| read.git().git_worktrees(&root.0, None, 64));
+            let [checkout] = checkouts.as_slice() else {
+                panic!("expected one checkout, got {checkouts:?}");
+            };
+            let path = std::path::Path::new(&checkout.path);
+            assert!(path.starts_with(owned) && path != source);
+            assert_eq!(checkout.owner_assignment_id.as_ref(), Some(&child.id));
+            assert_eq!(checkout.owner_root_id.as_ref(), Some(&root));
+            assert!(checkout.pending_operation_id.is_none() && checkout.location.is_some());
+            assert_eq!(std::fs::read_to_string(path.join("README.md")).unwrap(), "base");
+        }
         let retained = read(&*f.store, |r| r.sessions().hosted_native_session(&child.session_id));
         assert_eq!(
             retained.as_ref().map(|s| s.session_id.as_str()),

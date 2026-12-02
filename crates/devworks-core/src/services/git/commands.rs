@@ -9,9 +9,11 @@ pub(crate) use delivery::{
     already_merged_review_repositories, qualifies_github_resolution_after_cleanup,
 };
 mod feature_delivery;
+mod hosted_checkout;
 pub(crate) use feature_delivery::{
     feature_head_digest, requires_local_integration, waits_for_publication,
 };
+pub use hosted_checkout::HostedCheckout;
 mod pull_request;
 mod push;
 use super::*;
@@ -518,6 +520,29 @@ impl GitService {
                 match input.action {
                     GitActionKind::Create => {
                         let root = self.validate_new_worktree(tx, &work, &repository, input)?;
+                        let hosted = hosted_checkout::hosted_work(
+                            tx.runs(),
+                            tx.sessions(),
+                            tx.configuration(),
+                            ctx,
+                            tx.now_ms(),
+                        )?;
+                        if hosted.as_ref().is_some_and(|id| id != &work.id) {
+                            return Err(refuse(
+                                DomainErrorCode::PermissionDenied,
+                                "hosted_worktree_custody",
+                                &work.id,
+                            ));
+                        }
+                        let hosted_suffix = hosted
+                            .and_then(|_| ctx.assignment_id())
+                            .map(|assignment| {
+                                let digest = crate::fingerprint::sha256_hex(
+                                    assignment.0.as_str().as_bytes(),
+                                );
+                                format!("-hosted-{}", &digest[..24])
+                            })
+                            .unwrap_or_default();
 
                         let id = tx.new_id(IdKind::Resource);
                         // IDs do not become path syntax. Hex encoding is reversible and collision free.
@@ -549,7 +574,7 @@ impl GitService {
                             branch: if work.kind == FEATURE {
                                 format!("refs/heads/feature/{work_component}")
                             } else {
-                                format!("refs/heads/devworks/task-{work_component}")
+                                format!("refs/heads/devworks/task-{work_component}{hosted_suffix}")
                             },
                             head: input.base.clone(),
                             revision: 1,
@@ -1902,12 +1927,30 @@ impl GitService {
             {
                 return Ok(true);
             }
-            if let Some(assignment) = &job.assignment
-                && snapshot.runs().assignment(assignment)?.is_none_or(|a| {
+            if let Some(assignment) = &job.assignment {
+                let assignment = snapshot.runs().assignment(assignment)?;
+                if assignment.as_ref().is_none_or(|a| {
                     !a.state.is_live() || Some(a.generation) != job.assignment_generation
-                })
-            {
-                return Ok(true);
+                }) {
+                    return Ok(true);
+                }
+                if matches!(job.action, Action::Create)
+                    && let Some(session_id) = &job.session
+                    && let Some(
+                        selection @ crate::protocol::records::HostedAgentSelection::Antigravity {
+                            ..
+                        },
+                    ) = snapshot.sessions().hosted_agent(session_id)?
+                    && (assignment.is_none_or(|a| a.state != AssignmentState::Active)
+                        || crate::services::sessions::hosted::require_delegation_enabled(
+                            snapshot.configuration(),
+                            &job.project,
+                            &selection,
+                        )
+                        .is_err())
+                {
+                    return Ok(true);
+                }
             }
             if let Action::Push {
                 task_publication: Some(publication),

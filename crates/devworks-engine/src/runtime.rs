@@ -2245,6 +2245,7 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         store: store.clone(),
         clock: clock.clone(),
         code_reviews,
+        git: git.clone(),
         artifacts: artifacts.clone(),
         providers: providers.clone(),
         inference_router: use_cases.inference_router(),

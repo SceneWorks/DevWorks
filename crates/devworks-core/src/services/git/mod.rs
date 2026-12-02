@@ -32,7 +32,7 @@ use crate::services::git::client::{Git, GitFault};
 use crate::services::git::helper::{HelperFault, HelperRunner};
 use crate::services::kernel::{Failure, Refusal, query_fault, rev};
 pub(crate) use commands::DOCUMENTATION_PATCH_ARGS;
-pub use commands::{EFFECT_CONSUMER, RegisteredGitRoot};
+pub use commands::{EFFECT_CONSUMER, HostedCheckout, RegisteredGitRoot};
 
 use std::path::Path;
 use std::sync::Arc;

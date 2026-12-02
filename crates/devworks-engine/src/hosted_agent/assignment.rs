@@ -58,18 +58,18 @@ pub(crate) async fn child(
     let root = agent.root_id.clone();
     let assignment = agent.assignment_id.clone();
     let scope = store::read(engine.store(), move |read| {
-        if read.sessions().hosted_agent(&session)?.is_none() {
+        let Some(selection) = read.sessions().hosted_agent(&session)? else {
             return Ok(None);
-        }
+        };
         let control = devworks_core::services::runs::control_of(read.runs(), &root)?;
         let current = read
             .runs()
             .assignment(&assignment)?
             .ok_or(StorageError::ScopeDenied)?;
-        Ok(Some((control, current.revision)))
+        Ok(Some((selection, control, current.revision)))
     })
     .await?;
-    let Some((prompt_control, assignment_revision)) = scope else {
+    let Some((selection, prompt_control, assignment_revision)) = scope else {
         return Ok(None);
     };
     let Some(connector) = engine.hosted_agents.clone() else {
@@ -79,6 +79,46 @@ pub(crate) async fn child(
             "Hosted agent is unavailable for this assignment.".into(),
         )
         .await;
+    };
+    let bound;
+    let ctx = if matches!(selection, HostedAgentSelection::Antigravity { .. }) {
+        use super::checkout::CheckoutFailure;
+        let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
+        if require_offer(
+            Some(connector.as_ref()),
+            project,
+            HostedAgentPurpose::Delegation,
+            &selection,
+        )
+        .is_err()
+        {
+            return refuse_child(
+                engine,
+                ctx,
+                "Antigravity no longer offers the selected model and thinking level.".into(),
+            )
+            .await;
+        }
+        bound = match super::checkout::provision(engine, ctx, stop.clone()).await {
+            Ok(bound) => bound,
+            Err(CheckoutFailure::Refused(detail)) => {
+                return refuse_child(engine, ctx, detail).await;
+            }
+            Err(CheckoutFailure::Stopped) => {
+                return Ok(Some(LaunchEnd::Finished {
+                    outcome: ActivationOutcome::Interrupted,
+                    detail: Some("Antigravity checkout stopped.".into()),
+                }));
+            }
+            Err(CheckoutFailure::Unresolved(detail)) => {
+                return Ok(Some(LaunchEnd::Failed(
+                    ActivationFailure::ReconciliationRequired(detail),
+                )));
+            }
+        };
+        &bound
+    } else {
+        ctx
     };
     let prompt = {
         let app = engine.store().clone();

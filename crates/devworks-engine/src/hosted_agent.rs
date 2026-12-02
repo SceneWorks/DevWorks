@@ -2,6 +2,7 @@
 //! marker, fence and handoff. A connector owns the qualified runtime and its process tree.
 mod assignment;
 mod chat;
+mod checkout;
 pub(crate) use assignment::child;
 pub(crate) use chat::{chat, recover_chat, stop_requested};
 mod chat_view;
