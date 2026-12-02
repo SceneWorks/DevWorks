@@ -1,8 +1,9 @@
 //! Same-boot ownership of idle, running Antigravity Chat sessions.
 use super::{AntigravitySession, Authority, HostedAgentSelection, Id, ProjectId, SessionEvent};
 use devworks_core::locks::LockExt;
-use devworks_core::ports::storage::StoredHostedNativeSession;
+use devworks_core::ports::storage::{StorageError, StoredHostedNativeSession};
 use devworks_core::services::approvals::hosted_permission::Worktree;
+use devworks_engine::hosted_agent::HostedSteering;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,20 +42,139 @@ impl Entry {
     }
 }
 
+struct SteeringSlot {
+    project: ProjectId,
+    turn: Id,
+    stop: watch::Receiver<bool>,
+    pending: Arc<AtomicBool>,
+    send: mpsc::Sender<QueuedSteering>,
+}
+
+impl SteeringSlot {
+    fn available(&self, project: &ProjectId, turn: &Id) -> bool {
+        &self.project == project
+            && &self.turn == turn
+            && !*self.stop.borrow()
+            && self.stop.has_changed().is_ok()
+            && !self.send.is_closed()
+            && !self.pending.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct QueuedSteering {
+    pub(super) message: Option<HostedSteering>,
+    pending: Arc<AtomicBool>,
+}
+impl Drop for QueuedSteering {
+    fn drop(&mut self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+pub(super) struct ActiveSteering {
+    custody: Arc<ChatCustody>,
+    session: Id,
+    turn: Id,
+    pub(super) receive: mpsc::Receiver<QueuedSteering>,
+}
+impl ActiveSteering {
+    pub(super) fn finish(mut self) -> bool {
+        self.revoke();
+        self.receive.close();
+        self.receive.try_recv().is_ok()
+    }
+
+    fn revoke(&self) {
+        let mut slots = self.custody.steering.locked();
+        if slots
+            .get(&self.session)
+            .is_some_and(|slot| slot.turn == self.turn)
+        {
+            slots.remove(&self.session);
+        }
+    }
+}
+impl Drop for ActiveSteering {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ChatCustody {
+    steering: Mutex<HashMap<Id, SteeringSlot>>,
     entries: Mutex<HashMap<Id, Entry>>,
     reaper: OnceLock<()>,
     closed: AtomicBool,
 }
 
 impl ChatCustody {
+    pub(super) fn activate_steering(
+        self: &Arc<Self>,
+        project: ProjectId,
+        session: Id,
+        turn: Id,
+        stop: watch::Receiver<bool>,
+    ) -> Option<ActiveSteering> {
+        let mut slots = self.steering.locked();
+        if self.closed.load(Ordering::Acquire) || slots.contains_key(&session) {
+            return None;
+        }
+        let (send, receive) = mpsc::channel(1);
+        slots.insert(
+            session.clone(),
+            SteeringSlot {
+                project,
+                turn: turn.clone(),
+                stop,
+                pending: Arc::new(AtomicBool::new(false)),
+                send,
+            },
+        );
+        Some(ActiveSteering {
+            custody: self.clone(),
+            session,
+            turn,
+            receive,
+        })
+    }
+
+    pub(super) fn can_steer(&self, project: &ProjectId, session: &Id, turn: &Id) -> bool {
+        self.steering
+            .locked()
+            .get(session)
+            .is_some_and(|slot| slot.available(project, turn))
+    }
+
+    pub(super) fn steer(
+        &self,
+        project: &ProjectId,
+        session: &Id,
+        turn: &Id,
+        message: HostedSteering,
+    ) -> Result<(), StorageError> {
+        let slots = self.steering.locked();
+        let slot = slots
+            .get(session)
+            .filter(|slot| slot.available(project, turn))
+            .ok_or(StorageError::ScopeDenied)?;
+        slot.pending.store(true, Ordering::Release);
+        slot.send
+            .try_send(QueuedSteering {
+                message: Some(message),
+                pending: slot.pending.clone(),
+            })
+            .map_err(|_| StorageError::ScopeDenied)
+    }
+
     pub(super) fn close_chat(&self, id: &Id) {
+        self.steering.locked().remove(id);
         self.entries.locked().remove(id);
     }
 
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.steering.locked().clear();
         self.entries.locked().clear();
     }
 
@@ -122,5 +242,44 @@ impl ChatCustody {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steering_is_available_for_one_active_chat_turn_and_revoked_on_stop() {
+        let custody = Arc::new(ChatCustody::default());
+        let project = ProjectId(Id::new("project").unwrap());
+        let foreign = ProjectId(Id::new("other-project").unwrap());
+        let chat = Id::new("chat").unwrap();
+        let turn = Id::new("reply").unwrap();
+        let next = Id::new("next-reply").unwrap();
+        let (cancel, stop) = watch::channel(false);
+        let active = custody
+            .activate_steering(project.clone(), chat.clone(), turn.clone(), stop.clone())
+            .unwrap();
+        assert!(custody.can_steer(&project, &chat, &turn));
+        assert!(!custody.can_steer(&foreign, &chat, &turn));
+        assert!(!custody.can_steer(&project, &chat, &next));
+        assert!(
+            custody
+                .activate_steering(project.clone(), chat.clone(), next.clone(), stop)
+                .is_none()
+        );
+        cancel.send_replace(true);
+        assert!(!custody.can_steer(&project, &chat, &turn));
+        drop(active);
+
+        let (_next_sender, stop) = watch::channel(false);
+        let current = custody
+            .activate_steering(project.clone(), chat.clone(), next.clone(), stop)
+            .unwrap();
+        assert!(custody.can_steer(&project, &chat, &next));
+        assert!(!custody.can_steer(&project, &chat, &turn));
+        assert!(!current.finish());
+        assert!(!custody.can_steer(&project, &chat, &next));
     }
 }

@@ -1,7 +1,7 @@
 //! ACP driver for an Antigravity turn admitted by the desktop host.
 mod custody;
 mod native;
-use custody::{ChatCustody, ChildSession, IdleChat};
+use custody::{ChatCustody, ChildSession, IdleChat, QueuedSteering};
 use devworks_adapters::antigravity::{
     AntigravitySession, DecisionRequest, HumanAnswer, RuntimeFault, SessionAuthority, SessionEvent,
     SessionOpen, SubscriptionAccess, TurnStop,
@@ -25,8 +25,8 @@ use devworks_core::services::sessions::hosted::{
     HostedAgentCatalog, HostedAgentPurpose, require_offer,
 };
 use devworks_engine::hosted_agent::{
-    HostedAgentConnector, HostedEvent, HostedPermissionDecision, HostedTurn, HostedTurnEnd,
-    HostedTurnFuture,
+    HostedAgentConnector, HostedEvent, HostedPermissionDecision, HostedSteering, HostedTurn,
+    HostedTurnEnd, HostedTurnFuture,
 };
 pub use native::{NativeAntigravityHost, NativeAntigravitySettings};
 #[cfg(test)]
@@ -34,8 +34,10 @@ mod tests;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -129,6 +131,20 @@ impl HostedAgentCatalog for AntigravityConnector {
 }
 
 impl HostedAgentConnector for AntigravityConnector {
+    fn can_steer_chat(&self, project: &ProjectId, session: &Id, turn: &Id) -> bool {
+        self.custody.can_steer(project, session, turn)
+    }
+
+    fn steer_chat(
+        &self,
+        project: &ProjectId,
+        session: &Id,
+        turn: &Id,
+        message: HostedSteering,
+    ) -> Result<(), StorageError> {
+        self.custody.steer(project, session, turn, message)
+    }
+
     fn close_idle_chat(&self, session: &Id) {
         self.custody.close_chat(session);
     }
@@ -433,7 +449,7 @@ impl Driver {
         };
         let mut pending = BTreeMap::new();
         let end = active
-            .dispatch(&child.session, &mut child.feed, &mut pending)
+            .dispatch(&child.session, &mut child.feed, &mut pending, &custody)
             .await;
         if let HostedTurnEnd::Completed(answer) = &end
             && !answer.trim().is_empty()
@@ -744,6 +760,7 @@ impl ActiveTurn<'_> {
         session: &AntigravitySession,
         feed: &mut mpsc::Receiver<SessionEvent>,
         pending: &mut BTreeMap<String, Pending>,
+        custody: &Arc<ChatCustody>,
     ) -> HostedTurnEnd {
         if self.driver.owner.stopped() {
             return stopped();
@@ -773,6 +790,23 @@ impl ActiveTurn<'_> {
             Ok(content) => content,
             Err(reason) => return HostedTurnEnd::Refused(reason.into()),
         };
+        let mut steering_slot = if self.driver.context.assignment_id().is_none()
+            && let (Some(project), Some(id)) = (
+                self.driver.context.project_id(),
+                self.driver.context.session_id(),
+            ) {
+            custody.activate_steering(
+                project.clone(),
+                id.clone(),
+                self.driver.turn.id.clone(),
+                self.driver.stop.clone(),
+            )
+        } else {
+            None
+        };
+        type Steering<'a> = Pin<Box<dyn Future<Output = Result<(), HostedTurnEnd>> + Send + 'a>>;
+        let mut steering: Option<Steering<'_>> = None;
+        let mut original_end = None;
         let prompt = session.prompt(content);
         tokio::pin!(prompt);
         loop {
@@ -789,11 +823,42 @@ impl ActiveTurn<'_> {
                         return end;
                     }
                 }
-                result = &mut prompt => return match result {
-                    Ok(result) => turn_end(result.stop, response, human_denied && self.driver.context.assignment_id().is_some()),
-                    Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => stopped(),
-                    Err(fault) => ambiguous(fault),
+                result = &mut prompt, if original_end.is_none() => {
+                    let mut end = match result {
+                        Ok(result) => turn_end(result.stop, std::mem::take(&mut response), human_denied && self.driver.context.assignment_id().is_some()),
+                        Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => stopped(),
+                        Err(fault) => ambiguous(fault),
+                    };
+                    if let Some(slot) = steering_slot.take()
+                        && slot.finish()
+                        && let Err(outcome) = self.steering_refused().await
+                    {
+                        end = outcome;
+                    }
+                    if steering.is_none() || !matches!(end, HostedTurnEnd::Completed(_)) {
+                        return end;
+                    }
+                    // ACP may acknowledge a live steering prompt after completing the original
+                    // prompt. Keep its journal open until the in-flight steering settles.
+                    original_end = Some(end);
                 },
+                queued = async { steering_slot.as_mut().expect("steering slot").receive.recv().await },
+                    if steering_slot.is_some() && steering.is_none() && original_end.is_none() =>
+                {
+                    match queued {
+                        Some(queued) => steering = Some(Box::pin(self.steer(session, queued))),
+                        None => { steering_slot.take(); },
+                    }
+                }
+                result = async { steering.as_mut().expect("steering request").await }, if steering.is_some() => {
+                    steering.take();
+                    if let Err(end) = result {
+                        return end;
+                    }
+                    if let Some(end) = original_end.take() {
+                        return end;
+                    }
+                }
                 _ = interval.tick(), if !pending.is_empty() => {
                     match self.poll_decisions(session, pending).await {
                         Ok(denied) => human_denied |= denied,
@@ -802,6 +867,49 @@ impl ActiveTurn<'_> {
                 }
             }
         }
+    }
+
+    async fn steer(
+        &self,
+        session: &AntigravitySession,
+        mut queued: QueuedSteering,
+    ) -> Result<(), HostedTurnEnd> {
+        let message = queued.message.take().ok_or_else(unsettled)?;
+        if self.driver.owner.stopped() {
+            return Err(stopped());
+        }
+        match session
+            .steer(vec![json!({"type":"text","text":message.text()})])
+            .await
+        {
+            Ok(result) if result.stop == TurnStop::EndTurn => self
+                .driver
+                .turn
+                .events
+                .append_steering(message)
+                .await
+                .map_err(|_| {
+                    if self.driver.owner.stopped() {
+                        stopped()
+                    } else {
+                        unsettled()
+                    }
+                }),
+            Ok(_) | Err(RuntimeFault::InvalidInput | RuntimeFault::CommandUnavailable) => {
+                self.steering_refused().await
+            }
+            Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => Err(stopped()),
+            Err(fault) => Err(ambiguous(fault)),
+        }
+    }
+
+    async fn steering_refused(&self) -> Result<(), HostedTurnEnd> {
+        self.driver
+            .record(HostedEvent::SessionUpdate(json!({
+                "sessionUpdate":"hosted_steering_status",
+                "status":"not_applied"
+            })))
+            .await
     }
 
     async fn event(

@@ -29,6 +29,7 @@ pub struct ChatState {
     pub outcome_detail: Option<String>,
     pub stop_requested: bool,
     pub stop: Option<ChatStop>,
+    pub steer: Option<ChatStop>,
 }
 
 /// Identifies the exact outstanding reply. A late click cannot cancel a later message.
@@ -179,20 +180,41 @@ impl Runtime {
                 .is_some_and(|entry| entry.cancel_requested && reply_outstanding(entry));
             let (status, outcome_detail) =
                 crate::workspace_reply::status_detail_in(read, &session, head.as_ref())?;
-            let stop = match head {
+            let stop = match head.as_ref() {
                 Some(entry)
                     if active
                         && !session.closed()
-                        && reply_outstanding(&entry)
+                        && reply_outstanding(entry)
                         && !entry.cancel_requested
-                        && cancellable(read.sessions(), &entry, id)? =>
+                        && cancellable(read.sessions(), entry, id)? =>
                 {
                     Some(ChatStop {
                         session: session.id.clone(),
-                        delivery: entry.id,
+                        delivery: entry.id.clone(),
                     })
                 }
                 _ => None,
+            };
+            let steer = if active
+                && !session.closed()
+                && matches!(selection, HostedAgentSelection::Antigravity { .. })
+                && let Some(entry) = head
+                    .as_ref()
+                    .filter(|entry| entry.state == QueueState::Claimed && !entry.cancel_requested)
+                && let Some(turn) = &entry.operation_id
+                && self
+                    .turn_engine()
+                    .hosted_agents
+                    .as_ref()
+                    .is_some_and(|host| host.can_steer_chat(project, id, &turn.0))
+                && read.sessions().hosted_turn_state(id, &turn.0)? == Some(HostedTurnState::Started)
+            {
+                Some(ChatStop {
+                    session: id.clone(),
+                    delivery: entry.id.clone(),
+                })
+            } else {
+                None
             };
             let commands = self
                 .turn_engine()
@@ -210,6 +232,7 @@ impl Runtime {
                 outcome_detail,
                 stop_requested,
                 stop,
+                steer,
             }))
         })
     }
@@ -251,6 +274,74 @@ impl Runtime {
             }
             Ok(Some(preview))
         })
+    }
+
+    pub fn steer_hosted_chat_received(
+        &self,
+        ctx: &InvocationContext,
+        target: &ChatStop,
+        text: &str,
+        received: devworks_core::services::desktop::ControlEpoch,
+    ) -> Result<(), StorageError> {
+        let store = &**self.store();
+        human(&store.info(), ctx)?;
+        if !self.control_quiet_since(received) || !super::steering_text(text) {
+            return Err(StorageError::ScopeDenied);
+        }
+        let (project, turn) = read_snapshot(store, &Default::default(), |read| {
+            let (session, selection) =
+                owner(read, ctx, &target.session)?.ok_or(StorageError::ScopeDenied)?;
+            let project = session
+                .project_id
+                .as_ref()
+                .ok_or(StorageError::ScopeDenied)?;
+            if session.closed()
+                || !matches!(selection, HostedAgentSelection::Antigravity { .. })
+                || !read
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == ACTIVE)
+                || ctx.worktree().is_some_and(|worktree| {
+                    selection.chat_checkout().is_none_or(|(id, revision)| {
+                        worktree.id() != id || worktree.ownership_revision() != revision.get()
+                    })
+                })
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let entry = read
+                .queue()
+                .partition_head(CONSUMER, session.id.as_str())?
+                .filter(|entry| {
+                    entry.id == target.delivery
+                        && entry.state == QueueState::Claimed
+                        && !entry.cancel_requested
+                })
+                .ok_or(StorageError::ScopeDenied)?;
+            let turn = entry.operation_id.ok_or(StorageError::ScopeDenied)?.0;
+            if read.sessions().hosted_turn_state(&session.id, &turn)?
+                != Some(HostedTurnState::Started)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok((project.clone(), turn))
+        })?;
+        if !self.control_quiet_since(received) {
+            return Err(StorageError::ScopeDenied);
+        }
+        self.turn_engine()
+            .hosted_agents
+            .as_ref()
+            .ok_or(StorageError::ScopeDenied)?
+            .steer_chat(
+                &project,
+                &target.session,
+                &turn,
+                super::HostedSteering {
+                    human: ctx.clone(),
+                    text: text.to_owned(),
+                },
+            )
     }
 
     pub fn stop_hosted_chat(

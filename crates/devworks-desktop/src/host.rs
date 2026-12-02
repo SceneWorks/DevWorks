@@ -2329,6 +2329,17 @@ impl Backend for DesktopBackend {
             .hosted_chat_state(&self.host.ctx, session)
             .map_err(|e| e.to_string())
     }
+    fn steer_hosted_chat(
+        &self,
+        steer: &devworks_engine::hosted_agent::ChatStop,
+        text: &str,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        self.host
+            .runtime
+            .steer_hosted_chat_received(&self.host.ctx, steer, text, received)
+            .map_err(|_| "This Antigravity reply cannot accept steering now.".to_owned())
+    }
     fn stop_hosted_chat(
         &self,
         stop: &devworks_engine::hosted_agent::ChatStop,

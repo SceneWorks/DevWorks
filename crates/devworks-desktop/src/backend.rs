@@ -431,6 +431,14 @@ pub trait Backend: Send + Sync {
     ) -> Result<Option<devworks_engine::hosted_agent::ChatState>, String> {
         Ok(None)
     }
+    fn steer_hosted_chat(
+        &self,
+        _steer: &devworks_engine::hosted_agent::ChatStop,
+        _text: &str,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Live Chat steering is unavailable.".into())
+    }
     fn stop_hosted_chat(
         &self,
         _stop: &devworks_engine::hosted_agent::ChatStop,

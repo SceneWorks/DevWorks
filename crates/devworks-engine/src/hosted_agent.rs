@@ -17,15 +17,15 @@ use devworks_core::ports::storage::{
     ActivationOutcome, ActivationPurpose, ApplicationStore, AssignmentState, HostedTurnState,
     StorageError, StoredHostedNativeSession, StoredSession, WriteOptions, WriteTransaction,
 };
-use devworks_core::protocol::provider::{ArtifactRef, TranscriptBody};
+use devworks_core::protocol::provider::{ArtifactRef, TranscriptBody, UserContent};
 use devworks_core::protocol::records::HostedAgentSelection;
-use devworks_core::protocol::{AttemptId, Id};
+use devworks_core::protocol::{AttemptId, Id, ProjectId};
 use devworks_core::services::approvals::hosted_permission;
 use devworks_core::services::runs::substrate::{ActivationFailure, Admission, DispatchRequest};
 use devworks_core::services::runs::{ControlService, Target, root_assignments};
 use devworks_core::services::sessions::{
     hosted::{HostedAgentCatalog, HostedAgentPurpose, require_offer},
-    transcript::{BatchOutcome, SessionBatch, SessionWriter},
+    transcript::{AppendPath, BatchOutcome, SessionBatch, SessionWriter, append_session_batch},
     turn::batch_of,
 };
 use serde::Serialize;
@@ -34,7 +34,33 @@ use tokio::sync::watch;
 
 pub type HostedTurnFuture = Pin<Box<dyn Future<Output = HostedTurnEnd> + Send + 'static>>;
 
+pub const MAX_STEERING_BYTES: usize = 8 * 1024;
+
+pub struct HostedSteering {
+    human: InvocationContext,
+    text: String,
+}
+
+impl HostedSteering {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 pub trait HostedAgentConnector: HostedAgentCatalog + std::fmt::Debug {
+    fn can_steer_chat(&self, _project: &ProjectId, _session: &Id, _turn: &Id) -> bool {
+        false
+    }
+    fn steer_chat(
+        &self,
+        _project: &ProjectId,
+        _session: &Id,
+        _turn: &Id,
+        _message: HostedSteering,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
+
     /// Releases idle custody after the engine commits the exact Chat Stop.
     fn close_idle_chat(&self, _session: &Id) {}
     /// Releases idle custody before the app's owned-process shutdown.
@@ -210,6 +236,66 @@ impl HostedTurnEvents {
 }
 
 impl HostedTurnEvents {
+    /// Attribute a steering message acknowledged by the live provider to the same
+    /// conversation. It is a normal user entry owned by the existing reply operation.
+    pub async fn append_steering(&self, steering: HostedSteering) -> Result<(), StorageError> {
+        let owner = self.owner.clone();
+        store::write(&self.store, WriteOptions::observed(), move |tx| {
+            let session = owner.current(tx)?;
+            let ctx = steering.human;
+            let turn = owner.permission_turn();
+            turn.ensure_current(tx, &owner.ctx)?;
+            if owner.admission.is_some()
+                || ctx.principal_kind() != PrincipalKind::Human
+                || ctx.principal() != &session.created_by
+                || ctx.store_id() != &tx.store().store_id
+                || ctx.restore_epoch().get() != tx.store().restore_epoch
+                || ctx.root_id().is_some()
+                || ctx.assignment_id().is_some()
+                || ctx.session_id().is_some_and(|id| id != &session.id)
+                || ctx
+                    .project_id()
+                    .is_some_and(|id| Some(id) != session.project_id.as_ref())
+                || tx.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Human)
+                || !steering_text(&steering.text)
+                || tx
+                    .sessions()
+                    .hosted_turn_owner(&session.id, &owner.turn)?
+                    .as_deref()
+                    != Some(turn.owner_digest(&owner.ctx).as_str())
+                || tx.sessions().hosted_turn_state(&session.id, &owner.turn)?
+                    != Some(HostedTurnState::Started)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let batch_id = tx.new_id(IdKind::TranscriptBatch);
+            let entry_id = tx.new_id(IdKind::TranscriptEntry);
+            let batch = batch_of(
+                &session.id,
+                batch_id,
+                session.context_epoch,
+                session.next_sequence,
+                vec![TranscriptBody::UserMessage {
+                    content: vec![UserContent::Text {
+                        text: steering.text,
+                    }],
+                }],
+                || entry_id.clone(),
+            );
+            match append_session_batch(
+                tx,
+                &ctx,
+                ctx.principal(),
+                &SessionBatch::entries(batch),
+                AppendPath::UserMessage,
+            )? {
+                BatchOutcome::Accepted(_) => Ok(()),
+                _ => Err(StorageError::ScopeDenied),
+            }
+        })
+        .await
+    }
+
     /// Persist a provider-assigned session identity before the first prompt.
     pub async fn bind_native_session(
         &self,
@@ -249,6 +335,13 @@ struct Owner {
     ctx: InvocationContext,
     turn: Id,
     admission: Option<Admission>,
+}
+
+pub(super) fn steering_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !text.contains('\0')
+        && !text.trim_start().starts_with('/')
+        && text.len() <= MAX_STEERING_BYTES
 }
 
 fn invalid(detail: &str) -> StorageError {
