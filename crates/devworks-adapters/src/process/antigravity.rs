@@ -1,65 +1,227 @@
-//! Ownership of a scoped Antigravity launch. The CONNECT proxy enforces the
-//! requested authority and the resolved peer address. It does not inspect the
-//! encrypted destination on a shared provider front end.
+//! Launch contract for the vendor ACP runtime. Antigravity applies its own
+//! terminal sandbox and permission rules to tool actions. Provider sign-in and
+//! inference use the runtime's native networking.
 
 use super::stdio::OwnedStdio;
 use crate::antigravity::SessionAuthority;
-use crate::browser::egress_proxy::EgressProxy;
-use devworks_core::kernel::egress::{AddressClass, classify};
-use devworks_core::ports::browser::{BrowserFault, ConnectPolicy, RunningProxy};
 use devworks_core::ports::process::ProcessError;
-use devworks_core::ports::web::Resolver;
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+use devworks_core::ports::process::ProcessSpec;
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-// The official CLI's observed Cloud Code endpoints and Google's OAuth refresh
-// endpoint. Do not admit an entire provider domain or an arbitrary API URL.
-const PROVIDER_HOSTS: &[&str] = &[
-    "cloudcode-pa.googleapis.com",
-    "daily-cloudcode-pa.googleapis.com",
-    "oauth2.googleapis.com",
-];
-
-struct ProviderPolicy {
-    resolver: Arc<dyn Resolver>,
+/// Paths captured by the native project owner. Resolve all of them before
+/// mounting the workspace or registering a process.
+pub struct AntigravityPaths<'a> {
+    pub worktree: &'a Path,
+    pub profile: &'a Path,
+    pub account_home: &'a Path,
+    pub temp: &'a Path,
 }
 
-impl ConnectPolicy for ProviderPolicy {
-    fn addresses(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
-        if port != 443 || !PROVIDER_HOSTS.contains(&host) {
-            return Err("the destination is outside Antigravity's provider scope".into());
+/// Build ACP arguments without inheriting credentials, custom tools or proxy
+/// settings from the DevWorks process. The starting directory and private
+/// profile must remain separate from the CLI's writable temporary directory.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn hosted_spec(binary: &Path, paths: &AntigravityPaths<'_>) -> Result<ProcessSpec, ProcessError> {
+    let binary = absolute(binary)?;
+    let worktree_text = canonical_directory(paths.worktree)?;
+    let profile_text = canonical_directory(paths.profile)?;
+    let home = canonical_directory(paths.account_home)?;
+    let temporary = canonical_directory(paths.temp)?;
+    let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    if profile_text.contains(['(', ')', '*'])
+        || overlaps(paths.profile, paths.worktree)
+        || overlaps(paths.profile, paths.temp)
+    {
+        return Err(ProcessError::EnforcementUnavailable(
+            "Antigravity requires a distinct profile outside tool write roots".into(),
+        ));
+    }
+    let settings = json!({
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "useG1Credits": false,
+        "permissions": {
+            "allow": [],
+            "ask": ["command(*)", "write_file(*)"],
+            "deny": ["unsandboxed(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
+                format!("read_file({profile_text})"), format!("write_file({profile_text})")]
         }
-        let addrs = self
-            .resolver
-            .resolve(host, port, Instant::now() + Duration::from_secs(5), &[])
-            .map_err(|_| "the provider destination could not be resolved".to_owned())?;
-        if addrs.is_empty() || addrs.iter().any(|ip| classify(*ip) != AddressClass::Global) {
-            return Err("the provider destination is not entirely public".into());
+    });
+    let mut spec = ProcessSpec::new(&[
+        binary.into(),
+        format!("--settings={settings}"),
+        "acp".into(),
+        "--sandbox".into(),
+        "--include-default-customizations=false".into(),
+        "--disable-telemetry".into(),
+        format!("--gemini-dir={profile_text}"),
+        "--app-data-dir=antigravity-cli".into(),
+    ])
+    .expect("nonempty Antigravity argv");
+    spec.cwd = Some(PathBuf::from(worktree_text));
+    spec.clear_env = true;
+    spec.env = vec![
+        ("HOME".into(), home.into()),
+        ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()), // dev-host: allow-path system tool lookup
+        ("TMPDIR".into(), temporary.into()),
+    ];
+    spec.capture_output = true;
+    spec.pipe_stdin = true;
+    Ok(spec)
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn absolute(path: &Path) -> Result<&str, ProcessError> {
+    path.to_str()
+        .filter(|s| path.is_absolute() && !s.chars().any(char::is_control))
+        .ok_or_else(|| ProcessError::EnforcementUnavailable("invalid Antigravity path".into()))
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn canonical_directory(path: &Path) -> Result<&str, ProcessError> {
+    let text = absolute(path)?;
+    if !path.is_dir() || !path.canonicalize().is_ok_and(|canonical| canonical == path) {
+        return Err(ProcessError::EnforcementUnavailable(
+            "Antigravity requires canonical workspace and profile directories".into(),
+        ));
+    }
+    Ok(text)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use installation::PinnedAntigravity;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod installation {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::fs::{File, Permissions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    /// Immutable private copy of the exact Google-signed build used during
+    /// qualification. Keep it for the lifetime of its hosted processes.
+    pub struct PinnedAntigravity {
+        _directory: TempDir,
+        binary: PathBuf,
+    }
+
+    impl PinnedAntigravity {
+        pub fn stage(executable: &Path, private_parent: &Path) -> Result<Self, ProcessError> {
+            // agy 1.5.22 macOS arm64, Google Developer ID EQHXZ8M8AV.
+            const SIZE: u64 = 233_169_680;
+            const SHA256: &str = "3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d";
+            let refuse = |_| {
+                ProcessError::EnforcementUnavailable(
+                    "Antigravity installation differs from the qualified build".into(),
+                )
+            };
+            absolute(executable)?;
+            canonical_directory(private_parent)?;
+            // Sandbox behavior is qualified against this exact macOS build.
+            let build = Command::new("/usr/bin/sw_vers") // dev-host: allow-path macOS version utility
+                .arg("-buildVersion")
+                .env_clear()
+                .output()
+                .map_err(refuse)?;
+            if !build.status.success() || build.stdout != b"26A434\n" {
+                return Err(ProcessError::EnforcementUnavailable(
+                    "Antigravity's tool sandbox is unverified on this macOS build".into(),
+                ));
+            }
+            let input = File::open(executable).map_err(refuse)?;
+            let attributes = input.metadata().map_err(refuse)?;
+            if !attributes.is_file() || attributes.len() != SIZE {
+                return Err(refuse(std::io::Error::other(
+                    "unexpected installation size",
+                )));
+            }
+            let directory = tempfile::Builder::new()
+                .prefix("agy-")
+                .tempdir_in(private_parent)
+                .map_err(refuse)?;
+            let binary = directory.path().join("agy");
+            let mut output = File::create_new(&binary).map_err(refuse)?;
+            let mut input = input.take(SIZE + 1);
+            let mut digest = Sha256::new();
+            let mut chunk = vec![0_u8; 128 * 1024];
+            loop {
+                let count = input.read(&mut chunk).map_err(refuse)?;
+                if count == 0 {
+                    break;
+                }
+                output.write_all(&chunk[..count]).map_err(refuse)?;
+                digest.update(&chunk[..count]);
+            }
+            let actual: String = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if actual != SHA256 {
+                return Err(refuse(std::io::Error::other(
+                    "unexpected installation digest",
+                )));
+            }
+            output
+                .set_permissions(Permissions::from_mode(0o500))
+                .map_err(refuse)?;
+            Ok(Self {
+                _directory: directory,
+                binary,
+            })
         }
-        Ok(addrs)
+
+        pub fn path(&self) -> &Path {
+            &self.binary
+        }
     }
 }
 
-/// The host-owned CONNECT proxy. Stopping it closes existing tunnels as well
-/// as the listener.
-pub struct AntigravityEgress(EgressProxy);
-
-impl AntigravityEgress {
-    pub fn start(resolver: Arc<dyn Resolver>) -> Result<Self, BrowserFault> {
-        EgressProxy::start_connect_only(Arc::new(ProviderPolicy { resolver })).map(Self)
+/// Antigravity reads executable project customization before emitting tool
+/// permission callbacks. Its CLI flag for default customizations does not
+/// disable project hooks. Check each directory Antigravity can discover.
+pub(crate) fn workspace_allows_hosted_launch(worktree: &Path) -> bool {
+    fn absent(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     }
 
-    pub fn address(&self) -> SocketAddr {
-        self.0.address()
-    }
+    let repository = worktree
+        .ancestors()
+        .find(|path| !absent(&path.join(".git")))
+        .unwrap_or(worktree);
+    worktree
+        .ancestors()
+        .take_while(|path| path.starts_with(repository))
+        .all(|path| {
+            [".agents", ".agent", "_agents", "_agent"]
+                .into_iter()
+                .all(|directory| {
+                    let base = path.join(directory);
+                    if absent(&base) {
+                        return true;
+                    }
+                    if !std::fs::symlink_metadata(&base).is_ok_and(|attrs| attrs.is_dir()) {
+                        return false;
+                    }
+                    ["hooks.json", "mcp_config.json", "plugins", "plugins.json"]
+                        .into_iter()
+                        .all(|entry| absent(&base.join(entry)))
+                })
+        })
 }
 
-/// Proof that the native owner confined the actual process tree to its
-/// worktree, blocked direct traffic, and verified provider destination scope
-/// through its mediated network path. CONNECT authority checks alone cannot
-/// establish the destination of encrypted requests on shared front ends.
+/// The host binds the process and its worktree to the same current authorization
+/// after verifying the effective Antigravity sandbox and permission profile.
 pub struct ScopedAntigravityLaunch {
     stdio: OwnedStdio,
     worktree: PathBuf,
@@ -67,11 +229,90 @@ pub struct ScopedAntigravityLaunch {
 }
 
 impl ScopedAntigravityLaunch {
-    /// Fail before dispatch until the host has a qualified launcher that denies
-    /// direct network access and settles its entire process tree.
+    /// Start the exact staged runtime through the existing native ownership
+    /// service. Only its permission interpreter receives project tool grants.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn start(
+        supervisor: Arc<devworks_core::services::process::ProcessSupervisor>,
+        context: &devworks_core::context::InvocationContext,
+        policy: &devworks_core::services::process::LaunchPolicy<'_>,
+        pinned: &PinnedAntigravity,
+        paths: AntigravityPaths<'_>,
+        authority: Arc<dyn SessionAuthority>,
+    ) -> Result<Self, crate::antigravity::RuntimeFault> {
+        use crate::antigravity::RuntimeFault;
+        use devworks_core::services::process::{LaunchRefusal, LaunchRequest};
+        use std::os::unix::fs::PermissionsExt;
+
+        if context.project_id().is_none() || context.session_id().is_none() {
+            return Err(RuntimeFault::StaleScope);
+        }
+        let generation = authority
+            .current_generation()
+            .ok_or(RuntimeFault::StaleScope)?;
+        let spec =
+            hosted_spec(pinned.path(), &paths).map_err(|_| RuntimeFault::UnsupportedConfinement)?;
+        if !workspace_allows_hosted_launch(paths.worktree) {
+            return Err(RuntimeFault::WorkspaceCustomization);
+        }
+        for private in [paths.profile, paths.temp] {
+            let permissions = private
+                .metadata()
+                .map_err(|_| RuntimeFault::UnsupportedConfinement)?
+                .permissions();
+            if permissions.mode() & 0o077 != 0 {
+                return Err(RuntimeFault::UnsupportedConfinement);
+            }
+        }
+        let process = supervisor
+            .launch(
+                context,
+                LaunchRequest {
+                    spec,
+                    operation_id: None,
+                    lease: None,
+                    approved_hold: false,
+                },
+                policy,
+            )
+            .map_err(|fault| match fault {
+                LaunchRefusal::Spawn(ProcessError::EnforcementUnavailable(_)) => {
+                    RuntimeFault::UnsupportedConfinement
+                }
+                LaunchRefusal::Spawn(ProcessError::Ownership(_)) | LaunchRefusal::Storage(_) => {
+                    RuntimeFault::StopUnverified {
+                        cause: Some(Box::new(RuntimeFault::LaunchRefused)),
+                    }
+                }
+                _ => RuntimeFault::LaunchRefused,
+            })?;
+        let stdio = OwnedStdio::new(supervisor, process);
+        if authority.current_generation().as_deref() != Some(&generation) {
+            return match stdio.stop() {
+                Ok(devworks_core::services::process::StopOutcome::Reaped { .. }) => {
+                    Err(RuntimeFault::StaleScope)
+                }
+                _ => Err(RuntimeFault::StopUnverified {
+                    cause: Some(Box::new(RuntimeFault::StaleScope)),
+                }),
+            };
+        }
+        Ok(Self {
+            stdio,
+            worktree: paths.worktree.to_owned(),
+            authority,
+        })
+    }
+
+    pub fn process_id(&self) -> &devworks_core::protocol::Id {
+        self.stdio.id()
+    }
+
+    /// Fail before dispatch when this host cannot verify the vendor's tool
+    /// sandbox, permission profile, and process ownership.
     pub fn native_boundary_unavailable() -> ProcessError {
         ProcessError::EnforcementUnavailable(
-            "no qualified Antigravity process and scoped-network boundary is available".into(),
+            "Antigravity tool sandbox and hosted permissions could not be verified".into(),
         )
     }
 
@@ -96,79 +337,57 @@ impl ScopedAntigravityLaunch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devworks_core::ports::storage::Cancellation;
-    use devworks_core::ports::web::NetFault;
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
 
-    struct Answer(Vec<IpAddr>);
-
-    impl Resolver for Answer {
-        fn resolve(
-            &self,
-            _host: &str,
-            _port: u16,
-            _deadline: Instant,
-            _cancel: &[Cancellation],
-        ) -> Result<Vec<IpAddr>, NetFault> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn policy(addresses: &[&str]) -> ProviderPolicy {
-        ProviderPolicy {
-            resolver: Arc::new(Answer(
-                addresses.iter().map(|ip| ip.parse().unwrap()).collect(),
-            )),
-        }
+    #[test]
+    fn workspace_customizations_are_checked_through_the_repository_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        let workspace = root.path().join("nested");
+        std::fs::create_dir(&workspace).unwrap();
+        let legacy = root.path().join("_agent");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("AGENTS.md"), "Project rules").unwrap();
+        assert!(workspace_allows_hosted_launch(&workspace));
+        std::fs::write(legacy.join("hooks.json"), "{}").unwrap();
+        assert!(!workspace_allows_hosted_launch(&workspace));
     }
 
     #[test]
-    fn only_https_for_an_exact_provider_host_and_public_addresses_is_in_scope() {
-        let public = policy(&["142.250.72.106"]);
-        assert!(
-            public
-                .addresses("daily-cloudcode-pa.googleapis.com", 443)
-                .is_ok()
+    fn hosted_spec_passes_only_owned_profile_and_uses_the_native_login() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = |name| {
+            let directory = root.join(name);
+            std::fs::create_dir(&directory).unwrap();
+            directory
+        };
+        let worktree = folder("worktree");
+        let profile = folder("profile");
+        let temp = folder("temp");
+        let mut paths = AntigravityPaths {
+            worktree: &worktree,
+            profile: &profile,
+            temp: &temp,
+            account_home: &root,
+        };
+        let spec = hosted_spec(&root.join("agy"), &paths).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(spec.args[0].strip_prefix("--settings=").unwrap()).unwrap();
+        assert_eq!(settings["enableTerminalSandbox"], true);
+        assert_eq!(settings["useG1Credits"], false);
+        assert_eq!(settings["toolPermission"], "request-review");
+        assert_eq!(spec.cwd.as_deref(), Some(worktree.as_path()));
+        assert!(spec.clear_env && spec.capture_output && spec.pipe_stdin);
+        assert_eq!(
+            spec.args[1..5],
+            [
+                "acp",
+                "--sandbox",
+                "--include-default-customizations=false",
+                "--disable-telemetry"
+            ]
         );
-        assert!(public.addresses("oauth2.googleapis.com", 443).is_ok());
-        for (host, port) in [
-            ("cloudcode-pa.googleapis.com", 80),
-            ("storage.googleapis.com", 443),
-            ("cloudcode-pa.googleapis.com.example", 443),
-            ("127.0.0.1", 443),
-        ] {
-            assert!(public.addresses(host, port).is_err());
-        }
-        for addresses in [
-            vec![],
-            vec!["142.250.72.106", "127.0.0.1"],
-            vec!["169.254.169.254"],
-        ] {
-            assert!(
-                policy(&addresses)
-                    .addresses("oauth2.googleapis.com", 443)
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn hosted_proxy_denies_plain_http_and_unrelated_tls_before_dialing() {
-        let proxy = AntigravityEgress::start(Arc::new(Answer(Vec::new()))).unwrap();
-        assert!(proxy.address().ip().is_loopback());
-        for request in [
-            "GET http://oauth2.googleapis.com:443/ HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n",
-            "CONNECT storage.googleapis.com:443 HTTP/1.1\r\n\r\n",
-        ] {
-            let mut socket = TcpStream::connect(proxy.address()).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            socket.write_all(request.as_bytes()).unwrap();
-            let mut response = String::new();
-            socket.read_to_string(&mut response).unwrap();
-            assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
-        }
+        paths.profile = &worktree;
+        assert!(hosted_spec(&root.join("agy"), &paths).is_err());
     }
 }

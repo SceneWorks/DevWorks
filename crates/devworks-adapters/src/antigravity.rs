@@ -19,6 +19,7 @@ pub enum RuntimeFault {
     MissingExecutable,
     ChangedExecutable,
     UnsupportedConfinement,
+    WorkspaceCustomization,
     LaunchRefused,
     IncompatibleRuntime,
     PersonalLoginUnavailable,
@@ -79,7 +80,10 @@ impl RuntimeFault {
                 "Verify the installed Google Antigravity binary and its executable registration."
             }
             Self::UnsupportedConfinement => {
-                "DevWorks cannot enforce the Antigravity filesystem, network and process policy on this host."
+                "DevWorks could not verify Antigravity’s tool sandbox and hosted permissions on this host."
+            }
+            Self::WorkspaceCustomization => {
+                "This worktree has Antigravity hooks, MCP servers, or plugins that run outside DevWorks approvals."
             }
             Self::LaunchRefused => {
                 "Check DevWorks process admission and the current project's authority."
@@ -232,10 +236,15 @@ impl AntigravitySession {
                     {
                         return Err(RuntimeFault::StaleScope);
                     }
+                    if !info.hosted_mode_is_safe() {
+                        return Err(RuntimeFault::UnsupportedConfinement);
+                    }
                     info.personal_access = if personal {
                         PersonalAccess::ExplicitPersonalSignIn
                     } else if authority.has_verified_personal_cache(&generation) {
                         PersonalAccess::VerifiedPersonalCache
+                    } else if info.personal_plan.is_some() {
+                        PersonalAccess::ProviderReportedPaidPlan
                     } else {
                         PersonalAccess::UnreportedCache
                     };
@@ -270,7 +279,13 @@ impl AntigravitySession {
                     }
                 })?;
                 let retained = binding
-                    .filter(|_| info.personal_access != PersonalAccess::UnreportedCache)
+                    .filter(|_| {
+                        matches!(
+                            info.personal_access,
+                            PersonalAccess::VerifiedPersonalCache
+                                | PersonalAccess::ExplicitPersonalSignIn
+                        )
+                    })
                     .map(|b| info.retained(cwd, b));
                 Ok((wire, info, generation, retained, updates))
             }
@@ -288,7 +303,7 @@ impl AntigravitySession {
             let (commands, requests) = mpsc::channel(32);
             let (shutdown, stopping) = watch::channel(false);
             let (finished, completion) = watch::channel(None);
-            let driver = Driver::new(wire, info, events, authority, generation);
+            let driver = Driver::new(wire, info, events, authority, generation, Some(worktree));
             tokio::spawn(async move {
                 finished.send_replace(Some(driver.run(monitor, requests, stopping, updates).await));
             });

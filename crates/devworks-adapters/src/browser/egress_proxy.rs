@@ -13,12 +13,11 @@
 //! A plain HTTP request is forwarded alone (`Connection: close` both ways), so a later request on
 //! the same browser connection can never reach the first request's server. A tunnel is relayed
 //! byte for byte (TLS and WebSocket frames stay end to end).
-use devworks_core::locks::LockExt;
 use devworks_core::ports::browser::{BrowserFault, ConnectPolicy, RunningProxy};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// Largest request or response head the proxy reads.
@@ -36,43 +35,10 @@ const MAX_HEADERS: usize = 128;
 /// Opens a connection to one admitted address within a bound.
 pub type Dial = Arc<dyn Fn(SocketAddr, Duration) -> io::Result<TcpStream> + Send + Sync>;
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Browser,
-    ConnectOnly,
-}
-
-/// A running proxy. Dropping it closes the listener and its relays.
+/// A running proxy; dropping it stops accepting connections.
 pub struct EgressProxy {
     address: SocketAddr,
-    lifetime: Arc<Lifetime>,
-}
-
-#[derive(Default)]
-struct Lifetime {
-    stopped: AtomicBool,
-    sockets: Mutex<Vec<Weak<TcpStream>>>,
-}
-
-impl Lifetime {
-    fn track(&self, socket: &Arc<TcpStream>) -> bool {
-        let mut sockets = self.sockets.locked();
-        if self.stopped.load(Ordering::SeqCst) {
-            return false;
-        }
-        sockets.retain(|entry| entry.strong_count() != 0);
-        sockets.push(Arc::downgrade(socket));
-        true
-    }
-
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        for socket in std::mem::take(&mut *self.sockets.locked()) {
-            if let Some(socket) = socket.upgrade() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        }
-    }
+    stop: Arc<AtomicBool>,
 }
 
 impl EgressProxy {
@@ -84,36 +50,19 @@ impl EgressProxy {
         )
     }
 
-    /// Starts an HTTPS tunnel broker without the browser's plain HTTP forwarding.
-    pub(crate) fn start_connect_only(policy: Arc<dyn ConnectPolicy>) -> Result<Self, BrowserFault> {
-        Self::start_mode(
-            policy,
-            Arc::new(|to, bound| TcpStream::connect_timeout(&to, bound)),
-            Mode::ConnectOnly,
-        )
-    }
-
     /// As [`Self::start`], connecting to admitted addresses through `dial`.
     pub fn start_with(policy: Arc<dyn ConnectPolicy>, dial: Dial) -> Result<Self, BrowserFault> {
-        Self::start_mode(policy, dial, Mode::Browser)
-    }
-
-    fn start_mode(
-        policy: Arc<dyn ConnectPolicy>,
-        dial: Dial,
-        mode: Mode,
-    ) -> Result<Self, BrowserFault> {
         let fault = |e: io::Error| BrowserFault::Io(format!("egress proxy: {e}"));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(fault)?;
         let address = listener.local_addr().map_err(fault)?;
-        let lifetime = Arc::new(Lifetime::default());
-        let owned = lifetime.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let open = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("browser-egress-proxy".into())
             .spawn(move || {
                 for client in listener.incoming() {
-                    if owned.stopped.load(Ordering::SeqCst) {
+                    if stopped.load(Ordering::SeqCst) {
                         return;
                     }
                     let Ok(client) = client else {
@@ -126,18 +75,18 @@ impl EgressProxy {
                         respond(&client, "503 Service Unavailable");
                         continue;
                     }
-                    let (policy, dial, owned) = (policy.clone(), dial.clone(), owned.clone());
+                    let (policy, dial) = (policy.clone(), dial.clone());
                     // A thread that cannot be started drops the connection (and its count).
                     let _ = std::thread::Builder::new()
                         .name("browser-egress-connection".into())
                         .spawn(move || {
                             let _held = held;
-                            serve(client, &*policy, &dial, address, mode, &owned);
+                            serve(client, &*policy, &dial, address);
                         });
                 }
             })
             .map_err(fault)?;
-        Ok(Self { address, lifetime })
+        Ok(Self { address, stop })
     }
 }
 
@@ -149,7 +98,7 @@ impl RunningProxy for EgressProxy {
 
 impl Drop for EgressProxy {
     fn drop(&mut self) {
-        self.lifetime.stop();
+        self.stop.store(true, Ordering::SeqCst);
         // Wakes the accept loop so it sees the stop and closes the listener.
         let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
     }
@@ -188,18 +137,7 @@ fn respond(mut client: &TcpStream, status: &str) {
     );
 }
 
-fn serve(
-    client: TcpStream,
-    policy: &dyn ConnectPolicy,
-    dial: &Dial,
-    own: SocketAddr,
-    mode: Mode,
-    lifetime: &Lifetime,
-) {
-    let client = Arc::new(client);
-    if !lifetime.track(&client) {
-        return;
-    }
+fn serve(client: TcpStream, policy: &dyn ConnectPolicy, dial: &Dial, own: SocketAddr) {
     let _ = client.set_read_timeout(Some(HEAD_TIMEOUT));
     let _ = client.set_write_timeout(Some(WRITE_TIMEOUT));
     let Some((head, rest)) = read_head(&client) else {
@@ -208,9 +146,6 @@ fn serve(
     let Some(asked) = parse_request(&head) else {
         return respond(&client, "400 Bad Request");
     };
-    if matches!(mode, Mode::ConnectOnly) && asked.forward.is_some() {
-        return respond(&client, "403 Forbidden");
-    }
     // The one check of this connection: its answer is the only place it may go.
     let Ok(admitted) = policy.addresses(&asked.host, asked.port) else {
         return respond(&client, "403 Forbidden");
@@ -224,25 +159,20 @@ fn serve(
     if candidates.is_empty() {
         return respond(&client, "403 Forbidden");
     }
-    let Some(upstream) = candidates.into_iter().find_map(|a| {
-        (!lifetime.stopped.load(Ordering::SeqCst))
-            .then(|| dial(a, CONNECT_TIMEOUT).ok())
-            .flatten()
-    }) else {
+    let Some(upstream) = candidates
+        .into_iter()
+        .find_map(|a| dial(a, CONNECT_TIMEOUT).ok())
+    else {
         return respond(&client, "502 Bad Gateway");
     };
-    let upstream = Arc::new(upstream);
-    if !lifetime.track(&upstream) {
-        return;
-    }
     let _ = upstream.set_write_timeout(Some(WRITE_TIMEOUT));
     let sent = match &asked.forward {
-        None => (&*client)
+        None => (&client)
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .and_then(|()| (&*upstream).write_all(&rest)),
-        Some(head) => (&*upstream)
+            .and_then(|()| (&upstream).write_all(&rest)),
+        Some(head) => (&upstream)
             .write_all(head)
-            .and_then(|()| (&*upstream).write_all(&rest)),
+            .and_then(|()| (&upstream).write_all(&rest)),
     };
     if sent.is_ok() {
         relay(&client, &upstream, asked.forward.is_some());
@@ -693,39 +623,5 @@ mod tests {
             parse_request(b"GET http://a.test:81?q HTTP/1.1\r\nHost: a.test:81\r\n\r\n").unwrap();
         assert_eq!((asked.host.as_str(), asked.port), ("a.test", 81));
         assert!(asked.forward.unwrap().starts_with(b"GET /?q HTTP/1.1\r\n"));
-    }
-
-    #[test]
-    fn dropping_a_connect_only_proxy_closes_both_sides_of_a_live_tunnel() {
-        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let target = "93.184.216.34:443".parse().unwrap();
-        let (dial, _) = dialer(vec![(target, upstream.local_addr().unwrap())]);
-        let proxy =
-            EgressProxy::start_mode(Scripted::new(false, &[]), dial, Mode::ConnectOnly).unwrap();
-        let mut client = TcpStream::connect(proxy.address()).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        client
-            .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\n\r\n")
-            .unwrap();
-        assert!(
-            read_head(&client)
-                .unwrap()
-                .0
-                .starts_with(b"HTTP/1.1 200 Connection Established")
-        );
-        let (mut server, _) = upstream.accept().unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        drop(proxy);
-        for stream in [&mut client, &mut server] {
-            let result = stream.read(&mut [0]);
-            assert!(
-                matches!(result, Ok(0))
-                    || matches!(result, Err(error) if error.kind() == io::ErrorKind::ConnectionReset)
-            );
-        }
     }
 }

@@ -7,6 +7,7 @@ use super::{RuntimeFault, TurnResult};
 use devworks_core::protocol::Id;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -45,6 +46,7 @@ pub(super) struct Driver<R, W> {
     events: mpsc::Sender<SessionEvent>,
     authority: Arc<dyn SessionAuthority>,
     generation: String,
+    worktree: Option<PathBuf>,
     calls: HashMap<String, Pending>,
     decisions: HashMap<String, Decision>,
     turn: Option<String>,
@@ -58,6 +60,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
         events: mpsc::Sender<SessionEvent>,
         authority: Arc<dyn SessionAuthority>,
         generation: String,
+        worktree: Option<PathBuf>,
     ) -> Self {
         Self {
             wire,
@@ -65,6 +68,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
             events,
             authority,
             generation,
+            worktree,
             calls: HashMap::new(),
             decisions: HashMap::new(),
             turn: None,
@@ -308,6 +312,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     let _ = reply.send(Err(fault));
                     return Ok(());
                 }
+                if let Some(worktree) = self.worktree.clone() {
+                    let safe = tokio::task::spawn_blocking(move || {
+                        crate::process::antigravity::workspace_allows_hosted_launch(&worktree)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !safe {
+                        let _ = reply.send(Err(RuntimeFault::WorkspaceCustomization));
+                        return Err(RuntimeFault::WorkspaceCustomization);
+                    }
+                }
                 let params = json!({"sessionId":session_id,"prompt":content});
                 if reply.is_closed() {
                     return Ok(());
@@ -354,13 +369,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 );
             }
             Command::Mode(mode, reply) => {
-                let valid = self
-                    .info
-                    .borrow()
-                    .modes
-                    .as_ref()
-                    .and_then(|m| m["availableModes"].as_array())
-                    .is_some_and(|modes| modes.iter().any(|m| m["id"] == mode));
+                let valid = hosted_mode(&mode)
+                    && self
+                        .info
+                        .borrow()
+                        .modes
+                        .as_ref()
+                        .and_then(|m| m["availableModes"].as_array())
+                        .is_some_and(|modes| modes.iter().any(|m| m["id"] == mode));
                 if !valid || self.calls.len() >= 16 {
                     let _ = reply.send(Err(RuntimeFault::InvalidInput));
                     return Ok(());
@@ -485,6 +501,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 }
                 if self.decisions.len() >= 32 || !valid_decision(method, params) {
                     return self.wire.reject(id, -32602).await;
+                }
+                if method == "session/request_permission" && !sandboxed_tool(&params["toolCall"]) {
+                    // The personal CLI can request an unsandboxed retry even
+                    // with a deny rule in its profile. Never present it as an
+                    // approvable operation in a DevWorks-hosted turn.
+                    return self.wire.answer(id, rejected_permission(params)).await;
                 }
                 let ticket = nonce()?;
                 let request = DecisionRequest {
@@ -615,6 +637,40 @@ fn cancelled(method: &str) -> Value {
         json!({"action":"cancel"})
     }
 }
+fn sandboxed_tool(tool: &Value) -> bool {
+    let bypass = |input: &Value| {
+        input
+            .get("BypassSandbox")
+            .is_some_and(|value| value != &Value::Bool(false))
+    };
+    let args = &tool["args"];
+    let raw = &tool["rawInput"];
+    if bypass(args) || bypass(raw) {
+        return false;
+    }
+    if tool["kind"] == "execute" || tool["name"] == "run_command" {
+        return tool["name"] == "run_command"
+            && tool["kind"] == "execute"
+            && args == raw
+            && args["CommandLine"]
+                .as_str()
+                .is_some_and(|line| !line.trim().is_empty());
+    }
+    true
+}
+
+fn rejected_permission(params: &Value) -> Value {
+    let reject = params["options"].as_array().and_then(|choices| {
+        choices
+            .iter()
+            .find(|option| option["kind"] == "reject_once")
+    });
+    match reject {
+        Some(option) => json!({"outcome":{"outcome":"selected","optionId":option["optionId"]}}),
+        None => cancelled("session/request_permission"),
+    }
+}
+
 fn valid_decision(method: &str, p: &Value) -> bool {
     if method == "session/request_permission" {
         let Some(options) = p["options"].as_array() else {
@@ -802,6 +858,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsandboxed_or_ambiguous_terminal_attempts_are_denied_before_human_review() {
+        let (client, server) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client);
+        let (sr, _sw) = tokio::io::split(server);
+        let mut lines = BufReader::new(sr).lines();
+        let (events, mut feed) = mpsc::channel(8);
+        let (info, _) = watch::channel(personal_session());
+        let mut driver = Driver::new(
+            Wire::new(cr, cw),
+            info,
+            events,
+            Arc::new(Authority),
+            "generation".into(),
+            None,
+        );
+        let (reply, _outcome) = oneshot::channel();
+        driver
+            .command(Command::Prompt(
+                vec![json!({"type":"text", "text":"fixture"})],
+                false,
+                reply,
+            ))
+            .await
+            .unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        let request = |id, args: Value, raw: Value| {
+            json!({
+                "jsonrpc":"2.0", "id":id, "method":"session/request_permission", "params":{
+                    "sessionId":"s", "toolCall":{"toolCallId":id,"name":"run_command","kind":"execute","args":args,"rawInput":raw},
+                    "options":[{"kind":"allow_once","optionId":"a","name":"Allow"},{"kind":"reject_once","optionId":"r","name":"Deny"}]
+                }
+            })
+        };
+        let expected = json!({"CommandLine":"/bin/pwd", "BypassSandbox":false});
+        let bypass = json!({"CommandLine":"/bin/pwd", "BypassSandbox":true});
+        let malformed = json!({"CommandLine":"/bin/pwd", "BypassSandbox":"false"});
+        for (id, args, raw) in [
+            ("bypass", bypass.clone(), bypass),
+            (
+                "mismatch",
+                expected.clone(),
+                json!({"CommandLine":"/bin/echo"}),
+            ),
+            ("malformed", malformed.clone(), malformed),
+        ] {
+            driver.frame(request(id, args, raw)).await.unwrap();
+            let reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["result"]["outcome"]["optionId"], "r");
+            assert!(feed.try_recv().is_err());
+        }
+        driver
+            .frame(request("sandbox", expected.clone(), expected))
+            .await
+            .unwrap();
+        let Some(SessionEvent::Decision(decision)) = feed.recv().await else {
+            panic!("missing permission")
+        };
+        assert_eq!(decision.params["toolCall"]["toolCallId"], "sandbox");
+    }
+
+    #[tokio::test]
     async fn stream_tool_approval_must_match_ticket_choice_and_current_human_receipt() {
         let (client, server) = tokio::io::duplex(8192);
         let (cr, cw) = tokio::io::split(client);
@@ -815,6 +934,7 @@ mod tests {
             events,
             Arc::new(Authority),
             "generation".into(),
+            None,
         );
         let (reply, outcome) = oneshot::channel();
         d.command(Command::Prompt(
@@ -938,6 +1058,7 @@ mod tests {
             events,
             Arc::new(Authority),
             "generation".into(),
+            None,
         );
         let (tx, turn) = oneshot::channel();
         d.command(Command::Prompt(

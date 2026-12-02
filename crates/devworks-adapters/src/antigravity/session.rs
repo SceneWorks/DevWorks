@@ -57,6 +57,26 @@ pub enum PersonalAccess {
     UnreportedCache,
     VerifiedPersonalCache,
     ExplicitPersonalSignIn,
+    /// The official runtime reported a known paid Google One plan for this
+    /// process and session. This is not a stable account identifier.
+    ProviderReportedPaidPlan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersonalPlan {
+    GoogleAiPro,
+    GoogleAiUltra,
+}
+
+impl PersonalPlan {
+    fn from_session(result: &Value) -> Option<Self> {
+        let tier = &result["_meta"]["antigravity"]["tier"];
+        match (tier["id"].as_str(), tier["name"].as_str()) {
+            (Some("g1-pro-tier"), Some("Google AI Pro")) => Some(Self::GoogleAiPro),
+            (Some("g1-ultra-tier"), Some("Google AI Ultra")) => Some(Self::GoogleAiUltra),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,6 +113,7 @@ pub struct SessionInfo {
     pub id: String,
     pub runtime_version: String,
     pub personal_access: PersonalAccess,
+    pub personal_plan: Option<PersonalPlan>,
     pub capabilities: Value,
     pub config_options: Vec<Value>,
     pub modes: Option<Value>,
@@ -121,6 +142,7 @@ impl SessionInfo {
             id,
             runtime_version,
             personal_access: PersonalAccess::UnreportedCache,
+            personal_plan: PersonalPlan::from_session(result),
             capabilities,
             has_model_selector: options.iter().any(is_model_selector),
             config_options: options,
@@ -153,6 +175,9 @@ impl SessionInfo {
                     .as_str()
                     .filter(|s| identifier(s))
                     .ok_or(RuntimeFault::InvalidFrame)?;
+                if !hosted_mode(mode) {
+                    return Err(RuntimeFault::UnsupportedConfinement);
+                }
                 if let Some(modes) = self.modes.as_mut() {
                     modes["currentModeId"] = Value::String(mode.into());
                 }
@@ -163,7 +188,18 @@ impl SessionInfo {
         Ok(())
     }
 
+    pub(super) fn hosted_mode_is_safe(&self) -> bool {
+        self.modes
+            .as_ref()
+            .is_none_or(|modes| modes["currentModeId"].as_str().is_some_and(hosted_mode))
+    }
+
     pub(super) fn allows_option(&self, key: &str, value: &Value) -> bool {
+        // ACP config can expose execution mode as an option. The desktop is
+        // permitted to change the model and thinking level, not tool policy.
+        if !matches!(key, "model" | "thought_level") {
+            return false;
+        }
         let mut found = self.config_options.iter().filter(|o| o["id"] == key);
         let Some(option) = found.next() else {
             return false;
@@ -219,6 +255,10 @@ impl SessionInfo {
         self.has_model_selector |= options.iter().any(is_model_selector);
         self.config_options = options;
     }
+}
+
+pub(super) fn hosted_mode(mode: &str) -> bool {
+    matches!(mode, "default" | "plan")
 }
 
 fn is_model_selector(option: &Value) -> bool {

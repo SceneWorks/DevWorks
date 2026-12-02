@@ -20,6 +20,10 @@ impl OwnedStdio {
         }
     }
 
+    pub(crate) fn id(&self) -> &devworks_core::protocol::Id {
+        &self.process.as_ref().expect("owned process").id
+    }
+
     pub(crate) fn stop(mut self) -> Result<StopOutcome, StopFailure> {
         let process = self.process.take().expect("owned process");
         self.cancel(&process)

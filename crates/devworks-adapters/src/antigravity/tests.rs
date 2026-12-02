@@ -813,6 +813,58 @@ fn a_withdrawn_model_selector_does_not_fall_back_to_an_old_model_list() {
     assert!(!info.reports_models());
 }
 
+#[test]
+fn paid_personal_plan_requires_the_runtime_tier_and_retains_no_account_data() {
+    let info = |tier| {
+        SessionInfo::new(
+            "s".into(),
+            "1.5.22".into(),
+            json!({}),
+            &json!({"_meta":{"antigravity":{"tier":tier}}}),
+        )
+        .unwrap()
+    };
+    let paid =
+        info(json!({"id":"g1-ultra-tier", "name":"Google AI Ultra", "upgradeUri":"ignored"}));
+    assert_eq!(paid.personal_plan, Some(PersonalPlan::GoogleAiUltra));
+    assert_eq!(paid.personal_access, PersonalAccess::UnreportedCache);
+    assert_eq!(
+        info(json!({"id":"g1-pro-tier", "name":"Google AI Pro"})).personal_plan,
+        Some(PersonalPlan::GoogleAiPro)
+    );
+    assert_eq!(
+        info(json!({"id":"free-tier", "name":"Google AI Ultra"})).personal_plan,
+        None
+    );
+    assert_eq!(info(json!({"id":"g1-pro-tier"})).personal_plan, None);
+}
+
+#[test]
+fn hosted_mode_and_config_options_cannot_enable_automatic_tool_approval() {
+    let mut info = SessionInfo::new(
+        "s".into(),
+        "1.5.22".into(),
+        json!({}),
+        &json!({
+            "modes":{"currentModeId":"default", "availableModes":[{"id":"default"}, {"id":"auto"}]},
+            "configOptions":[
+                {"id":"mode", "type":"select", "options":[{"value":"auto"}]},
+                {"id":"thought_level", "type":"select", "options":[{"value":"low"}]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(info.hosted_mode_is_safe());
+    assert!(info.allows_option("thought_level", &json!("low")));
+    assert!(!info.allows_option("mode", &json!("auto")));
+    assert_eq!(
+        info.apply_update(&json!({"sessionUpdate":"current_mode_update", "currentModeId":"auto"})),
+        Err(RuntimeFault::UnsupportedConfinement)
+    );
+    info.modes.as_mut().unwrap()["currentModeId"] = json!("auto");
+    assert!(!info.hosted_mode_is_safe());
+}
+
 #[tokio::test]
 async fn cached_start_uses_account_model_options_and_never_opens_a_browser_on_signed_out() {
     for signed_in in [true, false] {
@@ -965,3 +1017,6 @@ async fn session_load_replays_updates_only_for_the_bound_session_after_acknowled
         }
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod live;
