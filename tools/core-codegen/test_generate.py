@@ -62,7 +62,7 @@ class SchemaRevisionRules(unittest.TestCase):
             'history.git_links', 'history.evidence_links', 'history.tool_usage', 'sessions.briefing',
             'resources.list', 'resources.acquire', 'resources.renew', 'resources.release',
             'resources.holders', 'resources.waiters', 'sessions.list', 'sessions.get',
-            'sessions.append_message', 'sessions.start', 'sessions.end', 'workspace.diagnostics',
+            'sessions.append_message', 'sessions.start', 'sessions.end', 'agents.delegate', 'workspace.diagnostics',
             'workspace.logs', 'workspace.record_diagnostic', 'router.availability', 'router.catalog',
             'router.embedding_spaces', 'router.route', 'router.pin', 'router.usage', 'router.price_status', 'router.price_override',
             'projects.create', 'workflows.list', 'workflows.create_status', 'workflows.rename_status', 'workflows.order',
@@ -139,6 +139,8 @@ class SchemaRevisionRules(unittest.TestCase):
             'workspace.approve_install', 'repository_docs.generate'} | EVALS_41)
         self.assertEqual({name for name, revisions in carried.items() if revisions == {41}},
                          EVALS_41)
+        self.assertEqual({name for name, revisions in carried.items() if 42 in revisions},
+                         {'sessions.start', 'agents.delegate'})
         self.assertEqual(carried['repository_docs.generate'], {35})
 
         for name in MCP:

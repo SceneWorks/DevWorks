@@ -1474,7 +1474,6 @@ impl ControlService {
     /// Decides whether a submitted result is current evidence (CONTROL-04): a result from an
     /// earlier activation or claim epoch, a superseded assignment or an older plan revision is
     /// retained as attributable history but never accepted as current.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn accept_result(
         &self,
         tx: &mut dyn WriteTransaction,
