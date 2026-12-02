@@ -444,8 +444,10 @@ fn home_chat_has_current_first_history_second_and_new_chat_in_the_header() {
         "no reply is fabricated"
     );
     // Coordinator instructions are inspectable in Settings (UI-05).
+    h.state_mut().settings.query = "base directory".into();
     click(&mut h, Role::Button, "Coordinator instructions");
     assert_eq!(h.state().route(), Route::Settings);
+    assert_eq!(h.state().settings.query, "", "a link leaves an old search");
     assert_eq!(h.state().settings.page, Page::Roles);
     assert!(has_text(&h, "Roles and skills"));
     assert!(has_text(&h, "Workspace coordinator"));

@@ -214,6 +214,7 @@ fn panel_of(
             move |ui, s: &mut Panel| {
                 let mut actions = Vec::new();
                 // As Settings draws it: in the page's scroll area.
+                s.panel.status_ui(ui, &mut actions);
                 eframe::egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| s.panel.ui(ui, view, 0, &mut actions));
@@ -756,9 +757,15 @@ fn models_that_can_be_used_come_first_and_the_others_start_folded() {
         assert!(h.query_by_label(unfolded).is_some(), "{unfolded}");
     }
     assert!(
-        h.query_by_label("No current version · waiting for complete provider inventory")
+        h.query_by_label("no current version · waiting for complete provider inventory")
             .is_some()
     );
+    for reason in [
+        "claude-opus · 1,000,000 tokens of context · needs a connection: Claude subscription",
+        "retired-upstream · 8,192 tokens of context · not offered by its connection",
+    ] {
+        assert!(h.query_by_label(reason).is_some(), "{reason}");
+    }
     // An alias has nothing to edit; an unavailable version keeps its own controls.
     assert!(
         h.query_by_role_and_label(Role::Button, "Details of Astra Latest")
@@ -777,6 +784,86 @@ fn models_that_can_be_used_come_first_and_the_others_start_folded() {
         h.query_by_role_and_label(Role::TextInput, "Retired version context tokens")
             .is_some()
     );
+}
+
+#[test]
+fn models_of_a_connection_the_router_does_not_use_are_not_available() {
+    let lm = |change: serde_json::Value| {
+        let mut v = serde_json::json!({"id": "lmstudio", "revision": "1", "name": "LM Studio",
+            "profile": "CompatibleChat", "state": "Enabled", "subscriptionRiskAccepted": false,
+            "endpoint": "http://localhost:1234/v1", "lifecycle": "Connected", "enabled": true});
+        v.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        record(v)
+    };
+    for (change, usable) in [
+        (serde_json::json!({}), true),
+        (serde_json::json!({"lifecycle": "Refreshing"}), true),
+        (serde_json::json!({"lifecycle": "Unavailable"}), true),
+        (serde_json::json!({"enabled": false}), false),
+        (serde_json::json!({"lifecycle": "Disabled"}), false),
+        (serde_json::json!({"lifecycle": "Disconnected"}), false),
+        (
+            serde_json::json!({"lifecycle": "ReauthenticationRequired"}),
+            false,
+        ),
+    ] {
+        let mut h = panel_of(ConnectionsView::Models, vec![lm(change.clone())], None);
+        h.state_mut().panel.catalog_loaded(catalog());
+        h.run();
+        assert_eq!(
+            h.query_by_label("From LM Studio").is_some(),
+            usable,
+            "{change}"
+        );
+        h.get_by_label_contains("Not available yet").click();
+        h.run();
+        let why =
+            "gpt-6-sol · 272,000 tokens of context · its connection is turned off or signed out";
+        assert_eq!(h.query_by_label(why).is_none(), usable, "{change}");
+    }
+    // Until the connections are read, nothing says a model cannot be used.
+    let mut h = panel_of(ConnectionsView::Models, Vec::new(), None);
+    h.state_mut().panel.connections.loaded = false;
+    h.state_mut().panel.catalog_loaded(catalog());
+    h.run();
+    assert!(h.query_by_label("From your connections").is_some());
+    assert!(h.query_by_label("Sol").is_some());
+}
+
+#[test]
+fn an_outcome_stays_in_view_and_a_command_does_not_take_the_focus() {
+    let mut h = panel_of(ConnectionsView::Models, Vec::new(), None);
+    h.state_mut().panel.catalog_loaded(catalog());
+    h.set_size(eframe::egui::vec2(700.0, 320.0)).run();
+    h.get_by_label("Add a model by hand").scroll_to_me();
+    h.run();
+    h.get_by_label("Add a model by hand").click();
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Add model")
+        .scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Add model").click();
+    h.run();
+    let message = h.get_by_label_contains("is not valid.").rect();
+    assert!(
+        message.top() >= 0.0 && message.bottom() < 320.0,
+        "{message:?}"
+    );
+
+    let field = "New model name";
+    h.get_by_role_and_label(Role::TextInput, field).focus();
+    h.run();
+    for busy in [vec![(1, "Testing the connection".to_owned())], Vec::new()] {
+        h.state_mut().panel.busy = busy;
+        h.run();
+        assert!(
+            h.get_by_role_and_label(Role::TextInput, field)
+                .accesskit_node()
+                .is_focused()
+        );
+    }
 }
 
 #[test]
@@ -838,6 +925,19 @@ fn a_connection_that_needs_the_user_shows_its_details_by_itself() {
     );
     show_details(&mut h, "Signed out");
     assert!(!button(&h, "Sign in"), "the user can fold it");
+    // A folded connection whose sign-in runs out later opens again.
+    show_details(&mut h, "Fine");
+    show_details(&mut h, "Fine");
+    assert!(!button(&h, "Sign in again"));
+    let mut records = h.state().panel.connections.items.clone();
+    let working = records.clone();
+    records[0].lifecycle =
+        serde_json::from_value(serde_json::json!("ReauthenticationRequired")).ok();
+    h.state_mut().panel.loaded(records);
+    h.run();
+    assert!(button(&h, "Sign in again"));
+    h.state_mut().panel.loaded(working);
+    h.run();
     show_details(&mut h, "Fine");
     assert!(button(&h, "Sign in again"));
     // An open editor keeps the row open.

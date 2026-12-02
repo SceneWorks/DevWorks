@@ -362,7 +362,10 @@ impl SettingsScreen {
                         egui::Button::selectable(selected, text).right_text(""),
                     );
                     r.widget_info(|| {
-                        let name = page.menu_label();
+                        let mut name = page.menu_label();
+                        if searching {
+                            name.push_str(&format!(", {n} found"));
+                        }
                         egui::WidgetInfo::selected(egui::Role::Button, true, selected, name)
                     });
                     if r.clicked() {
@@ -432,6 +435,11 @@ impl SettingsScreen {
         }
         self.conflict(ui);
         self.save_bar(ui, actions);
+        if provider {
+            let mut out = Vec::new();
+            self.connections.status_ui(ui, &mut out);
+            actions.extend(out.into_iter().map(SettingsAction::Connection));
+        }
         ui.add_space(6.0);
         let salt = if searching {
             "settings-search".to_owned()

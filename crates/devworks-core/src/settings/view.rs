@@ -6,7 +6,7 @@
 //! The view keeps four things apart: the configured/effective value and where it comes from,
 //! the user's unsaved draft, validation findings, and runtime health (for example whether a
 //! directory is currently available). Health never changes a configured value.
-use super::catalog::{Category, ScopeKind, SettingDescriptor, catalog, descriptor};
+use super::catalog::{ScopeKind, SettingDescriptor, catalog, descriptor};
 use super::model::{INITIAL_REVISION, kind_of};
 use super::validate::{Issue, check_value, codes};
 use crate::operations::settings::SaveRevisionInput;
@@ -151,7 +151,6 @@ pub struct SettingsView {
     pub revision: i64,
     items: Vec<Item>,
     query: String,
-    category: Option<Category>,
     pub conflict: Option<Conflict>,
 }
 
@@ -164,7 +163,6 @@ impl SettingsView {
             revision,
             items: Vec::new(),
             query: String::new(),
-            category: None,
             conflict: None,
         };
         view.items = view.build(entries, &BTreeMap::new());
@@ -278,40 +276,16 @@ impl SettingsView {
     pub fn set_query(&mut self, query: &str) {
         self.query = query.to_owned();
     }
-    pub fn set_category(&mut self, category: Option<Category>) {
-        self.category = category;
-    }
     fn terms(&self) -> Vec<String> {
         self.query
             .split_whitespace()
             .map(str::to_lowercase)
             .collect()
     }
-    /// Categories in navigation order with how many items match the current search.
-    pub fn categories(&self) -> Vec<(Category, usize)> {
-        let terms = self.terms();
-        Category::ALL
-            .iter()
-            .map(|c| {
-                let n = self
-                    .items
-                    .iter()
-                    .filter(|i| i.descriptor.category == *c && i.matches(&terms))
-                    .count();
-                (*c, n)
-            })
-            .filter(|(_, n)| *n > 0)
-            .collect()
-    }
-    /// Items in the selected category matching every search term (key, label, description or
-    /// category). A search spans all categories when no category is selected.
+    /// Items matching every search term (key, label, description or category), in catalog order.
     pub fn visible(&self) -> Vec<&Item> {
         let terms = self.terms();
-        self.items
-            .iter()
-            .filter(|i| self.category.is_none_or(|c| i.descriptor.category == c))
-            .filter(|i| i.matches(&terms))
-            .collect()
+        self.items.iter().filter(|i| i.matches(&terms)).collect()
     }
 
     /// Records an unsaved edit and its local validation (same rules as the service).

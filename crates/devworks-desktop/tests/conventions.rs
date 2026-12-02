@@ -296,7 +296,9 @@ fn native_embedding_setup_is_navigation_only_and_retains_convention_scope_and_so
         .unwrap()
         .markdown
         .clone();
+    h.state_mut().settings.query = "base directory".into();
     click(&mut h, Role::Button, "Embedding setup");
+    assert_eq!(h.state().settings.query, "", "a link leaves an old search");
     assert_eq!(h.state().route(), Route::Settings);
     assert_eq!(h.state().settings.page, Page::Embeddings);
     assert!(

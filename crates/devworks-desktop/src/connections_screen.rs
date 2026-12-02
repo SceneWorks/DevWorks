@@ -19,9 +19,9 @@ use devworks_core::protocol::helpers::profiles::{
 };
 use devworks_core::protocol::provider::Digest;
 use devworks_core::protocol::records::{
-    AccountAction, ConnectionRecord, DecisionCatalogModel, DecisionModel, DecisionPolicy,
-    DecisionQuestionType, OpenRouterConstraints, OpenRouterProviderRouting, RouteCatalogModel,
-    RouteModel, RouterConfigAction,
+    AccountAction, ConnectionLifecycle, ConnectionRecord, DecisionCatalogModel, DecisionModel,
+    DecisionPolicy, DecisionQuestionType, OpenRouterConstraints, OpenRouterProviderRouting,
+    RouteCatalogModel, RouteModel, RouterConfigAction,
 };
 use devworks_core::protocol::support::BoundedList;
 use devworks_core::protocol::wire_name;
@@ -303,8 +303,9 @@ pub struct ConnectionsPanel {
     models: BTreeMap<String, ModelEdit>,
     /// The stored values each draft started from (a draft equal to its base is untouched).
     model_bases: BTreeMap<String, ModelEdit>,
-    /// Connections and models whose details the user showed or hid.
-    rows: BTreeMap<String, bool>,
+    /// Connections and models whose details the user showed or hid, and whether the row needed
+    /// the user then: a need that appears later opens it again.
+    rows: BTreeMap<String, (bool, bool)>,
     /// The kind whose form is open, as an index into [`PROFILES`], and the kind the form's text
     /// was typed for.
     adding: Option<usize>,
@@ -359,6 +360,45 @@ fn lifecycle_text(l: &str) -> &'static str {
         _ => "Not connected",
     }
 }
+/// A connection that may serve catalog models.
+struct Server {
+    id: String,
+    name: String,
+    profile: String,
+    usable: bool,
+}
+
+/// A catalog model as the Models page lists it.
+struct ModelRow<'a> {
+    model: &'a RouteCatalogModel,
+    /// The wire name of its endpoint profile.
+    profile: String,
+    /// A "latest" alias, which has nothing to edit.
+    alias: bool,
+    /// What it lacks or waits for.
+    reason: Option<String>,
+}
+
+/// Where a catalog model (of `profile`) can be used now: under the connection it is bound to, else
+/// any usable connection of its kind. `Err` says what it lacks.
+fn serving(servers: &[Server], m: &RouteCatalogModel, profile: &str) -> Result<String, String> {
+    let bound = m.connection_id.as_ref().map(|id| id.as_str());
+    let of_kind = || {
+        servers
+            .iter()
+            .filter(|s| bound.map_or(s.profile == profile, |id| s.id == id))
+    };
+    let mut usable = of_kind().filter(|s| s.usable);
+    match (usable.next(), usable.next()) {
+        (Some(one), None) => Ok(one.name.clone()),
+        (Some(_), Some(_)) => Ok(format!("any {} connection", profile_label(profile))),
+        (None, _) if of_kind().next().is_some() => {
+            Err("its connection is turned off or signed out".into())
+        }
+        (None, _) => Err(format!("needs a connection: {}", profile_label(profile))),
+    }
+}
+
 /// The one state a connection's row shows, the most pressing first.
 fn connection_status(r: &ConnectionRecord) -> (&'static str, Tone) {
     let lifecycle = r.lifecycle.as_ref().map(wire_name).unwrap_or_default();
@@ -608,22 +648,19 @@ impl ConnectionsPanel {
             .retain(|k, _| models.iter().any(|m| m.id.as_str() == k));
     }
 
-    /// Draws one part of the panel in the caller's scroll area, after what concerns all of them:
-    /// work in progress, the last outcome and the secret store.
-    pub fn ui(
-        &mut self,
-        ui: &mut Ui,
-        view: ConnectionsView,
-        now_ms: i64,
-        actions: &mut Vec<ConnectionAction>,
-    ) {
-        if !self.busy.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for (_, b) in &self.busy {
-                    chip(ui, format!("{b}…"), Tone::Accent);
-                }
-            });
-        }
+    /// What concerns every part of the panel: work in progress, the last outcome, the secret store
+    /// and Reload. Settings draws it above the scrolled page, so an outcome is never out of view.
+    /// Its first row is always there: one that came and went would move the focus of the fields
+    /// below it.
+    pub fn status_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
+        ui.horizontal_wrapped(|ui| {
+            if widgets::secondary_button(ui, "Reload").clicked() {
+                actions.push(ConnectionAction::Reload);
+            }
+            for (_, b) in &self.busy {
+                chip(ui, format!("{b}…"), Tone::Accent);
+            }
+        });
         if let Some((tone, text)) = &self.message {
             chip(ui, text.clone(), *tone);
         }
@@ -653,6 +690,16 @@ impl ConnectionsPanel {
                 Tone::Bad,
             );
         }
+    }
+
+    /// Draws one part of the panel in the caller's scroll area, below [`Self::status_ui`].
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        view: ConnectionsView,
+        now_ms: i64,
+        actions: &mut Vec<ConnectionAction>,
+    ) {
         match view {
             ConnectionsView::Connections => self.connections_ui(ui, now_ms, actions),
             ConnectionsView::Models => self.catalog_ui(ui, actions),
@@ -678,14 +725,7 @@ impl ConnectionsPanel {
             ),
             None => String::new(),
         };
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| widgets::section_title(ui, "Your connections", &stored));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::secondary_button(ui, "Reload").clicked() {
-                    actions.push(ConnectionAction::Reload);
-                }
-            });
-        });
+        widgets::section_title(ui, "Your connections", &stored);
         if !self.connections.loaded {
             widgets::caption(ui, "Loading provider connections…");
         } else if self.connections.items.is_empty() {
@@ -801,11 +841,11 @@ impl ConnectionsPanel {
             );
         // What needs the user is shown without asking; an open editor or sign-in stays visible.
         let pinned = r.sign_in.is_some() || self.edits.get(&id).is_some_and(|e| e.open);
-        let before = self
-            .rows
-            .get(&id)
-            .copied()
-            .unwrap_or(gated || sign_in_needed || r.healthy == Some(false));
+        let needs_user = gated || sign_in_needed || r.healthy == Some(false);
+        let before = match self.rows.get(&id) {
+            Some((open, needed)) if *needed || !needs_user => *open,
+            _ => needs_user,
+        };
         let mut open = before;
         let mut caption = profile_label(&wire_profile).to_owned();
         if let Some(n) = &r.discovered_model_count {
@@ -840,7 +880,7 @@ impl ConnectionsPanel {
             |ui| self.connection_details_ui(ui, r, now_ms, actions),
         );
         if open != before {
-            self.rows.insert(id, open);
+            self.rows.insert(id, (open, needs_user));
         }
         if show_models {
             actions.push(ConnectionAction::ShowModels);
@@ -1644,20 +1684,28 @@ impl ConnectionsPanel {
         }
     }
 
-    /// The connection a catalog model is served by: the one it is bound to, else any connection
-    /// of its kind. `None` when there is none.
-    fn serving(&self, m: &RouteCatalogModel) -> Option<String> {
-        let items = &self.connections.items;
-        if let Some(id) = &m.connection_id {
-            return items.iter().find(|c| &c.id == id).map(|c| c.name.0.clone());
-        }
-        let wire = wire_name(&m.endpoint_profile);
-        let mut same = items.iter().filter(|c| wire_name(&c.profile) == wire);
-        match (same.next(), same.next()) {
-            (Some(one), None) => Some(one.name.0.clone()),
-            (Some(_), Some(_)) => Some(format!("Any {} connection", profile_label(&wire))),
-            (None, _) => None,
-        }
+    /// The connections as the model rows need them, read once for all rows.
+    fn servers(&self) -> Vec<Server> {
+        self.connections
+            .items
+            .iter()
+            .map(|c| Server {
+                id: c.id.as_str().to_owned(),
+                name: c.name.0.clone(),
+                profile: wire_name(&c.profile),
+                // The router sends nothing to a connection in one of these states. The others
+                // pass by themselves.
+                usable: c.enabled != Some(false)
+                    && !matches!(
+                        c.lifecycle,
+                        Some(
+                            ConnectionLifecycle::Disabled
+                                | ConnectionLifecycle::Disconnected
+                                | ConnectionLifecycle::ReauthenticationRequired
+                        )
+                    ),
+            })
+            .collect()
     }
 
     fn catalog_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
@@ -1678,27 +1726,52 @@ impl ConnectionsPanel {
             })
             .collect()
         };
-        // A model the provider refuses to list, or that no connection serves, cannot be used.
+        // A model its provider does not list, or that no usable connection serves, cannot be used.
         // One whose inventory is not confirmed yet still can.
+        let servers = self.servers();
         let mut latest = Vec::new();
-        let mut served: Vec<(String, Vec<&RouteCatalogModel>)> = Vec::new();
+        let mut served: Vec<(String, Vec<ModelRow>)> = Vec::new();
         let mut waiting = Vec::new();
         for m in &catalog {
-            if crate::routing::is_latest(m) {
+            let alias = crate::routing::is_latest(m);
+            let profile = wire_name(&m.endpoint_profile);
+            if alias {
                 let names = current(m);
-                if names.is_empty() {
-                    waiting.push(m);
-                } else {
+                if !names.is_empty() {
                     latest.push((m, names));
+                    continue;
                 }
-                continue;
             }
-            match self.serving(m).filter(|_| m.available != Some(false)) {
+            let lacks = match &m.availability_reason {
+                Some(why) => crate::routing::reason(&why.0).to_owned(),
+                None => "not confirmed by the provider yet".to_owned(),
+            };
+            let place = if alias {
+                Err(format!("no current version · {lacks}"))
+            } else if !self.connections.loaded {
+                // Nothing is known about the connections: their models are not called unavailable.
+                Ok("your connections".to_owned())
+            } else {
+                serving(&servers, m, &profile)
+            };
+            let (group, reason) = match place {
+                Ok(name) if m.available == Some(true) => (Some(name), None),
+                Ok(name) if m.available.is_none() => (Some(name), Some(lacks)),
+                Ok(_) => (None, Some(lacks)),
+                Err(why) => (None, Some(why)),
+            };
+            let row = ModelRow {
+                model: m,
+                profile,
+                alias,
+                reason,
+            };
+            match group {
                 Some(name) => match served.iter_mut().find(|(n, _)| *n == name) {
-                    Some((_, models)) => models.push(m),
-                    None => served.push((name, vec![m])),
+                    Some((_, rows)) => rows.push(row),
+                    None => served.push((name, vec![row])),
                 },
-                None => waiting.push(m),
+                None => waiting.push(row),
             }
         }
         if !latest.is_empty() {
@@ -1722,21 +1795,19 @@ impl ConnectionsPanel {
         for (name, models) in &served {
             ui.add_space(16.0);
             widgets::section_title(ui, &format!("From {name}"), "");
-            self.model_rows_ui(ui, models, actions);
+            self.model_rows_ui(ui, models, &servers, actions);
         }
         if !waiting.is_empty() {
             ui.add_space(16.0);
             // An edit is never folded away.
-            let edited = waiting.iter().any(|m| self.model_edited(m.id.as_str()));
+            let edited = waiting
+                .iter()
+                .any(|row| self.model_edited(row.model.id.as_str()));
             egui::CollapsingHeader::new(format!("Not available yet · {}", waiting.len()))
                 .id_salt("waiting-models")
                 .open(edited.then_some(true))
                 .show(ui, |ui| {
-                    widgets::caption(
-                        ui,
-                        "No connection offers these now. Adding one for their provider does.",
-                    );
-                    self.model_rows_ui(ui, &waiting, actions);
+                    self.model_rows_ui(ui, &waiting, &servers, actions);
                 });
         }
         ui.add_space(16.0);
@@ -1755,12 +1826,15 @@ impl ConnectionsPanel {
     fn model_rows_ui(
         &mut self,
         ui: &mut Ui,
-        models: &[&RouteCatalogModel],
+        rows: &[ModelRow],
+        servers: &[Server],
         actions: &mut Vec<ConnectionAction>,
     ) {
         widgets::row_group(ui, |ui| {
-            for (i, m) in models.iter().enumerate() {
-                ui.push_id(m.id.as_str(), |ui| self.model_ui(ui, m, i > 0, actions));
+            for (i, row) in rows.iter().enumerate() {
+                ui.push_id(row.model.id.as_str(), |ui| {
+                    self.model_ui(ui, row, servers, i > 0, actions);
+                });
             }
         });
     }
@@ -1768,17 +1842,16 @@ impl ConnectionsPanel {
     fn model_ui(
         &mut self,
         ui: &mut Ui,
-        m: &RouteCatalogModel,
+        row: &ModelRow,
+        servers: &[Server],
         divided: bool,
         actions: &mut Vec<ConnectionAction>,
     ) {
+        let m = row.model;
         let key = m.id.as_str().to_owned();
         let name = m.display_name.0.clone();
-        let alias = crate::routing::is_latest(m);
         let mut caption = Vec::new();
-        if alias {
-            caption.push("No current version".to_owned());
-        } else {
+        if !row.alias {
             if m.upstream_model_id.0 != name {
                 caption.push(m.upstream_model_id.0.clone());
             }
@@ -1787,14 +1860,9 @@ impl ConnectionsPanel {
                 None => "context size unknown".into(),
             });
         }
-        if m.available != Some(true) {
-            caption.push(match &m.availability_reason {
-                Some(why) => crate::routing::reason(&why.0).to_owned(),
-                None => "not confirmed by the provider yet".into(),
-            });
-        }
+        caption.extend(row.reason.clone());
         let caption = caption.join(" · ");
-        if alias {
+        if row.alias {
             widgets::Row {
                 title: &name,
                 caption: &caption,
@@ -1805,15 +1873,7 @@ impl ConnectionsPanel {
             return;
         }
         let edited = self.model_edited(&key);
-        let wire = wire_name(&m.endpoint_profile);
-        let connections: Vec<(String, String)> = self
-            .connections
-            .items
-            .iter()
-            .filter(|r| wire_name(&r.profile) == wire)
-            .map(|r| (r.id.as_str().to_owned(), r.name.0.clone()))
-            .collect();
-        let before = self.rows.get(&key).copied().unwrap_or(false);
+        let before = self.rows.get(&key).is_some_and(|(open, _)| *open);
         let mut open = before;
         let mut draft = self.models.get(&key).cloned().unwrap_or_default();
         let mut enabled = draft.enabled;
@@ -1848,17 +1908,17 @@ impl ConnectionsPanel {
                 );
                 ui.horizontal(|ui| {
                     ui.label("Connection");
-                    let any = format!("Any {} connection", profile_label(&wire));
-                    let selected = connections
-                        .iter()
-                        .find(|(id, _)| *id == draft.connection)
-                        .map_or(any.clone(), |(_, n)| n.clone());
+                    let any = format!("Any {} connection", profile_label(&row.profile));
+                    let offered = || servers.iter().filter(|s| s.profile == row.profile);
+                    let selected = offered()
+                        .find(|s| s.id == draft.connection)
+                        .map_or(any.clone(), |s| s.name.clone());
                     let r = egui::ComboBox::from_id_salt(("bind", &key))
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut draft.connection, String::new(), any);
-                            for (id, n) in &connections {
-                                ui.selectable_value(&mut draft.connection, id.clone(), n);
+                            for s in offered() {
+                                ui.selectable_value(&mut draft.connection, s.id.clone(), &s.name);
                             }
                         })
                         .response;
@@ -1868,7 +1928,7 @@ impl ConnectionsPanel {
             },
         );
         if open != before {
-            self.rows.insert(key.clone(), open);
+            self.rows.insert(key.clone(), (open, false));
         }
         draft.enabled = enabled;
         if save {
