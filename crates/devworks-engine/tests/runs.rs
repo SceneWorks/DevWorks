@@ -5820,6 +5820,31 @@ fn transient_failures_retry_with_bounded_backoff_then_escalate_once() {
 }
 
 #[test]
+fn hosted_runtime_uncertain_stop_retains_a_reconciliation_hold() {
+    let _native_case = native_runtime_case();
+    let fx = Fx::new();
+    applied(&fx.start(&fx.user, "root-i", 1, 1));
+    let running = fx.launch("supervisor-1");
+    applied(&fx.pause(&fx.user, "root-i"));
+    assert_eq!(fx.activation(&running.id).phase, ActivationPhase::Stopping);
+    let stopped = fx
+        .tx(move |service, tx| {
+            service.report_failure(
+                tx,
+                &running.id,
+                running.owner_epoch,
+                ActivationFailure::ReconciliationRequired("unverified hosted process".into()),
+            )
+        })
+        .unwrap();
+    assert_eq!(stopped.outcome, Some(ActivationOutcome::Interrupted));
+    assert!(stopped.stop_acknowledged_at_ms.is_none());
+    assert!(fx.holds("root-i").iter().any(|hold| {
+        hold.cause == HoldCause::Reconciliation && hold.reason.contains("unverified hosted process")
+    }));
+}
+
+#[test]
 fn rate_limits_wait_visibly_and_clear_automatically() {
     let _native_case = native_runtime_case();
     let fx = Fx::new();
