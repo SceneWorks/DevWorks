@@ -352,6 +352,8 @@ pub enum HostedTurnState {
 }
 
 pub trait SessionRead {
+    /// The supervisor's process reported as the first event of this exact turn.
+    fn hosted_turn_process(&self, session: &Id, turn: &Id) -> Result<Option<Id>, StorageError>;
     fn hosted_turn_owner(&self, session: &Id, turn: &Id) -> Result<Option<String>, StorageError>;
     fn hosted_turn_state(
         &self,

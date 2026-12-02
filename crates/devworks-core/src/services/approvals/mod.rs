@@ -62,6 +62,7 @@ pub trait SavedOperationOwners: Send + Sync {
     ) -> Result<(), Failure>;
 }
 pub mod held;
+pub mod hosted_permission;
 mod replay;
 mod review_queue;
 mod service;

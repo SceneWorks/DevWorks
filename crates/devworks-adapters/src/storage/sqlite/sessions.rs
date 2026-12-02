@@ -1075,6 +1075,18 @@ macro_rules! session_reads {
             fn session(&self, id: &Id) -> Result<Option<StoredSession>, StorageError> {
                 session(self.conn, id)
             }
+            fn hosted_turn_process(
+                &self,
+                session: &Id,
+                turn: &Id,
+            ) -> Result<Option<Id>, StorageError> {
+                let process: Option<String> = db(self.conn.query_row(
+                    "SELECT json_extract(event_json,'$.ProcessStarted.process')
+                     FROM hosted_agent_events WHERE session_id=?1 AND turn_id=?2 AND ordinal=1",
+                    params![session.as_str(), turn.as_str()], |row| row.get(0),
+                ).optional())?.flatten();
+                process.map(id_of).transpose()
+            }
             fn hosted_turn_owner(&self, session: &Id, turn: &Id) -> Result<Option<String>, StorageError> {
                 db(self.conn.query_row(
                     "SELECT owner_digest FROM hosted_agent_turns WHERE session_id=?1 AND turn_id=?2",

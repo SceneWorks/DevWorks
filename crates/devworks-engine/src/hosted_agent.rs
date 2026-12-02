@@ -14,6 +14,7 @@ use devworks_core::ports::storage::{
 use devworks_core::protocol::provider::TranscriptBody;
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{AttemptId, Id};
+use devworks_core::services::approvals::hosted_permission;
 use devworks_core::services::runs::substrate::Admission;
 use devworks_core::services::sessions::{
     hosted::{HostedAgentCatalog, HostedAgentPurpose, require_offer},
@@ -108,6 +109,12 @@ impl HostedTurnEvents {
     }
 }
 
+impl HostedTurnEvents {
+    pub fn permission_turn(&self) -> hosted_permission::Turn {
+        self.owner.permission_turn()
+    }
+}
+
 #[derive(Clone)]
 struct Owner {
     ctx: InvocationContext,
@@ -120,6 +127,9 @@ fn invalid(detail: &str) -> StorageError {
 }
 
 impl Owner {
+    fn permission_turn(&self) -> hosted_permission::Turn {
+        hosted_permission::Turn::admitted(&self.ctx, &self.turn, self.admission.as_ref())
+    }
     fn session(&self) -> &Id {
         self.ctx.session_id().expect("constructed from a session")
     }
@@ -183,24 +193,7 @@ fn begin(
         &selection,
     )
     .map_err(|e| e.into_storage())?;
-    let identity = serde_json::to_vec(&(
-        owner.ctx.store_id(),
-        owner.ctx.restore_epoch(),
-        owner.ctx.session_id(),
-        owner.ctx.assignment_id(),
-        owner.ctx.activation(),
-        owner.admission.as_ref().map(|a| {
-            (
-                a.assignment_generation,
-                a.plan_revision,
-                a.generation,
-                a.instruction_revision,
-                a.stop_epoch,
-            )
-        }),
-    ))
-    .map_err(|_| invalid("hosted turn owner"))?;
-    let digest = devworks_core::fingerprint::sha256_hex(&identity);
+    let digest = owner.permission_turn().owner_digest(&owner.ctx);
     if tx
         .sessions()
         .hosted_turn_owner(&session.id, &owner.turn)?

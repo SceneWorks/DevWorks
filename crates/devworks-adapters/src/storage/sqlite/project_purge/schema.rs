@@ -116,8 +116,10 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// Both report tables and the operation journal retain their existing row ownership and purge policy.
 /// Migration 88 binds the external agent on its project session and adds turn and event rows
 /// owned by that session. Purge removes this evidence before its session.
+/// Migration 89 keeps the final native permission disposition in its existing project-owned
+/// approval row. No new owner or reference is introduced. Purge removes it with the approval.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "ea7708f3aa3c9f89359982e090d78cac6b4f09933bac5048891ea8d3465cd8d8";
+    "9c4fd17b42e6989b1089f59181696c6f5858247c2999c3f13ef58d2ae7ab2b0c";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

@@ -880,6 +880,13 @@ impl DecisionRepository for Unmodelled {
     fn put_approval(&mut self, _: &StoredApproval, _: Option<i64>) -> Result<(), StorageError> {
         unmodelled()
     }
+    fn close_hosted_permission(
+        &mut self,
+        _: &Id,
+        _: HostedPermissionClose,
+    ) -> Result<bool, StorageError> {
+        unmodelled()
+    }
     fn insert_human_decision(&mut self, _: &StoredHumanDecision) -> Result<(), StorageError> {
         unmodelled()
     }
@@ -4046,6 +4053,9 @@ impl SchemaRepository for Unmodelled {
     }
 }
 impl SessionRead for Unmodelled {
+    fn hosted_turn_process(&self, _: &Id, _: &Id) -> Result<Option<Id>, StorageError> {
+        unmodelled()
+    }
     fn hosted_turn_owner(&self, _: &Id, _: &Id) -> Result<Option<String>, StorageError> {
         unmodelled()
     }
