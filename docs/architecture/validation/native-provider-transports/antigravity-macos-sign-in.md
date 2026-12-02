@@ -40,3 +40,24 @@ Antigravity’s terminal sandbox allows some shared temporary roots by design. A
 A native ACP client still receives approval callbacks even when its `command(*)` deny rule should apply according to the CLI documentation. DevWorks must reject unsafe requests itself. A documented workspace `SessionStart` hook executed on the first text-only prompt even with a private configuration, a neutral process working directory and `--include-default-customizations=false`. It produced no ACP permission callback. A DevWorks-owned custom main agent with workspace customization and MCP inheritance disabled suppressed the hook. A subsequent approved edit in the same runtime wrote the expected bytes.
 
 The CLI silently accepted missing and invalid custom-agent definitions and exposed no agent-identity field over ACP. DevWorks builds and verifies the exact private definition, also checks the workspace and repository ancestors for executable Antigravity registrations, and refuses unknown native build and sandbox capability combinations. Cached Chat can use the same still-owned ACP process. After a desktop restart, a saved transcript remains readable and the user starts a fresh Antigravity session if DevWorks cannot verify account ownership. [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp) · [Antigravity terminal sandbox](https://antigravity.google/docs/sandbox?tab=cli)
+
+## DevWorks Chat and Auto validation
+
+Run the live desktop integration cases with the qualified Antigravity CLI signed in to an eligible Google account. The suite creates disposable Git repositories and applies the managed policy with optional AI credits disabled.
+
+```sh
+DEVWORKS_LIVE_ANTIGRAVITY=1 cargo test --locked -p devworks-desktop \
+  --features test-support --test hosted_antigravity_live \
+  -- --ignored --test-threads=1 --nocapture
+```
+
+| DevWorks flow | Evidence |
+| --- | --- |
+| Chat approval | Antigravity streamed a reply after the approved edit. The next turn used the same native process and required a distinct approval. DevWorks made zero native model inference requests for the conversation. |
+| Chat denial and Stop | Neither case created its file. Stop reaped the process and rejected a late approval. |
+| Auto approval | The coordinator assigned the issue through `agents.delegate`. Antigravity wrote the marker in the separate child checkout. The coordinator acknowledged one handoff and completed on its existing route. |
+| Auto denial and Stop | Denial left no file and gave the coordinator one failed child result. Stop revoked the pending approval, prevented the file write, reaped the process, and rejected a late approval. |
+
+The Auto tests use deterministic classifier and coordinator responses through the DevWorks router. The Antigravity requests use live Gemini and the CLI reports Google AI Ultra entitlement. The provider does not return a per-turn billing receipt. macOS reported zero installed system extensions during validation.
+
+DevWorks disables live steering for this runtime. Google documents steering by sending another prompt while a turn runs. The ACP v1 request targets a session, so it can start a new turn if the previous one finishes before the instruction arrives. The CLI offers no way to require that the instruction apply only to the original turn. [Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp#work-with-the-agent) · [ACP v1 prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn#1-user-message)
