@@ -1,4 +1,5 @@
 use super::*;
+use devworks_core::protocol::Counter;
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::services::sessions::hosted::{HostedAgentCatalog, HostedAgentPurpose};
 use devworks_engine::hosted_agent::{
