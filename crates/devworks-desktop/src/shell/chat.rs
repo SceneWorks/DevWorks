@@ -879,9 +879,8 @@ impl ChatCtl<'_, '_> {
             slot,
             "Requesting stop of the project agent reply",
             move |b| {
-                b.stop_hosted_chat(&stop, received).map(|()| {
-                    TaskOutput::HostedChatStopRequested | TaskOutput::HostedChatSteered(_)
-                })
+                b.stop_hosted_chat(&stop, received)
+                    .map(|()| TaskOutput::HostedChatStopRequested)
             },
         );
     }
