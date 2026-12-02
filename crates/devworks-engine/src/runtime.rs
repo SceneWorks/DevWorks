@@ -3721,6 +3721,34 @@ impl Runtime {
         self.command(ctx, OPERATION, frame)
     }
 
+    /// Only the native project settings save can confirm enabling Claude Code
+    /// delegation. The gateway still checks the usual project authority.
+    pub fn confirm_hosted_delegation_received(
+        &self,
+        ctx: &InvocationContext,
+        frame: &[u8],
+        received: ControlEpoch,
+    ) -> CommandOutcome {
+        const OPERATION: &str = "settings.save_revision";
+        if self.control_quiet_since(received)
+            && let Ok(decoded) = devworks_core::admission::decode(
+                devworks_core::admission::Selection {
+                    operation: OPERATION,
+                    mode: devworks_core::registry::Mode::Command,
+                },
+                frame,
+            )
+            && let devworks_core::operations::OperationInput::Settings(
+                devworks_core::operations::settings::Input::SaveRevision(input),
+            ) = decoded.input
+            && let Some(bound) = devworks_core::context::HostIngress::new(&*self.store)
+                .hosted_delegation_context(ctx, &input)
+        {
+            return self.command(&bound, OPERATION, frame);
+        }
+        self.command(ctx, OPERATION, frame)
+    }
+
     /// Dedicated native input for whole-workspace archive operations. Receipt replay remains
     /// available through normal command ingress without recreating trusted consent.
     pub fn workspace_maintenance_received(

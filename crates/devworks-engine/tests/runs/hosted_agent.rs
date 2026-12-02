@@ -281,6 +281,12 @@ fn hosted_agent_native_auto_delegates_whole_issue_and_resumes_from_child_watcher
     });
     let mut ports = workspace_reply::workspace_ports(&f, wire.clone());
     ports.config.hosted_agents = Some(agent.clone());
+    ports.application.settings = Some(devworks_engine::SettingsPorts {
+        roles: Arc::new(devworks_core::authority::HostRoles {
+            store: f.store.clone(),
+        }),
+        paths: Arc::new(devworks_adapters::paths::FsPathProbe),
+    });
     ports.config.process_tools = Some(devworks_engine::runtime::ProcessToolComposition {
         bindings: devworks_core::services::process::tools::ToolBindings::new([], []).unwrap(),
         filesystem: Arc::new(NativeFilesystem::new()),
@@ -301,13 +307,28 @@ fn hosted_agent_native_auto_delegates_whole_issue_and_resumes_from_child_watcher
         assert!(!enabled(&project_a));
         let key = devworks_core::settings::catalog::CLAUDE_CODE_DELEGATION_KEY;
         let schema = devworks_core::settings::catalog::descriptor(key).unwrap().schema_ref();
-        let enable = json!({
+        let enable = |request_key| json!({
             "mode":"Command","protocol":PROTOCOL,"schemaRevision":8,
-            "requestKey":"enable-claude-delegation-in-project-a",
+            "requestKey":request_key,
             "body":{"kind":"settings.save_revision","scope":{"kind":"Project","projectId":"project-a"},
                     "expectedRevision":"1","entries":[{"key":key,"value":{"schema":schema,"value":true}}]}
         });
-        applied(&app.command(&f.user, "settings.save_revision", enable.to_string().as_bytes()).unwrap());
+        let generic = app.command(&f.user, "settings.save_revision",
+            enable("no-native-delegation-witness").to_string().as_bytes()).unwrap();
+        let held = app.confirm_hosted_delegation_received(
+            &f.user, enable("desktop-held-delegation").to_string().as_bytes(),
+            devworks_core::services::desktop::ControlEpoch::UNKNOWN,
+        ).unwrap();
+        for refused in [generic, held] {
+            assert!(matches!(refused, CommandReply::Recorded { receipt, .. } if
+                matches!(receipt.decision, DomainDecision::Refused { ref fault } if
+                    fault.code == DomainErrorCode::PermissionDenied)));
+        }
+        assert!(!enabled(&project_a));
+        applied(&app.confirm_hosted_delegation_received(
+            &f.user, enable("human-enabled-delegation").to_string().as_bytes(),
+            app.desktop_control_epoch(),
+        ).unwrap());
         assert!(enabled(&project_a));
         assert!(!enabled(&project_b));
         app.runs().install_launcher(Arc::new(AgentLauncher::new(f.store.clone(), f.h.ids.clone(), app.agents().clone(), Arc::new(NativeAgentTurnExecutor::new(&app))))).unwrap();

@@ -430,13 +430,16 @@ impl ProjectsCtl<'_, '_> {
                 }
                 Action::SaveBase(p) => {
                     let Some(b) = self.backend() else { continue };
-                    let Some(frame) = self
-                        .projects
-                        .base
-                        .get(&p)
-                        .and_then(|x| x.view.as_ref())
-                        .and_then(|v| ops::settings_submit(&*b, v, false))
+                    let Some(view) = self.projects.base.get(&p).and_then(|x| x.view.as_ref())
                     else {
+                        continue;
+                    };
+                    let enabling_delegation = view
+                        .item(devworks_core::settings::catalog::CLAUDE_CODE_DELEGATION_KEY)
+                        .and_then(|item| item.draft.as_ref())
+                        .and_then(|value| value.as_bool())
+                        == Some(true);
+                    let Some(frame) = ops::settings_submit(&*b, view, false) else {
                         continue;
                     };
                     if let Some(x) = self.projects.base.get_mut(&p) {
@@ -444,12 +447,21 @@ impl ProjectsCtl<'_, '_> {
                         x.submitted = Some(x.buffer.trim().to_owned());
                     }
                     if let Some(c) = &mut self.cx.client {
-                        c.command(
-                            ProjectsSlot::ProjectSettingsSave(p).into(),
-                            "Saving project settings",
-                            "settings.save_revision",
-                            frame,
-                        );
+                        let slot = ProjectsSlot::ProjectSettingsSave(p).into();
+                        if enabling_delegation {
+                            c.confirm_hosted_delegation(
+                                slot,
+                                "Enabling Claude Code delegation",
+                                frame,
+                            );
+                        } else {
+                            c.command(
+                                slot,
+                                "Saving project settings",
+                                "settings.save_revision",
+                                frame,
+                            );
+                        }
                     }
                 }
                 Action::InspectGit(r) => self.load_git(&r),

@@ -157,6 +157,7 @@ pub struct InvocationContext {
     /// Bound only by the trusted host's dedicated human interaction path, never wire data.
     human_decision: Option<String>,
     human_project_purge: Option<String>,
+    human_hosted_delegation: Option<(ProjectId, i64, String)>,
     workspace_maintenance: Option<String>,
     human_release: Option<String>,
     keep_working_project: Option<(ProjectId, i64)>,
@@ -241,6 +242,38 @@ impl HostIngress {
         }
         let mut bound = context.clone();
         bound.human_project_purge = Some(project_purge_digest(context, input)?);
+        Some(bound)
+    }
+
+    pub fn hosted_delegation_context(
+        &self,
+        context: &InvocationContext,
+        input: &crate::operations::settings::SaveRevisionInput,
+    ) -> Option<InvocationContext> {
+        use crate::protocol::data::DataScope;
+        let DataScope::Project { project_id } = &input.scope else {
+            return None;
+        };
+        if context.store_id != self.store_id
+            || context.principal_kind != PrincipalKind::Human
+            || context
+                .project_id
+                .as_ref()
+                .is_some_and(|id| id != project_id)
+            || input.repository_id.is_some()
+            || !input.entries.0.iter().any(|entry| {
+                entry.key.0 == crate::settings::catalog::CLAUDE_CODE_DELEGATION_KEY
+                    && entry.value.value.0.as_bool() == Some(true)
+            })
+        {
+            return None;
+        }
+        let mut bound = context.clone();
+        bound.human_hosted_delegation = Some((
+            project_id.clone(),
+            input.expected_revision.get(),
+            settings_digest(input)?,
+        ));
         Some(bound)
     }
 
@@ -353,6 +386,7 @@ impl InvocationContext {
             worktree: None,
             human_decision: None,
             human_project_purge: None,
+            human_hosted_delegation: None,
             workspace_maintenance: None,
             human_release: None,
             keep_working_project: None,
@@ -415,6 +449,27 @@ impl InvocationContext {
         self.principal_kind == PrincipalKind::Human
             && self.human_project_purge.is_some()
             && self.human_project_purge == project_purge_digest(self, input)
+    }
+
+    pub(crate) fn hosted_delegation_scope_matches(
+        &self,
+        project: &ProjectId,
+        revision: i64,
+    ) -> bool {
+        self.principal_kind == PrincipalKind::Human
+            && self
+                .human_hosted_delegation
+                .as_ref()
+                .is_some_and(|(id, rev, _)| id == project && *rev == revision)
+    }
+
+    pub(crate) fn hosted_delegation_save_matches(
+        &self,
+        input: &crate::operations::settings::SaveRevisionInput,
+    ) -> bool {
+        self.human_hosted_delegation
+            .as_ref()
+            .is_some_and(|(_, _, digest)| settings_digest(input).as_ref() == Some(digest))
     }
 
     pub(crate) fn workspace_maintenance_matches(
@@ -616,6 +671,10 @@ fn decision_digest(
 ) -> Option<String> {
     let value = serde_json::to_value(decision).ok()?;
     crate::fingerprint::canonical_digest(&value).ok()
+}
+
+fn settings_digest(input: &crate::operations::settings::SaveRevisionInput) -> Option<String> {
+    crate::fingerprint::canonical_digest(&serde_json::to_value(input).ok()?).ok()
 }
 
 fn workspace_maintenance_digest(

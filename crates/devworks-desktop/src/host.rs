@@ -1973,6 +1973,11 @@ impl Backend for DesktopBackend {
             .runtime
             .confirm_project_purge_received(&self.host.ctx, frame, received)
     }
+    fn confirm_hosted_delegation(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
+        self.host
+            .runtime
+            .confirm_hosted_delegation_received(&self.host.ctx, frame, received)
+    }
     fn capture_release_build(
         &self,
         request: devworks_core::services::releases::BuildArtifactRequest,
