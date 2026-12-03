@@ -1312,14 +1312,23 @@ fn hosted_activity(ui: &mut Ui, activity: &[serde_json::Value]) {
     if activity.is_empty() {
         return;
     }
-    if activity.iter().any(|event| {
-        event["SessionUpdate"]["sessionUpdate"] == "hosted_steering_status"
-            && event["SessionUpdate"]["status"] == "not_applied"
+    if let Some(status) = activity.iter().rev().find_map(|event| {
+        let update = &event["SessionUpdate"];
+        (update["sessionUpdate"] == "hosted_steering_status")
+            .then_some(update["status"].as_str())
+            .flatten()
     }) {
-        widgets::caption(
-            ui,
-            "Antigravity did not confirm the instruction. Check the reply before sending it again.",
-        );
+        match status {
+            "review_pending" => widgets::caption(
+                ui,
+                "Resolve Antigravity's pending approval or question before sending another instruction.",
+            ),
+            "not_applied" => widgets::caption(
+                ui,
+                "Antigravity did not confirm the instruction. Check the reply before sending it again.",
+            ),
+            _ => (),
+        }
     }
     egui::CollapsingHeader::new("Project agent activity").show(ui, |ui| {
         egui::ScrollArea::vertical()

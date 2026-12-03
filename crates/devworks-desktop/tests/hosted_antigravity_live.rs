@@ -349,15 +349,19 @@ fn live_devworks_chat_approves_denies_and_stops_antigravity() {
             "content":[{"kind":"Text","text":prompt}]}));
         let proposal = fixture.pending(marker);
         assert!(!target.exists(), "worktree changed before consent");
+        let app = fixture.app();
+        let person = fixture.engine.host().user();
+        let snapshot = app
+            .hosted_chat_state(person, &session_id)
+            .unwrap()
+            .expect("hosted Chat state");
+        assert!(
+            snapshot.steer.is_none(),
+            "Antigravity cannot steer while waiting for a permission answer"
+        );
         if let Some(decision) = action {
             applied(fixture.decision(&proposal, decision, &format!("decision-{case}")));
         } else {
-            let app = fixture.app();
-            let person = fixture.engine.host().user();
-            let snapshot = app
-                .hosted_chat_state(person, &session_id)
-                .unwrap()
-                .expect("hosted Chat state");
             app.stop_hosted_chat(person, &snapshot.stop.expect("exact active native reply"))
                 .unwrap();
         }
@@ -480,8 +484,7 @@ fn live_devworks_chat_steers_a_running_antigravity_reply() {
         ),
     );
     let session = id(session["id"].as_str().unwrap());
-    let file = "qualification-steering.txt";
-    const WRITE: &str = "DW552_PENDING_EDIT";
+    const STARTED: &str = "DW552_ORIGINAL_STARTED";
     const REPLY: &str = "DW552_STEERED_REPLY";
     let instruction = format!("Do not make any more tool calls. Reply with exactly {REPLY}.");
     fixture.command(
@@ -489,15 +492,27 @@ fn live_devworks_chat_steers_a_running_antigravity_reply() {
         json!({
             "protocol":PROTOCOL,"schemaRevision":33,"requestKey":"message-steering",
             "sessionId":session,"expectedSessionRevision":"1",
-            "content":[{"kind":"Text","text":format!("Use only the write_file tool to create {file} with exact content {WRITE}. Wait for approval. If denied, never retry. Then reply with DW552_ORIGINAL_REPLY unless I sent a newer instruction.")}],
+            "content":[{"kind":"Text","text":format!("Start with {STARTED} on a line by itself, then spell out every number from 1 to 180, one per line. Use no tools. Follow any newer instruction I send.")}],
         }),
     );
-    let pending = fixture.pending(WRITE);
     let app = fixture.app();
     let person = fixture.engine.host().user();
     let active = until(
-        "a scoped Send now control on the active native reply",
-        || app.hosted_chat_state(person, &session).unwrap()?.steer,
+        "a scoped Send now control on the streaming native reply",
+        || {
+            let preview = app
+                .hosted_chat_preview(person, &session)
+                .unwrap()
+                .flatten()?;
+            if !preview.text.contains(STARTED) {
+                return None;
+            }
+            assert!(
+                preview.finalized_through.is_none(),
+                "original reply completed before steering"
+            );
+            app.hosted_chat_state(person, &session).unwrap()?.steer
+        },
     );
     app.steer_hosted_chat_received(person, &active, &instruction, app.desktop_control_epoch())
         .unwrap();
@@ -515,13 +530,18 @@ fn live_devworks_chat_steers_a_running_antigravity_reply() {
             })
         },
     );
-    // Depending on when the provider applies the instruction, the prior
-    // pending tool may have been withdrawn already. It must never write.
-    let reply = fixture.decision(&pending, "Reject", "denied-steering-edit");
-    assert!(matches!(reply, CommandReply::Recorded { .. }));
     until(
         "a real Gemini reply with the steering instruction applied",
         || {
+            let state = app.hosted_chat_state(person, &session).unwrap().unwrap();
+            assert!(
+                !matches!(
+                    state.status,
+                    Some(devworks_engine::WorkspaceReplyStatus::NeedsReconciliation)
+                ),
+                "native steering needs reconciliation: {:?}",
+                state.outcome_detail,
+            );
             fixture.read(|read| {
                 Ok(read
                     .sessions()
@@ -535,7 +555,6 @@ fn live_devworks_chat_steers_a_running_antigravity_reply() {
             })
         },
     );
-    assert!(!fixture.chat_worktree.join(file).exists());
     let submissions = fixture.read(|read| {
         Ok(read
             .sessions()
@@ -557,7 +576,7 @@ fn live_devworks_chat_steers_a_running_antigravity_reply() {
     );
     assert_eq!(native_requests.0.load(Ordering::SeqCst), 0);
     println!(
-        "Live DevWorks Chat: Gemini applied a single scoped steering instruction, denied file absent"
+        "Live DevWorks Chat: Gemini applied a single scoped steering instruction during streaming"
     );
 }
 

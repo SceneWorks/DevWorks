@@ -49,6 +49,7 @@ struct SteeringSlot {
     turn: Id,
     stop: watch::Receiver<bool>,
     pending: Arc<AtomicBool>,
+    waiting_for_review: Arc<AtomicBool>,
     send: mpsc::Sender<QueuedSteering>,
 }
 
@@ -60,6 +61,7 @@ impl SteeringSlot {
             && self.stop.has_changed().is_ok()
             && !self.send.is_closed()
             && !self.pending.load(Ordering::Acquire)
+            && !self.waiting_for_review.load(Ordering::Acquire)
     }
 }
 
@@ -77,9 +79,14 @@ pub(super) struct ActiveSteering {
     custody: Arc<ChatCustody>,
     session: Id,
     turn: Id,
+    waiting_for_review: Arc<AtomicBool>,
     pub(super) receive: mpsc::Receiver<QueuedSteering>,
 }
 impl ActiveSteering {
+    pub(super) fn set_waiting_for_review(&self, waiting: bool) {
+        self.waiting_for_review.store(waiting, Ordering::Release);
+    }
+
     pub(super) fn finish(mut self) -> Option<HostedSteering> {
         self.revoke();
         self.receive.close();
@@ -123,6 +130,7 @@ impl ChatCustody {
             return None;
         }
         let (send, receive) = mpsc::channel(1);
+        let waiting_for_review = Arc::new(AtomicBool::new(false));
         slots.insert(
             session.clone(),
             SteeringSlot {
@@ -130,6 +138,7 @@ impl ChatCustody {
                 turn: turn.clone(),
                 stop,
                 pending: Arc::new(AtomicBool::new(false)),
+                waiting_for_review: waiting_for_review.clone(),
                 send,
             },
         );
@@ -137,6 +146,7 @@ impl ChatCustody {
             custody: self.clone(),
             session,
             turn,
+            waiting_for_review,
             receive,
         })
     }
@@ -281,6 +291,10 @@ mod tests {
         let active = custody
             .activate_steering(project.clone(), chat.clone(), turn.clone(), stop.clone())
             .unwrap();
+        assert!(custody.can_steer(&project, &chat, &turn));
+        active.set_waiting_for_review(true);
+        assert!(!custody.can_steer(&project, &chat, &turn));
+        active.set_waiting_for_review(false);
         assert!(custody.can_steer(&project, &chat, &turn));
         assert!(!custody.can_steer(&foreign, &chat, &turn));
         assert!(!custody.can_steer(&project, &chat, &next));

@@ -403,10 +403,12 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
     engine.shutdown();
 }
 
+type CapturedAntigravityPrompt = (HostedAgentSelection, String, Vec<u8>);
+
 #[derive(Default)]
 struct AntigravityChat {
     project: Mutex<Option<ProjectId>>,
-    received: Arc<Mutex<Vec<(HostedAgentSelection, String, Vec<u8>)>>>,
+    received: Arc<Mutex<Vec<CapturedAntigravityPrompt>>>,
     active: Arc<Mutex<Option<(ProjectId, Id, Id)>>>,
     steer: Arc<Mutex<Option<HostedSteering>>>,
     steer_ready: Arc<tokio::sync::Notify>,

@@ -899,6 +899,11 @@ impl ActiveTurn<'_> {
                         Some(event) => event,
                         None => return ambiguous(RuntimeFault::Disconnected),
                     };
+                    if let Some(slot) = &steering_slot
+                        && matches!(&event, SessionEvent::Decision(_))
+                    {
+                        slot.set_waiting_for_review(true);
+                    }
                     if let Err(end) = self.event(session, event, &mut response, &mut ordinal, pending).await {
                         return end;
                     }
@@ -908,7 +913,7 @@ impl ActiveTurn<'_> {
                         if let Err(end) = self.save_steering(message).await {
                             return end;
                         }
-                        if let Err(end) = self.steering_refused().await {
+                        if let Err(end) = self.steering_status("not_applied").await {
                             return end;
                         }
                     }
@@ -937,6 +942,9 @@ impl ActiveTurn<'_> {
                         Err(end) => return end,
                     }
                 }
+            }
+            if let Some(slot) = &steering_slot {
+                slot.set_waiting_for_review(!pending.is_empty());
             }
             if steering.is_none()
                 && let Some(result) = original_result.take()
@@ -986,9 +994,16 @@ impl ActiveTurn<'_> {
             return Err(stopped());
         }
         match session.steer(content).await {
-            Ok(result) if result.stop == TurnStop::EndTurn => Ok(true),
+            Ok(result) if result.stop == TurnStop::EndTurn => {
+                self.steering_status("applied").await?;
+                Ok(true)
+            }
+            Err(RuntimeFault::SteeringNeedsDecision) => {
+                self.steering_status("review_pending").await?;
+                Ok(false)
+            }
             Ok(_) | Err(RuntimeFault::InvalidInput | RuntimeFault::CommandUnavailable) => {
-                self.steering_refused().await?;
+                self.steering_status("not_applied").await?;
                 Ok(false)
             }
             Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => Err(stopped()),
@@ -1011,11 +1026,11 @@ impl ActiveTurn<'_> {
             })
     }
 
-    async fn steering_refused(&self) -> Result<(), HostedTurnEnd> {
+    async fn steering_status(&self, status: &str) -> Result<(), HostedTurnEnd> {
         self.driver
             .record(HostedEvent::SessionUpdate(json!({
                 "sessionUpdate":"hosted_steering_status",
-                "status":"not_applied"
+                "status":status
             })))
             .await
     }
