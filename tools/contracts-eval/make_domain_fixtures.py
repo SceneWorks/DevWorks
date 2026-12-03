@@ -1795,5 +1795,13 @@ case('r4-result-connections-removal-preview','operation-result.r4',removal_resul
 case('reject-r3-result-connections-removal-preview','operation-result.r3',removal_result,False,False)
 case('r5-input-configure-confirmed-removal','domain-request.r5',command_at('router.configure',5,action=confirmed_removal))
 case('reject-r4-configure-confirmed-removal','domain-request.r4',command_at('router.configure',4,action=confirmed_removal),False,False)
+# Project Chat selects an existing checkout. Auto delegates to an assignment-owned checkout.
+antigravity={'kind':'Antigravity','model':'gemini-4-neon','thinking':'low'}
+case('r42-input-sessions.start-antigravity','domain-request.r42',command_at('sessions.start',42,
+ scope={'kind':'Project','projectId':'project-a'},title='Review the project worktree',
+ hostedAgent={**antigravity,'worktree':'worktree-a','worktreeRevision':'7'}))
+case('r42-input-agents.delegate-antigravity','domain-request.r42',command_at('agents.delegate',42,
+ rootId='root-a',expectedControlRevision='1',taskIds=['task-a'],roleId='worker',
+ instruction="Verify the assigned task's acceptance criteria.",hostedAgent=antigravity))
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))
