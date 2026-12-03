@@ -413,6 +413,10 @@ jobs:
   windows_desktop_0:
     name: test (windows-desktop-0)
     runs-on: windows-latest
+    env:
+      # Bound concurrent compiler and linker memory on hosted Windows.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # The hosted build alone can take more than 70 minutes before tests start.
     timeout-minutes: 120
     steps:
@@ -434,6 +438,9 @@ jobs:
   windows_desktop_1:
     name: test (windows-desktop-1)
     runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # Leave time for the full test shard after a cold hosted build.
     timeout-minutes: 120
     steps:
