@@ -200,8 +200,9 @@ def main():
         if len(matches) != 1:
             errors.append('Settings Help mapping missing/duplicated: ' + section)
     for title, topic_id, _ in settings_pages().values():
-        matches = [topic for topic in catalog if topic['id'] == topic_id]
-        if len(matches) != 1 or f'The **{title}** page' not in (HELP / matches[0]['file']).read_text():
+        # The page's Help button finds its topic by this section.
+        matches = [topic for topic in catalog if topic_id in topic['settingsSections']]
+        if len(matches) != 1 or matches[0]['id'] != topic_id or f'The **{title}** page' not in (HELP / matches[0]['file']).read_text():
             errors.append(f'Settings page without a Help topic about it: {title}')
     registry = (ROOT / 'crates/devworks-core/src/registry/catalog.rs').read_text()
     operations = set(re.findall(r'name: "([a-z_]+\.[a-z_]+)"', registry))

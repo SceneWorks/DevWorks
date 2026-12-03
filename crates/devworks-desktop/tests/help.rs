@@ -95,7 +95,13 @@ fn native_every_registered_screen_opens_its_exact_local_help_topic() {
         settle(&mut h);
         press(&mut h, "Help for current screen");
         assert_eq!(h.state().route(), Route::Help);
-        assert_eq!(selected(&h).0, screen.help_topic, "screen {}", screen.id);
+        // Settings opens the topic of the page shown.
+        let topic = if screen.route == Route::Settings {
+            h.state().settings.page.help_id()
+        } else {
+            screen.help_topic
+        };
+        assert_eq!(selected(&h).0, topic, "screen {}", screen.id);
         assert!(
             matches!(h.state().help.read, Some(HelpReadView::Available { ref topic, .. }) if matches!(topic.provenance, Some(HelpProvenance::Bundled { .. })))
         );

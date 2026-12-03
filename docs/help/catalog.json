@@ -1005,7 +1005,9 @@
     "title": "MCP servers: connect outside tools",
     "file": "topics/mcp-servers.md",
     "screenIds": [],
-    "settingsSections": [],
+    "settingsSections": [
+      "mcp-servers"
+    ],
     "relatedCapabilityIds": [
       "mcp.servers",
       "mcp.configure",
