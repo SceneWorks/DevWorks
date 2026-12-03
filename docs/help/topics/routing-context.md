@@ -22,7 +22,7 @@ An embedding space is the saved identity of one embedding model on one connectio
 
 1. **Create** the space on a connection.
 2. **Qualify** it. DevWorks sends one fixed test sentence through the connection and records what came back. This is a real inference request, so a paid connection records usage and cost. A failed or unknown attempt does not qualify the space.
-3. **Select** a qualified space. Selection is a separate, revisioned choice. **Clear** removes it.
+3. **Use** a qualified space. This is a separate, revisioned choice. **Stop using** clears it.
 
 Renaming a model, changing its tariff or refreshing a credential does not change the space. A different account, endpoint, upstream model or encoder setting does, and old vectors are not reused for it. If the connection becomes unavailable, the selection stops applying and the saved facts remain. No paid route is picked automatically, and the first conversation never starts one. `router.embedding_spaces` reports the status of the spaces for a scope.
 

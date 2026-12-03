@@ -106,6 +106,11 @@ def setting_names():
     source = (ROOT / 'crates/devworks-desktop/src/settings_screen/text.rs').read_text()
     labels = dict(re.findall(r'(?:words|number)\(\s*"([^"]+)",\s*"([^"]+)"', source))
     labels.update(re.findall(r'key: "([^"]+)",\s*label: "([^"]+)"', source))
+    # The roles panel draws these rows, with names of its own.
+    catalog = (ROOT / 'crates/devworks-core/src/settings/catalog.rs').read_text()
+    panel = (ROOT / 'crates/devworks-desktop/src/instructions_ops.rs').read_text()
+    roles = dict(re.findall(r'AgentRole::(\w+) => "([^"]+)"', panel.split('pub fn role_title', 1)[1]))
+    labels.update({key: roles[role] for role, key in re.findall(r'Self::(\w+) => "(roles\.[^"]+)"', catalog)})
     return {key: (title, labels[key]) for title, _, keys in settings_pages().values() for key in keys}
 
 
@@ -196,7 +201,7 @@ def main():
             errors.append('Settings Help mapping missing/duplicated: ' + section)
     for title, topic_id, _ in settings_pages().values():
         matches = [topic for topic in catalog if topic['id'] == topic_id]
-        if len(matches) != 1 or f'**{title}** page' not in (HELP / matches[0]['file']).read_text():
+        if len(matches) != 1 or f'The **{title}** page' not in (HELP / matches[0]['file']).read_text():
             errors.append(f'Settings page without a Help topic about it: {title}')
     registry = (ROOT / 'crates/devworks-core/src/registry/catalog.rs').read_text()
     operations = set(re.findall(r'name: "([a-z_]+\.[a-z_]+)"', registry))
@@ -227,7 +232,7 @@ def main():
         'schemas':'databases', 'database':'databases', 'embedding_spaces':'routing-context', 'mcp':'mcp-servers', 'inbound_mcp':'mcp-servers',
         'process_tools':'process-tools', 'containers':'containers', 'desktop':'desktop-control',
         'document_library':'documents-retrieval', 'dreaming':'dreaming',
-        'systemone':'settings-connections', 'work_imports':'work-imports',
+        'systemone':'settings-embeddings', 'work_imports':'work-imports',
         'maintenance':'settings-Storage', 'workspace_archives':'storage-lifecycle', 'updates':'app-updates',
         'github':'settings-GitHub', 'reviews':'features'
     }

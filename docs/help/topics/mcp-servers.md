@@ -1,6 +1,6 @@
 # MCP servers: connect outside tools
 
-An MCP server gives DevWorks extra tools, resources and prompts. DevWorks is the client. Both directions are on the **MCP & add-ons** page of Settings. **Servers agents can use** lists the servers DevWorks connects to, for the workspace or the project you choose there. **Apps that connect to DevWorks** controls which programs can request DevWorks data. **Add-ons** opens the add-on library and holds the add-on sources and connections; see [Add-ons](help:addons).
+An MCP server gives DevWorks extra tools, resources and prompts. DevWorks is the client. The **MCP & add-ons** page of Settings covers both directions. **Servers agents can use** lists the servers DevWorks connects to, for the workspace or the project you choose there. **Apps that connect to DevWorks** controls which programs can request DevWorks data. **Add-ons** opens the add-on library and holds the add-on sources and connections; see [Add-ons](help:addons).
 
 Select **Add** beside **Add a server** to configure one. Open the arrow on a server to connect it, discover what it offers, choose its tools, edit it, turn it off or remove it.
 

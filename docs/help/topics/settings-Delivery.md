@@ -2,7 +2,7 @@
 
 The **Review & delivery** page says what has to happen before work is merged, released or deployed.
 
-**Auto-merge**, **Review final pull requests**, **Publish releases** and **Deploy** each apply to the selected repository. A repository can override its project, and a project can override the workspace. Settings shows the effective value and its source.
+The page sets the workspace value of **Auto-merge**, **Review final pull requests**, **Publish releases** and **Deploy**. A project's value replaces the workspace's, and a repository's replaces its project's. Select a repository in the **Repositories** screen to see where its values come from, and to set **Auto-merge**, **Review rounds** and **Wait for the review bot** for that repository only.
 
 **Publish releases** and **Deploy** each start as Ask me for agents. Automatic permits the action under the agent's current permissions. Off prevents the action. Each release or deployment requires its own permission.
 

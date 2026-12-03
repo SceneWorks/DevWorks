@@ -24,7 +24,7 @@ Credentials, provider connections, decision models, the access of connecting app
 
 ## Scopes and proposals
 
-The Settings screen changes the workspace value. A project's repository base directory and container runtime are set in **All projects**, and a repository's delivery settings on the repository itself. A setting resolves from the workspace to the project, and delivery settings also to the repository. Resetting an override restores the wider value.
+The Settings screen changes the workspace value. A project's repository base directory and container runtime are set in **All projects**, and **Auto-merge**, **Review rounds** and **Wait for the review bot** also on a repository in the **Repositories** screen. A setting resolves from the workspace to the project, and delivery settings also to the repository. Resetting an override restores the wider value.
 
 Agents use the same validation and revision checks. A change an agent proposes takes effect only after the decision it needs. Changing a setting does not install the component it describes.
 

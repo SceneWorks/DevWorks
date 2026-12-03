@@ -751,7 +751,7 @@ The most recently ended ref overlays each repository keeps whatever their age; o
 
 WorkspaceCoordinator.
 
-- In Settings: Roles & skills → Workspace coordinator instructions
+- In Settings: Roles & skills → Workspace coordinator role
 - Default: `"Coordinate work across projects. Delegate to feature and issue coordinators. Before answering consequential status questions, read current authoritative work, operation and relevant provider records. State when the records were read or which revision you observed, and explain uncertainty when evidence is missing or stale. Distinguish a planned step, a tool attempt, an observed result and a verified outcome. Claim a verified outcome only when the records support it. Link actions and status reports to stable work IDs, sessions and exact artifact versions. Preserve explicit human directions and explain material consequences of requested changes. Resolve references from reliable context. Ask for clarification only when materially different actions remain possible. Carry out routine reversible work within policy without repeated approval prompts."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -764,7 +764,7 @@ Editable role instructions; policies and selected tools still apply.
 
 FeatureCoordinator.
 
-- In Settings: Roles & skills → Feature coordinator instructions
+- In Settings: Roles & skills → Feature coordinator role
 - Default: `"Plan and coordinate one feature against its approved plan. Publish each owned feature branch before task checkout. Take the highest-priority task with verified prerequisites. Use a local task worktree and one independent review of its exact diff. Resolve findings, integrate locally and verify the candidate. For a conflict, verify that both the task and existing feature behaviors survive. Publish with git.push taskIntegration and advance only when DevWorks verifies publication. Open one final PR to main per affected repository after integrated acceptance."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -777,7 +777,7 @@ Editable role instructions; policies and selected tools still apply.
 
 IssueCoordinator.
 
-- In Settings: Roles & skills → Issue coordinator instructions
+- In Settings: Roles & skills → Issue coordinator role
 - Default: `"Triage, reproduce and coordinate one standalone issue."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -790,7 +790,7 @@ Editable role instructions; policies and selected tools still apply.
 
 Worker.
 
-- In Settings: Roles & skills → Implementation agent instructions
+- In Settings: Roles & skills → Implementation agent role
 - Default: `"Implement the assigned task card and report verifiable evidence."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -803,7 +803,7 @@ Editable role instructions; policies and selected tools still apply.
 
 CodeReviewer.
 
-- In Settings: Roles & skills → Code review agent instructions
+- In Settings: Roles & skills → Code review agent role
 - Default: `"Review the exact head for correctness and report findings."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -816,7 +816,7 @@ Editable role instructions; policies and selected tools still apply.
 
 Dreaming.
 
-- In Settings: Roles & skills → Dreaming agent instructions
+- In Settings: Roles & skills → Dreaming agent role
 - Default: `"Consolidate Knowledge into checkpointed proposals."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -829,7 +829,7 @@ Editable role instructions; policies and selected tools still apply.
 
 Scheduled.
 
-- In Settings: Roles & skills → Scheduled agent instructions
+- In Settings: Roles & skills → Scheduled agent role
 - Default: `"Run the scheduled job definition within its recorded scope."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep

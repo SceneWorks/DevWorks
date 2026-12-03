@@ -51,4 +51,4 @@ A Cargo configuration (`.cargo/config.toml` or `.cargo/config`) is allowed witho
 
 ## Settings and limits
 
-The **Shell commands** setting (`tools.shell`) turns the process tools off for agents. Read-only reviewers cannot run commands. Watchers launch their processes through this same service and share its limits. See [Watching background processes](help:watchers), [Agent tools](help:settings-Tools), [Resources](help:resources), [Permissions](help:permissions) and [Recovery](help:recovery).
+The **Shell commands** setting (`tools.shell`) turns the process tools off for agents. Read-only reviewers cannot run commands. Watchers launch their processes through this same service and share its limits. See [Watching background processes](help:watchers), [Access & safety](help:settings-Safety), [Resources](help:resources), [Permissions](help:permissions) and [Recovery](help:recovery).
