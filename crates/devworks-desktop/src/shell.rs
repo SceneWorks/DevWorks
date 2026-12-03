@@ -465,6 +465,9 @@ impl Shell {
         let mut settings = SettingsScreen::default();
         settings.restore(&memory.settings);
         settings.scrolls = Scrolls::restoring(&memory.scroll);
+        let mut projects = crate::projects_screen::ProjectsUi::default();
+        let sources = memory.settings.index_sources.clone();
+        projects.indexing.sources = sources.map(crate::edit::Edit::restored);
         let mut shell = Self {
             client,
             offline,
@@ -486,7 +489,7 @@ impl Shell {
             agents: Default::default(),
             browser: Default::default(),
             addons: Default::default(),
-            projects: Default::default(),
+            projects,
             purge: project_purge::PurgeUi {
                 reviews: memory.purge_reviews.clone(),
                 ..Default::default()
@@ -1381,7 +1384,15 @@ impl Shell {
             intelligence_open: self.intelligence_open,
             selected_project: self.selected_project.clone(),
             routes: self.routes.clone(),
-            settings: self.settings.memory(),
+            settings: crate::memory::SettingsMemory {
+                index_sources: self
+                    .projects
+                    .indexing
+                    .sources
+                    .clone()
+                    .filter(crate::edit::Edit::is_unsaved),
+                ..self.settings.memory()
+            },
             scroll: [&self.scrolls, &self.chat.scrolls, &self.settings.scrolls]
                 .into_iter()
                 .flat_map(|s| s.offsets().iter().map(|(k, v)| (k.clone(), *v)))

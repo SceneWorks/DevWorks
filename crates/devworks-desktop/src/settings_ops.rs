@@ -45,6 +45,8 @@ pub enum SettingsSlot {
     McpRelease,
     IncomingMcpLoad,
     IncomingMcpSave,
+    /// The incoming MCP listener, saved from the bar.
+    IncomingMcpListener,
     IncomingMcpCredential,
     /// A page of `router.connections` for Settings → Provider connections (load generation).
     Connections(u64),

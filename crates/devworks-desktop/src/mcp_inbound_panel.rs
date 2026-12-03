@@ -1,6 +1,8 @@
 //! Native settings for external clients connecting to DevWorks.
 
 use crate::backend::Backend;
+use crate::connections_screen::{UNCONFIRMED, edit_chip, is_conflict};
+use crate::edit::{Edit, Fields, pick};
 use crate::frame::{self, Negotiate};
 use crate::ops;
 use crate::widgets::{self, Tone, chip};
@@ -33,12 +35,45 @@ pub struct Panel {
     pub(crate) message: Option<String>,
     stdio_paths: Option<(PathBuf, PathBuf)>,
     load_requested: bool,
+    /// Whether and how DevWorks listens; the save bar of Settings saves it.
+    pub(crate) listener: Option<Edit<Listener>>,
+    registration: String,
+    client: Option<GrantDraft>,
+}
+
+/// The listener's settings, as their rows show them.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Listener {
     enabled: bool,
     stdio: bool,
     http: bool,
     port: String,
-    registration: String,
-    client: Option<GrantDraft>,
+}
+impl Listener {
+    fn stored(status: &McpInboundStatus) -> Self {
+        let bindings = &status.settings.bindings.0;
+        let port = status.settings.http_port.as_ref();
+        Self {
+            enabled: status.settings.enabled,
+            stdio: bindings
+                .iter()
+                .any(|b| matches!(b, McpServerBinding::Stdio)),
+            http: bindings
+                .iter()
+                .any(|b| matches!(b, McpServerBinding::LoopbackHttp)),
+            port: port.map_or_else(String::new, |p| p.get().to_string()),
+        }
+    }
+}
+impl Fields for Listener {
+    fn rebased(&self, base: &Self, stored: &Self) -> Self {
+        Self {
+            enabled: pick(&self.enabled, &base.enabled, &stored.enabled),
+            stdio: pick(&self.stdio, &base.stdio, &stored.stdio),
+            http: pick(&self.http, &base.http, &stored.http),
+            port: pick(&self.port, &base.port, &stored.port),
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -124,24 +159,12 @@ impl Panel {
         clients: Vec<McpClientAccess>,
         stdio_paths: Option<(PathBuf, PathBuf)>,
     ) {
-        self.enabled = status.settings.enabled;
-        self.stdio = status
-            .settings
-            .bindings
-            .0
-            .iter()
-            .any(|b| matches!(b, McpServerBinding::Stdio));
-        self.http = status
-            .settings
-            .bindings
-            .0
-            .iter()
-            .any(|b| matches!(b, McpServerBinding::LoopbackHttp));
-        self.port = status
-            .settings
-            .http_port
-            .as_ref()
-            .map_or_else(String::new, |p| p.get().to_string());
+        let stored = Listener::stored(&status);
+        let revision = status.settings.revision.as_str().to_owned();
+        match &mut self.listener {
+            Some(edit) => edit.read(stored, revision),
+            none => *none = Some(Edit::new(stored, revision)),
+        }
         self.status = Some(status);
         self.clients = clients;
         self.stdio_paths = stdio_paths;
@@ -154,10 +177,55 @@ impl Panel {
         }
     }
 
+    /// The first read, when it is still to be made.
+    pub(crate) fn first_load(&mut self) -> Option<Action> {
+        let first = !std::mem::replace(&mut self.load_requested, true);
+        first.then_some(Action::Reload)
+    }
+
+    /// The listener's save, when there is one to send. One that cannot be sent as it is stays
+    /// with its reason.
+    pub(crate) fn listener_change(&mut self) -> Option<OperationInput> {
+        let edit = self.listener.as_mut()?;
+        if !edit.is_dirty() || edit.is_pending() {
+            return None;
+        }
+        let port = edit.draft.port.trim().parse().ok().and_then(Port::new);
+        if edit.draft.http && port.is_none() {
+            edit.invalid("Enter an HTTP port from 1 to 65535.".into());
+            return None;
+        }
+        let revision = Revision::new(edit.revision().parse().ok()?).ok()?;
+        let draft = edit.submit()?;
+        let mut bindings = Vec::new();
+        if draft.stdio {
+            bindings.push(McpServerBinding::Stdio);
+        }
+        if draft.http {
+            bindings.push(McpServerBinding::LoopbackHttp);
+        }
+        let input = wire::ConfigureInput {
+            expected_revision: revision,
+            enabled: draft.enabled,
+            bindings: BoundedList(bindings),
+            http_port: if draft.http { port } else { None },
+        };
+        Some(OperationInput::McpServer(wire::Input::Configure(input)))
+    }
+    pub(crate) fn listener_saved(&mut self, outcome: Result<(), &ops::Failure>) {
+        let Some(edit) = &mut self.listener else {
+            return;
+        };
+        match outcome {
+            Ok(()) => edit.saved(None),
+            Err(ops::Failure::Unknown) => edit.problem = Some(UNCONFIRMED.into()),
+            Err(e) => edit.refused(e.describe(), is_conflict(e)),
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<Action>) {
-        if online && !self.load_requested {
-            self.load_requested = true;
-            actions.push(Action::Reload);
+        if online {
+            actions.extend(self.first_load());
         }
         ui.add_space(12.0);
         let idle = online && !self.busy;
@@ -182,7 +250,7 @@ impl Panel {
             widgets::row_group(ui, |ui| {
                 let listens = self.status.is_some();
                 if let Some(status) = self.status.clone() {
-                    self.listener_ui(ui, &status, actions);
+                    self.listener_ui(ui, &status);
                 }
                 for (i, client) in self.clients.clone().iter().enumerate() {
                     ui.push_id(client.client_id.as_str(), |ui| {
@@ -196,26 +264,33 @@ impl Panel {
     }
 
     /// Whether and how DevWorks listens.
-    fn listener_ui(&mut self, ui: &mut Ui, status: &McpInboundStatus, actions: &mut Vec<Action>) {
-        let switch = |ui: &mut Ui, on: &mut bool, name: &str| {
-            let state = if *on { "On" } else { "Off" };
-            widgets::named(ui.checkbox(on, state), egui::Role::CheckBox, name);
+    fn listener_ui(&mut self, ui: &mut Ui, status: &McpInboundStatus) {
+        let Some(edit) = &mut self.listener else {
+            return;
         };
+        let problem = edit.problem.clone();
         let diagnostic = status.diagnostic.as_ref().map(|d| d.0.as_str());
         let name = "Allow incoming connections";
         widgets::Row {
             title: name,
             caption: "Registered apps can reach DevWorks over MCP.",
-            alert: diagnostic.map(|d| (d, Tone::Attention)),
+            alert: problem
+                .as_deref()
+                .or(diagnostic)
+                .map(|text| (text, Tone::Attention)),
             ..Default::default()
         }
         .show(
             ui,
             None,
-            &mut self.enabled,
-            |ui, on| switch(ui, on, name),
+            edit,
+            |ui, edit| {
+                widgets::switch(ui, &mut edit.draft.enabled, name);
+                edit_chip(ui, edit);
+            },
             |_, _| {},
         );
+        let draft = &mut edit.draft;
         let name = "Local stdio bridge";
         widgets::Row {
             title: name,
@@ -226,63 +301,41 @@ impl Panel {
         .show(
             ui,
             None,
-            &mut self.stdio,
-            |ui, on| switch(ui, on, name),
+            &mut draft.stdio,
+            |ui, on| {
+                widgets::switch(ui, on, name);
+            },
             |_, _| {},
         );
         let name = "Loopback HTTP";
-        let endpoint = status
-            .endpoint
-            .as_ref()
-            .map(|e| format!("Listening at {}", e.0));
+        let endpoint = status.endpoint.as_ref();
+        let endpoint = endpoint.map(|e| format!("Listening at {}", e.0));
         widgets::Row {
             title: name,
             caption: endpoint
                 .as_deref()
                 .unwrap_or("For apps on this computer that connect to a port."),
             divided: true,
-            pinned: self.http,
+            pinned: draft.http,
             ..Default::default()
         }
         .show(
             ui,
             None,
-            &mut (&mut self.http, &mut self.port),
-            |ui, (on, _)| switch(ui, on, name),
-            |ui, (_, port)| {
+            draft,
+            |ui, draft| {
+                widgets::switch(ui, &mut draft.http, name);
+            },
+            |ui, draft| {
                 ui.horizontal(|ui| {
                     let label = ui.label("HTTP port");
-                    let field = egui::TextEdit::singleline(*port)
+                    let field = egui::TextEdit::singleline(&mut draft.port)
                         .id(egui::Id::unique("incoming-mcp-port"))
                         .desired_width(80.0);
                     ui.add(field).labelled_by(label.id);
                 });
             },
         );
-        ui.horizontal(|ui| {
-            ui.add_space(14.0);
-            if widgets::secondary_button(ui, "Save listener settings").clicked() {
-                let mut bindings = Vec::new();
-                if self.stdio {
-                    bindings.push(McpServerBinding::Stdio);
-                }
-                if self.http {
-                    bindings.push(McpServerBinding::LoopbackHttp);
-                }
-                let port = self.port.trim().parse::<u32>().ok().and_then(Port::new);
-                if self.http && port.is_none() {
-                    self.message = Some("Enter an HTTP port from 1 to 65535.".into());
-                } else {
-                    actions.push(save(wire::Input::Configure(wire::ConfigureInput {
-                        expected_revision: status.settings.revision.clone(),
-                        enabled: self.enabled,
-                        bindings: BoundedList(bindings),
-                        http_port: if self.http { port } else { None },
-                    })));
-                }
-            }
-        });
-        ui.add_space(8.0);
     }
 
     fn client_ui(

@@ -10,6 +10,7 @@
 //! the field is cleared at once. The Claude subscription shows the exact risk notice and can only
 //! be enabled by accepting it.
 use crate::backend::SecretStoreStatus;
+use crate::edit::{self, Fields, pick};
 use crate::frame;
 use crate::paged::Paged;
 use crate::widgets::{self, Tone, chip};
@@ -114,12 +115,60 @@ struct PendingEdit {
     frame: Option<Vec<u8>>,
 }
 
+/// What is unusual about an edited part, on its row.
+pub fn edit_chip<T: Fields>(ui: &mut Ui, edit: &edit::Edit<T>) {
+    if edit.is_pending() && edit.problem.is_some() {
+        chip(ui, "Not confirmed", Tone::Attention);
+    } else if edit.is_pending() {
+        chip(ui, "Saving", Tone::Accent);
+    } else if edit.problem.is_some() {
+        chip(ui, "Not saved", Tone::Bad);
+    } else if edit.is_dirty() {
+        chip(ui, "Unsaved", Tone::Accent);
+    }
+}
+
+/// What a part says while the outcome of its save is open.
+pub const UNCONFIRMED: &str =
+    "Not yet confirmed whether this was saved. Use Confirm outcomes to check again.";
+/// Whether the store refused the revision a save named.
+pub fn is_conflict(e: &crate::ops::Failure) -> bool {
+    matches!(e, crate::ops::Failure::Refused(f)
+        if f.code == devworks_core::protocol::DomainErrorCode::RevisionConflict)
+}
+
 /// One catalog row's editable fields.
-#[derive(Default, Clone, PartialEq)]
-pub(crate) struct ModelEdit {
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelEdit {
     pub(crate) context: String,
     pub(crate) connection: String,
     pub(crate) enabled: bool,
+}
+impl ModelEdit {
+    fn stored(m: &RouteCatalogModel) -> Self {
+        Self {
+            context: m
+                .context_tokens
+                .as_ref()
+                .map(|c| c.0.clone())
+                .unwrap_or_default(),
+            connection: m
+                .connection_id
+                .as_ref()
+                .map(|c| c.as_str().to_owned())
+                .unwrap_or_default(),
+            enabled: m.enabled,
+        }
+    }
+}
+impl Fields for ModelEdit {
+    fn rebased(&self, base: &Self, stored: &Self) -> Self {
+        Self {
+            context: pick(&self.context, &base.context, &stored.context),
+            connection: pick(&self.connection, &base.connection, &stored.connection),
+            enabled: pick(&self.enabled, &base.enabled, &stored.enabled),
+        }
+    }
 }
 
 const DECISION_KINDS: [DecisionQuestionType; 4] = [
@@ -318,9 +367,10 @@ pub struct ConnectionsPanel {
     edits: BTreeMap<String, Edit>,
     pending_edits: BTreeMap<u64, PendingEdit>,
     refused_edits: BTreeMap<String, PendingEdit>,
-    models: BTreeMap<String, ModelEdit>,
-    /// The stored values each draft started from (a draft equal to its base is untouched).
-    model_bases: BTreeMap<String, ModelEdit>,
+    /// The editable fields of every model, by ID.
+    models: BTreeMap<String, edit::Edit<ModelEdit>>,
+    /// The model each running save is for, by its sequence number.
+    model_saves: BTreeMap<u64, String>,
     /// Connections and models whose details the user showed or hid, and whether the row needed
     /// the user then: a need that appears later opens it again.
     rows: BTreeMap<String, (bool, bool)>,
@@ -624,35 +674,108 @@ impl ConnectionsPanel {
     pub fn adopt_catalog(&mut self) {
         let models = &self.catalog.items;
         for m in models {
-            let stored = ModelEdit {
-                context: m
-                    .context_tokens
-                    .as_ref()
-                    .map(|c| c.0.clone())
-                    .unwrap_or_default(),
-                connection: m
-                    .connection_id
-                    .as_ref()
-                    .map(|c| c.as_str().to_owned())
-                    .unwrap_or_default(),
-                enabled: m.enabled,
-            };
-            let key = m.id.as_str().to_owned();
-            // A row the user has not edited follows the stored model (a save, discovery or
-            // another window changed it); an edited row keeps its draft until saved.
-            let untouched = match (self.models.get(&key), self.model_bases.get(&key)) {
-                (Some(draft), Some(base)) => draft == base,
-                _ => true,
-            };
-            if untouched {
-                self.models.insert(key.clone(), stored.clone());
+            let (stored, revision) = (ModelEdit::stored(m), m.revision.as_str().to_owned());
+            match self.models.get_mut(m.id.as_str()) {
+                Some(edit) => edit.read(stored, revision),
+                None => {
+                    let edit = edit::Edit::new(stored, revision);
+                    self.models.insert(m.id.as_str().to_owned(), edit);
+                }
             }
-            self.model_bases.insert(key, stored);
         }
         self.models
-            .retain(|k, _| models.iter().any(|m| m.id.as_str() == k));
-        self.model_bases
-            .retain(|k, _| models.iter().any(|m| m.id.as_str() == k));
+            .retain(|k, e| e.is_unsaved() || models.iter().any(|m| m.id.as_str() == k));
+    }
+
+    /// The models with an unsaved change, or one whose outcome is open.
+    pub fn unsaved_models(&self) -> impl Iterator<Item = (&str, &edit::Edit<ModelEdit>)> {
+        let all = self.models.iter().map(|(id, e)| (id.as_str(), e));
+        all.filter(|(_, e)| e.is_unsaved())
+    }
+    /// What a restart must bring back of them.
+    pub fn model_memory(&self) -> BTreeMap<String, edit::Edit<ModelEdit>> {
+        let unsaved = self.unsaved_models();
+        unsaved.map(|(id, e)| (id.to_owned(), e.clone())).collect()
+    }
+    pub fn restore_models(&mut self, saved: &BTreeMap<String, edit::Edit<ModelEdit>>) {
+        let saved = saved.iter();
+        self.models = saved
+            .map(|(id, e)| (id.clone(), e.clone().restored()))
+            .collect();
+    }
+    pub fn discard_models(&mut self) {
+        self.models.values_mut().for_each(edit::Edit::discard);
+        self.adopt_catalog();
+    }
+    /// The changes to send, each with the model it is for. A change that cannot be sent as it is
+    /// stays with its reason, and the model's name is among the second list.
+    pub fn model_changes(&mut self) -> (Vec<(String, String, RouterConfigAction)>, Vec<String>) {
+        let (mut out, mut held) = (Vec::new(), Vec::new());
+        for (id, edit) in &mut self.models {
+            if !edit.is_dirty() || edit.is_pending() {
+                continue;
+            }
+            let Some(m) = self.catalog.items.iter().find(|m| m.id.as_str() == id) else {
+                edit.invalid("This model is no longer in the catalog.".into());
+                held.push(id.clone());
+                continue;
+            };
+            let name = m.display_name.0.clone();
+            match model_action(m, &edit.draft) {
+                Ok(action) if edit.submit().is_some() => out.push((id.clone(), name, action)),
+                Ok(_) => held.push(name),
+                Err(why) => {
+                    edit.invalid(why);
+                    held.push(name);
+                }
+            }
+        }
+        (out, held)
+    }
+    pub fn saving_model(&mut self, sequence: u64, id: String) {
+        self.model_saves.insert(sequence, id);
+    }
+    /// Whether another model's save is still running.
+    pub fn saving_models(&self) -> bool {
+        !self.model_saves.is_empty()
+    }
+    /// The outcome of the save `sequence`, when it is a model's: its name and whether it is
+    /// saved. `None` for another change.
+    pub fn model_saved(
+        &mut self,
+        sequence: u64,
+        outcome: Result<(), &crate::ops::Failure>,
+    ) -> Option<String> {
+        use crate::ops::Failure;
+        let id = self.model_saves.get(&sequence)?.clone();
+        let edit = self.models.get_mut(&id);
+        match outcome {
+            Err(Failure::Unknown) => {
+                if let Some(edit) = edit {
+                    edit.problem = Some(UNCONFIRMED.into());
+                }
+            }
+            outcome => {
+                self.model_saves.remove(&sequence);
+                match (edit, outcome) {
+                    (Some(edit), Ok(())) => edit.saved(None),
+                    (Some(edit), Err(e)) => edit.refused(e.describe(), is_conflict(e)),
+                    (None, _) => {}
+                }
+            }
+        }
+        let m = self.catalog.items.iter().find(|m| m.id.as_str() == id);
+        Some(m.map_or(id, |m| m.display_name.0.clone()))
+    }
+    /// A configuration command restored unconfirmed at launch, when it saves a model.
+    pub fn restore_model_save(&mut self, sequence: u64, frame: &[u8]) {
+        if let Some((_, RouterConfigAction::Model { model, .. })) = sent_configure(frame)
+            && let Some(edit) = self.models.get_mut(model.id.as_str())
+        {
+            edit.in_flight();
+            edit.problem = Some(UNCONFIRMED.into());
+            self.model_saves.insert(sequence, model.id.as_str().into());
+        }
     }
 
     /// What concerns every part of the panel: work in progress, the last outcome, the secret store
@@ -1912,7 +2035,7 @@ impl ConnectionsPanel {
         for (name, models) in &served {
             ui.add_space(16.0);
             widgets::section_title(ui, &format!("From {name}"), "");
-            self.model_rows_ui(ui, models, &servers, actions);
+            self.model_rows_ui(ui, models, &servers);
         }
         if !waiting.is_empty() {
             ui.add_space(16.0);
@@ -1924,9 +2047,10 @@ impl ConnectionsPanel {
                 .id_salt("waiting-models")
                 .open(edited.then_some(true))
                 .show(ui, |ui| {
-                    self.model_rows_ui(ui, &waiting, &servers, actions);
+                    self.model_rows_ui(ui, &waiting, &servers);
                 });
         }
+        self.missing_models_ui(ui);
         ui.add_space(16.0);
         egui::CollapsingHeader::new("Add a model by hand")
             .id_salt("custom-model")
@@ -1934,36 +2058,51 @@ impl ConnectionsPanel {
     }
 
     fn model_edited(&self, key: &str) -> bool {
-        match (self.models.get(key), self.model_bases.get(key)) {
-            (Some(draft), Some(base)) => draft != base,
-            _ => false,
-        }
+        self.models.get(key).is_some_and(edit::Edit::is_unsaved)
     }
 
-    fn model_rows_ui(
-        &mut self,
-        ui: &mut Ui,
-        rows: &[ModelRow],
-        servers: &[Server],
-        actions: &mut Vec<ConnectionAction>,
-    ) {
+    /// Edits of models the catalog no longer lists: there is nothing to save them to.
+    fn missing_models_ui(&mut self, ui: &mut Ui) {
+        if !self.catalog.loaded {
+            return;
+        }
+        let listed = |id: &str| self.catalog.items.iter().any(|m| m.id.as_str() == id);
+        let missing = self.unsaved_models().filter(|(id, _)| !listed(id));
+        let missing: Vec<String> = missing.map(|(id, _)| id.to_owned()).collect();
+        if missing.is_empty() {
+            return;
+        }
+        ui.add_space(16.0);
+        widgets::section_title(ui, "Changed, but no longer listed", "");
+        widgets::row_group(ui, |ui| {
+            for (i, id) in missing.iter().enumerate() {
+                let row = widgets::Row {
+                    title: id,
+                    caption: "The catalog has no such model, so the change cannot be saved.",
+                    divided: i > 0,
+                    ..Default::default()
+                };
+                let name = format!("Discard changes to {id}");
+                let mut discard = false;
+                row.show_button(ui, "Discard", &name, || discard = true);
+                if discard && let Some(edit) = self.models.get_mut(id) {
+                    edit.discard();
+                }
+            }
+        });
+    }
+
+    fn model_rows_ui(&mut self, ui: &mut Ui, rows: &[ModelRow], servers: &[Server]) {
         widgets::row_group(ui, |ui| {
             for (i, row) in rows.iter().enumerate() {
                 ui.push_id(row.model.id.as_str(), |ui| {
-                    self.model_ui(ui, row, servers, i > 0, actions);
+                    self.model_ui(ui, row, servers, i > 0);
                 });
             }
         });
     }
 
-    fn model_ui(
-        &mut self,
-        ui: &mut Ui,
-        row: &ModelRow,
-        servers: &[Server],
-        divided: bool,
-        actions: &mut Vec<ConnectionAction>,
-    ) {
+    fn model_ui(&mut self, ui: &mut Ui, row: &ModelRow, servers: &[Server], divided: bool) {
         let m = row.model;
         let key = m.id.as_str().to_owned();
         let name = m.display_name.0.clone();
@@ -1989,41 +2128,38 @@ impl ConnectionsPanel {
             .show(ui, None, &mut (), |_, _| {}, |_, _| {});
             return;
         }
-        let edited = self.model_edited(&key);
         let before = self.rows.get(&key).is_some_and(|(open, _)| *open);
         let mut open = before;
-        let mut draft = self.models.get(&key).cloned().unwrap_or_default();
-        let mut enabled = draft.enabled;
-        let (mut save, mut discard) = (false, false);
+        let Some(mut edit) = self.models.get(&key).cloned() else {
+            return;
+        };
+        let problem = edit.problem.clone();
+        let mut discard = false;
         widgets::Row {
             title: &name,
             caption: &caption,
             divided,
+            alert: problem.as_deref().map(|p| (p, Tone::Attention)),
             ..Default::default()
         }
         .show(
             ui,
             Some(&mut open),
-            &mut (),
-            |ui, _| {
-                let r = ui.checkbox(&mut enabled, "");
-                named(r, egui::Role::CheckBox, format!("{name} enabled"));
-                if edited {
-                    let b = ui.button("Save").on_hover_text(format!("Save {name}"));
-                    save = b.clicked();
-                    let b = widgets::secondary_button(ui, "Discard");
-                    discard = b.clicked();
-                    named(b, egui::Role::Button, format!("Discard changes to {name}"));
-                }
+            &mut edit,
+            |ui, edit| {
+                let label = format!("{name} enabled");
+                widgets::switch(ui, &mut edit.draft.enabled, &label);
+                edit_chip(ui, edit);
             },
-            |ui, _| {
-                field(
-                    ui,
-                    "Context tokens",
-                    &format!("{name} context tokens"),
-                    &mut draft.context,
-                    false,
-                );
+            |ui, edit| {
+                let draft = &mut edit.draft;
+                ui.horizontal(|ui| {
+                    ui.label("Context tokens");
+                    let field = egui::TextEdit::singleline(&mut draft.context)
+                        .id(egui::Id::unique(("model-context", &key)));
+                    let label = format!("{name} context tokens");
+                    named(ui.add(field), egui::Role::TextInput, label);
+                });
                 ui.horizontal(|ui| {
                     ui.label("Connection");
                     let any = format!("Any {} connection", profile_label(&row.profile));
@@ -2043,27 +2179,20 @@ impl ConnectionsPanel {
                     named(r, egui::Role::ComboBox, format!("{name} connection"));
                 });
                 widgets::caption(ui, format!("Upstream model: {}", m.upstream_model_id.0));
+                if edit.is_dirty() {
+                    let label = format!("Discard changes to {name}");
+                    discard =
+                        widgets::named_button(ui, !edit.is_pending(), "Discard changes", &label);
+                }
             },
         );
         if open != before {
             self.rows.insert(key.clone(), (open, false));
         }
-        draft.enabled = enabled;
-        if save {
-            match model_action(m, &draft) {
-                Ok(action) => actions.push(ConnectionAction::Configure {
-                    label: format!("Saving {name}"),
-                    action,
-                    key: None,
-                    code: None,
-                }),
-                Err(why) => self.message = Some((Tone::Bad, why)),
-            }
+        if discard {
+            edit.discard();
         }
-        if discard && let Some(base) = self.model_bases.get(&key) {
-            draft = base.clone();
-        }
-        self.models.insert(key, draft);
+        self.models.insert(key, edit);
     }
 
     fn new_model_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
@@ -2414,8 +2543,9 @@ mod tests {
         let action = model_action(
             &model,
             &ModelEdit {
+                context: String::new(),
+                connection: String::new(),
                 enabled: true,
-                ..Default::default()
             },
         )
         .unwrap();

@@ -997,7 +997,9 @@ fn edits_typed_during_the_re_read_after_a_save_are_kept() {
         .sources
         .as_ref()
         .expect("the sources form")
-        .revision;
+        .revision()
+        .parse::<i64>()
+        .unwrap();
     click(&mut h, Role::Button, "Edit indexing sources");
     type_into(&mut h, "Exclusions", "\n**/saved/**");
     h.get_by_role_and_label(Role::Button, "Save indexing sources")
@@ -1009,8 +1011,8 @@ fn edits_typed_during_the_re_read_after_a_save_are_kept() {
     step_until(&mut h, "the re-read after the save", |_| gate.has_waiter());
     let saved = h.state().projects.indexing.sources.clone().unwrap();
     assert_eq!(
-        saved.revision,
-        revision + 1,
+        saved.revision(),
+        (revision + 1).to_string(),
         "the form names the saved revision"
     );
     type_into(&mut h, "Exclusions", "\n**/typed/**");
@@ -1018,20 +1020,28 @@ fn edits_typed_during_the_re_read_after_a_save_are_kept() {
     settle(&mut h);
     let form = h.state().projects.indexing.sources.clone().unwrap();
     assert!(
-        form.excludes.ends_with("**/typed/**"),
+        form.draft.excludes.ends_with("**/typed/**"),
         "{:?}",
-        form.excludes
+        form.draft.excludes
     );
-    assert_eq!(form.revision, revision + 1);
-    // An explicit reload shows the saved configuration.
-    click(&mut h, Role::Button, "Reload sources");
+    assert_eq!(form.revision(), (revision + 1).to_string());
+    // Discarding them shows the saved configuration.
+    click(
+        &mut h,
+        Role::Button,
+        "Discard changes to the indexing sources",
+    );
     let form = h.state().projects.indexing.sources.clone().unwrap();
     assert!(
-        !form.excludes.contains("**/typed/**"),
+        !form.draft.excludes.contains("**/typed/**"),
         "{:?}",
-        form.excludes
+        form.draft.excludes
     );
-    assert!(form.excludes.contains("**/saved/**"), "{:?}", form.excludes);
+    assert!(
+        form.draft.excludes.contains("**/saved/**"),
+        "{:?}",
+        form.draft.excludes
+    );
 }
 
 #[test]
@@ -1656,6 +1666,34 @@ fn typing_keeps_the_keyboard_while_the_page_around_the_field_moves() {
         type_slowly(&mut h, "Clone new repositories into", "/x");
         let path = field(&h, "Clone new repositories into");
         assert!(path.ends_with("Repositories/x"), "{width}: {path}");
+    }
+}
+
+#[test]
+fn every_page_fits_the_smallest_window_and_twice_the_text_size() {
+    let root = Root::new("narrow-pages");
+    let engine = start(&root);
+    for (width, height, scale) in [(760.0, 520.0, 1.0), (1520.0, 1040.0, 2.0)] {
+        let mut h = harness(shell(&engine, &root, Script::default()), width, height);
+        h.ctx.set_zoom_factor(scale);
+        settle(&mut h);
+        for page in Page::ALL {
+            open_settings(&mut h, page);
+            let edge = h.ctx.content_rect().right();
+            let wide: Vec<String> = h
+                .root()
+                .children_recursive()
+                .filter(|n| n.accesskit_node().bounding_box().is_some())
+                // Below the toolbar, content stays inside the padding of its pane.
+                .filter(|n| n.rect().top() > 60.0 && n.rect().right() > edge - 40.0)
+                .filter_map(|n| {
+                    let (node, rect) = (n.accesskit_node(), n.rect());
+                    let name = node.label().or_else(|| node.value())?;
+                    Some(format!("{:?} {name:?} {rect:?}", node.role()))
+                })
+                .collect();
+            assert!(wide.is_empty(), "{page:?} at {edge}: {wide:#?}");
+        }
     }
 }
 

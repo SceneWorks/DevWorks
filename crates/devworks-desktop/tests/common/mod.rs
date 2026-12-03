@@ -824,6 +824,12 @@ impl Backend for LoseAcks {
         }
         Ok(serde_json::from_value(serde_json::json!({"kind":"CommandStatusUnknown","protocol":"1.0-draft.1","requestKey":"lost","correlationId":"lost"})).unwrap())
     }
+    fn index_sources(
+        &self,
+        project: Option<&str>,
+    ) -> Result<devworks_core::ports::storage::StoredSourceConfig, String> {
+        self.inner.index_sources(project)
+    }
     fn refresh_packages(&self) -> Result<(), String> {
         self.inner.refresh_packages()
     }

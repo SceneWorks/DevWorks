@@ -104,22 +104,25 @@ fn sources_discovery_indexing_and_status_through_the_shared_commands() {
         .sources
         .as_ref()
         .unwrap()
-        .revision;
+        .revision()
+        .parse::<i64>()
+        .unwrap();
     h.state_mut()
         .projects
         .indexing
         .sources
         .as_mut()
         .unwrap()
+        .draft
         .excludes
         .push_str("\n**/generated/**");
-    click(&mut h, Role::Button, "Save indexing sources");
+    click(&mut h, Role::Button, "Save changes");
     step_until(&mut h, "the saved revision", |s| {
         s.projects
             .indexing
             .sources
             .as_ref()
-            .is_some_and(|f| f.revision == revision + 1)
+            .is_some_and(|f| f.revision() == (revision + 1).to_string())
     });
     // Discovery registers the checkout.
     click(&mut h, Role::Button, "Discover repositories");

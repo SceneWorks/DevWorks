@@ -5,6 +5,8 @@
 //! progress and failures; their diagnostics), and the section's source configuration
 //! (languages, packs, exclusions, size bound) and discovery in Settings and on the Indexing
 //! screen. Every change is the same `indexing.*` command an agent submits.
+use crate::connections_screen::edit_chip;
+use crate::edit::{Edit, Fields, pick};
 use crate::paged::{self, Paged};
 use crate::route::Route;
 use crate::units::{self, Entry, Measure, Number};
@@ -26,16 +28,24 @@ pub enum StatusState {
     Failed(String),
 }
 
-/// The section configuration being edited, against the revision it was read at.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The workspace section's configuration, as its form shows it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourcesForm {
-    pub project: Option<String>,
-    pub revision: i64,
     pub languages: String,
     pub packages: String,
     pub excludes: String,
     /// The largest file read, as typed.
     pub largest: Entry,
+}
+impl Fields for SourcesForm {
+    fn rebased(&self, base: &Self, stored: &Self) -> Self {
+        Self {
+            languages: pick(&self.languages, &base.languages, &stored.languages),
+            packages: pick(&self.packages, &base.packages, &stored.packages),
+            excludes: pick(&self.excludes, &base.excludes, &stored.excludes),
+            largest: pick(&self.largest, &base.largest, &stored.largest),
+        }
+    }
 }
 /// How the largest file is read and entered.
 pub const LARGEST_FILE: Number = Number::of(Measure::Bytes);
@@ -46,10 +56,10 @@ pub struct IndexingScreen {
     pub runs: Paged<IndexRunRecord>,
     /// The project the runs were read for (`None`: every project).
     pub runs_project: Option<Option<String>>,
-    pub sources: Option<SourcesForm>,
-    /// The form as it was when a re-read that keeps edits was submitted: its reply replaces
-    /// the form only if nothing was typed since. `None`: the latest read replaces the form.
-    pub sources_at_read: Option<Option<SourcesForm>>,
+    pub sources: Option<Edit<SourcesForm>>,
+    /// The sources were read in this run (an edit can be older).
+    pub sources_read: bool,
+    /// Why the sources could not be read.
     pub sources_error: Option<String>,
     /// The sources' fields are shown.
     sources_open: bool,
@@ -80,6 +90,7 @@ pub enum IndexAction {
     MoreRuns,
     LoadSources,
     SaveSources,
+    DiscardSources,
     Discover,
 }
 
@@ -363,26 +374,35 @@ fn sources_summary(form: &SourcesForm) -> String {
     parts.join(" · ")
 }
 
-/// The section's source configuration and discovery, as rows below others when `divided`.
+/// The section's source configuration and discovery, as rows below others when `divided`. The
+/// Indexing screen saves the sources itself (`own_save`); Settings saves them with everything
+/// else.
 pub fn sources_rows(
     ui: &mut Ui,
     indexing: &mut IndexingScreen,
     divided: bool,
     enabled: bool,
+    own_save: bool,
     actions: &mut Vec<IndexAction>,
 ) {
-    let error = indexing.sources_error.clone();
-    let caption = indexing
-        .sources
-        .as_ref()
-        .map_or_else(|| "Not loaded yet.".to_owned(), sources_summary);
+    let edit = indexing.sources.as_ref();
+    let problem = edit.and_then(|e| e.problem.clone());
+    let alert = match (&indexing.sources_error, &problem) {
+        (Some(e), _) => Some((e.clone(), Tone::Bad)),
+        (None, Some(p)) => Some((p.clone(), Tone::Attention)),
+        (None, None) => None,
+    };
+    let caption = edit.map_or_else(
+        || "Not loaded yet.".to_owned(),
+        |e| sources_summary(&e.draft),
+    );
     let mut open = indexing.sources_open;
-    let mut edit = false;
+    let mut show = false;
     let row = widgets::Row {
         title: "Indexing sources",
         caption: &caption,
         divided,
-        alert: error.as_deref().map(|e| (e, Tone::Bad)),
+        alert: alert.as_ref().map(|(text, tone)| (text.as_str(), *tone)),
         ..Default::default()
     };
     row.show(
@@ -390,19 +410,20 @@ pub fn sources_rows(
         Some(&mut open),
         &mut (&mut *indexing, &mut *actions),
         |ui, (ix, actions)| {
-            if ix.sources.is_some() {
-                edit = widgets::named_button(ui, true, "Edit", "Edit indexing sources");
+            if let Some(edit) = &ix.sources {
+                show = widgets::named_button(ui, true, "Edit", "Edit indexing sources");
+                edit_chip(ui, edit);
             } else if widgets::named_button(ui, enabled, "Load", "Load indexing sources") {
                 actions.push(IndexAction::LoadSources);
             }
         },
         |ui, (ix, actions)| {
-            if let Some(form) = &mut ix.sources {
-                sources_form(ui, form, enabled, actions);
+            if let Some(edit) = &mut ix.sources {
+                sources_form(ui, edit, enabled, own_save, actions);
             }
         },
     );
-    indexing.sources_open = open || edit;
+    indexing.sources_open = open || show;
     let found = indexing
         .discovered
         .as_deref()
@@ -428,10 +449,12 @@ pub fn sources_rows(
 
 fn sources_form(
     ui: &mut Ui,
-    form: &mut SourcesForm,
+    edit: &mut Edit<SourcesForm>,
     enabled: bool,
+    own_save: bool,
     actions: &mut Vec<IndexAction>,
 ) {
+    let form = &mut edit.draft;
     for (label, hint, buffer, rows) in [
         (
             "Structural languages",
@@ -459,22 +482,29 @@ fn sources_form(
         } else {
             egui::TextEdit::singleline(buffer)
         };
-        let r = ui.add(edit.desired_width(480.0));
+        let id = egui::Id::unique(("indexing-sources", label));
+        let r = ui.add(edit.id(id).desired_width(480.0));
         widgets::named(r, egui::Role::TextInput, label);
     }
     let largest = "Largest file";
     ui.label(largest);
     let id = egui::Id::unique("indexing-largest-file");
     units::editor(ui, id, LARGEST_FILE, &mut form.largest, largest);
-    widgets::facts(ui, [("Section revision", form.revision.to_string())]);
+    widgets::facts(ui, [("Section revision", edit.revision().to_owned())]);
+    let idle = enabled && !edit.is_pending();
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(enabled, egui::Button::new("Save indexing sources"))
-            .clicked()
-        {
-            actions.push(IndexAction::SaveSources);
+        if own_save {
+            let b = egui::Button::new("Save indexing sources");
+            if ui.add_enabled(idle && edit.is_dirty(), b).clicked() {
+                actions.push(IndexAction::SaveSources);
+            }
         }
-        if widgets::secondary_button(ui, "Reload sources").clicked() {
+        if edit.is_dirty() {
+            let name = "Discard changes to the indexing sources";
+            if widgets::named_button(ui, idle, "Discard changes", name) {
+                actions.push(IndexAction::DiscardSources);
+            }
+        } else if widgets::secondary_button(ui, "Reload sources").clicked() {
             actions.push(IndexAction::LoadSources);
         }
     });
@@ -527,7 +557,7 @@ impl IndexingScreen {
                             widgets::section_title(ui, "Sources", "");
                             ui.add_space(4.0);
                             widgets::row_group(ui, |ui| {
-                                sources_rows(ui, ix, false, online, actions);
+                                sources_rows(ui, ix, false, online, true, actions);
                             });
                             ui.add_space(12.0);
                             widgets::section_title(ui, "Runs", "");

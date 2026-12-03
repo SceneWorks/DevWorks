@@ -223,9 +223,7 @@ impl Editing<'_> {
         match d.kind {
             ValueKind::Bool => {
                 let mut v = shown.as_bool().unwrap_or(false);
-                let state = if v { "On" } else { "Off" };
-                let r = named(ui.checkbox(&mut v, state), egui::Role::CheckBox, self.label);
-                if r.changed() {
+                if widgets::switch(ui, &mut v, self.label) {
                     self.edit = Some(json!(v));
                 }
             }

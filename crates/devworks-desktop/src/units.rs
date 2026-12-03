@@ -124,7 +124,7 @@ impl Number {
 }
 
 /// What a person typed for a number, with the unit chosen for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub text: String,
     unit: usize,
@@ -203,7 +203,8 @@ impl Entry {
             return Err(match measure {
                 Measure::Count(_) => example.into(),
                 _ => {
-                    let (shown, stored) = (measure.units()[self.unit].0, measure.units()[0].0);
+                    let name = |unit: usize| measure.units().get(unit).map_or("", |u| u.0);
+                    let (shown, stored) = (name(self.unit), name(0));
                     format!("{text} {shown} is not a whole number of {stored}.")
                 }
             });
@@ -248,7 +249,7 @@ pub fn editor(ui: &mut Ui, id: egui::Id, number: Number, entry: &mut Entry, labe
                 let units = measure.units();
                 let r = egui::ComboBox::from_id_salt(("unit", label))
                     .width(UNIT)
-                    .selected_text(units[entry.unit].0)
+                    .selected_text(units.get(entry.unit).map_or("", |u| u.0))
                     .show_ui(ui, |ui| {
                         for (i, (name, _)) in units.iter().enumerate() {
                             // The stored unit is listed only for a value no other unit can show.

@@ -867,21 +867,26 @@ fn an_outcome_stays_in_view_and_a_command_does_not_take_the_focus() {
 }
 
 #[test]
-fn a_model_offers_save_only_while_it_is_edited_and_fits_a_narrow_page() {
+fn an_edited_model_says_so_and_fits_a_narrow_page() {
     let mut h = panel_of(ConnectionsView::Models, Vec::new(), None);
     h.state_mut().panel.catalog_loaded(catalog());
     h.run();
     h.get_by_label_contains("Not available yet").click();
     h.run();
-    assert!(!button(&h, "Save"));
+    let unsaved = |h: &egui_kittest::Harness<'_, Panel>| h.query_by_label("Unsaved").is_some();
+    assert!(!unsaved(&h));
     h.get_by_role_and_label(Role::CheckBox, "Retired version enabled")
         .click();
     h.run();
-    assert!(button(&h, "Save"));
+    assert!(unsaved(&h));
+    h.get_by_role_and_label(Role::Button, "Details of Retired version")
+        .click();
+    h.run();
     h.get_by_role_and_label(Role::Button, "Discard changes to Retired version")
         .click();
     h.run();
-    assert!(!button(&h, "Save"));
+    assert!(!unsaved(&h));
+    assert!(h.state_mut().panel.model_changes().0.is_empty());
 
     h.get_by_role_and_label(Role::CheckBox, "Retired version enabled")
         .click();
@@ -889,20 +894,31 @@ fn a_model_offers_save_only_while_it_is_edited_and_fits_a_narrow_page() {
     // The settings pane can be this narrow after navigation and text scaling.
     let size = eframe::egui::vec2(380.0, 380.0);
     h.set_size(size).run();
-    h.get_by_role_and_label(Role::Button, "Save").scroll_to_me();
+    h.get_by_role_and_label(Role::CheckBox, "Retired version enabled")
+        .scroll_to_me();
     h.run();
     let screen = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
     for (role, label) in [
-        (Role::Button, "Save"),
         (Role::CheckBox, "Retired version enabled"),
         (Role::Button, "Details of Retired version"),
     ] {
         let rect = h.get_by_role_and_label(role, label).rect();
         assert!(screen.contains_rect(rect), "{label} at {rect:?}");
     }
-    let saved = press(&mut h, "Save");
-    assert_eq!(saved["model"]["id"], "retired-version");
+    let (changes, _) = h.state_mut().panel.model_changes();
+    let [(id, name, action)] = changes.as_slice() else {
+        panic!("one change: {changes:?}");
+    };
+    assert_eq!(
+        (id.as_str(), name.as_str()),
+        ("retired-version", "Retired version")
+    );
+    let saved = serde_json::to_value(action).unwrap();
     assert_eq!(saved["model"]["enabled"], false);
+    assert!(
+        h.state_mut().panel.model_changes().0.is_empty(),
+        "a change is sent once"
+    );
 }
 
 #[test]

@@ -50,6 +50,12 @@ pub struct SettingsScreen {
     /// the save's follow-up read arrives were edited meanwhile and stay unsaved.
     pub submitted: BTreeMap<String, Value>,
     pub message: Option<(Tone, String)>,
+    /// What became of the other parts of the last save, by name.
+    parts: BTreeMap<String, (Tone, String)>,
+    /// The indexing sources were sent from here: their outcome is still to be told.
+    pub(crate) sources_sent: bool,
+    /// The height the save bar took, kept free below the scrolled page.
+    footer: f32,
     pub page: Page,
     pub query: String,
     pub(crate) retention: retention::Panel,
@@ -91,6 +97,27 @@ pub struct SettingsScreen {
     pub(crate) explained_at: BTreeMap<String, Option<i64>>,
 }
 
+/// How far one part of the save is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Saved,
+    Unsaved,
+    /// Sent, without an outcome yet.
+    Running,
+    /// Its outcome is not known until Confirm outcomes finds it.
+    Unconfirmed,
+}
+impl Part {
+    pub fn of<T: crate::edit::Fields>(edit: &crate::edit::Edit<T>) -> Self {
+        match (edit.is_pending(), edit.is_dirty()) {
+            (true, _) if edit.problem.is_some() => Self::Unconfirmed,
+            (true, _) => Self::Running,
+            (false, true) => Self::Unsaved,
+            (false, false) => Self::Saved,
+        }
+    }
+}
+
 /// A section Settings shows that another screen owns: it draws it in the space Settings gives.
 pub enum HostSection<'a> {
     /// The repository indexing sources, as rows below others when `divided`.
@@ -108,7 +135,9 @@ pub enum SettingsAction {
     ChangeGithub(AccountAction),
     DiscoverGithubRepositories(Option<String>),
     Validate,
+    /// Saves every unsaved change Settings shows.
     Save,
+    DiscardAll,
     /// Native user input only; the worker stages it before preparing the reference-only save.
     StoreSecret {
         key: String,
@@ -139,6 +168,10 @@ impl SettingsScreen {
     }
     /// Shows `page`, leaving a search.
     pub fn show(&mut self, page: Page) {
+        if self.page != page {
+            self.message = None;
+            self.parts.clear();
+        }
         self.page = page;
         self.set_query(String::new());
     }
@@ -159,6 +192,8 @@ impl SettingsScreen {
             .unwrap_or_default();
         self.query = m.query.clone();
         self.restored = m.drafts.clone();
+        self.connections.restore_models(&m.models);
+        self.incoming_mcp.listener = m.listener.clone().map(crate::edit::Edit::restored);
         self.retention
             .restore_preview(m.retention_preview.as_deref());
     }
@@ -177,6 +212,13 @@ impl SettingsScreen {
             query: self.query.clone(),
             drafts,
             retention_preview: self.retention.preview_id(),
+            models: self.connections.model_memory(),
+            listener: self
+                .incoming_mcp
+                .listener
+                .clone()
+                .filter(crate::edit::Edit::is_unsaved),
+            index_sources: None,
         }
     }
 
@@ -253,6 +295,7 @@ impl SettingsScreen {
         &mut self,
         ui: &mut Ui,
         online: Result<(), &str>,
+        sources: Part,
         actions: &mut Vec<SettingsAction>,
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
@@ -302,7 +345,7 @@ impl SettingsScreen {
                         }
                     }
                 },
-                |ui, st, _| st.0.body(ui, online, st.1, host),
+                |ui, st, _| st.0.body(ui, online, sources, st.1, host),
             );
         });
         ui.allocate_rect(full, egui::Sense::hover());
@@ -404,6 +447,7 @@ impl SettingsScreen {
         &mut self,
         ui: &mut Ui,
         online: Result<(), &str>,
+        sources: Part,
         actions: &mut Vec<SettingsAction>,
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
@@ -447,11 +491,6 @@ impl SettingsScreen {
                 return;
             }
         }
-        if let Some((tone, text)) = &self.message {
-            chip(ui, text.clone(), *tone);
-        }
-        self.conflict(ui);
-        self.save_bar(ui, actions);
         if provider {
             let mut out = Vec::new();
             self.connections.status_ui(ui, &mut out);
@@ -464,7 +503,10 @@ impl SettingsScreen {
             format!("settings-{}", self.page.id())
         };
         let mut scrolls = std::mem::take(&mut self.scrolls);
-        let out = scrolls.area(&salt).show(ui, |ui| {
+        // The bar stands below the page, so nothing moves under the pointer when it appears.
+        let height = (ui.available_height() - self.footer).max(60.0);
+        let area = scrolls.area(&salt).max_height(height);
+        let out = area.show(ui, |ui| {
             // Leaves the scroll bar a margin of its own.
             ui.set_max_width(ui.available_width() - 14.0);
             if searching {
@@ -475,6 +517,18 @@ impl SettingsScreen {
         });
         scrolls.record(&salt, out.state.clamped_offset().y);
         self.scrolls = scrolls;
+        let footer = ui.scope(|ui| self.footer_ui(ui, sources, actions));
+        let footer = footer.response.rect.height();
+        let footer = if footer > 0.0 {
+            footer + ui.spacing().item_spacing.y
+        } else {
+            0.0
+        };
+        if (footer - self.footer).abs() > 0.5 {
+            self.footer = footer;
+            ui.ctx()
+                .request_discard("the save bar of Settings changed its height");
+        }
     }
 
     fn results_ui(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
@@ -699,16 +753,62 @@ impl SettingsScreen {
             });
     }
 
-    fn save_bar(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        let Some(view) = &mut self.view else { return };
-        if !view.is_dirty() {
+    /// What is unsaved outside the settings themselves, with the page it is on.
+    fn parts(&self, sources: Part) -> Vec<(Page, Part)> {
+        let models = self.connections.unsaved_models();
+        let mut parts: Vec<(Page, Part)> =
+            models.map(|(_, e)| (Page::Models, Part::of(e))).collect();
+        parts.push((Page::Repositories, sources));
+        if let Some(edit) = &self.incoming_mcp.listener {
+            parts.push((Page::Mcp, Part::of(edit)));
+        }
+        parts.retain(|(_, p)| *p != Part::Saved);
+        parts
+    }
+
+    /// Below the scrolled page: what became of the last save, what changed elsewhere, and
+    /// everything that is unsaved, whatever page it is on.
+    fn footer_ui(&mut self, ui: &mut Ui, sources: Part, actions: &mut Vec<SettingsAction>) {
+        let settings = self.view.as_ref().map_or(0, |v| v.dirty_keys().len());
+        let parts = self.parts(sources);
+        let count = settings + parts.len();
+        if count == 0 && self.message.is_none() && self.parts.is_empty() {
             return;
         }
-        let buffers = &mut self.buffers;
-        let numbers = &mut self.numbers;
-        let secret_inputs = &mut self.secret_inputs;
-        let n = view.dirty_keys().len();
-        let blocked = view.has_blocking_issues();
+        ui.add_space(6.0);
+        if let Some((tone, text)) = &self.message {
+            chip(ui, text.clone(), *tone);
+        }
+        // One line for each kind of outcome, however many models were saved together.
+        for tone in [Tone::Good, Tone::Attention, Tone::Bad] {
+            let said = self.parts.values().filter(|(t, _)| *t == tone);
+            let said: Vec<&str> = said.map(|(_, text)| text.as_str()).collect();
+            let (first, more) = said.split_at(said.len().min(4));
+            if !first.is_empty() {
+                let mut text = first.join(" ");
+                if !more.is_empty() {
+                    text.push_str(&format!(" And {} more.", more.len()));
+                }
+                chip(ui, text, tone);
+            }
+        }
+        self.conflict(ui);
+        if count == 0 {
+            return;
+        }
+        let blocked = self
+            .view
+            .as_ref()
+            .is_some_and(SettingsView::has_blocking_issues);
+        let can_save = (settings > 0 && !blocked && !self.saving)
+            || parts.iter().any(|(_, p)| *p == Part::Unsaved);
+        let running =
+            (self.saving && !self.unconfirmed) || parts.iter().any(|(_, p)| *p == Part::Running);
+        let mut pages: Vec<Page> = parts.iter().map(|(page, _)| *page).collect();
+        let keys = self.view.iter().flat_map(SettingsView::dirty_keys);
+        pages.extend(keys.filter_map(Page::of_setting));
+        pages.sort_unstable();
+        pages.dedup();
         egui::Frame::new()
             .fill(theme::RAISED)
             .stroke(theme::line())
@@ -717,31 +817,25 @@ impl SettingsScreen {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "{n} unsaved change{}",
-                        if n == 1 { "" } else { "s" }
-                    ));
-                    if ui
-                        .add_enabled_ui(self.secret_intake.is_none(), |ui| {
-                            widgets::secondary_button(ui, "Discard all")
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        view.discard_all();
-                        // Editor text (model lists) shows drafts too: drop it with them.
-                        buffers.clear();
-                        numbers.clear();
-                        secret_inputs.clear();
+                    let changes = if count == 1 { "change" } else { "changes" };
+                    ui.label(format!("{count} unsaved {changes} on"));
+                    for page in pages {
+                        if page == self.page && !self.searching() {
+                            ui.label(page.title());
+                            continue;
+                        }
+                        let r = ui.link(page.title());
+                        let name = format!("Go to {}", page.menu_label());
+                        if widgets::named(r, egui::Role::Link, name).clicked() {
+                            self.show(page);
+                        }
                     }
-                    if ui
-                        .add_enabled(!self.validating, egui::Button::new("Validate"))
-                        .clicked()
-                    {
-                        actions.push(SettingsAction::Validate);
-                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    // A button that does not fit goes to the next line whole.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     let save = ui
-                        .add_enabled(!blocked && !self.saving, egui::Button::new("Save changes"))
+                        .add_enabled(can_save, egui::Button::new("Save changes"))
                         .on_disabled_hover_text(if blocked {
                             "Fix the highlighted values first."
                         } else if self.unconfirmed {
@@ -752,11 +846,56 @@ impl SettingsScreen {
                     if save.clicked() {
                         actions.push(SettingsAction::Save);
                     }
-                    if self.saving && !self.unconfirmed {
+                    if settings > 0 {
+                        let b = egui::Button::new("Validate");
+                        if ui.add_enabled(!self.validating, b).clicked() {
+                            actions.push(SettingsAction::Validate);
+                        }
+                    }
+                    let discard = self.secret_intake.is_none();
+                    if widgets::named_button(ui, discard, "Discard all", "Discard all") {
+                        actions.push(SettingsAction::DiscardAll);
+                    }
+                    if running {
                         ui.add(egui::Spinner::new());
                     }
                 });
             });
+    }
+
+    /// Clears every edit the bar counts, except one whose outcome is open.
+    pub fn discard_all(&mut self) {
+        if let Some(view) = &mut self.view {
+            view.discard_all();
+        }
+        // Editor text (model lists) shows drafts too: drop it with them.
+        self.buffers.clear();
+        self.numbers.clear();
+        self.secret_inputs.clear();
+        self.connections.discard_models();
+        if let Some(edit) = &mut self.incoming_mcp.listener {
+            edit.discard();
+        }
+        self.message = None;
+        self.parts.clear();
+    }
+
+    /// Another save starts: what the last one told is no longer current.
+    pub(crate) fn save_started(&mut self) {
+        self.message = None;
+        self.parts.clear();
+    }
+    /// What became of one part of the save, besides the settings themselves.
+    pub(crate) fn part_saved(&mut self, name: &str, outcome: Result<(), bool>) {
+        let said = match outcome {
+            Ok(()) => (Tone::Good, format!("{name} saved.")),
+            Err(true) => (
+                Tone::Attention,
+                format!("{name}: not yet confirmed. Use Confirm outcomes to check again."),
+            ),
+            Err(false) => (Tone::Bad, format!("{name} not saved.")),
+        };
+        self.parts.insert(name.to_owned(), said);
     }
 
     /// The current drafts by key (what a validation or save would submit).

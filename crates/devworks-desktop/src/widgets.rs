@@ -74,7 +74,10 @@ pub fn chip(ui: &mut Ui, text: impl Into<String>, tone: Tone) -> egui::Response 
 
 /// A quieter secondary action.
 pub fn secondary_button(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(theme::MUTED)))
+    ui.add(secondary(text))
+}
+fn secondary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(theme::MUTED))
 }
 
 /// A designed non-success state. Every variant says what is missing and why; none renders a
@@ -414,10 +417,19 @@ pub fn named(r: egui::Response, role: egui::Role, name: impl Into<String>) -> eg
     r
 }
 
+/// An on/off switch named for what it switches. Returns whether it was changed.
+pub fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
+    let r = ui.checkbox(on, if *on { "On" } else { "Off" });
+    let (enabled, on) = (r.enabled(), *on);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
+    r.changed()
+}
+
 /// A secondary button with a name that says more than its text. Returns whether it was clicked.
 pub fn named_button(ui: &mut Ui, enabled: bool, text: &str, name: &str) -> bool {
-    let b = ui.add_enabled_ui(enabled, |ui| secondary_button(ui, text));
-    named(b.inner, egui::Role::Button, name).clicked()
+    // Added to `ui` itself, so a wrapped row can put it on its next line.
+    let b = ui.add_enabled(enabled, secondary(text));
+    named(b, egui::Role::Button, name).clicked()
 }
 
 /// Widgets that read from left to right on either side of a [`Row`], in at most `width`.
