@@ -323,7 +323,7 @@ fn a_repository_delivery_setting_is_set_for_that_repository_only_and_shows_its_s
     assert!(has_text(&h, "Effective: On · Source: Default"));
     assert!(has_text(&h, "Enforced by DevWorks"));
     // Turning Auto-Merge off for this repository saves a repository-scope revision.
-    click(&mut h, Role::CheckBox, "Auto-Merge");
+    click(&mut h, Role::CheckBox, "Auto-merge");
     click(&mut h, Role::Button, "Save repository delivery settings");
     settle(&mut h);
     assert!(has_text(
@@ -347,7 +347,7 @@ fn a_repository_delivery_setting_is_set_for_that_repository_only_and_shows_its_s
     .1;
     assert_eq!(project_level[0].value.value.0, serde_json::json!(true));
     // Using the project value again clears the repository's own value.
-    click(&mut h, Role::Button, "Use the project value for Auto-Merge");
+    click(&mut h, Role::Button, "Use the project value for Auto-merge");
     click(&mut h, Role::Button, "Save repository delivery settings");
     settle(&mut h);
     assert!(has_text(&h, "Effective: On · Source: Default"));

@@ -114,11 +114,7 @@ fn native_settings_sections_open_exact_topics_and_keep_unsaved_settings() {
     h.state_mut().navigate(Route::Settings);
     settle(&mut h);
     open_settings(&mut h, Page::General);
-    click(
-        &mut h,
-        Role::CheckBox,
-        "Keep the computer awake while DevWorks is open",
-    );
+    click(&mut h, Role::CheckBox, "Keep the computer awake");
     let drafts = h.state().settings.drafts();
     assert!(!drafts.is_empty());
     for page in Page::ALL {

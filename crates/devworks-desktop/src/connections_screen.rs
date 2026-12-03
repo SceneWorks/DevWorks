@@ -420,17 +420,6 @@ fn about(ms: i64) -> String {
     };
     format!("about {n} {unit}{}", if n == 1 { "" } else { "s" })
 }
-/// `272000` as `272,000`.
-fn grouped(digits: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
 /// The kinds of connection, in the order and groups they are offered.
 const KINDS: [(&str, &[&str]); 3] = [
     (
@@ -860,11 +849,13 @@ impl ConnectionsPanel {
             caption: &caption,
             divided,
             pinned,
+            ..Default::default()
         }
         .show(
             ui,
             Some(&mut open),
-            |ui| {
+            &mut (),
+            |ui, _| {
                 if in_catalog && r.discovered_model_count.is_some() {
                     let b = widgets::secondary_button(ui, "View models");
                     show_models = b.clicked();
@@ -877,7 +868,7 @@ impl ConnectionsPanel {
                 let (text, tone) = connection_status(r);
                 chip(ui, text, tone);
             },
-            |ui| self.connection_details_ui(ui, r, now_ms, actions),
+            |ui, _| self.connection_details_ui(ui, r, now_ms, actions),
         );
         if open != before {
             self.rows.insert(id, (open, needs_user));
@@ -953,17 +944,7 @@ impl ConnectionsPanel {
             }
             facts.push(("Models", models));
         }
-        egui::Grid::new("facts")
-            .num_columns(2)
-            .min_row_height(0.0)
-            .spacing([18.0, 4.0])
-            .show(ui, |ui| {
-                for (name, value) in facts {
-                    widgets::caption(ui, name);
-                    ui.add(egui::Label::new(RichText::new(value).small()).wrap());
-                    ui.end_row();
-                }
-            });
+        widgets::facts(ui, facts);
         if r.enabled == Some(false) {
             widgets::caption(ui, "Turned off: not used for routing.");
         }
@@ -1582,11 +1563,13 @@ impl ConnectionsPanel {
                         caption: kind_caption(name),
                         divided: row > 0,
                         pinned: chosen,
+                        ..Default::default()
                     }
                     .show(
                         ui,
                         None,
-                        |ui| {
+                        &mut (),
+                        |ui, _| {
                             let (text, what) = if chosen {
                                 ("Cancel", format!("Cancel adding {label}"))
                             } else {
@@ -1596,7 +1579,7 @@ impl ConnectionsPanel {
                             clicked = b.clicked();
                             named(b, egui::Role::Button, what);
                         },
-                        |ui| self.add_form_ui(ui, actions),
+                        |ui, _| self.add_form_ui(ui, actions),
                     );
                     if clicked {
                         self.choose_kind((!chosen).then_some(index));
@@ -1786,9 +1769,9 @@ impl ConnectionsPanel {
                         title: &m.display_name.0,
                         caption: &format!("Current: {}", names.join(", ")),
                         divided: i > 0,
-                        pinned: false,
+                        ..Default::default()
                     }
-                    .show(ui, None, |_| {}, |_| {});
+                    .show(ui, None, &mut (), |_, _| {}, |_, _| {});
                 }
             });
         }
@@ -1856,7 +1839,7 @@ impl ConnectionsPanel {
                 caption.push(m.upstream_model_id.0.clone());
             }
             caption.push(match &m.context_tokens {
-                Some(n) => format!("{} tokens of context", grouped(&n.0)),
+                Some(n) => format!("{} tokens of context", widgets::grouped(&n.0)),
                 None => "context size unknown".into(),
             });
         }
@@ -1867,9 +1850,9 @@ impl ConnectionsPanel {
                 title: &name,
                 caption: &caption,
                 divided,
-                pinned: false,
+                ..Default::default()
             }
-            .show(ui, None, |_| {}, |_| {});
+            .show(ui, None, &mut (), |_, _| {}, |_, _| {});
             return;
         }
         let edited = self.model_edited(&key);
@@ -1882,12 +1865,13 @@ impl ConnectionsPanel {
             title: &name,
             caption: &caption,
             divided,
-            pinned: false,
+            ..Default::default()
         }
         .show(
             ui,
             Some(&mut open),
-            |ui| {
+            &mut (),
+            |ui, _| {
                 let r = ui.checkbox(&mut enabled, "");
                 named(r, egui::Role::CheckBox, format!("{name} enabled"));
                 if edited {
@@ -1898,7 +1882,7 @@ impl ConnectionsPanel {
                     named(b, egui::Role::Button, format!("Discard changes to {name}"));
                 }
             },
-            |ui| {
+            |ui, _| {
                 field(
                     ui,
                     "Context tokens",

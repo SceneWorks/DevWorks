@@ -799,7 +799,7 @@ fn settings_opens_the_native_snapshot_preview() {
     let mut ui = harness(shell(&engine, &root, dialogs), 1440.0, 1040.0);
     settle(&mut ui);
     open_settings(&mut ui, Page::Storage);
-    click(&mut ui, Role::Button, "Import work history");
+    click(&mut ui, Role::Button, "Open Import work history");
     click(&mut ui, Role::Button, "Choose export…");
     click(
         &mut ui,

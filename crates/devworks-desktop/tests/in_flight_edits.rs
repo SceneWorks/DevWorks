@@ -6,7 +6,6 @@ use common::*;
 use devworks_core::gateway::{CommandOutcome, QueryOutcome};
 use devworks_core::protocol::Id;
 use devworks_core::protocol::provider::{TranscriptBody, UserContent};
-use devworks_core::settings::catalog::descriptor;
 use devworks_core::settings::view::Health;
 use devworks_desktop::backend::{Backend, Client, Slot, Waker};
 use devworks_desktop::chat::{ATTACH_LABEL, AttachState, COMPOSER_LABEL, SEND_LABEL};
@@ -127,7 +126,7 @@ fn settings_edits_made_while_a_save_is_pending_stay_unsaved() {
     settle(&mut h);
     open_settings(&mut h, Page::Repositories);
     let key = "repositories.baseDirectory";
-    let label = descriptor(key).unwrap().label;
+    let label = "Clone new repositories into";
     let choose = format!("Choose directory for {label}");
     click(&mut h, Role::Button, &choose);
     gate.close();
@@ -164,7 +163,7 @@ fn settings_edits_made_while_a_save_is_pending_stay_unsaved() {
     assert!(view.conflict.is_none());
     // It saves normally afterwards.
     click(&mut h, Role::Button, "Save changes");
-    assert!(has_text(&h, "Revision 3"));
+    assert_eq!(settings_revision(&h), 3);
 }
 
 #[cfg(unix)]

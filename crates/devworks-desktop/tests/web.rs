@@ -120,8 +120,8 @@ fn agent_tools_settings_fetch_search_and_show_web_activity() {
     // The new settings are listed with the policy summary.
     for label in [
         "Web page fetching",
-        "Web search provider",
-        "Fetch redirect limit",
+        "Search provider",
+        "Redirect limit",
         "Fetch from private networks",
     ] {
         assert!(has_text(&h, label), "{label}");

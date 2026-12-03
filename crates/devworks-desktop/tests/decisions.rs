@@ -742,7 +742,7 @@ fn native_notification_preferences_use_their_own_revision_and_keep_in_app_access
     settle(&mut h);
     h.state_mut().navigate(Route::Settings);
     settle(&mut h);
-    press(&mut h, "Notification preferences");
+    press(&mut h, "Open Notification preferences");
     click(&mut h, Role::DisclosureTriangle, "Notification preferences");
     click(&mut h, Role::CheckBox, "Desktop notifications");
     h.get_by_role_and_label(Role::TextInput, "Notification kinds")

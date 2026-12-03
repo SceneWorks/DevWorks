@@ -1338,16 +1338,20 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
     for group in ["Models", "Agents", "Code", "Data"] {
         assert!(has_text(&h, group), "{group}");
     }
-    assert!(has_text(&h, "Workspace") && has_text(&h, "Revision 1"));
+    assert_eq!(settings_revision(&h), 1);
     // Search covers every page.
     type_into(&mut h, "Search settings", "base directory");
     settle(&mut h);
     let key = "repositories.baseDirectory";
-    let label = descriptor(key).unwrap().label;
+    let label = "Clone new repositories into";
     assert!(h.query_by_role_and_label(Role::TextInput, label).is_some());
-    assert!(h.query_by_label("Tier Max members").is_none());
+    assert!(h.query_by_label("Max").is_none());
+    // What is not needed to change it stands behind the arrow.
+    assert!(!has_text(&h, key) && !has_text(&h, "For new clones only"));
+    click(&mut h, Role::Button, &format!("Details of {label}"));
+    assert!(has_text(&h, key));
     assert!(
-        has_text(&h, "Used for new clones only"),
+        has_text(&h, "For new clones only"),
         "the adoption boundary is shown"
     );
     // The native directory chooser drafts a value; health is separate from the value.
@@ -1363,11 +1367,8 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
     assert!(has_text(&h, "1 unsaved change"));
     click(&mut h, Role::Button, "Save changes");
     assert!(has_text(&h, "Settings saved."));
-    assert!(has_text(&h, "Revision 2"));
-    assert!(
-        has_text(&h, "Runtime health: available"),
-        "the chosen directory exists"
-    );
+    assert_eq!(settings_revision(&h), 2);
+    assert!(has_text(&h, "Available"), "the chosen directory exists");
     let (_, entries) = ops::settings_entries(
         backend.query("settings.read_effective", &ops::settings_read(&*backend)),
     )
@@ -1397,7 +1398,7 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
         "drafts survive the conflict"
     );
     click(&mut h, Role::Button, "Save changes");
-    assert!(has_text(&h, "Revision 4"));
+    assert_eq!(settings_revision(&h), 4);
     // The effective value's source chain comes from settings.explain_source.
     click(&mut h, Role::Button, &format!("Explain source of {label}"));
     assert!(has_text(&h, "Workspace (revision 4): "), "configured layer");
@@ -1428,10 +1429,8 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
     h.get_by_role_and_label(Role::TextInput, "Search settings")
         .type_text("awake");
     settle(&mut h);
-    assert!(
-        has_text(&h, "Runtime health:"),
-        "keep-awake shows runtime health"
-    );
+    click(&mut h, Role::Button, "Details of Keep the computer awake");
+    assert!(has_text(&h, "Right now"), "keep-awake shows its health");
 
     // Role instructions (SET-03) are edited with the skills, in one place.
     h.get_by_role_and_label(Role::TextInput, "Search settings")
@@ -1459,6 +1458,187 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
     );
 }
 
+/// The text a number or path field holds.
+fn field(h: &egui_kittest::Harness<'_, devworks_desktop::shell::Shell>, label: &str) -> String {
+    h.get_by_role_and_label(Role::TextInput, label)
+        .value()
+        .unwrap_or_default()
+}
+
+fn replace_text(
+    h: &mut egui_kittest::Harness<'_, devworks_desktop::shell::Shell>,
+    label: &str,
+    text: &str,
+) {
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    h.step();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    settle(h);
+}
+
+#[test]
+fn a_setting_shows_what_is_unusual_about_it_and_keeps_the_rest_behind_its_arrow() {
+    let root = Root::new("quiet-rows");
+    let engine = start(&root);
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1200.0);
+    settle(&mut h);
+    open_settings(&mut h, Page::Delivery);
+    assert!(has_text(
+        &h,
+        "Merge once checks, review and approvals pass."
+    ));
+    for hidden in [
+        "Changed",
+        "Unsaved",
+        "In effect",
+        "delivery.autoMerge",
+        "Reset to default",
+    ] {
+        assert!(!has_text(&h, hidden), "{hidden}");
+    }
+    click(&mut h, Role::Button, "Details of Auto-merge");
+    for fact in [
+        "On · Default",
+        "The workspace, a project or a repository",
+        "For work that starts after you save",
+        "delivery.autoMerge",
+    ] {
+        assert!(has_text(&h, fact), "{fact}");
+    }
+    click(&mut h, Role::Button, "Details of Auto-merge");
+    click(&mut h, Role::CheckBox, "Auto-merge");
+    assert!(has_text(&h, "Unsaved"));
+    click(&mut h, Role::Button, "Save changes");
+    assert!(has_text(&h, "Changed") && !has_text(&h, "Unsaved"));
+    click(&mut h, Role::Button, "Details of Auto-merge");
+    assert!(has_text(&h, "Off · Workspace (revision 2)"));
+    click(&mut h, Role::Button, "Reset Auto-merge to default");
+    click(&mut h, Role::Button, "Save changes");
+    assert!(has_text(&h, "On · Default") && !has_text(&h, "Changed"));
+
+    // What DevWorks enforces has no control.
+    assert!(has_text(&h, "Fixed by DevWorks"));
+    let fixed = "Independent local review";
+    assert!(h.query_by_role_and_label(Role::CheckBox, fixed).is_none());
+
+    // Advanced settings are folded until one of them has an unsaved change.
+    let advanced = "Wait for the review bot";
+    assert!(
+        h.query_by_role_and_label(Role::TextInput, advanced)
+            .is_none()
+    );
+    let key = "reviews.automationWaitSeconds";
+    let view = h.state_mut().settings.view.as_mut().unwrap();
+    view.edit(key, json!(60)).unwrap();
+    settle(&mut h);
+    assert_eq!(field(&h, advanced), "1");
+    assert_eq!(
+        h.get_by_role_and_label(Role::ComboBox, &format!("Unit of {advanced}"))
+            .value()
+            .as_deref(),
+        Some("minutes")
+    );
+}
+
+#[test]
+fn numbers_are_entered_in_readable_units_and_stored_exactly() {
+    let root = Root::new("number-units");
+    let engine = start(&root);
+    let backend = engine.backend();
+    let quota = devworks_core::settings::catalog::ARTIFACT_QUOTA_KEY;
+    let largest = devworks_core::settings::catalog::ARTIFACT_MAX_FILE_KEY;
+    let stored = |key: &str| {
+        let read = backend.query("settings.read_effective", &ops::settings_read(&*backend));
+        let (_, entries) = ops::settings_entries(read).unwrap();
+        let entry = entries.into_iter().find(|e| e.key.0 == key).unwrap();
+        entry.value.value.0
+    };
+    // A value no readable unit holds exactly.
+    let d = descriptor(largest).unwrap();
+    let body = json!({"scope": {"kind": "Workspace"}, "expectedRevision": "1", "entries": [
+        {"key": d.key, "value": {"schema": d.schema_ref(), "value": 1_000_001}}]});
+    ops::settings_saved(backend.command(
+        "settings.save_revision",
+        &devworks_desktop::frame::fixture::command(&*backend, "settings.save_revision", body),
+    ))
+    .unwrap();
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1200.0);
+    settle(&mut h);
+    open_settings(&mut h, Page::Storage);
+    let (limit, file) = ("Storage limit per project", "Largest artifact file");
+    assert_eq!(field(&h, file), "1000001");
+    assert_eq!(field(&h, limit), "", "no limit is an empty field");
+
+    // Saving another setting leaves it alone.
+    replace_text(&mut h, limit, "1.5");
+    click(&mut h, Role::Button, "Save changes");
+    assert_eq!(stored(quota), json!(1_610_612_736_i64));
+    assert_eq!(stored(largest), json!(1_000_001));
+
+    // A number that is not a whole number of bytes is kept as typed and not saved.
+    replace_text(&mut h, limit, "0.0000000001");
+    assert!(has_text(&h, "is not a whole number of bytes."));
+    let save = |h: &egui_kittest::Harness<'_, devworks_desktop::shell::Shell>| {
+        h.get_by_role_and_label(Role::Button, "Save changes")
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(save(&h));
+    let memory = h.state().settings.memory();
+    h.state_mut().settings.view = None;
+    h.state_mut().settings.restore(&memory);
+    h.state_mut().navigate(devworks_desktop::route::Route::Chat);
+    h.state_mut()
+        .navigate(devworks_desktop::route::Route::Settings);
+    settle(&mut h);
+    assert_eq!(field(&h, limit), "0.0000000001", "it survives a restart");
+    assert!(save(&h));
+
+    // Outside its range, a number says the range in its own units.
+    replace_text(&mut h, file, "2000000000");
+    assert!(has_text(&h, "Enter 1 byte to 1 GiB."));
+    click(&mut h, Role::Button, "Details of Largest artifact file");
+    click(
+        &mut h,
+        Role::Button,
+        "Discard change to Largest artifact file",
+    );
+    assert_eq!(field(&h, file), "1000001");
+
+    // An empty limit is no limit again.
+    replace_text(&mut h, limit, " ");
+    click(&mut h, Role::Button, "Save changes");
+    assert_eq!(stored(quota), json!(0));
+}
+
+#[test]
+fn a_setting_changed_elsewhere_while_it_is_edited_says_so_on_its_row() {
+    let root = Root::new("row-conflict");
+    let engine = start(&root);
+    let backend = engine.backend();
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1200.0);
+    settle(&mut h);
+    open_settings(&mut h, Page::Limits);
+    replace_text(&mut h, "Most subagents", "4");
+    let d = descriptor("agents.maxSubagents").unwrap();
+    let body = json!({"scope": {"kind": "Workspace"}, "expectedRevision": "1", "entries": [
+        {"key": d.key, "value": {"schema": d.schema_ref(), "value": 7}}]});
+    ops::settings_saved(backend.command(
+        "settings.save_revision",
+        &devworks_desktop::frame::fixture::command(&*backend, "settings.save_revision", body),
+    ))
+    .unwrap();
+    click(&mut h, Role::Button, "Save changes");
+    assert!(has_text(&h, "Changed elsewhere to: 7 agents."));
+    assert!(has_text(&h, "Also changed: Most subagents"));
+    assert_eq!(field(&h, "Most subagents"), "4", "the edit is kept");
+    click(&mut h, Role::Button, "Save changes");
+    assert!(!has_text(&h, "Changed elsewhere"));
+    assert_eq!(settings_revision(&h), 3);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Pane restoration and preserved view state
 
@@ -1477,7 +1657,7 @@ fn view_state_is_restored_after_a_restart_and_preserved_across_navigation() {
         click(
             &mut h,
             Role::Button,
-            "Choose directory for Repository base directory",
+            "Choose directory for Clone new repositories into",
         );
         click_nav(&mut h, "Artifacts");
         type_into(&mut h, "Filter artifacts", "pdf");
@@ -2393,9 +2573,10 @@ fn index_sources_keep_paths_with_spaces() {
     settle(&mut h);
     click_nav(&mut h, "Settings");
     let key = devworks_core::settings::catalog::PACKAGE_INDEX_SOURCES_KEY;
-    let label = descriptor(key).unwrap().label;
-    type_into(&mut h, "Search settings", "index sources");
+    let label = "Add-on sources";
+    type_into(&mut h, "Search settings", "add-on sources");
     settle(&mut h);
+    click(&mut h, Role::Button, &format!("Edit {label}"));
     click(&mut h, Role::Button, &format!("Add {label}"));
     let location = dir.display().to_string();
     let publisher = "0123456789abcdef".repeat(4);

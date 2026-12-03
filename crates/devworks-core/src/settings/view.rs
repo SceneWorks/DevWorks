@@ -115,18 +115,6 @@ impl Item {
             None => &self.effective,
         }
     }
-    fn matches(&self, terms: &[String]) -> bool {
-        let d = self.descriptor;
-        let hay = format!(
-            "{} {} {} {}",
-            d.key,
-            d.label,
-            d.description,
-            d.category.label()
-        )
-        .to_lowercase();
-        terms.iter().all(|t| hay.contains(t.as_str()))
-    }
 }
 
 /// A save attempt found the scope at a newer revision. Drafts are kept; `changed` lists drafted
@@ -150,7 +138,6 @@ pub struct SettingsView {
     /// The viewed scope's configuration revision: the expected revision of the next save.
     pub revision: i64,
     items: Vec<Item>,
-    query: String,
     pub conflict: Option<Conflict>,
 }
 
@@ -162,7 +149,6 @@ impl SettingsView {
             scope,
             revision,
             items: Vec::new(),
-            query: String::new(),
             conflict: None,
         };
         view.items = view.build(entries, &BTreeMap::new());
@@ -273,19 +259,9 @@ impl SettingsView {
             .ok_or(ViewError::UnknownKey)
     }
 
-    pub fn set_query(&mut self, query: &str) {
-        self.query = query.to_owned();
-    }
-    fn terms(&self) -> Vec<String> {
-        self.query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect()
-    }
-    /// Items matching every search term (key, label, description or category), in catalog order.
-    pub fn visible(&self) -> Vec<&Item> {
-        let terms = self.terms();
-        self.items.iter().filter(|i| i.matches(&terms)).collect()
+    /// Every item, in catalog order.
+    pub fn items(&self) -> &[Item] {
+        &self.items
     }
 
     /// Records an unsaved edit and its local validation (same rules as the service).

@@ -290,6 +290,11 @@ pub fn open_settings(h: &mut Harness<'_, Shell>, page: Page) {
     click(h, egui::accesskit::Role::Button, &page.menu_label());
 }
 
+/// The settings revision the Settings screen shows.
+pub fn settings_revision(h: &Harness<'_, Shell>) -> i64 {
+    h.state().settings.view.as_ref().map_or(0, |v| v.revision)
+}
+
 /// Scrolls the control into view (as a user would) and clicks it after layout converges.
 /// A fixed frame count can leave deferred scroll/layout changes beneath the click.
 pub fn click(h: &mut Harness<'_, Shell>, role: egui::accesskit::Role, label: &str) {

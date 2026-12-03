@@ -255,13 +255,9 @@ fn values_are_validated_by_type_and_credentials_are_refused() {
 }
 
 #[test]
-fn view_model_searches_and_tracks_drafts() {
+fn view_model_tracks_drafts() {
     let mut view = SettingsView::new(ConfigScope::Workspace, 1, &defaults());
-    assert_eq!(view.visible().len(), catalog().len());
-    view.set_query("triage");
-    let keys: Vec<&str> = view.visible().iter().map(|i| i.descriptor.key).collect();
-    assert_eq!(keys, ["github.issueTriageIntervalSeconds"]);
-    view.set_query("");
+    assert_eq!(view.items().len(), catalog().len());
 
     // Harness policies are visible but never editable.
     let policy = view.item("safety.reviewersReadOnly").unwrap();

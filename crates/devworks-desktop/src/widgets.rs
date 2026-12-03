@@ -302,20 +302,25 @@ pub fn row_group<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
 /// below, where there is no room) and
 /// `details` below while `open` is true. `None` is a row without details. The arrow flips `open`
 /// and is named for `title`; a row whose details must stay visible passes `pinned`.
+#[derive(Clone, Copy, Default)]
 pub struct Row<'a> {
     pub title: &'a str,
     pub caption: &'a str,
     /// Draws a divider above the row (every row but the first).
     pub divided: bool,
     pub pinned: bool,
+    /// What is wrong with it, under the caption whether or not the details are open.
+    pub alert: Option<(&'a str, Tone)>,
 }
 impl Row<'_> {
-    pub fn show(
+    /// `st` is what both `controls` and `details` work on.
+    pub fn show<S>(
         self,
         ui: &mut Ui,
         open: Option<&mut bool>,
-        controls: impl FnOnce(&mut Ui),
-        details: impl FnOnce(&mut Ui),
+        st: &mut S,
+        controls: impl FnOnce(&mut Ui, &mut S),
+        details: impl FnOnce(&mut Ui, &mut S),
     ) {
         if self.divided {
             divider(ui);
@@ -336,12 +341,12 @@ impl Row<'_> {
                 let fits = |width: f32, below: bool| width + if below { 24.0 } else { 0.0 } <= room;
                 let beside = fits(width, below);
                 let mut controls = Some(controls);
-                let mut draw = |ui: &mut Ui| {
+                let mut draw = |ui: &mut Ui, st: &mut S| {
                     let Some(controls) = controls.take() else {
                         return 0.0;
                     };
                     let before = ui.min_rect().width();
-                    controls(ui);
+                    controls(ui, st);
                     ui.min_rect().width() - before
                 };
                 let (_, drawn) = egui::Sides::new().shrink_left().wrap().show(
@@ -353,6 +358,9 @@ impl Row<'_> {
                             if !self.caption.is_empty() {
                                 caption(ui, self.caption);
                             }
+                            if let Some((text, tone)) = self.alert {
+                                ui.label(RichText::new(text).small().color(tone.colors().0));
+                            }
                         });
                     },
                     |ui| {
@@ -361,13 +369,13 @@ impl Row<'_> {
                         {
                             *open = !shown;
                         }
-                        if beside { draw(ui) } else { 0.0 }
+                        if beside { draw(ui, st) } else { 0.0 }
                     },
                 );
                 let drawn = if beside {
                     drawn
                 } else {
-                    ui.horizontal(|ui| draw(ui)).inner
+                    ui.horizontal(|ui| draw(ui, st)).inner
                 };
                 ui.data_mut(|d| d.insert_temp(id, (drawn, !beside)));
                 if fits(drawn, !beside) != beside {
@@ -376,10 +384,25 @@ impl Row<'_> {
                 }
                 if shown {
                     ui.add_space(2.0);
-                    details(ui);
+                    details(ui, st);
                 }
             });
     }
+}
+
+/// Facts about one thing: each name with its value beside it.
+pub fn facts<N: Into<String>>(ui: &mut Ui, facts: impl IntoIterator<Item = (N, String)>) {
+    egui::Grid::new("facts")
+        .num_columns(2)
+        .min_row_height(0.0)
+        .spacing([18.0, 4.0])
+        .show(ui, |ui| {
+            for (name, value) in facts {
+                caption(ui, name);
+                ui.add(egui::Label::new(RichText::new(value).small()).wrap());
+                ui.end_row();
+            }
+        });
 }
 
 /// The arrow that shows or hides the details of `title`.
@@ -507,6 +530,18 @@ pub fn with_right_sidebar<S>(
     ui.scope_builder(UiBuilder::new().max_rect(left), |ui| primary(ui, state));
     ui.scope_builder(UiBuilder::new().max_rect(right), |ui| secondary(ui, state));
     ui.allocate_rect(full, Sense::hover());
+}
+
+/// `272000` as `272,000`.
+pub(crate) fn grouped(digits: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A muted caption.

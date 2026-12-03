@@ -99,6 +99,7 @@ pub mod settings_ops;
 pub mod settings_screen;
 pub mod shell;
 pub mod theme;
+pub(crate) mod units;
 pub mod usage_ops;
 pub mod usage_screen;
 pub mod virtual_list;
