@@ -908,8 +908,8 @@ impl ActiveTurn<'_> {
                     }
                 }
                 result = &mut prompt, if results.original.is_none() => {
-                    if let Some(message) = steering_slot.take().and_then(|slot| slot.finish()) {
-                        if let Err(end) = self.save_steering(message).await {
+                    if let Some(mut queued) = steering_slot.take().and_then(|slot| slot.finish()) {
+                        if let Err(end) = self.save_steering(&mut queued).await {
                             return end;
                         }
                         if let Err(end) = self.steering_status("not_applied").await {
@@ -924,7 +924,14 @@ impl ActiveTurn<'_> {
                     if steering_slot.is_some() && steering.is_none() =>
                 {
                     match queued {
-                        Some(queued) => steering = Some(Box::pin(self.steer(session, queued))),
+                        Some(mut queued) => {
+                            let Some(message) = queued.message.as_ref() else { return unsettled(); };
+                            let content = vec![json!({"type":"text","text":message.text()})];
+                            if let Err(end) = self.save_steering(&mut queued).await {
+                                return end;
+                            }
+                            steering = Some(Box::pin(self.steer(session, content, queued)));
+                        }
                         None => { steering_slot.take(); },
                     }
                 }
@@ -975,11 +982,9 @@ impl ActiveTurn<'_> {
     async fn steer(
         &self,
         session: &AntigravitySession,
-        mut queued: QueuedSteering,
+        content: Vec<Value>,
+        _pending: QueuedSteering,
     ) -> Result<bool, HostedTurnEnd> {
-        let message = queued.message.take().ok_or_else(unsettled)?;
-        let content = vec![json!({"type":"text","text":message.text()})];
-        self.save_steering(message).await?;
         if self.driver.owner.stopped() {
             return Err(stopped());
         }
@@ -1001,7 +1006,8 @@ impl ActiveTurn<'_> {
         }
     }
 
-    async fn save_steering(&self, message: HostedSteering) -> Result<(), HostedTurnEnd> {
+    async fn save_steering(&self, queued: &mut QueuedSteering) -> Result<(), HostedTurnEnd> {
+        let message = queued.message.take().ok_or_else(unsettled)?;
         self.driver
             .turn
             .events
@@ -1013,7 +1019,9 @@ impl ActiveTurn<'_> {
                 } else {
                     unsettled()
                 }
-            })
+            })?;
+        queued.acknowledge_saved();
+        Ok(())
     }
 
     async fn steering_status(&self, status: &str) -> Result<(), HostedTurnEnd> {

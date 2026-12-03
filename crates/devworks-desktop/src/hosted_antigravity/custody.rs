@@ -8,6 +8,7 @@ use devworks_engine::hosted_agent::HostedSteering;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -68,6 +69,14 @@ impl SteeringSlot {
 pub(super) struct QueuedSteering {
     pub(super) message: Option<HostedSteering>,
     pending: Arc<AtomicBool>,
+    saved: Option<SyncSender<()>>,
+}
+impl QueuedSteering {
+    pub(super) fn acknowledge_saved(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            let _ = saved.send(());
+        }
+    }
 }
 impl Drop for QueuedSteering {
     fn drop(&mut self) {
@@ -87,10 +96,10 @@ impl ActiveSteering {
         self.waiting_for_review.store(waiting, Ordering::Release);
     }
 
-    pub(super) fn finish(mut self) -> Option<HostedSteering> {
+    pub(super) fn finish(mut self) -> Option<QueuedSteering> {
         self.revoke();
         self.receive.close();
-        self.receive.try_recv().ok()?.message.take()
+        self.receive.try_recv().ok()
     }
 
     fn revoke(&self) {
@@ -165,18 +174,25 @@ impl ChatCustody {
         turn: &Id,
         message: HostedSteering,
     ) -> Result<(), StorageError> {
-        let slots = self.steering.locked();
-        let slot = slots
-            .get(session)
-            .filter(|slot| slot.available(project, turn))
-            .ok_or(StorageError::ScopeDenied)?;
-        slot.pending.store(true, Ordering::Release);
-        slot.send
-            .try_send(QueuedSteering {
-                message: Some(message),
-                pending: slot.pending.clone(),
-            })
-            .map_err(|_| StorageError::ScopeDenied)
+        let (saved, receipt) = sync_channel(1);
+        {
+            let slots = self.steering.locked();
+            let slot = slots
+                .get(session)
+                .filter(|slot| slot.available(project, turn))
+                .ok_or(StorageError::ScopeDenied)?;
+            slot.pending.store(true, Ordering::Release);
+            slot.send
+                .try_send(QueuedSteering {
+                    message: Some(message),
+                    pending: slot.pending.clone(),
+                    saved: Some(saved),
+                })
+                .map_err(|_| StorageError::ScopeDenied)?;
+        }
+        // The desktop network worker waits for the transcript commit. If the
+        // turn drops its queue without saving this message, the draft stays open.
+        receipt.recv().map_err(|_| StorageError::ScopeDenied)
     }
 
     pub(super) fn close_chat(&self, id: &Id) {
@@ -315,5 +331,45 @@ mod tests {
         assert!(!custody.can_steer(&project, &chat, &turn));
         assert!(current.finish().is_none());
         assert!(!custody.can_steer(&project, &chat, &next));
+    }
+
+    #[test]
+    fn stopping_before_dequeue_drops_the_unacknowledged_steering_receipt() {
+        let custody = Arc::new(ChatCustody::default());
+        let project = ProjectId(Id::new("project").unwrap());
+        let chat = Id::new("chat").unwrap();
+        let turn = Id::new("reply").unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let active = custody
+            .activate_steering(project, chat.clone(), turn, stopped)
+            .unwrap();
+        let (saved, receipt) = sync_channel(1);
+        let pending = {
+            let slots = custody.steering.locked();
+            let slot = slots.get(&chat).unwrap();
+            slot.pending.store(true, Ordering::Release);
+            assert!(
+                slot.send
+                    .try_send(QueuedSteering {
+                        message: None,
+                        pending: slot.pending.clone(),
+                        saved: Some(saved),
+                    })
+                    .is_ok(),
+                "queue an instruction before Stop"
+            );
+            slot.pending.clone()
+        };
+        assert_eq!(
+            receipt.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        stop.send_replace(true);
+        drop(active);
+        assert_eq!(
+            receipt.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        assert!(!pending.load(Ordering::Acquire));
     }
 }

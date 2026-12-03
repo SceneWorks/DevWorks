@@ -516,19 +516,15 @@ fn live_devworks_chat_steers_a_running_antigravity_reply() {
     );
     app.steer_hosted_chat_received(person, &active, &instruction, app.desktop_control_epoch())
         .unwrap();
-    until(
-        "the steering instruction is written to the exact chat",
-        || {
-            fixture.read(|read| {
-                Ok(read
-                    .sessions()
-                    .entries(&session, 0, 30)?
-                    .into_iter()
-                    .find(|entry| {
-                        entry.kind == "UserMessage" && entry.body.to_string().contains(REPLY)
-                    }))
-            })
-        },
+    assert!(
+        fixture.read(|read| {
+            Ok(read
+                .sessions()
+                .entries(&session, 0, 30)?
+                .iter()
+                .any(|entry| entry.kind == "UserMessage" && entry.body.to_string().contains(REPLY)))
+        }),
+        "steering success acknowledges an instruction already saved to the exact chat"
     );
     until(
         "a real Gemini reply with the steering instruction applied",
