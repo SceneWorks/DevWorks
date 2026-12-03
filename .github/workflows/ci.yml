@@ -221,7 +221,8 @@ jobs:
     needs: test_scope
     if: ${{ !cancelled() && needs.test_scope.outputs.engine != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Leave time for the real Chrome check after the full engine suite.
+    timeout-minutes: 60
     steps:
       # The engine partition builds as much as the desktop one, which outgrew the runner's disk.
       - name: Free runner disk space
