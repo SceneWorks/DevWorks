@@ -11,7 +11,7 @@ use crate::providers::sink::ProviderResult;
 use crate::turn_engine::TurnEngine;
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind, WorkspaceReply};
 use devworks_core::ports::storage::{
-    Cancellation, EventFilter, OperationRecord, QueueState, ReadOptions, ReadSnapshot,
+    Cancellation, EventFilter, OperationRecord, QueueEntry, QueueState, ReadOptions, ReadSnapshot,
     StorageError, StoredSession, WatchEventState, WriteOptions, WriteTransaction, read_snapshot,
 };
 use devworks_core::protocol::provider::TranscriptBody;
@@ -48,83 +48,128 @@ pub(crate) fn status(
             .session(session_id)?
             .ok_or(StorageError::ScopeDenied)?;
         if ctx.principal_kind() != PrincipalKind::Human
-            || ctx.project_id().is_some()
+            || ctx
+                .project_id()
+                .is_some_and(|p| session.project_id.as_ref() != Some(p))
             || ctx.root_id().is_some()
             || ctx.session_id().is_some_and(|id| id != session_id)
             || ctx.principal() != &session.created_by
             || session.root_id.is_some()
-            || session.project_id.is_some()
+            || session.project_id.is_some() && read.sessions().hosted_agent(session_id)?.is_none()
         {
             return Err(StorageError::ScopeDenied);
         }
-        use WorkspaceReplyStatus::*;
-        let partition = session_id.as_str();
-        if let Some(entry) = read.queue().partition_head(CONSUMER, partition)? {
-            return Ok(match entry.state {
+        let head = read.queue().partition_head(CONSUMER, session_id.as_str())?;
+        status_in(read, &session, head.as_ref())
+    })
+}
+
+pub(crate) fn status_in(
+    read: &dyn ReadSnapshot,
+    session: &StoredSession,
+    head: Option<&QueueEntry>,
+) -> Result<Option<WorkspaceReplyStatus>, StorageError> {
+    Ok(status_detail_in(read, session, head)?.0)
+}
+
+/// Latest owner-checked presentation status and actionable connector refusal, when recorded.
+pub(crate) fn status_detail_in(
+    read: &dyn ReadSnapshot,
+    session: &StoredSession,
+    head: Option<&QueueEntry>,
+) -> Result<(Option<WorkspaceReplyStatus>, Option<String>), StorageError> {
+    use WorkspaceReplyStatus::*;
+    let session_id = &session.id;
+    if session.project_id.is_some()
+        && read.sessions().latest_hosted_turn(session_id)?
+            == Some(devworks_core::ports::storage::HostedTurnState::Unresolved)
+    {
+        return Ok((Some(NeedsReconciliation), None));
+    }
+    let partition = session_id.as_str();
+    if let Some(entry) = head {
+        return Ok((
+            match entry.state {
                 QueueState::Ready => Some(Queued),
                 QueueState::Claimed => Some(Running),
                 QueueState::Reconciling => Some(NeedsReconciliation),
                 QueueState::Failed => Some(Unavailable),
                 _ => None,
-            });
-        }
-        let checkpoint = read.queue().checkpoint(CONSUMER, Some(partition))?;
-        if checkpoint == 0 {
-            return Ok(None);
-        }
-        let event = read
-            .history()
-            .page(
-                &EventFilter::Aggregate {
-                    kind: devworks_core::services::sessions::transcript::SESSION_AGGREGATE.into(),
-                    id: partition.into(),
-                },
-                checkpoint - 1,
-                1,
-            )?
-            .events
-            .into_iter()
-            .next();
-        let Some(event) = event.filter(|event| {
-            event.sequence == checkpoint && event.kind == "WorkspaceReplyRequested"
-        }) else {
-            return Ok(None);
-        };
-        let Some(entry) = read.queue().delivery(CONSUMER, &event.id)? else {
-            return Ok(None);
-        };
-        if entry.state == QueueState::Cancelled {
-            return Ok(Some(Cancelled));
-        }
-        let Some(operation) = entry.operation_id else {
-            return Ok(None);
-        };
-        let ended = read
-            .operations()
-            .operation(&operation)?
-            .filter(|op| op.capability == CAPABILITY)
-            .and_then(|op| op.attempts.into_iter().last());
-        Ok(ended.and_then(|attempt| {
+            },
+            None,
+        ));
+    }
+    let checkpoint = read.queue().checkpoint(CONSUMER, Some(partition))?;
+    if checkpoint == 0 {
+        return Ok((None, None));
+    }
+    let event = read
+        .history()
+        .page(
+            &EventFilter::Aggregate {
+                kind: devworks_core::services::sessions::transcript::SESSION_AGGREGATE.into(),
+                id: partition.into(),
+            },
+            checkpoint - 1,
+            1,
+        )?
+        .events
+        .into_iter()
+        .next();
+    let Some(event) = event
+        .filter(|event| event.sequence == checkpoint && event.kind == "WorkspaceReplyRequested")
+    else {
+        return Ok((None, None));
+    };
+    let Some(entry) = read.queue().delivery(CONSUMER, &event.id)? else {
+        return Ok((None, None));
+    };
+    if entry.state == QueueState::Cancelled {
+        return Ok((Some(Cancelled), None));
+    }
+    let Some(operation) = entry.operation_id else {
+        return Ok((None, None));
+    };
+    let ended = read
+        .operations()
+        .operation(&operation)?
+        .filter(|op| op.capability == CAPABILITY)
+        .and_then(|op| op.attempts.into_iter().last());
+    Ok(ended
+        .and_then(|attempt| {
             attempt.observations.iter().rev().find_map(|value| {
                 [
                     &value["replySettlement"],
                     &value["reconciliation"]["evidence"],
                 ]
                 .into_iter()
-                .find(|settlement| settlement["kind"] == "WorkspaceReplyUnavailable")
+                .find(|settlement| {
+                    matches!(
+                        settlement["kind"].as_str(),
+                        Some("WorkspaceReplyUnavailable" | "WorkspaceReplyCancelled")
+                    )
+                })
                 .map(|settlement| {
-                    if settlement["detail"]
+                    let status = if settlement["kind"] == "WorkspaceReplyCancelled" {
+                        Cancelled
+                    } else if settlement["detail"]
                         .as_str()
                         .is_some_and(|detail| detail.starts_with("Billing:"))
                     {
                         BillingLimit
                     } else {
                         Unavailable
-                    }
+                    };
+                    let detail = session.project_id.as_ref().and_then(|_| {
+                        settlement["detail"]
+                            .as_str()
+                            .map(|text| text.chars().take(512).collect())
+                    });
+                    (Some(status), detail)
                 })
             })
-        }))
-    })
+        })
+        .unwrap_or_default())
 }
 
 #[derive(Default)]
@@ -332,6 +377,11 @@ async fn settle_from_evidence(
             saved,
         ));
     }
+    if operation.payload["hostedProject"].is_string() {
+        let intent: ReplyIntent =
+            serde_json::from_value(operation.payload.clone()).map_err(invalid)?;
+        return crate::hosted_agent::recover_chat(engine, &intent, &operation.id).await;
+    }
     let Some(prepared) = prepared_turn(attempt)? else {
         return Ok(EffectResult::NotApplied(
             "No provider request was prepared.".into(),
@@ -430,6 +480,15 @@ async fn run(
         }
         _ => return EffectResult::Failed("Invalid workspace reply operation.".into()),
     };
+    if intent.hosted_project.is_some() {
+        return match crate::hosted_agent::chat(engine, &intent, &operation, stopping).await {
+            Ok(EffectResult::Completed(value)) => {
+                settled(engine, &operation.id, attempt_no, value).await
+            }
+            Ok(result) => result,
+            Err(error) => EffectResult::Unknown(error.to_string()),
+        };
+    }
     let ctx = match invocation(engine.store().as_ref(), &intent, &operation.id) {
         Ok(ctx) => ctx,
         Err(error) => return EffectResult::Failed(error.to_string()),

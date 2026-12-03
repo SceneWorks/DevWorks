@@ -43,6 +43,13 @@ pub enum EvalRollbackOutcome {
     Dreaming(devworks_core::protocol::records::DreamRevertOutcome),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedChatWorktree {
+    pub id: Id,
+    pub branch: String,
+    pub path: String,
+}
+
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
     fn assess_eval_failure(
@@ -322,6 +329,14 @@ pub trait Backend: Send + Sync {
             "trusted native project purge confirmation ingress".into(),
         ))
     }
+    fn antigravity_delegation_available(&self, _project: &ProjectId) -> Result<(), String> {
+        Err("Antigravity task delegation is unavailable on this host.".into())
+    }
+    fn confirm_hosted_delegation(&self, _frame: &[u8], _received: ControlEpoch) -> CommandOutcome {
+        Err(devworks_core::gateway::GatewayFailure::NoUseCase(
+            "trusted project delegation confirmation".into(),
+        ))
+    }
     fn capture_release_build(
         &self,
         _request: devworks_core::services::releases::BuildArtifactRequest,
@@ -377,7 +392,61 @@ pub trait Backend: Send + Sync {
     fn purge_client_freeze(&self, _project: &str, _frozen: bool) -> Result<(), String> {
         Err("Native project purge custody is unavailable".into())
     }
-    /// Reads the durable reply for the host-bound human's workspace conversation.
+    /// Offers, history and state for the host-bound human's project Chat.
+    /// Owned checkouts available for the selected project's Antigravity chat.
+    fn hosted_chat_worktrees(
+        &self,
+        _project: &ProjectId,
+    ) -> Result<Vec<HostedChatWorktree>, String> {
+        Ok(Vec::new())
+    }
+    /// Pre-prompt qualification of the exact worktree and installed runtime.
+    fn probe_hosted_chat(
+        &self,
+        _project: ProjectId,
+        _worktree: Id,
+        _received: ControlEpoch,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        Err("Antigravity project Chat is unavailable.".into())
+    }
+    fn hosted_chat_models(
+        &self,
+        _project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        Ok(Vec::new())
+    }
+    fn hosted_chat_history(
+        &self,
+        _project: &devworks_core::protocol::ProjectId,
+        _after: Option<&devworks_core::ports::storage::SessionPosition>,
+    ) -> Result<devworks_engine::hosted_agent::ChatPage, String> {
+        Ok(devworks_engine::hosted_agent::ChatPage {
+            sessions: Vec::new(),
+            next: None,
+        })
+    }
+    fn hosted_chat_state(
+        &self,
+        _session: &Id,
+    ) -> Result<Option<devworks_engine::hosted_agent::ChatState>, String> {
+        Ok(None)
+    }
+    fn steer_hosted_chat(
+        &self,
+        _steer: &devworks_engine::hosted_agent::ChatStop,
+        _text: &str,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Live Chat steering is unavailable.".into())
+    }
+    fn stop_hosted_chat(
+        &self,
+        _stop: &devworks_engine::hosted_agent::ChatStop,
+        _received: ControlEpoch,
+    ) -> Result<(), String> {
+        Err("Hosted Chat is unavailable.".into())
+    }
+    /// Reads a durable reply for the host-bound human's conversation.
     fn workspace_reply_status(
         &self,
         _session: &Id,
@@ -717,6 +786,13 @@ pub enum TaskOutput {
     },
     /// The saved status of a workspace reply.
     WorkspaceReplyStatus(Option<devworks_engine::WorkspaceReplyStatus>),
+    HostedChatWorktrees(Vec<HostedChatWorktree>),
+    HostedChatProbe(Vec<devworks_core::protocol::records::HostedAgentSelection>),
+    HostedChatModels(Vec<devworks_core::protocol::records::HostedAgentSelection>),
+    HostedChatHistory(devworks_engine::hosted_agent::ChatPage),
+    HostedChatState(Option<devworks_engine::hosted_agent::ChatState>),
+    HostedChatStopRequested,
+    HostedChatSteered(String),
     CurrentSummary(Box<crate::chat::current::Summary>),
     /// An authorized, volatile provider response snapshot.
     TextPreview(Option<devworks_engine::providers::live::LiveTurn>),
@@ -818,6 +894,7 @@ fn resolve_dispatched(
         CommandDispatch::Project(project) => backend.command_in_project(project, operation, frame),
         CommandDispatch::HumanDecision => backend.human_decision(frame, received),
         CommandDispatch::ProjectPurge => backend.confirm_project_purge(frame, received),
+        CommandDispatch::HostedDelegation => backend.confirm_hosted_delegation(frame, received),
         CommandDispatch::WorkspaceArchive => {
             backend.workspace_archive_command(operation, frame, received)
         }
@@ -914,6 +991,7 @@ pub enum CommandDispatch {
     Project(ProjectId),
     HumanDecision,
     ProjectPurge,
+    HostedDelegation,
     WorkspaceArchive,
     Release,
 }
@@ -983,6 +1061,9 @@ impl Unresolved {
         if dispatch == CommandDispatch::ProjectPurge && operation != "projects.purge" {
             return None;
         }
+        if dispatch == CommandDispatch::HostedDelegation && operation != "settings.save_revision" {
+            return None;
+        }
         if matches!(dispatch, CommandDispatch::Project(_))
             && !matches!(
                 operation,
@@ -1007,6 +1088,7 @@ impl Unresolved {
         let dispatch = if matches!(
             dispatch,
             CommandDispatch::ProjectPurge
+                | CommandDispatch::HostedDelegation
                 | CommandDispatch::WorkspaceArchive
                 | CommandDispatch::Release
         ) {
@@ -1355,6 +1437,16 @@ impl Client {
             "projects.purge",
             frame,
             CommandDispatch::ProjectPurge,
+        )
+    }
+
+    pub fn confirm_hosted_delegation(&mut self, slot: Slot, label: &str, frame: Vec<u8>) -> bool {
+        self.dispatched_command(
+            slot,
+            label,
+            "settings.save_revision",
+            frame,
+            CommandDispatch::HostedDelegation,
         )
     }
 
@@ -1886,6 +1978,31 @@ mod human_dispatch_tests {
             Err(GatewayFailure::NoUseCase(_))
         ));
         assert_eq!(b.generic.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn restored_delegation_reads_the_receipt_without_trusted_native_consent() {
+        let slot = crate::projects_ops::ProjectsSlot::ProjectSettingsSave("project-a".into());
+        let restored = Unresolved::restored_dispatch(
+            slot.clone().into(),
+            "Enable task delegation".into(),
+            "settings.save_revision",
+            b"original settings frame".to_vec(),
+            CommandDispatch::HostedDelegation,
+        )
+        .unwrap();
+        assert_eq!(restored.dispatch, CommandDispatch::Generic);
+        assert_eq!(restored.operation(), "settings.save_revision");
+        assert_eq!(restored.frame(), b"original settings frame");
+        assert!(
+            Unresolved::restored_dispatch(
+                slot.into(),
+                "Wrong operation".into(),
+                "projects.purge",
+                Vec::new(),
+                CommandDispatch::HostedDelegation,
+            )
+            .is_none()
+        );
     }
     #[test]
     fn restored_purge_frames_preserve_the_original_frame_without_minting_human_consent() {

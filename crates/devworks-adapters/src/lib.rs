@@ -1,4 +1,5 @@
 //! DevWorks infrastructure adapters.
+pub mod antigravity;
 pub mod app_updates;
 pub mod browser;
 pub mod build_trial;

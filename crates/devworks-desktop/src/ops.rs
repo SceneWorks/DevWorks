@@ -524,7 +524,29 @@ pub fn session_start(backend: &dyn Backend, title: &str) -> Vec<u8> {
         Negotiate::pinned(2, "the workspace start needs session activity timestamps"),
         || {
             Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
+                hosted_agent: None,
                 scope: DataScope::Workspace,
+                root_id: None,
+                title: frame::text(title)?,
+            })))
+        },
+    )
+}
+pub fn hosted_chat_start(
+    backend: &dyn Backend,
+    project: ProjectId,
+    selection: devworks_core::protocol::records::HostedAgentSelection,
+    title: &str,
+) -> Vec<u8> {
+    frame::with(
+        backend,
+        Negotiate::pinned(42, "project Chat requires an explicit hosted agent"),
+        || {
+            Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
+                hosted_agent: Some(selection),
+                scope: DataScope::Project {
+                    project_id: project,
+                },
                 root_id: None,
                 title: frame::text(title)?,
             })))

@@ -111,6 +111,14 @@ pub enum LaunchEnd {
     /// Its work failed; the category decides retry, wait or escalation.
     Failed(ActivationFailure),
 }
+impl LaunchEnd {
+    pub(crate) fn requires_reconciliation(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed(ActivationFailure::ReconciliationRequired(_))
+        )
+    }
+}
 pub type LaunchFuture = Pin<Box<dyn Future<Output = LaunchEnd> + Send>>;
 
 /// One running activation handed to the launcher. `stop` turns `true` when a stop was
@@ -708,7 +716,10 @@ impl RunSupervisor {
                         .runs()
                         .activation(&x)?
                         .is_some_and(|a| a.phase == ActivationPhase::Stopping);
-                    if stopping && let Err(f) = service.acknowledge_stop(tx, &x, epoch)? {
+                    if stopping
+                        && !end.requires_reconciliation()
+                        && let Err(f) = service.acknowledge_stop(tx, &x, epoch)?
+                    {
                         return Ok(Err(f));
                     }
                     match end {

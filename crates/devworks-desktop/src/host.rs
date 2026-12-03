@@ -146,6 +146,12 @@ pub struct DesktopConfig {
     /// Inference-only streaming transport and explicit native model/space qualification.
     /// None composes the real native HTTP client; tests inject controlled streaming ports.
     pub providers: Option<devworks_engine::providers::driver::ProviderComposition>,
+    /// The hosted-agent port for network-free desktop integration tests.
+    #[cfg(feature = "test-support")]
+    pub hosted_agents_fixture: Option<Arc<dyn devworks_engine::hosted_agent::HostedAgentConnector>>,
+    /// Opt in only from a separate live qualification, before booting the installed runtime.
+    #[cfg(feature = "test-support")]
+    pub use_installed_antigravity: bool,
     /// The interval of the connection service's background tick (device-code polling, flow
     /// expiry, periodic connection checks, secret reconciliation); `None` disables it.
     pub connection_tick: Option<Duration>,
@@ -209,6 +215,10 @@ impl DesktopConfig {
             secrets: None,
             http: None,
             providers: None,
+            #[cfg(feature = "test-support")]
+            hosted_agents_fixture: None,
+            #[cfg(feature = "test-support")]
+            use_installed_antigravity: false,
             connection_tick: Some(CONNECTION_TICK),
             web: Arc::new(native_ports),
             indexing: IndexingConfig::default(),
@@ -291,8 +301,82 @@ impl std::fmt::Display for StartError {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub type AntigravityModelProbe = tokio::task::JoinHandle<
+    Result<
+        Vec<devworks_core::protocol::records::HostedAgentSelection>,
+        devworks_adapters::antigravity::RuntimeFault,
+    >,
+>;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct AntigravityInstallation {
+    host: Arc<crate::hosted_antigravity::NativeAntigravityHost>,
+    supervisor: Arc<std::sync::OnceLock<Arc<devworks_core::services::process::ProcessSupervisor>>>,
+    _profile_root: tempfile::TempDir,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn install_antigravity(
+    store: Arc<dyn ApplicationStore>,
+    data_root: PathBuf,
+    roots: devworks_core::authority::destructive::ProtectedRoots,
+) -> Result<AntigravityInstallation, devworks_adapters::antigravity::RuntimeFault> {
+    use crate::hosted_antigravity::{NativeAntigravityHost, NativeAntigravitySettings};
+    use devworks_adapters::antigravity::RuntimeFault;
+    use devworks_adapters::process::antigravity::PinnedAntigravity;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let home = std::env::var_os("HOME")
+        .and_then(|home| PathBuf::from(home).canonicalize().ok())
+        .ok_or(RuntimeFault::MissingExecutable)?;
+    let binary = home.join(".local").join("bin").join("agy");
+    if !binary.is_file() {
+        return Err(RuntimeFault::MissingExecutable);
+    }
+    let data_root = data_root
+        .canonicalize()
+        .map_err(|_| RuntimeFault::LaunchRefused)?;
+    let private = tempfile::Builder::new()
+        .prefix("hosted-antigravity-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(data_root)
+        .map_err(|_| RuntimeFault::LaunchRefused)?;
+    let pinned = PinnedAntigravity::stage(&binary, private.path())
+        .map_err(|_| RuntimeFault::UnsupportedConfinement)?;
+    let private_directory = |name| {
+        let path = private.path().join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map(|()| path)
+            .map_err(|_| RuntimeFault::LaunchRefused)
+    };
+    let profile = private_directory("profile")?;
+    let temp = private_directory("tmp")?;
+    let host = Arc::new(NativeAntigravityHost::new(
+        store,
+        NativeAntigravitySettings {
+            pinned: Arc::new(pinned),
+            profile,
+            account_home: home,
+            temp,
+            roots,
+            protected_branches: Vec::new(),
+            turn_limit: Duration::from_secs(30 * 60),
+        },
+    ));
+    Ok(AntigravityInstallation {
+        host,
+        supervisor: Arc::default(),
+        _profile_root: private,
+    })
+}
+
 /// The booted host: the runtime handle and the host-bound user identity.
 pub struct Host {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    antigravity: Result<AntigravityInstallation, devworks_adapters::antigravity::RuntimeFault>,
     signed_build_source: Option<Arc<crate::build_evaluation::SignedBuildSource>>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
@@ -328,6 +412,23 @@ enum Restart {
 }
 
 impl Host {
+    /// Qualify the official runtime and model options for the user's selected worktree.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn antigravity_models_for_worktree(
+        &self,
+        project: devworks_core::protocol::ProjectId,
+        worktree: Id,
+    ) -> Result<AntigravityModelProbe, devworks_adapters::antigravity::RuntimeFault> {
+        let installation = self.antigravity.as_ref().map_err(Clone::clone)?;
+        let antigravity = installation.host.clone();
+        let supervisor = self.runtime.processes().clone();
+        let context = self.ctx.clone().with_lineage(Some(project), None, None);
+        Ok(self.async_runtime.spawn(async move {
+            antigravity
+                .discover_project(supervisor, &context, &worktree)
+                .await
+        }))
+    }
     pub fn updates(&self) -> &Arc<UpdateService> {
         &self.updates
     }
@@ -519,6 +620,39 @@ async fn compose(
         .with_store(&*store),
     );
     let mut runtime_config = RuntimeConfig::new(ids.next_id(IdKind::Boot));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let antigravity = {
+        use devworks_adapters::antigravity::RuntimeFault;
+        #[cfg(feature = "test-support")]
+        let discover = config.use_installed_antigravity && config.hosted_agents_fixture.is_none();
+        #[cfg(not(feature = "test-support"))]
+        let discover = true;
+        if discover {
+            let store = store.clone();
+            let data_root = config.data_root.clone();
+            let roots = protected_roots(config);
+            tokio::task::spawn_blocking(move || install_antigravity(store, data_root, roots))
+                .await
+                .unwrap_or(Err(RuntimeFault::LaunchRefused))
+        } else {
+            Err(RuntimeFault::MissingExecutable)
+        }
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Ok(installation) = &antigravity {
+        runtime_config.hosted_agents = Some(Arc::new(
+            crate::hosted_antigravity::AntigravityConnector::from_boot(
+                store.clone(),
+                installation.supervisor.clone(),
+                installation.host.clone(),
+            ),
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    if let Some(fixture) = &config.hosted_agents_fixture {
+        runtime_config.hosted_agents = Some(fixture.clone());
+    }
     runtime_config.managed_worker =
         crate::build_evaluation::bundled_managed_worker(config.running_image.clone());
     runtime_config.managed_profiles = Some(Arc::new(
@@ -808,6 +942,11 @@ async fn compose(
     };
     // Recovery and every required consumer start here, before any request below is admitted.
     let runtime = Arc::new(boot(composition).await.map_err(StartError::Boot)?);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Ok(installation) = &antigravity {
+        let _ = installation.supervisor.set(runtime.processes().clone());
+    }
+
     runtime.attach_suite_managed_runtime();
     let web = runtime
         .web()
@@ -904,6 +1043,8 @@ async fn compose(
         &config.data_root,
     );
     Ok(Host {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        antigravity,
         signed_build_source,
         runtime,
         navigation,
@@ -1964,6 +2105,42 @@ impl Backend for DesktopBackend {
             .runtime
             .confirm_project_purge_received(&self.host.ctx, frame, received)
     }
+    fn antigravity_delegation_available(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<(), String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use devworks_core::protocol::records::HostedAgentSelection;
+
+            self.host
+                .antigravity
+                .as_ref()
+                .map_err(|fault| fault.guidance().to_owned())?;
+            let offers = self
+                .host
+                .runtime
+                .hosted_chat_models(&self.host.ctx, project)
+                .map_err(|error| error.to_string())?;
+            if offers
+                .iter()
+                .any(|offer| matches!(offer, HostedAgentSelection::Antigravity { .. }))
+            {
+                return Ok(());
+            }
+            Err("Open project Chat and check Antigravity for a worktree before enabling delegation.".into())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = project;
+            Err("Antigravity task delegation is unavailable on this platform.".into())
+        }
+    }
+    fn confirm_hosted_delegation(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
+        self.host
+            .runtime
+            .confirm_hosted_delegation_received(&self.host.ctx, frame, received)
+    }
     fn capture_release_build(
         &self,
         request: devworks_core::services::releases::BuildArtifactRequest,
@@ -2022,6 +2199,160 @@ impl Backend for DesktopBackend {
         )
         .map_err(|r| crate::repository_deletion::refusal_text(&r))
     }
+    fn hosted_chat_worktrees(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<crate::backend::HostedChatWorktree>, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use crate::backend::HostedChatWorktree;
+            use devworks_core::ports::storage::{ACTIVE, ReadOptions, read_snapshot};
+            self.host
+                .antigravity
+                .as_ref()
+                .map_err(|fault| fault.guidance().to_owned())?;
+            let store = self.host.runtime.store();
+            read_snapshot(&**store, &ReadOptions::default(), |read| {
+                if !read
+                    .projects()
+                    .project(project)?
+                    .is_some_and(|p| p.lifecycle == ACTIVE)
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                let mut available = Vec::new();
+                for repository in read.projects().members(project)? {
+                    let mut after = None;
+                    loop {
+                        let page = read.git().git_repository_worktrees(
+                            &repository,
+                            after.as_ref(),
+                            100,
+                        )?;
+                        after = page.last().map(|tree| tree.id.clone());
+                        let more = page.len() == 100;
+                        for tree in page {
+                            if !tree.removed
+                                && tree.owner_assignment_id.is_none()
+                                && tree.pending_operation_id.is_none()
+                                && tree.location.is_some()
+                                && read
+                                    .work()
+                                    .work(&tree.work_id)?
+                                    .is_some_and(|work| &work.project_id == project)
+                                && read
+                                    .work()
+                                    .work_repositories(&tree.work_id)?
+                                    .contains(&repository)
+                            {
+                                available.push(HostedChatWorktree {
+                                    id: tree.id,
+                                    branch: tree
+                                        .branch
+                                        .strip_prefix("refs/heads/")
+                                        .unwrap_or(&tree.branch)
+                                        .to_owned(),
+                                    path: tree.path,
+                                });
+                            }
+                        }
+                        if !more {
+                            break;
+                        }
+                    }
+                }
+                available.sort_by(|a, b| (&a.branch, &a.path).cmp(&(&b.branch, &b.path)));
+                Ok(available)
+            })
+            .map_err(|_| "Could not read the selected project's worktrees.".into())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = project;
+            Err("Antigravity's tool sandbox is unverified on this platform.".into())
+        }
+    }
+
+    fn probe_hosted_chat(
+        &self,
+        project: devworks_core::protocol::ProjectId,
+        worktree: Id,
+        received: ControlEpoch,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if !self.host.runtime.control_quiet_since(received) {
+                return Err("Preparing Antigravity Chat requires direct desktop input.".into());
+            }
+            let probe = self
+                .host
+                .antigravity_models_for_worktree(project, worktree)
+                .map_err(|fault| fault.guidance().to_owned())?;
+            self.host
+                .async_runtime
+                .block_on(probe)
+                .map_err(|_| "The Antigravity worktree check was interrupted.".to_owned())?
+                .map_err(|fault| fault.guidance().to_owned())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (project, worktree, received);
+            Err("Antigravity's tool sandbox is unverified on this platform.".into())
+        }
+    }
+
+    fn hosted_chat_models(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+        self.host
+            .runtime
+            .hosted_chat_models(&self.host.ctx, project)
+            .map_err(|e| e.to_string())
+    }
+    fn hosted_chat_history(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+        after: Option<&devworks_core::ports::storage::SessionPosition>,
+    ) -> Result<devworks_engine::hosted_agent::ChatPage, String> {
+        self.host
+            .runtime
+            .hosted_chat_history(&self.host.ctx, project, after)
+            .map_err(|e| e.to_string())
+    }
+    fn hosted_chat_state(
+        &self,
+        session: &Id,
+    ) -> Result<Option<devworks_engine::hosted_agent::ChatState>, String> {
+        self.host
+            .runtime
+            .hosted_chat_state(&self.host.ctx, session)
+            .map_err(|e| e.to_string())
+    }
+    fn steer_hosted_chat(
+        &self,
+        steer: &devworks_engine::hosted_agent::ChatStop,
+        text: &str,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        self.host
+            .runtime
+            .steer_hosted_chat_received(&self.host.ctx, steer, text, received)
+            .map_err(|_| "This Antigravity reply cannot accept steering now.".to_owned())
+    }
+    fn stop_hosted_chat(
+        &self,
+        stop: &devworks_engine::hosted_agent::ChatStop,
+        received: ControlEpoch,
+    ) -> Result<(), String> {
+        if !self.host.runtime.control_quiet_since(received) {
+            return Err("Only the person using DevWorks can stop this reply.".into());
+        }
+        self.host
+            .runtime
+            .stop_hosted_chat(&self.host.ctx, stop)
+            .map_err(|e| e.to_string())
+    }
     fn workspace_reply_status(
         &self,
         session: &Id,
@@ -2040,6 +2371,16 @@ impl Backend for DesktopBackend {
             &crate::ops::session_get(self, session.as_str()),
         ))
         .map_err(|e| e.describe())?;
+        if record.root_id.is_none()
+            && record.project_id.is_some()
+            && let Some(preview) = self
+                .host
+                .runtime
+                .hosted_chat_preview(&self.host.ctx, session)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(preview);
+        }
         Ok(self.host.runtime.providers().and_then(|providers| {
             providers.text_preview(session).filter(|turn| {
                 turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()

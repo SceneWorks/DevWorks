@@ -46,6 +46,7 @@
 //! `.transcript` and `.append_message`. Run control (`AskController.CancelRun`, `runs.stop`)
 //! belongs to the run-control item; this service provides the transcript and session data it
 //! reads.
+pub mod hosted;
 pub mod notice;
 pub mod transcript;
 pub mod turn;
@@ -69,7 +70,7 @@ use crate::protocol::provider::{
     ArtifactRef, SessionCommandRequest, SessionQueryRequest, TranscriptBody, TranscriptEntry,
     TranscriptPage,
 };
-use crate::protocol::records::{ContextSource, SessionRecord};
+use crate::protocol::records::{ContextSource, HostedAgentSelection, SessionRecord};
 use crate::protocol::results::{DomainDecision, OperationResult};
 use crate::protocol::support::{BoundedList, BoundedText, Page};
 use crate::protocol::{
@@ -279,6 +280,7 @@ pub struct SessionService {
     audit: Arc<dyn ApplicationStore>,
     /// The workspace coordinator agent a human's Home session is bound to, when configured.
     coordinator: Option<ActorId>,
+    hosted: Option<Arc<dyn hosted::HostedAgentCatalog>>,
     /// Publishes host notice texts (`sessions.append_screen_context`), when composed.
     artifacts: Option<Arc<crate::services::artifacts::ArtifactService>>,
 }
@@ -294,6 +296,7 @@ impl SessionService {
             ids,
             audit,
             coordinator: None,
+            hosted: None,
             artifacts: None,
         }
     }
@@ -309,6 +312,13 @@ impl SessionService {
     /// agent that conducts it, so the host runtime may append its turns.
     pub fn with_coordinator(mut self, coordinator: ActorId) -> Self {
         self.coordinator = Some(coordinator);
+        self
+    }
+    pub fn with_hosted_agents(
+        mut self,
+        catalog: Option<Arc<dyn hosted::HostedAgentCatalog>>,
+    ) -> Self {
+        self.hosted = catalog;
         self
     }
     fn correlation(&self) -> CorrelationId {
@@ -414,18 +424,49 @@ impl SessionService {
         }
         // A human's Home session is conducted by the workspace coordinator; any other session by
         // the principal that started it (assignment sessions are bound by their own item).
-        let agent_id = match &self.coordinator {
-            Some(c)
-                if ctx.principal_kind() == PrincipalKind::Human
-                    && input.root_id.is_none()
-                    && project.is_none() =>
+        let agent_id = if let Some(selection) = &input.hosted_agent {
+            let project = project
+                .as_ref()
+                .filter(|_| input.root_id.is_none() && ctx.principal_kind() == PrincipalKind::Human)
+                .ok_or_else(|| {
+                    Refusal::new(DomainErrorCode::PermissionDenied, "hosted_chat_scope", None)
+                })?;
+            if !tx
+                .projects()
+                .project(project)?
+                .is_some_and(|p| p.lifecycle == crate::ports::storage::ACTIVE)
             {
-                if tx.actors().actor_kind(c)? != Some(PrincipalKind::Agent) {
-                    return Err(not_found("coordinator", &c.0).into());
-                }
-                c.clone()
+                return Err(Refusal::new(
+                    DomainErrorCode::PermissionDenied,
+                    "hosted_chat_project",
+                    None,
+                )
+                .into());
             }
-            _ => ctx.principal().clone(),
+            hosted::require_offer(
+                self.hosted.as_deref(),
+                project,
+                hosted::HostedAgentPurpose::Chat,
+                selection,
+            )?;
+            let actor = ActorId(tx.new_id(IdKind::Link));
+            tx.actors()
+                .register(&actor, PrincipalKind::Agent, "hosted project chat")?;
+            actor
+        } else {
+            match &self.coordinator {
+                Some(c)
+                    if ctx.principal_kind() == PrincipalKind::Human
+                        && input.root_id.is_none()
+                        && project.is_none() =>
+                {
+                    if tx.actors().actor_kind(c)? != Some(PrincipalKind::Agent) {
+                        return Err(not_found("coordinator", &c.0).into());
+                    }
+                    c.clone()
+                }
+                _ => ctx.principal().clone(),
+            }
         };
         let now = tx.now_ms();
         let session = StoredSession {
@@ -445,6 +486,9 @@ impl SessionService {
             checkpoint_sequence: 0,
         };
         tx.sessions().insert_session(&session)?;
+        if let Some(selection) = &input.hosted_agent {
+            tx.sessions().bind_hosted_agent(&session.id, selection)?;
+        }
         if session.project_id.is_some() {
             crate::services::agents::retained::handover_direct(tx, &session.id)?;
         }
@@ -656,6 +700,119 @@ impl SessionService {
             )
             .into());
         }
+        let hosted_chat = if let Some(project) = &session.project_id
+            && session.root_id.is_none()
+            && let Some(selection) = tx.sessions().hosted_agent(&session.id)?
+        {
+            if ctx.principal_kind() != PrincipalKind::Human
+                || ctx.principal() != &session.created_by
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::PermissionDenied,
+                    "hosted_chat_owner",
+                    None,
+                )
+                .into());
+            }
+            if matches!(selection, HostedAgentSelection::Antigravity { .. })
+                && let Some(text) = input.content.iter().find_map(|part| match part {
+                    crate::protocol::provider::UserContent::Text { text } => Some(text),
+                    _ => None,
+                })
+                && match hosted::chat_slash_command(text) {
+                    Ok(None) => false,
+                    Ok(Some(command)) => !self.hosted.as_deref().is_some_and(|catalog| {
+                        catalog
+                            .chat_commands(project, &selection)
+                            .iter()
+                            .any(|name| name == command)
+                    }),
+                    Err(_) => true,
+                }
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::UnsupportedCapability,
+                    "antigravity_slash_command",
+                    None,
+                )
+                .into());
+            }
+            let attachments = input.content.iter().filter_map(|part| match part {
+                crate::protocol::provider::UserContent::Attachment { artifact } => Some(artifact),
+                _ => None,
+            });
+            let retained = tx.sessions().hosted_native_session(&session.id)?;
+            let attachment_capabilities =
+                self.hosted
+                    .as_deref()
+                    .map_or_else(Default::default, |catalog| {
+                        catalog.chat_attachment_capabilities(
+                            project,
+                            &selection,
+                            &session.id,
+                            retained.as_ref(),
+                        )
+                    });
+            if !hosted::accepts_chat_attachments(
+                &selection,
+                attachment_capabilities,
+                attachments.clone(),
+            ) {
+                return Err(Refusal::new(
+                    DomainErrorCode::UnsupportedCapability,
+                    "hosted_chat_attachment",
+                    None,
+                )
+                .into());
+            }
+            for reference in attachments {
+                if !tx
+                    .artifacts()
+                    .artifact(&reference.artifact_id)?
+                    .is_some_and(|artifact| artifact.scope.project() == Some(project))
+                {
+                    return Err(Refusal::new(
+                        DomainErrorCode::PermissionDenied,
+                        "hosted_chat_attachment_scope",
+                        None,
+                    )
+                    .into());
+                }
+            }
+            if tx.sessions().latest_hosted_turn(&session.id)?
+                == Some(crate::ports::storage::HostedTurnState::Unresolved)
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::Conflict,
+                    "hosted_turn_unresolved",
+                    Some(session.id.clone()),
+                )
+                .into());
+            }
+            if matches!(selection, HostedAgentSelection::Antigravity { .. })
+                && let Some(retained) = retained
+                && !self
+                    .hosted
+                    .as_deref()
+                    .is_some_and(|catalog| catalog.can_continue(project, &session.id, &retained))
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::UnsupportedCapability,
+                    "antigravity_fresh_session_required",
+                    Some(session.id.clone()),
+                )
+                .into());
+            }
+            hosted::require_offer(
+                self.hosted.as_deref(),
+                project,
+                hosted::HostedAgentPurpose::Chat,
+                &selection,
+            )?;
+            true
+        } else {
+            false
+        };
         let sequence = session.next_sequence;
         let batch_id = tx.new_id(IdKind::TranscriptBatch);
         let entry_id = tx.new_id(IdKind::TranscriptEntry);
@@ -684,7 +841,11 @@ impl SessionService {
             .sessions()
             .session(&session.id)?
             .ok_or_else(|| StorageError::InvalidRecord("session vanished".into()))?;
-        let operation_id = if let Some(coordinator) = self.coordinator.as_ref()
+        let operation_id = if hosted_chat {
+            Some(workspace_reply::record(
+                tx, ctx, &session, entry_id, sequence, None,
+            )?)
+        } else if let Some(coordinator) = self.coordinator.as_ref()
             && workspace_reply::prepare(tx, ctx, &session, coordinator)?
         {
             session.agent_id = coordinator.clone();
@@ -757,6 +918,7 @@ impl SessionService {
             SessionScope::Workspace => "workspace".to_owned(),
             SessionScope::Root(p, r) => format!("project:{}:root:{}", p.0.as_str(), r.0.as_str()),
             SessionScope::One(id) => format!("session:{}", id.as_str()),
+            SessionScope::HostedChat(..) => unreachable!("hosted chat is a host-only scope"),
         };
         let closed_part = format!("{:?}", input.closed);
         let binding = CursorBinding::new(ctx, "sessions.list", &[&scope_part, &closed_part], 1);

@@ -18065,5 +18065,19 @@
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"router.configure\",\"action\":{\"kind\":\"RemoveConnectionWithDiscoveredModels\",\"connectionId\":\"conn-a\",\"expectedRevision\":\"1\",\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"schemaRevision\":4}",
     "typedValid": false,
     "schemaValid": false
+  },
+  {
+    "id": "r42-input-sessions.start-antigravity",
+    "entry": "domain-request.r42",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"sessions.start\",\"scope\":{\"kind\":\"Project\",\"projectId\":\"project-a\"},\"title\":\"Review the project worktree\",\"hostedAgent\":{\"kind\":\"Antigravity\",\"model\":\"gemini-4-neon\",\"thinking\":\"low\",\"worktree\":\"worktree-a\",\"worktreeRevision\":\"7\"}},\"schemaRevision\":42}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r42-input-agents.delegate-antigravity",
+    "entry": "domain-request.r42",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"agents.delegate\",\"rootId\":\"root-a\",\"expectedControlRevision\":\"1\",\"taskIds\":[\"task-a\"],\"roleId\":\"worker\",\"instruction\":\"Verify the assigned task's acceptance criteria.\",\"hostedAgent\":{\"kind\":\"Antigravity\",\"model\":\"gemini-4-neon\",\"thinking\":\"low\"}},\"schemaRevision\":42}",
+    "typedValid": true,
+    "schemaValid": true
   }
 ]

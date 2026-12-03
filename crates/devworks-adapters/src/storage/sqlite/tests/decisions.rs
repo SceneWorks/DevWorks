@@ -1114,3 +1114,182 @@ fn saved_command_outbox_retains_legal_wrapped_dynamic_input_and_refuses_over_one
     .unwrap();
     assert!(s.integrity_check().unwrap().problems.is_empty());
 }
+
+fn hosted_review(s: &SqliteStore, name: &str, delegated: bool, terminal: bool) -> StoredApproval {
+    use devworks_core::protocol::{AssignmentId, RootId, records::HostedAgentSelection};
+    use devworks_core::services::approvals::hosted_permission::OPERATION;
+
+    let mut review = approval(name);
+    let session = id(&format!("{name}-session"));
+    let turn = id(&format!("{name}-turn"));
+    let process = id(&format!("{name}-process"));
+    let root = delegated.then(|| RootId(id("feature")));
+    review.operation_kind = OPERATION.into();
+    review.target_id = process.clone();
+    review.target_revision = 2;
+    review.restore_epoch = s.info().restore_epoch;
+    review.payload = json!({"binding": {
+        "boot": s.info().boot_id, "session": session, "turn": {"id": turn},
+    }});
+    let staged = review.clone();
+    run_write(s, WriteOptions::fixture(), move |tx| {
+        tx.sessions().insert_session(&StoredSession {
+            id: session.clone(),
+            conversation_id: id(&format!("{}-conversation", session.as_str())),
+            agent_id: actor("agent"),
+            project_id: Some(project()),
+            root_id: root.clone(),
+            title: "Hosted session".into(),
+            context_epoch: 0,
+            revision: 1,
+            created_by: actor("human-a"),
+            created_at_ms: T0,
+            closed_at_ms: None,
+            closed_by: None,
+            next_sequence: 1,
+            checkpoint_sequence: 0,
+        })?;
+        let selection: HostedAgentSelection =
+            serde_json::from_value(json!({"kind":"Antigravity","model":"gemini-4-neon"})).unwrap();
+        tx.sessions().bind_hosted_agent(&session, &selection)?;
+        tx.sessions()
+            .start_hosted_turn(&session, &turn, &"a".repeat(64))?;
+        let mut owned = tx.resources().insert_process(NewProcess {
+            id: process.clone(),
+            platform: "unix".into(),
+            program: "agy".into(),
+            argv_sha256: "a".repeat(64),
+            operation_id: None,
+            lease_id: None,
+            actor: actor("agent"),
+            session_id: Some(session.clone()),
+            project_id: Some(project()),
+            root_id: root,
+            assignment_id: delegated.then(|| AssignmentId(id("child"))),
+        })?;
+        owned.phase = ProcessPhase::Running;
+        owned.pid = Some(1000);
+        owned.birth = Some("fixture".into());
+        owned.revision += 1;
+        tx.resources().update_process(&owned, 1)?;
+        tx.sessions().append_hosted_event(
+            &session,
+            &turn,
+            &json!({"ProcessStarted": {"process": process}}),
+        )?;
+        tx.decisions().put_approval(&staged, None)?;
+        if terminal {
+            tx.sessions()
+                .settle_hosted_turn(&session, &turn, HostedTurnState::Interrupted)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    review
+}
+
+#[test]
+fn hosted_permission_boot_recovery_expires_orphans_and_preserves_human_audit() {
+    let h = Harness::new();
+    let s = seed(&h);
+    let chat = hosted_review(&s, "old-chat", false, false);
+    let task = hosted_review(&s, "old-task", true, false);
+    let mut reviewed = hosted_review(&s, "reviewed-chat", false, false);
+    let mut consumed = hosted_review(&s, "consumed-task", true, false);
+    let audit = |proposal: &mut StoredApproval| {
+        proposal.revision = 2;
+        proposal.state = "Approved".into();
+        proposal.decided_by = Some(actor("human-a"));
+        proposal.decided_at_ms = Some(T0);
+        let decision = StoredHumanDecision {
+            source: ApprovalSource::Generic,
+            proposal_id: proposal.id.clone(),
+            reviewed_proposal_revision: 1,
+            decision: "Approved".into(),
+            rationale: None,
+            actor: actor("human-a"),
+            at_ms: T0,
+            content_digest: proposal.content_digest.clone(),
+            scope_digest: proposal.scope_digest.clone(),
+            reviewed_snapshot: json!({"fixture": "original review"}),
+        };
+        let updated = proposal.clone();
+        let recorded = decision.clone();
+        run_write(&s, WriteOptions::fixture(), move |tx| {
+            tx.decisions().put_approval(&updated, Some(1))?;
+            tx.decisions().insert_human_decision(&recorded)
+        })
+        .unwrap();
+        decision
+    };
+    let review_audit = audit(&mut reviewed);
+    let consumed_audit = audit(&mut consumed);
+    let consumed_id = consumed.id.clone();
+    assert!(
+        run_write(&s, WriteOptions::fixture(), move |tx| {
+            tx.decisions()
+                .close_hosted_permission(&consumed_id, HostedPermissionClose::Consumed)
+        })
+        .unwrap()
+    );
+    assert_eq!(
+        run_write(&s, WriteOptions::fixture(), |tx| {
+            tx.decisions().recover_hosted_permissions()
+        })
+        .unwrap(),
+        0
+    );
+    let original_boot = s.info().boot_id;
+    drop(s);
+
+    let s = h.store();
+    assert_ne!(s.info().boot_id, original_boot);
+    let live = hosted_review(&s, "live-chat", false, false);
+    let terminal = hosted_review(&s, "terminal-task", true, true);
+    let unrelated = approval("unrelated-pending");
+    put(&s, unrelated.clone(), None).unwrap();
+    for expected in [4, 0] {
+        assert_eq!(
+            run_write(&s, WriteOptions::recovery(), |tx| {
+                tx.decisions().recover_hosted_permissions()
+            })
+            .unwrap(),
+            expected
+        );
+    }
+    read_snapshot(&s, &ReadOptions::default(), |read| {
+        for pending in [&chat, &task, &terminal] {
+            let expired = read.decisions().approval(&pending.id)?.unwrap();
+            assert_eq!(expired.state, "Expired");
+            assert_eq!(expired.revision, pending.revision + 1);
+            assert!(expired.decided_by.is_none());
+        }
+        for unchanged in [&live, &unrelated, &reviewed, &consumed] {
+            assert_eq!(
+                read.decisions().approval(&unchanged.id)?.as_ref(),
+                Some(unchanged)
+            );
+        }
+        for audit in [&review_audit, &consumed_audit] {
+            assert_eq!(
+                read.decisions()
+                    .human_decision(ApprovalSource::Generic, &audit.proposal_id)?
+                    .as_ref(),
+                Some(audit)
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    let lookup = h.raw();
+    for (proposal, disposition) in [(&reviewed, "Withdrawn"), (&consumed, "Consumed")] {
+        let persisted: String = lookup
+            .query_row(
+                "SELECT hosted_permission_closed FROM decision_approvals WHERE id=?1",
+                [proposal.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted, disposition);
+    }
+}

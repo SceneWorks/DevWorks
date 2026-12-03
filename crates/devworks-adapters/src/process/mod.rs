@@ -17,6 +17,8 @@
 //! A process group is not a sandbox: a descendant that calls `setsid`/`setpgid` leaves it and is
 //! not tracked. Nested jobs need Windows 8 or later; a failed assignment kills the suspended
 //! child and refuses the launch.
+pub mod antigravity;
+pub(crate) mod stdio;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

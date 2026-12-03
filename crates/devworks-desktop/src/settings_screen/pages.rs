@@ -483,10 +483,10 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devworks_core::settings::catalog::catalog;
+    use devworks_core::settings::catalog::{ScopeKind, catalog};
 
     #[test]
-    fn every_setting_and_panel_is_on_exactly_one_page() {
+    fn every_workspace_setting_and_panel_is_on_exactly_one_page() {
         let mut settings: Vec<&str> = ROLE_KEYS.to_vec();
         let mut panels = Vec::new();
         for page in Page::ALL {
@@ -498,13 +498,17 @@ mod tests {
             }
         }
         for d in catalog() {
+            let workspace = d.allows(ScopeKind::Workspace);
             let n = settings.iter().filter(|k| **k == d.key).count();
-            assert_eq!(n, 1, "{} is on {n} pages", d.key);
-            assert!(Page::of_setting(d.key).is_some(), "{}", d.key);
+            assert_eq!(n, usize::from(workspace), "{} is on {n} pages", d.key);
+            assert_eq!(Page::of_setting(d.key).is_some(), workspace, "{}", d.key);
         }
         assert_eq!(
             settings.len(),
-            catalog().len(),
+            catalog()
+                .iter()
+                .filter(|d| d.allows(ScopeKind::Workspace))
+                .count(),
             "a page names an unknown key"
         );
         for (i, panel) in panels.iter().enumerate() {

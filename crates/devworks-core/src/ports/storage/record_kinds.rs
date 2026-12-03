@@ -124,6 +124,8 @@ record_kinds! {
     HelpTopicScreens,
     HelpTopics,
     HistoryLinks,
+    HostedAgentEvents,
+    HostedAgentTurns,
     HumanDecisions,
     IndexBatches,
     IndexGenerations,

@@ -229,6 +229,13 @@ pub trait WatcherRead {
         &self,
         operation: &OperationId,
     ) -> Result<Option<StoredWatcher>, StorageError>;
+    /// Earliest watcher for this exact parent session and child, including a settled handoff.
+    /// A cancelled watcher did not deliver an outcome and does not reserve the source.
+    fn watcher_for_assignment(
+        &self,
+        parent_session: &Id,
+        child: &StoredWatchAssignment,
+    ) -> Result<Option<StoredWatcher>, StorageError>;
     /// Newest first (descending creation time, then ID), strictly after the exclusive
     /// `before` position `(created_at_ms, id)`; `phases` empty means every phase; limit is
     /// `1..=MAX_PAGE`.

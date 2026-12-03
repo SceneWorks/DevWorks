@@ -28,9 +28,12 @@ use tokio::sync::watch;
 /// Cloning shares the same handles.
 #[derive(Clone)]
 pub struct TurnEngine {
+    pub(crate) hosted_agents: Option<Arc<dyn crate::hosted_agent::HostedAgentConnector>>,
+    pub(crate) hosted_chat_text: Arc<crate::providers::live::LiveTurns>,
     pub(crate) store: Arc<dyn ApplicationStore>,
     pub(crate) clock: Arc<dyn devworks_core::ports::Clock>,
     pub(crate) code_reviews: Option<Arc<devworks_core::services::reviews::ReviewService>>,
+    pub(crate) git: Option<Arc<devworks_core::services::git::GitService>>,
     pub(crate) artifacts: Arc<ArtifactService>,
     pub(crate) providers: Option<Arc<NativeProviders>>,
     pub(crate) inference_router: Option<Arc<devworks_core::services::router::InferenceRouter>>,

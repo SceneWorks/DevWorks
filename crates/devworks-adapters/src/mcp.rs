@@ -1,5 +1,6 @@
 //! Outgoing MCP wire sessions. Configuration and admission belong to the core service; this
 //! adapter owns protocol framing and uses the existing process supervisor for local servers.
+use crate::process::stdio::OwnedStdio;
 use devworks_core::authority::destructive::{FilesystemResolver, ProtectedRoots};
 use devworks_core::context::InvocationContext;
 use devworks_core::locks::LockExt;
@@ -13,9 +14,7 @@ use devworks_core::ports::storage::Cancellation;
 use devworks_core::protocol::Id;
 use devworks_core::protocol::records::McpTransport;
 use devworks_core::services::process::tools::{BindingRefusal, ToolBindings};
-use devworks_core::services::process::{
-    LaunchPolicy, LaunchRequest, OwnedProcess, ProcessSupervisor,
-};
+use devworks_core::services::process::{LaunchPolicy, LaunchRequest, ProcessSupervisor};
 use devworks_core::services::router::connections::auth::Credential;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientConfig, GetPromptRequestParams,
@@ -27,16 +26,14 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleClient, serve_client};
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A connected wire session. The owner is retained so callers can stop an app-launched server
 /// through the same journaled process path that started it.
 pub struct McpWireSession {
     client: RunningService<RoleClient, SamplingClient>,
-    process: Option<OwnedProcessGuard>,
+    process: Option<OwnedStdio>,
 }
 
 type SharedSampler = Arc<OnceLock<Arc<dyn McpSampler>>>;
@@ -264,21 +261,6 @@ struct ConnectedSession {
     wire: McpWireSession,
 }
 type SessionSlot = Arc<tokio::sync::Mutex<Option<ConnectedSession>>>;
-
-struct OwnedProcessGuard {
-    process: OwnedProcess,
-    supervisor: Arc<ProcessSupervisor>,
-}
-impl Drop for OwnedProcessGuard {
-    fn drop(&mut self) {
-        // Also covers callers that discard a failed or interrupted connection without close().
-        let _ = self.supervisor.cancel(
-            &self.process,
-            Duration::from_secs(1),
-            Duration::from_secs(5),
-        );
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectFault {
@@ -1045,51 +1027,8 @@ impl McpWireSession {
                 policy,
             )
             .map_err(|_| ConnectFault::LaunchRefused)?;
-        let guard = OwnedProcessGuard {
-            process,
-            supervisor,
-        };
-        let stdin = guard
-            .supervisor
-            .take_input(&guard.process)
-            .ok_or(ConnectFault::MissingPipe)?;
-        let (stdout, stderr) = guard
-            .supervisor
-            .take_output(&guard.process)
-            .ok_or(ConnectFault::MissingPipe)?;
-        let (reader, mut stdout_tx) = tokio::io::duplex(64 * 1024);
-        let (mut stdin_rx, writer) = tokio::io::duplex(64 * 1024);
-        let runtime = tokio::runtime::Handle::current();
-        let read_runtime = runtime.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut stdout = stdout;
-            let mut buffer = [0; 16 * 1024];
-            while let Ok(count) = stdout.read(&mut buffer) {
-                if count == 0
-                    || read_runtime
-                        .block_on(stdout_tx.write_all(&buffer[..count]))
-                        .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        tokio::task::spawn_blocking(move || {
-            let mut stdin = stdin;
-            let mut buffer = [0; 16 * 1024];
-            while let Ok(count) = runtime.block_on(stdin_rx.read(&mut buffer)) {
-                if count == 0 || stdin.write_all(&buffer[..count]).is_err() {
-                    break;
-                }
-            }
-        });
-        // Stderr cannot share stdout: the JSON-RPC stream must stay parseable. Drain it so a
-        // verbose server cannot block on a full pipe; diagnostics are owned by the caller.
-        tokio::task::spawn_blocking(move || {
-            let mut stderr = stderr;
-            let mut buffer = [0; 4096];
-            while matches!(stderr.read(&mut buffer), Ok(n) if n > 0) {}
-        });
+        let guard = OwnedStdio::new(supervisor, process);
+        let (reader, writer) = guard.pipes().ok_or(ConnectFault::MissingPipe)?;
         let client = connect_pipes(reader, writer, client).await?;
         Ok(Self {
             client,

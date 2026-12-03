@@ -116,6 +116,10 @@ impl ContainerRunner {
                 LaunchRefusal::Storage(error) => {
                     CliError::Unknown(format!("container CLI launch record unavailable: {error}"))
                 }
+                LaunchRefusal::LateStopUnverified(process) => CliError::Unknown(format!(
+                    "could not verify stop of process {} after project closure",
+                    process.as_str()
+                )),
                 other => CliError::Refused(format!("container CLI launch refused: {other:?}")),
             })?;
         let Some((stdout, stderr)) = self.processes.take_output(&process) else {

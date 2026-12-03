@@ -695,6 +695,13 @@
         "created_at_ms": "Counter"
       }
     },
+    "HostedAgentSelection": {
+      "kind": "union",
+      "variants": {
+        "ClaudeCode": {"model": "Id"},
+        "Antigravity": {"model": "Id", "thinking": "?Id", "worktree": "?Id", "worktree_revision": "?Revision"}
+      }
+    },
     "AgentRecord": {
       "kind": "record",
       "fields": {
@@ -8898,8 +8905,10 @@
         "task_ids": "Items<Id>",
         "role_id": "Id",
         "instruction": "Content",
-        "source_checkpoint_id": "?Id"
+        "source_checkpoint_id": "?Id",
+        "hosted_agent": "?HostedAgentSelection"
       },
+      "since": {"hosted_agent": 42},
       "result": "AgentRecord",
       "effect": "Journaled",
       "authority": "Scoped",
@@ -9114,8 +9123,10 @@
       "fields": {
         "scope": "DataScope",
         "root_id": "?RootId",
-        "title": "Label"
+        "title": "Label",
+        "hosted_agent": "?HostedAgentSelection"
       },
+      "since": {"hosted_agent": 42},
       "result": "SessionRecord",
       "effect": "Local",
       "authority": "Scoped",
@@ -14002,10 +14013,12 @@
       3,
       33
     ],
+    "agents.delegate": [1, 42],
     "sessions.start": [
       1,
       2,
-      33
+      33,
+      42
     ],
     "sessions.end": [
       1,

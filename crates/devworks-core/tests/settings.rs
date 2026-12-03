@@ -7,8 +7,8 @@ use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::registry::{self, Mode};
 use devworks_core::services::settings::OPERATIONS;
 use devworks_core::settings::catalog::{
-    AgentRole, Category, NOT_YET_ACTIVE, NOT_YET_ACTIVE_PREFIX, ScopeKind, ValueKind, WritePolicy,
-    catalog, descriptor,
+    AgentRole, Category, HOSTED_DELEGATION_KEYS, NOT_YET_ACTIVE, NOT_YET_ACTIVE_PREFIX, ScopeKind,
+    ValueKind, WritePolicy, catalog, descriptor,
 };
 use devworks_core::settings::validate::{
     SECRET_REF_PREFIX, check_directory, check_value, codes, looks_like_credential, mint_secret_ref,
@@ -38,7 +38,12 @@ fn the_catalog_is_typed_unique_and_self_consistent() {
     let mut keys = std::collections::HashSet::new();
     for d in catalog() {
         assert!(keys.insert(d.key), "duplicate key {}", d.key);
-        assert!(d.scopes.contains(&ScopeKind::Workspace), "{}", d.key);
+        if HOSTED_DELEGATION_KEYS.contains(&d.key) {
+            assert_eq!(d.scopes, &[ScopeKind::Project], "{}", d.key);
+            assert_eq!(d.default_value(), json!(false), "{}", d.key);
+        } else {
+            assert!(d.scopes.contains(&ScopeKind::Workspace), "{}", d.key);
+        }
         // Schema references are valid qualified IDs and stable digests.
         let r = serde_json::to_value(d.schema_ref()).unwrap();
         let reparsed: devworks_core::protocol::provider::SchemaRef =

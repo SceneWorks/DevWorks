@@ -179,6 +179,56 @@ fn every_inbound_session_foreign_key_has_an_explicit_retention_rule() {
 }
 
 #[test]
+fn session_retention_keeps_an_older_session_referenced_by_hosted_turns() {
+    let h = Harness::new();
+    let store = h.store();
+    h.raw()
+        .execute_batch(
+            r#"INSERT INTO projects(id,title,lifecycle,revision,scope_revision,created_at)
+             VALUES('hosted-project','Fixture','Active',1,1,1);
+             INSERT INTO conversations(id,created_at) VALUES('chat-fixture',1);
+             INSERT INTO sessions(id,conversation_id,agent_id,context_epoch,revision,project_id,
+                                  created_by,created_at,closed_at,closed_by,hosted_agent_json)
+             VALUES('hosted-chat','chat-fixture','host',1,1,'hosted-project',
+                    'host',1,2,'host','{"kind":"Antigravity","model":"gemini-fixture"}'),
+                   ('empty-chat','chat-fixture','host',1,1,'hosted-project',
+                    'host',1,2,'host',NULL);
+             INSERT INTO hosted_agent_turns(session_id,turn_id,owner_digest,state)
+             VALUES('hosted-chat','turn-fixture',printf('%064d',0),'Completed');"#,
+        )
+        .unwrap();
+    let window = RetentionWindow {
+        kind: RetentionKind::Sessions,
+        requested_cutoff_ms: 50,
+        effective_cutoff_ms: 50,
+        captured_at_ms: T0,
+        limit: 10,
+    };
+    let selection = read_snapshot(&store, &ReadOptions::default(), |read| {
+        read.retention()?.preview_retention(&window)
+    })
+    .unwrap();
+    assert_eq!(selection.candidates.len(), 1);
+    assert_eq!(selection.candidates[0].id, id("empty-chat"));
+    assert_eq!(selection.held.len(), 1);
+    assert_eq!(selection.held[0].id, id("hosted-chat"));
+    assert_eq!(selection.held[0].hold, Some(RetentionHold::Referenced));
+
+    let outcome = write(&store, move |tx| {
+        tx.retention()?
+            .apply_retention(&window, &selection.candidates)
+    })
+    .unwrap();
+    assert_eq!(outcome.records_removed, 1);
+    assert_eq!(
+        h.raw()
+            .query_row("SELECT id FROM sessions", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "hosted-chat"
+    );
+}
+
+#[test]
 fn no_deletion_survives_a_failed_result_write_and_a_lost_ack_observes_the_committed_batch_after_restart()
  {
     let h = Harness::new();

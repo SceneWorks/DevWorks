@@ -1,0 +1,8 @@
+{
+  "schema": 88,
+  "policy": "dw554-hosted-agent-session-ownership-v1",
+  "additionalTables": [
+    {"table": "hosted_agent_turns", "class": "session_lineage", "selector": "session_id in ownedSessions", "disposition": "owned_lineage"},
+    {"table": "hosted_agent_events", "class": "session_lineage", "selector": "session_id in ownedSessions", "disposition": "owned_lineage"}
+  ]
+}

@@ -4209,6 +4209,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.schema.json",
               "completionSchema": "operation-completion.schema.json"
+            },
+            {
+              "revision": 42,
+              "inputSchema": "domain-request.r42.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r41.schema.json",
+              "completionSchema": "operation-completion.r41.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -5381,6 +5389,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r33.schema.json",
               "completionSchema": "operation-completion.r33.schema.json"
+            },
+            {
+              "revision": 42,
+              "inputSchema": "domain-request.r42.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r41.schema.json",
+              "completionSchema": "operation-completion.r41.schema.json"
             }
           ],
           "authority": "Scoped",

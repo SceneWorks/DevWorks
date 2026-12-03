@@ -1512,6 +1512,44 @@ impl Check for AgentSummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum HostedAgentSelection {
+    ClaudeCode {
+        model: Id,
+    },
+    Antigravity {
+        model: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_revision: Option<Revision>,
+    },
+}
+impl Check for HostedAgentSelection {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::ClaudeCode { model } => {
+                model.check()?;
+            }
+            Self::Antigravity {
+                model,
+                thinking,
+                worktree,
+                worktree_revision,
+            } => {
+                model.check()?;
+                thinking.check()?;
+                worktree.check()?;
+                worktree_revision.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentRecord {
     pub assignment_id: AssignmentId,
@@ -27382,6 +27420,13 @@ pub enum DomainCommand {
         instruction: Content,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_checkpoint_id: Option<Id>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "HostedAgentSelection", extend("x-since" = 42))]
+        hosted_agent: Option<HostedAgentSelection>,
     },
     #[serde(rename = "agents.messages")]
     AgentsMessages {
@@ -27468,6 +27513,13 @@ pub enum DomainCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_id: Option<RootId>,
         title: Label,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "HostedAgentSelection", extend("x-since" = 42))]
+        hosted_agent: Option<HostedAgentSelection>,
     },
     #[serde(rename = "sessions.end")]
     SessionsEnd {
@@ -29865,6 +29917,7 @@ impl Check for DomainCommand {
                 role_id,
                 instruction,
                 source_checkpoint_id,
+                hosted_agent,
             } => {
                 root_id.check()?;
                 expected_control_revision.check()?;
@@ -29872,6 +29925,7 @@ impl Check for DomainCommand {
                 role_id.check()?;
                 instruction.check()?;
                 source_checkpoint_id.check()?;
+                hosted_agent.check()?;
             }
             Self::AgentsMessages {
                 recipient_assignment_id,
@@ -29965,10 +30019,12 @@ impl Check for DomainCommand {
                 scope,
                 root_id,
                 title,
+                hosted_agent,
             } => {
                 scope.check()?;
                 root_id.check()?;
                 title.check()?;
+                hosted_agent.check()?;
             }
             Self::SessionsEnd {
                 session_id,
@@ -31867,6 +31923,16 @@ impl Revisioned for DomainCommand {
                 }
                 if revision < 3 {
                     *idempotency_key = None;
+                }
+            }
+            Self::AgentsDelegate { hosted_agent, .. } => {
+                if revision < 42 {
+                    *hosted_agent = None;
+                }
+            }
+            Self::SessionsStart { hosted_agent, .. } => {
+                if revision < 42 {
+                    *hosted_agent = None;
                 }
             }
             Self::AnalysisLinkAndDetect { link_mode, .. } => {

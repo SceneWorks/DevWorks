@@ -65,6 +65,8 @@ pub mod graph_screen;
 pub mod help_ops;
 pub mod help_screen;
 pub mod host;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod hosted_antigravity;
 pub mod indexing_ops;
 pub mod indexing_screen;
 pub mod instructions_ops;

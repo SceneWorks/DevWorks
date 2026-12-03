@@ -1,4 +1,4 @@
-//! What a person reads for each catalog setting: a short label and line, and its values in
+//! What a person reads for each workspace setting: a short label and line, and its values in
 //! words. The catalog keeps the full description, which the details of a row show.
 use crate::units::{Measure, Number};
 use devworks_core::settings::catalog::{SettingDescriptor, ValueKind};
@@ -480,11 +480,12 @@ pub fn source(s: &Source) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devworks_core::settings::catalog::catalog;
+    use devworks_core::settings::catalog::{ScopeKind, catalog};
 
     #[test]
-    fn every_setting_and_choice_has_words() {
-        for d in catalog() {
+    fn every_workspace_setting_and_choice_has_words() {
+        let settings = catalog().iter().filter(|d| d.allows(ScopeKind::Workspace));
+        for d in settings.clone() {
             let found: Vec<&Words> = WORDS.iter().filter(|w| w.key == d.key).collect();
             let [w] = found.as_slice() else {
                 panic!("{} has {} entries", d.key, found.len());
@@ -499,7 +500,7 @@ mod tests {
             }
             assert!(!value(d, &(d.default)()).is_empty(), "{}", d.key);
         }
-        assert_eq!(WORDS.len(), catalog().len(), "a key the catalog lacks");
+        assert_eq!(WORDS.len(), settings.count(), "a key the workspace lacks");
         let mut labels: Vec<&str> = WORDS.iter().map(|w| w.label).collect();
         labels.sort_unstable();
         labels.dedup();

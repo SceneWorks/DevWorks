@@ -166,16 +166,49 @@ impl AgentLauncher {
             );
             let stop_watch = stop.clone();
             let end = executor.run(context, child.clone(), stop).await;
+            if end.requires_reconciliation() {
+                return ChildLaunch::End(end);
+            }
             if *stop_watch.borrow() {
                 return ChildLaunch::End(stopped());
             }
             let assignment_id = child.assignment_id.clone();
             let current = store::read(&store, move |snapshot| {
-                snapshot.runs().assignment(&assignment_id)
+                use devworks_core::ports::storage::HostedTurnState;
+                let assignment = snapshot.runs().assignment(&assignment_id)?;
+                let terminal = match assignment.as_ref().map(|assignment| assignment.state) {
+                    Some(AssignmentState::Completed) => Some(HostedTurnState::Completed),
+                    Some(AssignmentState::Failed) => Some(HostedTurnState::Refused),
+                    _ => None,
+                };
+                let settled = if let (Some(assignment), Some(terminal)) = (&assignment, terminal) {
+                    snapshot
+                        .sessions()
+                        .hosted_turn_state(&assignment.session_id, &assignment_id.0)?
+                        == Some(terminal)
+                } else {
+                    false
+                };
+                Ok((assignment, settled))
             })
             .await;
             match current {
-                Ok(Some(assignment))
+                Ok((Some(assignment), true))
+                    if assignment.root_id == child.root_id
+                        && assignment.execution_id.as_ref() == Some(&activation_id)
+                        && assignment.generation == generation
+                        && matches!(
+                            &end,
+                            LaunchEnd::Finished {
+                                outcome: ActivationOutcome::Completed,
+                                ..
+                            }
+                        ) =>
+                {
+                    // Hosted outcomes commit their child state with their transcript.
+                    return ChildLaunch::End(end);
+                }
+                Ok((Some(assignment), _))
                     if assignment.root_id == child.root_id
                         && assignment.execution_id.as_ref() == Some(&activation_id)
                         && assignment.generation == generation
@@ -451,7 +484,11 @@ async fn supervise_children(
                             ChildLaunch::End(end) => Some(end),
                         };
                         if let Some(failure) = failure {
-                            fatal.get_or_insert(failure);
+                            if fatal.as_ref().is_none_or(|earlier: &LaunchEnd| {
+                                !earlier.requires_reconciliation() && failure.requires_reconciliation()
+                            }) {
+                                fatal = Some(failure);
+                            }
                             let _ = stop_all.send(true);
                         }
                     }
@@ -552,10 +589,9 @@ impl ActivationLauncher for AgentLauncher {
             }
             let child_result = children.await;
             bridge.abort();
-            if *launch.stop.borrow() {
-                return stopped();
-            }
             match child_result {
+                Ok(Err(end)) if end.requires_reconciliation() => return end,
+                _ if *launch.stop.borrow() => return stopped(),
                 Ok(Ok(())) => {}
                 Ok(Err(end)) => return end,
                 Err(error) => {

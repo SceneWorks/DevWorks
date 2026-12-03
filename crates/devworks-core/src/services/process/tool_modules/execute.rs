@@ -496,6 +496,12 @@ impl ProcessToolService {
                     "process launch record unavailable: {error}"
                 ));
             }
+            Err(LaunchRefusal::LateStopUnverified(process)) => {
+                return EffectOutcome::Unknown(format!(
+                    "could not verify stop of process {} after project closure",
+                    process.as_str()
+                ));
+            }
             Err(reason) => {
                 return EffectOutcome::Failed(format!("process launch refused: {reason:?}"));
             }

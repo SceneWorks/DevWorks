@@ -115,8 +115,8 @@ impl WatchService {
                         AssignmentState::Superseded => "Cancelled",
                         _ => return Ok(false),
                     };
-                    (kind, format!("Child assignment {}. Evidence: agents.inspect for assignment {} at revision {}.",
-                        child.state.as_str(), child.id.0.as_str(), child.revision))
+                    let detail = assignment_detail(tx, &child)?;
+                    (kind, detail)
                 }
                 None if expired(&watcher, tx.configuration(), now)? => (
                     "TimedOut", "the child assignment was unresolved when its watcher reached its maximum lifetime".to_owned()),
@@ -135,6 +135,50 @@ impl WatchService {
             Ok(true)
         })
     }
+}
+
+fn assignment_detail(
+    tx: &mut dyn WriteTransaction,
+    child: &StoredAssignment,
+) -> Result<String, StorageError> {
+    let mut detail = format!(
+        "Child assignment {}. Evidence: agents.inspect for assignment {} at revision {}.",
+        child.state.as_str(),
+        child.id.0.as_str(),
+        child.revision
+    );
+    if matches!(
+        child.state,
+        AssignmentState::Completed | AssignmentState::Failed
+    ) && tx.sessions().hosted_agent(&child.session_id)?.is_some()
+    {
+        let session = tx
+            .sessions()
+            .session(&child.session_id)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let end = session.last_durable_sequence();
+        if end > 0
+            && let Some(last) = tx.sessions().entries(&session.id, end - 1, 1)?.pop()
+            && last.actor == session.agent_id
+            && last.kind == "AssistantAttempt"
+            && let Some(text) = last
+                .body
+                .get("visibleText")
+                .and_then(serde_json::Value::as_str)
+        {
+            let outcome = if child.state == AssignmentState::Completed {
+                "result"
+            } else {
+                "refusal"
+            };
+            detail.push_str(&format!(
+                " Hosted {outcome} from session {}: ",
+                session.id.as_str()
+            ));
+            detail.extend(text.chars().take(1024));
+        }
+    }
+    Ok(detail)
 }
 
 fn child_record(

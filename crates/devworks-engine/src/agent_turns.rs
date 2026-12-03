@@ -125,6 +125,11 @@ async fn drive_agent_turn(
     let Some(session) = ctx.session_id() else {
         return turn_failure(StorageError::ScopeDenied);
     };
+    match crate::hosted_agent::child(&engine, &ctx, &coordinator, stop.clone()).await {
+        Ok(Some(end)) => return end,
+        Ok(None) => {}
+        Err(error) => return turn_failure(error),
+    }
     let mut commits = engine.commit_changes();
     loop {
         let mut progress = TurnProgress::default();

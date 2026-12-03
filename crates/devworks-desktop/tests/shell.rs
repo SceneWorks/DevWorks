@@ -1646,10 +1646,11 @@ fn type_slowly(
 
 #[test]
 fn typing_keeps_the_keyboard_while_the_page_around_the_field_moves() {
-    let root = Root::new("typing");
-    let engine = start(&root);
     // At the narrower widths a row moves its controls below its title as the state appears.
     for width in [1440.0, 1060.0, 1020.0, 980.0, 760.0] {
+        // Each window starts with its own saved view state and drafts.
+        let root = Root::new("typing");
+        let engine = start(&root);
         let mut h = harness(shell(&engine, &root, Script::default()), width, 1000.0);
         settle(&mut h);
         open_settings(&mut h, Page::Limits);
