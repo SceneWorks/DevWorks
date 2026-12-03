@@ -506,8 +506,24 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
             eval_rows, 0,
             "the pre-update fixture has no later eval data"
         );
-        // The later eval migrations rebuilt instructions and added only these objects.
-        // Restore the shipped predecessor table and preserve every instruction row.
+        let hosted_rows: i64 = tx
+            .query_row(
+                "SELECT (SELECT count(*) FROM hosted_agent_events)
+                      + (SELECT count(*) FROM hosted_agent_turns)
+                      + (SELECT count(*) FROM sessions
+                           WHERE hosted_agent_json IS NOT NULL OR hosted_native_session_json IS NOT NULL)
+                      + (SELECT count(*) FROM decision_approvals
+                           WHERE hosted_permission_closed IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            hosted_rows, 0,
+            "the pre-update fixture has no hosted-agent data"
+        );
+        // Reverse the later migrations in this sealed fixture. The eval migrations rebuilt
+        // instructions, so restore the shipped predecessor table and preserve every row.
         let instructions_schema = MIGRATIONS
             .iter()
             .find(|m| m.version == 49)
@@ -518,6 +534,12 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
             .0;
         tx.execute_batch(
             "DROP VIEW unexpected_archive_view;
+             DROP TABLE hosted_agent_events;
+             DROP TABLE hosted_agent_turns;
+             DROP INDEX sessions_hosted_native_session;
+             ALTER TABLE sessions DROP COLUMN hosted_native_session_json;
+             ALTER TABLE sessions DROP COLUMN hosted_agent_json;
+             ALTER TABLE decision_approvals DROP COLUMN hosted_permission_closed;
              DROP TABLE app_update_state;
              DROP TABLE mcp_eval_runs;
              DROP TABLE eval_evidence;
