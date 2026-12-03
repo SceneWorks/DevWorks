@@ -565,8 +565,9 @@ impl ManagedAssignments {
             epoch,
         );
         if !live {
-            return self
-                .bind_interrupted(r, key, input, opened, local, producer, actor)
+            // Recovery holds a separate profile across its storage writes.
+            // Keep that future off the native caller's stack.
+            return Box::pin(self.bind_interrupted(r, key, input, opened, local, producer, actor))
                 .await;
         }
         let rendered = render_native(
