@@ -293,6 +293,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     let _ = reply.send(Err(RuntimeFault::InvalidInput));
                     return Ok(());
                 }
+                if steer && !self.decisions.is_empty() {
+                    let _ = reply.send(Err(RuntimeFault::SteeringNeedsDecision));
+                    return Ok(());
+                }
                 let advertised =
                     {
                         use devworks_core::services::sessions::hosted::chat_slash_command;
@@ -612,7 +616,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
             .ok_or(RuntimeFault::InvalidFrame)?
             .to_owned();
         let call = self.calls.remove(&id).ok_or(RuntimeFault::InvalidFrame)?;
-        let result = response(frame, &id);
+        // A decision can become pending on the provider before its callback reaches us.
+        // Recognize only the qualified Antigravity refusal for this supplemental RPC.
+        let steering_needs_decision = matches!(&call, Pending::Steer(_))
+            && frame["error"]["message"].as_str().is_some_and(|message| {
+                message
+                    .strip_prefix("Can't add this prompt to session ")
+                    .and_then(|rest| rest.strip_prefix(self.info.borrow().id.as_str()))
+                    .is_some_and(|reason| {
+                        reason.starts_with(
+                            ": the running prompt is waiting for a permission or question answer;",
+                        )
+                    })
+            });
+        let result = match response(frame, &id) {
+            Err(RuntimeFault::ProviderError(-32603)) if steering_needs_decision => {
+                Err(RuntimeFault::SteeringNeedsDecision)
+            }
+            other => other,
+        };
         match call {
             Pending::Configure(reply, _) => {
                 let changed = result.and_then(|r| {
@@ -1143,11 +1165,6 @@ mod tests {
                         "options":[{"kind":"allow_once","optionId":"a","name":"Allow"}]
                     }})
                 };
-                d.frame(permission_frame("first-permission")).await.unwrap();
-                let Some(SessionEvent::Decision(first_permission)) = feed.recv().await else {
-                    panic!("missing original permission");
-                };
-                assert_eq!(first_permission.turn_id, prompt["id"]);
                 let (steer_tx, steer_rx) = oneshot::channel();
                 d.command(Command::Prompt(
                     vec![json!({"type":"text","text":"steer"})],
@@ -1159,6 +1176,11 @@ mod tests {
                 let steer: Value =
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
                 assert_eq!(steer["params"]["sessionId"], prompt["params"]["sessionId"]);
+                d.frame(permission_frame("first-permission")).await.unwrap();
+                let Some(SessionEvent::Decision(first_permission)) = feed.recv().await else {
+                    panic!("missing original permission");
+                };
+                assert_eq!(first_permission.turn_id, prompt["id"]);
                 let (duplicate, mut duplicate_result) = oneshot::channel();
                 d.command(Command::Prompt(
                     vec![json!({"type":"text","text":"another steering request"})],
@@ -1220,6 +1242,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steering_refuses_pending_decisions_without_ending_the_original_prompt() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (client, server) = tokio::io::duplex(8192);
+            let (cr, cw) = tokio::io::split(client);
+            let (sr, _sw) = tokio::io::split(server);
+            let mut lines = BufReader::new(sr).lines();
+            let (events, mut feed) = mpsc::channel(8);
+            let (info, _) = watch::channel(personal_session());
+            let mut d = Driver::new(
+                Wire::new(cr, cw),
+                info,
+                events,
+                Arc::new(Authority),
+                "generation".into(),
+                None,
+            );
+            let (prompt_tx, mut prompt_rx) = oneshot::channel();
+            d.command(Command::Prompt(
+                vec![json!({"type":"text","text":"original"})],
+                false,
+                prompt_tx,
+            ))
+            .await
+            .unwrap();
+            let original: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let reason = "the running prompt is waiting for a permission or question answer; private diagnostic";
+            let matching = format!("Can't add this prompt to session s: {reason}");
+            for (code, message, reported_decision) in [
+                (-32603, format!("Error: {matching}"), false),
+                (-32603, format!("Can't add this prompt to session s-other: {reason}"), false),
+                (-32001, matching.clone(), false),
+                (-32603, matching, true),
+            ] {
+                let (steer_tx, steer_rx) = oneshot::channel();
+                d.command(Command::Prompt(
+                    vec![json!({"type":"text","text":"steer"})],
+                    true,
+                    steer_tx,
+                ))
+                .await
+                .unwrap();
+                let steer: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                if reported_decision {
+                    d.frame(json!({"jsonrpc":"2.0","id":"review","method":"session/request_permission","params":{
+                        "sessionId":"s","toolCall":{"toolCallId":"edit-1"},
+                        "options":[{"kind":"reject_once","optionId":"r","name":"Deny"}]
+                    }})).await.unwrap();
+                }
+                d.frame(json!({"jsonrpc":"2.0","id":steer["id"],"error":{"code":code,"message":message}}))
+                    .await
+                    .unwrap();
+                let fault = if reported_decision {
+                    RuntimeFault::SteeringNeedsDecision
+                } else {
+                    RuntimeFault::ProviderError(code)
+                };
+                assert_eq!(steer_rx.await.unwrap(), Err(fault));
+                assert!(prompt_rx.try_recv().is_err());
+                assert_eq!(d.turn.as_deref(), original["id"].as_str());
+            }
+            let Some(SessionEvent::Decision(review)) = feed.recv().await else {
+                panic!("missing pending permission");
+            };
+            let (steer_tx, steer_rx) = oneshot::channel();
+            d.command(Command::Prompt(
+                vec![json!({"type":"text","text":"must not go on the wire"})],
+                true,
+                steer_tx,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(steer_rx.await.unwrap(), Err(RuntimeFault::SteeringNeedsDecision));
+            let (reject_tx, reject_rx) = oneshot::channel();
+            d.command(Command::Decide(review.ticket, None, true, reject_tx))
+                .await
+                .unwrap();
+            assert_eq!(reject_rx.await.unwrap(), Ok(()));
+            let next: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(next["id"], "review", "the denied steering request never went on the wire");
+            assert_eq!(next["result"]["outcome"]["optionId"], "r");
+            d.frame(json!({"jsonrpc":"2.0","id":original["id"],"result":{"stopReason":"end_turn"}}))
+                .await
+                .unwrap();
+            assert_eq!(prompt_rx.await.unwrap().unwrap().stop, TurnStop::EndTurn);
+        })
+        .await
+        .expect("the original request must remain usable after steering refusals");
+    }
+
+    #[tokio::test]
     async fn cancellation_settles_unanswered_forms_and_requires_prompt_acknowledgement() {
         let (client, server) = tokio::io::duplex(8192);
         let (cr, cw) = tokio::io::split(client);
@@ -1249,6 +1363,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let sent: Value = serde_json::from_str(&sent).unwrap();
+        let (steer_tx, steer_rx) = oneshot::channel();
+        d.command(Command::Prompt(
+            vec![json!({"type":"text","text":"steer"})],
+            true,
+            steer_tx,
+        ))
+        .await
+        .unwrap();
+        let steer: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         d.frame(json!({"jsonrpc":"2.0","id":75,"method":"elicitation/create","params":{"sessionId":"s","mode":"form","message":"Choose a name","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}})).await.unwrap();
         let Some(SessionEvent::Decision(p)) = feed.recv().await else {
             panic!("missing form")
@@ -1262,16 +1386,6 @@ mod tests {
             )
             .is_none()
         );
-        let (steer_tx, steer_rx) = oneshot::channel();
-        d.command(Command::Prompt(
-            vec![json!({"type":"text","text":"steer"})],
-            true,
-            steer_tx,
-        ))
-        .await
-        .unwrap();
-        let steer: Value =
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         let (cancel, mut ack) = oneshot::channel();
         d.command(Command::Cancel(cancel)).await.unwrap();
         assert!(ack.try_recv().is_err());

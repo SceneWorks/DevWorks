@@ -39,6 +39,7 @@ pub enum RuntimeFault {
     RequestIdUnavailable,
     StaleScope,
     DecisionWithdrawn,
+    SteeringNeedsDecision,
     InvalidInput,
     Busy,
     UnsupportedCapability,
@@ -59,6 +60,9 @@ impl RuntimeFault {
                 "The session's project, worktree, account or activation binding is no longer current."
             }
             Self::DecisionWithdrawn => "Antigravity no longer holds this permission request.",
+            Self::SteeringNeedsDecision => {
+                "Resolve the pending permission or question before steering Antigravity."
+            }
             Self::InvalidInput => "The selected operation is invalid for this Antigravity session.",
             Self::Busy => "Wait for the current Antigravity operation to settle.",
             Self::UnsupportedCapability => {
