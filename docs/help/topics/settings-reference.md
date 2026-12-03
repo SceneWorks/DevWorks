@@ -1,6 +1,6 @@
 # Complete settings reference
 
-This local reference is maintained against the app’s actual settings catalog. Workspace-only keys cannot be overridden by a project. Inherited keys resolve Workspace → Project; clearing a project override restores inheritance. Delivery keys also resolve through a repository of the project (Workspace → Project → Repository), and a repository’s value applies to delivery in that repository only; the mandatory review is a harness protection that no scope, a repository included, can change. Defaults are defaults, not evidence that a runtime is installed.
+This local reference is maintained against the app’s actual settings catalog. Workspace-only keys cannot be overridden by a project. Project-only keys use a separate value for each project. Inherited keys resolve Workspace → Project; clearing a project override restores inheritance. Delivery keys also resolve through a repository of the project (Workspace → Project → Repository), and a repository’s value applies to delivery in that repository only; the mandatory review is a harness protection that no scope, a repository included, can change. Defaults are defaults, not evidence that a runtime is installed.
 
 Adoption: Immediate applies on save; NextSafeStep waits for the next safe context boundary; NextAdmission affects later admitted work; NewClonesOnly affects new repository clones. HarnessEnforced values are visible policies, not editable relaxations. Agent proposals and current authority still apply.
 
@@ -41,6 +41,30 @@ DevWorks Auto for new managed sessions.
 - Section: Routing
 
 Classify each new managed assignment once before its first reply. Existing pins and automatic tiers are retained.
+
+## routing.claudeCodeDelegation
+
+Allow Claude Code task delegation.
+
+- Default: `false`
+- Scope: Project only
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: Routing
+
+Allow this project's DevWorks Auto coordinators to delegate a whole work item to a qualified Claude Code model.
+
+## routing.antigravityDelegation
+
+Allow Antigravity task delegation.
+
+- Default: `false`
+- Scope: Project only
+- Adoption: NextAdmission
+- Policy: Configurable
+- Section: Routing
+
+Allow this project's DevWorks Auto coordinators to delegate a whole work item to a qualified Antigravity model.
 
 ## routing.tierMax.members
 
