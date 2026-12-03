@@ -1677,6 +1677,12 @@ fn every_page_fits_the_smallest_window_and_twice_the_text_size() {
         let mut h = harness(shell(&engine, &root, Script::default()), width, height);
         h.ctx.set_zoom_factor(scale);
         settle(&mut h);
+        open_settings(&mut h, Page::General);
+        // A number with a unit and an unsaved mark is the widest control there is.
+        let view = h.state_mut().settings.view.as_mut().unwrap();
+        for key in ["reviews.automationWaitSeconds", "watch.maxLifetimeMs"] {
+            view.edit(key, json!("1.0001 minutes")).unwrap();
+        }
         for page in Page::ALL {
             open_settings(&mut h, page);
             let edge = h.ctx.content_rect().right();

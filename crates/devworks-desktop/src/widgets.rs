@@ -382,7 +382,7 @@ impl Row<'_> {
                     wide = drawn;
                     None
                 } else {
-                    let drawn = ui.horizontal(|ui| draw(ui, st)).inner;
+                    let drawn = ui.horizontal_wrapped(|ui| draw(ui, st)).inner;
                     wide += drawn - below.unwrap_or(drawn);
                     Some(drawn)
                 };
