@@ -19,7 +19,7 @@ python3 docs/help/check.py --refresh-settings
 python3 docs/help/check.py --refresh-example
 ```
 
-The checker compares actual registered screen/topic bindings, Settings sections, all catalog defaults/scopes/adoption/policies, local links, bounds, exact operation spelling, and the full example source embedded in offline Help. It does not certify runtime availability. Runtime-generated capability references must be derived from the actual host registry/registered modes and current permissions; the manual is not a second capability authority.
+The checker compares actual registered screen/topic bindings, Settings sections, the Help topic and the row names of every Settings page, all catalog defaults/scopes/adoption/policies, local links, bounds, exact operation spelling, and the full example source embedded in offline Help. It does not certify runtime availability. Runtime-generated capability references must be derived from the actual host registry/registered modes and current permissions; the manual is not a second capability authority.
 
 The Rust echo package under `examples/echo` uses the actual SDK framing/types and native bundle writer/inspector. Its tests contain no learned inference:
 

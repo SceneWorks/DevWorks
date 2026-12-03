@@ -6,7 +6,7 @@ Artifact content lives under managed artifact/staging locations, with metadata a
 
 ## Backup and restore
 
-Open **Settings → Storage & import → Workspace backup and restore**. Choose a destination outside the active data root, review the checkpoint number, and select **Create workspace backup**. The folder DevWorks creates contains the SQLite checkpoint, its managed artifact and installed package files, and the verification manifest. Keep the entire folder together. Backups run only when you request them.
+Open **Settings → Storage & backup → Workspace backup and restore**. Choose a destination outside the active data root, review the checkpoint number, and select **Create workspace backup**. The folder DevWorks creates contains the SQLite checkpoint, its managed artifact and installed package files, and the verification manifest. Keep the entire folder together. Backups run only when you request them.
 
 Choose that folder when restoring. Review the checkpoint and file count. If DevWorks asks you to migrate an older checkpoint, select **Migrate the staged backup**. This applies the app’s verified migrations to a separate copy. Approve the restore, select **Close DevWorks to restore**, then reopen the app. DevWorks verifies the saved result in the same Settings panel and keeps the stopped local workspace as recovery evidence.
 

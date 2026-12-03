@@ -1,6 +1,6 @@
 # Import selected CodeGraph work and history
 
-Open **Settings → General → Import work history**. Choose a sealed CodeGraph export from the folder shown in the dialog. Select source project or work IDs from the export. Choose **Import all projects in this snapshot** to use the entire export. Select which history and Git references to retain.
+Open **Settings → Storage & backup → Import work history**. Choose a sealed CodeGraph export from the folder shown in the dialog. Select source project or work IDs from the export. Choose **Import all projects in this snapshot** to use the entire export. Select which history and Git references to retain.
 
 Use **Preview import** to see the source namespace, snapshot hash, selected record counts, and unavailable evidence. Read the preview report, approve that selection, and apply the snapshot. If the source file, selection, or destination changed, preview again. **Import runs** shows the durable state and report for each run. **Stop import** stops further publication and keeps any records already committed. A fresh preview and apply resumes safely from the published records.
 

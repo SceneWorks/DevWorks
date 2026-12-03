@@ -85,14 +85,40 @@ def setting_rows():
     return rows
 
 
+def settings_pages():
+    """The pages of Settings: each one's title, its Help topic and the settings on it."""
+    source = (ROOT / 'crates/devworks-desktop/src/settings_screen/pages.rs').read_text()
+
+    def arms(function):
+        body = source.split('pub fn ' + function, 1)[1].split('\n    }\n', 1)[0]
+        return re.findall(r'Self::(\w+) => "([^"]*)"', body)
+
+    sections = source.split('pub fn sections', 1)[1].split('pub fn of_setting', 1)[0]
+    parts = re.split(r'\n            Self::(\w+) => \{', sections)[1:]
+    keys = {name: re.findall(r'S\("([^"]+)"\)', body) for name, body in zip(parts[::2], parts[1::2])}
+    keys['Roles'] += re.findall(r'"(roles\.[^"]+)"', source.split('ROLE_KEYS', 1)[1].split('];', 1)[0])
+    topics = dict(arms('help_id'))
+    return {name: (title, topics.get(name), keys.get(name, [])) for name, title in arms('title')}
+
+
+def setting_names():
+    """Where a person finds each setting: its page and the name of its row."""
+    source = (ROOT / 'crates/devworks-desktop/src/settings_screen/text.rs').read_text()
+    labels = dict(re.findall(r'(?:words|number)\(\s*"([^"]+)",\s*"([^"]+)"', source))
+    labels.update(re.findall(r'key: "([^"]+)",\s*label: "([^"]+)"', source))
+    return {key: (title, labels[key]) for title, _, keys in settings_pages().values() for key in keys}
+
+
 def settings_reference():
     lines = ['# Complete settings reference', '',
              'This local reference is maintained against the app’s actual settings catalog. Workspace-only keys cannot be overridden by a project. Inherited keys resolve Workspace → Project; clearing a project override restores inheritance. Delivery keys also resolve through a repository of the project (Workspace → Project → Repository), and a repository’s value applies to delivery in that repository only; the mandatory review is a harness protection that no scope, a repository included, can change. Defaults are defaults, not evidence that a runtime is installed.', '',
              'Adoption: Immediate applies on save; NextSafeStep waits for the next safe context boundary; NextAdmission affects later admitted work; NewClonesOnly affects new repository clones. HarnessEnforced values are visible policies, not editable relaxations. Agent proposals and current authority still apply.', '',
              'Use [Settings](help:settings) for safe edits and [Recovery](help:recovery) for conflicts or uncertain saves. Values rendered as Rust expressions retain their exact catalog default; byte limits use bytes.', '']
+    names = setting_names()
     for key, label, description, category, scope, default, adoption, policy in setting_rows():
+        page, row = names[key]
         lines += [f'## {key}', '', label + '.', '',
-                  f'- Default: `{default}`', f'- Scope: {scope}', f'- Adoption: {adoption}',
+                  f'- In Settings: {page} → {row}', f'- Default: `{default}`', f'- Scope: {scope}', f'- Adoption: {adoption}',
                   f'- Policy: {policy}', f'- Section: {category}', '', description, '']
     return '\n'.join(lines)
 
@@ -168,6 +194,10 @@ def main():
         matches = [topic for topic in catalog if section in topic['settingsSections']]
         if len(matches) != 1:
             errors.append('Settings Help mapping missing/duplicated: ' + section)
+    for title, topic_id, _ in settings_pages().values():
+        matches = [topic for topic in catalog if topic['id'] == topic_id]
+        if len(matches) != 1 or f'**{title}** page' not in (HELP / matches[0]['file']).read_text():
+            errors.append(f'Settings page without a Help topic about it: {title}')
     registry = (ROOT / 'crates/devworks-core/src/registry/catalog.rs').read_text()
     operations = set(re.findall(r'name: "([a-z_]+\.[a-z_]+)"', registry))
     for topic in catalog:
@@ -207,7 +237,7 @@ def main():
     if errors:
         print('\n'.join(errors), file=sys.stderr)
         return 1
-    print(f'{len(catalog)} topics; {len(screens)} screens; {len(section_ids)} Settings categories; {len(setting_rows())} settings; local links and operation spellings checked')
+    print(f'{len(catalog)} topics; {len(screens)} screens; {len(settings_pages())} Settings pages; {len(setting_rows())} settings; local links and operation spellings checked')
     return 0
 
 

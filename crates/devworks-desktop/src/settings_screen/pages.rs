@@ -185,21 +185,24 @@ impl Page {
         }
     }
 
-    /// The local Help topic the page opens.
+    /// The local Help topic the page opens; `docs/help/check.py` checks that it is about the page.
     pub fn help_id(self) -> &'static str {
         match self {
-            Self::General => "settings",
-            Self::Connections | Self::Models | Self::Embeddings => "settings-connections",
-            Self::Tiers => Category::Routing.help_id(),
-            Self::Roles => Category::Instructions.help_id(),
-            Self::Access => Category::Safety.help_id(),
-            Self::Tools | Self::Mcp => Category::Tools.help_id(),
-            Self::Limits => Category::Agents.help_id(),
-            Self::Repositories => Category::General.help_id(),
-            Self::GitHub => Category::GitHub.help_id(),
-            Self::Delivery => Category::Delivery.help_id(),
-            Self::Knowledge => Category::Knowledge.help_id(),
-            Self::Storage => Category::Storage.help_id(),
+            Self::General => "settings-Notifications",
+            Self::Connections => "settings-connections",
+            Self::Models => "settings-models",
+            Self::Tiers => "settings-Routing",
+            Self::Embeddings => "settings-embeddings",
+            Self::Roles => "settings-Instructions",
+            Self::Access => "settings-Safety",
+            Self::Tools => "settings-Tools",
+            Self::Mcp => "mcp-servers",
+            Self::Limits => "settings-Agents",
+            Self::Repositories => "settings-General",
+            Self::GitHub => "settings-GitHub",
+            Self::Delivery => "settings-Delivery",
+            Self::Knowledge => "settings-Knowledge",
+            Self::Storage => "settings-Storage",
         }
     }
 

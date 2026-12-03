@@ -10,7 +10,7 @@ The eight stable family aliases are astra-latest, sol-latest, terra-latest, luna
 
 Provider lists refresh hourly while open, manually, and when overdue after reopening. A failed or incomplete refresh preserves the last complete inventory. Subscription and API billing never cross automatically. OpenRouter's exact upstream IDs `openrouter/auto` and `openrouter/auto-beta` retain distinct provider plugins. They are distinct from DevWorks Auto classification; a listed Auto option is not proof that first-turn classification is installed.
 
-SystemOne decisions use an exact configured model ID or the separate decision pool. The pool allocates each new request across eligible models and keeps its position across restarts. A recorded request keeps its allocation on replay. See [Provider connection setup and credential recovery](help:settings-connections).
+SystemOne decisions use an exact configured model ID or the separate decision pool. The pool allocates each new request across eligible models and keeps its position across restarts. A recorded request keeps its allocation on replay. See [Embeddings & decisions](help:settings-embeddings).
 
 ## Context and caching
 
@@ -18,7 +18,7 @@ Native tool calls/results and required opaque continuation retain exact identity
 
 ## Embedding spaces
 
-An embedding space is the saved identity of one embedding model on one connection: its account, endpoint, the actual upstream model and the encoder settings. Vectors from different spaces are never mixed. A new space is only a candidate. It is not used for search, and it costs nothing, until you take these steps in [Connections](help:settings-connections):
+An embedding space is the saved identity of one embedding model on one connection: its account, endpoint, the actual upstream model and the encoder settings. Vectors from different spaces are never mixed. A new space is only a candidate. It is not used for search, and it costs nothing, until you take these steps on the [Embeddings & decisions](help:settings-embeddings) page:
 
 1. **Create** the space on a connection.
 2. **Qualify** it. DevWorks sends one fixed test sentence through the connection and records what came back. This is a real inference request, so a paid connection records usage and cost. A failed or unknown attempt does not qualify the space.

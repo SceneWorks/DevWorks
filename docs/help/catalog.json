@@ -284,7 +284,7 @@
   },
   {
     "id": "settings",
-    "title": "Settings scopes, proposals, and adoption",
+    "title": "Settings: find, change and save",
     "file": "topics/settings.md",
     "screenIds": [
       "settings"
@@ -509,7 +509,7 @@
   },
   {
     "id": "settings-General",
-    "title": "General settings and repository paths",
+    "title": "Repositories settings: folders, indexing and containers",
     "file": "topics/settings-General.md",
     "screenIds": [],
     "settingsSections": [
@@ -524,7 +524,7 @@
   },
   {
     "id": "settings-Routing",
-    "title": "Providers and routing settings",
+    "title": "Tiers & Auto settings",
     "file": "topics/settings-Routing.md",
     "screenIds": [],
     "settingsSections": [
@@ -539,7 +539,7 @@
   },
   {
     "id": "settings-Tools",
-    "title": "Agent tools, web search, and page fetching",
+    "title": "Tools & web settings",
     "file": "topics/settings-Tools.md",
     "screenIds": [],
     "settingsSections": [
@@ -554,7 +554,7 @@
   },
   {
     "id": "settings-Safety",
-    "title": "Access and safety settings",
+    "title": "Access & safety settings",
     "file": "topics/settings-Safety.md",
     "screenIds": [],
     "settingsSections": [
@@ -569,7 +569,7 @@
   },
   {
     "id": "settings-GitHub",
-    "title": "GitHub account and synchronization settings",
+    "title": "GitHub settings: account and synchronization",
     "file": "topics/settings-GitHub.md",
     "screenIds": [],
     "settingsSections": [
@@ -588,7 +588,7 @@
   },
   {
     "id": "settings-Delivery",
-    "title": "Review and delivery settings",
+    "title": "Review & delivery settings",
     "file": "topics/settings-Delivery.md",
     "screenIds": [],
     "settingsSections": [
@@ -603,7 +603,7 @@
   },
   {
     "id": "settings-Agents",
-    "title": "Agent limits and context settings",
+    "title": "Limits & watchers settings",
     "file": "topics/settings-Agents.md",
     "screenIds": [],
     "settingsSections": [
@@ -618,7 +618,7 @@
   },
   {
     "id": "settings-Instructions",
-    "title": "Role instructions, skills and adoption",
+    "title": "Roles & skills settings",
     "file": "topics/settings-Instructions.md",
     "screenIds": [],
     "settingsSections": [
@@ -661,7 +661,7 @@
   },
   {
     "id": "settings-Knowledge",
-    "title": "Documents and retrieval settings",
+    "title": "Knowledge settings",
     "file": "topics/settings-Knowledge.md",
     "screenIds": [],
     "settingsSections": [
@@ -676,7 +676,7 @@
   },
   {
     "id": "settings-Notifications",
-    "title": "Notifications and power settings",
+    "title": "General settings: updates, notifications and power",
     "file": "topics/settings-Notifications.md",
     "screenIds": [],
     "settingsSections": [
@@ -691,7 +691,7 @@
   },
   {
     "id": "settings-Storage",
-    "title": "Storage, quotas, logs, and import settings",
+    "title": "Storage & backup settings",
     "file": "topics/settings-Storage.md",
     "screenIds": [],
     "settingsSections": [
@@ -720,6 +720,32 @@
     ],
     "relatedCapabilityIds": [
       "router.connections",
+      "router.configure"
+    ]
+  },
+  {
+    "id": "settings-models",
+    "title": "Models settings",
+    "file": "topics/settings-models.md",
+    "screenIds": [],
+    "settingsSections": [
+      "settings-models"
+    ],
+    "relatedCapabilityIds": [
+      "router.catalog",
+      "router.configure"
+    ]
+  },
+  {
+    "id": "settings-embeddings",
+    "title": "Embeddings & decisions settings",
+    "file": "topics/settings-embeddings.md",
+    "screenIds": [],
+    "settingsSections": [
+      "settings-embeddings"
+    ],
+    "relatedCapabilityIds": [
+      "router.embedding_spaces",
       "router.configure",
       "router.decision_models",
       "router.decide"
@@ -812,7 +838,9 @@
     "id": "evaluations",
     "title": "Recorded evaluations and verification limits",
     "file": "topics/evaluations.md",
-    "screenIds": ["evals"],
+    "screenIds": [
+      "evals"
+    ],
     "settingsSections": [],
     "relatedCapabilityIds": [
       "evals.grade",
