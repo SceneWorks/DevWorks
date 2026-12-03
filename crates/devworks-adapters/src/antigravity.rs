@@ -38,6 +38,7 @@ pub enum RuntimeFault {
     StopUnverified { cause: Option<Box<RuntimeFault>> },
     RequestIdUnavailable,
     StaleScope,
+    DecisionWithdrawn,
     InvalidInput,
     Busy,
     UnsupportedCapability,
@@ -57,6 +58,7 @@ impl RuntimeFault {
             Self::StaleScope => {
                 "The session's project, worktree, account or activation binding is no longer current."
             }
+            Self::DecisionWithdrawn => "Antigravity no longer holds this permission request.",
             Self::InvalidInput => "The selected operation is invalid for this Antigravity session.",
             Self::Busy => "Wait for the current Antigravity operation to settle.",
             Self::UnsupportedCapability => {
@@ -161,7 +163,6 @@ pub struct AntigravitySession {
     state: watch::Receiver<SessionInfo>,
     completion: watch::Receiver<Option<Result<(), RuntimeFault>>>,
     retained: Option<RetainedSession>,
-    exact_steering: bool,
 }
 
 impl AntigravitySession {
@@ -323,10 +324,6 @@ impl AntigravitySession {
                 state,
                 completion,
                 retained,
-                // The qualified Google ACP build's overlapping prompt has no expected turn
-                // identifier. It can become a new paid turn. Only our controlled protocol
-                // fixture has established exact semantics for this command.
-                exact_steering: !live_vendor,
             })
         }
     }
@@ -378,14 +375,10 @@ impl AntigravitySession {
     pub async fn prompt(&self, blocks: Vec<Value>) -> Result<TurnResult, RuntimeFault> {
         self.command(|r| Command::Prompt(blocks, false, r)).await
     }
-    pub fn supports_turn_bound_steering(&self) -> bool {
-        self.exact_steering
-    }
 
+    /// Submit a user-authorized supplemental prompt to the same ACP session. The
+    /// runtime may start a follow-up turn if the original just completed.
     pub async fn steer(&self, blocks: Vec<Value>) -> Result<TurnResult, RuntimeFault> {
-        if !self.supports_turn_bound_steering() {
-            return Err(RuntimeFault::UnsupportedCapability);
-        }
         self.command(|r| Command::Prompt(blocks, true, r)).await
     }
     pub async fn set_option(&self, id: String, value: Value) -> Result<(), RuntimeFault> {

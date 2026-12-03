@@ -30,7 +30,7 @@ pub(super) enum Command {
 
 enum Pending {
     Prompt(Reply<TurnResult>),
-    Steer(Reply<TurnResult>, Option<Instant>),
+    Steer(Reply<TurnResult>),
     Configure(Reply<()>, Instant),
     Mode(String, Reply<()>, Instant),
 }
@@ -151,7 +151,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
         // Fail pending futures with an explicit effect outcome before dropping
         // their senders. No prompt or decision is automatically replayed.
         let mut cause = operation.err();
-        if self.turn.is_some() || self.calls.values().any(|c| matches!(c, Pending::Steer(..))) {
+        if self.turn.is_some() {
             cause = Some(match cause {
                 None | Some(RuntimeFault::TurnUnresolved) => RuntimeFault::TurnUnresolved,
                 Some(fault) => RuntimeFault::TurnInterrupted {
@@ -169,7 +169,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
             .unwrap_or(RuntimeFault::Disconnected);
         for (_, call) in self.calls {
             match call {
-                Pending::Prompt(reply) | Pending::Steer(reply, _) => {
+                Pending::Prompt(reply) | Pending::Steer(reply) => {
                     let _ = reply.send(Err(fault.clone()));
                 }
                 Pending::Configure(reply, _) | Pending::Mode(_, reply, _) => {
@@ -208,21 +208,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
         Ok(())
     }
 
-    fn original_prompt_abandoned(&self) -> bool {
-        self.turn
-            .as_ref()
-            .and_then(|id| self.calls.get(id))
-            .is_some_and(|call| matches!(call, Pending::Prompt(reply) if reply.is_closed()))
+    fn prompt_abandoned(&self) -> bool {
+        self.calls.values().any(|call| {
+            matches!(call, Pending::Prompt(reply) | Pending::Steer(reply) if reply.is_closed())
+        })
     }
 
     async fn check_deadlines(&mut self) -> Result<(), RuntimeFault> {
-        if self.cancelling.is_none() && self.original_prompt_abandoned() {
+        if self.cancelling.is_none() && self.prompt_abandoned() {
             self.cancel_turn().await?;
         }
         let now = Instant::now();
         let expired_request = self.calls.values().any(|call| {
             matches!(call,
-            Pending::Configure(_,deadline) | Pending::Mode(_,_,deadline) | Pending::Steer(_, Some(deadline)) if *deadline <= now)
+            Pending::Configure(_,deadline) | Pending::Mode(_,_,deadline) if *deadline <= now)
         });
         if self.cancelling.is_some_and(|deadline| deadline <= now) || expired_request {
             Err(RuntimeFault::Deadline)
@@ -284,9 +283,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     let _ = reply.send(Err(RuntimeFault::PersonalAccountUnverified));
                     return Ok(());
                 }
-                let awaiting_steer = self.calls.values().any(|c| matches!(c, Pending::Steer(..)));
+                let awaiting_steer = self.calls.values().any(|c| matches!(c, Pending::Steer(_)));
                 let ok = self.cancelling.is_none()
-                    && (steer || !awaiting_steer)
+                    && !awaiting_steer
                     && self.turn.is_some() == steer
                     && self.calls.len() < 16
                     && valid_prompt(&content, &self.info.borrow().capabilities);
@@ -374,7 +373,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     }
                 };
                 if steer {
-                    self.calls.insert(id, Pending::Steer(reply, None));
+                    self.calls.insert(id, Pending::Steer(reply));
                 } else {
                     self.turn = Some(id.clone());
                     self.calls.insert(id, Pending::Prompt(reply));
@@ -437,12 +436,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 self.cancel_turn().await?;
             }
             Command::Decide(ticket, answer, reject, reply) => {
-                if self.original_prompt_abandoned() {
+                if self.prompt_abandoned() {
                     let _ = reply.send(Err(RuntimeFault::StaleScope));
                     return self.cancel_turn().await;
                 }
                 let Some(decision) = self.decisions.get(&ticket) else {
-                    let _ = reply.send(Err(RuntimeFault::StaleScope));
+                    let _ = reply.send(Err(RuntimeFault::DecisionWithdrawn));
                     return Ok(());
                 };
                 let result = match &answer {
@@ -479,7 +478,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     return Err(RuntimeFault::StaleScope);
                 }
                 // The human receipt check may have raced abandonment on another executor.
-                if self.original_prompt_abandoned() {
+                if self.prompt_abandoned() {
                     let _ = reply.send(Err(RuntimeFault::StaleScope));
                     return self.cancel_turn().await;
                 }
@@ -494,9 +493,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
     async fn cancel_turn(&mut self) -> Result<(), RuntimeFault> {
         if self.cancelling.is_none() {
             self.cancelling = Some(Instant::now() + Duration::from_secs(5));
-            self.wire.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session_id()}})).await?;
+            self.send_cancel().await?;
         }
         self.cancel_decisions().await
+    }
+
+    async fn send_cancel(&mut self) -> Result<(), RuntimeFault> {
+        self.wire
+            .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session_id()}}))
+            .await
     }
 
     async fn cancel_decisions(&mut self) -> Result<(), RuntimeFault> {
@@ -630,7 +635,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                     })
                 }));
             }
-            Pending::Prompt(reply) | Pending::Steer(reply, _) => {
+            Pending::Prompt(reply) | Pending::Steer(reply) => {
                 let outcome = result.and_then(|v| {
                     Ok(TurnResult {
                         stop: TurnStop::parse(&v)?,
@@ -647,18 +652,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Driver<R, W> {
                 let cancelled = outcome
                     .as_ref()
                     .is_ok_and(|r| r.stop == TurnStop::Cancelled);
-                let _ = reply.send(outcome);
-                // Only the original prompt confirms cancellation and closes the
-                // turn. A steering response may arrive before or after it.
-                if self.turn.as_deref() == Some(&id) {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    for pending in self.calls.values_mut() {
-                        if let Pending::Steer(_, ack) = pending {
-                            *ack = Some(deadline);
-                        }
-                    }
+                // A supplemental prompt can be a new turn in the same session
+                // if it reached Antigravity after the original completed.
+                let active = self.turn.as_deref() == Some(&id);
+                if active {
                     self.cancel_decisions().await?;
-                    self.turn = None;
+                    self.turn = self.calls.iter().find_map(|(id, call)| {
+                        matches!(call, Pending::Steer(_)).then(|| id.clone())
+                    });
+                    if self.turn.is_some() && self.cancelling.is_some() {
+                        // Cover a follow-up that became active after the first cancel.
+                        // Keep the original cancellation deadline.
+                        self.send_cancel().await?;
+                    }
+                }
+                let _ = reply.send(outcome);
+                if active && self.turn.is_none() {
                     self.cancelling = None;
                     for waiter in self.cancel_waiters.drain(..) {
                         let _ = waiter.send(if cancelled {
@@ -1005,7 +1014,12 @@ mod tests {
             panic!("missing permission")
         };
         for (ticket, receipt, option, expected) in [
-            ("expired", "human", "a", Err(RuntimeFault::StaleScope)),
+            (
+                "expired",
+                "human",
+                "a",
+                Err(RuntimeFault::DecisionWithdrawn),
+            ),
             (&p.ticket, "unknown", "a", Err(RuntimeFault::StaleScope)),
             (
                 &p.ticket,
@@ -1014,7 +1028,12 @@ mod tests {
                 Err(RuntimeFault::InvalidInput),
             ),
             (&p.ticket, "human", "a", Ok(())),
-            (&p.ticket, "human", "a", Err(RuntimeFault::StaleScope)),
+            (
+                &p.ticket,
+                "human",
+                "a",
+                Err(RuntimeFault::DecisionWithdrawn),
+            ),
         ] {
             let (tx, rx) = oneshot::channel();
             d.command(Command::Decide(
@@ -1091,6 +1110,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steering_preserves_stream_and_assigns_permissions_to_the_remaining_prompt() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for original_first in [false, true] {
+                let (client, server) = tokio::io::duplex(8192);
+                let (cr, cw) = tokio::io::split(client);
+                let (sr, _sw) = tokio::io::split(server);
+                let mut lines = BufReader::new(sr).lines();
+                let (events, mut feed) = mpsc::channel(8);
+                let (info, _) = watch::channel(personal_session());
+                let mut d = Driver::new(
+                    Wire::new(cr, cw),
+                    info,
+                    events,
+                    Arc::new(Authority),
+                    "generation".into(),
+                    None,
+                );
+                let (prompt_tx, prompt_rx) = oneshot::channel();
+                d.command(Command::Prompt(
+                    vec![json!({"type":"text","text":"original"})],
+                    false,
+                    prompt_tx,
+                ))
+                .await
+                .unwrap();
+                let prompt: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let permission_frame = |id| {
+                    json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{
+                        "sessionId":"s","toolCall":{"toolCallId":"edit-1"},
+                        "options":[{"kind":"allow_once","optionId":"a","name":"Allow"}]
+                    }})
+                };
+                d.frame(permission_frame("first-permission")).await.unwrap();
+                let Some(SessionEvent::Decision(first_permission)) = feed.recv().await else {
+                    panic!("missing original permission");
+                };
+                assert_eq!(first_permission.turn_id, prompt["id"]);
+                let (steer_tx, steer_rx) = oneshot::channel();
+                d.command(Command::Prompt(
+                    vec![json!({"type":"text","text":"steer"})],
+                    true,
+                    steer_tx,
+                ))
+                .await
+                .unwrap();
+                let steer: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(steer["params"]["sessionId"], prompt["params"]["sessionId"]);
+                let (duplicate, mut duplicate_result) = oneshot::channel();
+                d.command(Command::Prompt(
+                    vec![json!({"type":"text","text":"another steering request"})],
+                    true,
+                    duplicate,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(duplicate_result.try_recv().unwrap(), Err(RuntimeFault::InvalidInput));
+
+                let (first, second) = if original_first {
+                    (&prompt, &steer)
+                } else {
+                    (&steer, &prompt)
+                };
+                let end = |req: &Value| json!({"jsonrpc":"2.0","id":req["id"],"result":{"stopReason":"end_turn"}});
+                d.frame(end(first)).await.unwrap();
+                assert_eq!(d.turn.as_deref(), second["id"].as_str());
+                if original_first {
+                    let denied: Value = serde_json::from_str(
+                        &lines.next_line().await.unwrap().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(denied["id"], "first-permission");
+                    assert_eq!(denied["result"]["outcome"]["outcome"], "cancelled");
+                    assert!(matches!(feed.recv().await, Some(SessionEvent::DecisionCancelled(ticket))
+                        if ticket == first_permission.ticket));
+                    let (grant_tx, grant_rx) = oneshot::channel();
+                    d.command(Command::Decide(
+                        first_permission.ticket,
+                        Some((Id::new("human").unwrap(), HumanAnswer::Permission { option_id: "a".into() })),
+                        false,
+                        grant_tx,
+                    ))
+                    .await
+                    .unwrap();
+                    assert_eq!(grant_rx.await.unwrap(), Err(RuntimeFault::DecisionWithdrawn));
+                } else {
+                    assert_eq!(d.decisions.len(), 1, "original permission stays live");
+                }
+                d.frame(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"remaining text"}}
+                }})).await.unwrap();
+                assert!(matches!(feed.recv().await, Some(SessionEvent::Update(v)) if v["content"]["text"] == "remaining text"));
+                d.frame(permission_frame("second-permission")).await.unwrap();
+                let Some(SessionEvent::Decision(second_permission)) = feed.recv().await else {
+                    panic!("missing remaining permission");
+                };
+                assert_eq!(second_permission.turn_id, second["id"]);
+                d.frame(end(second)).await.unwrap();
+                assert!(d.turn.is_none());
+                assert!(d.decisions.is_empty());
+                assert_eq!(prompt_rx.await.unwrap().unwrap().stop, TurnStop::EndTurn);
+                assert_eq!(steer_rx.await.unwrap().unwrap().stop, TurnStop::EndTurn);
+            }
+        })
+        .await
+        .expect("both response orders must settle");
+    }
+
+    #[tokio::test]
     async fn cancellation_settles_unanswered_forms_and_requires_prompt_acknowledgement() {
         let (client, server) = tokio::io::duplex(8192);
         let (cr, cw) = tokio::io::split(client);
@@ -1158,13 +1287,25 @@ mod tests {
         d.frame(json!({"jsonrpc":"2.0","id":sent["id"],"result":{"stopReason":"cancelled"}}))
             .await
             .unwrap();
+        assert_eq!(d.turn.as_deref(), steer["id"].as_str());
+        assert!(ack.try_recv().is_err(), "one response cannot confirm Stop");
+        let notification: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(notification["method"], "session/cancel");
+        d.frame(json!({"jsonrpc":"2.0","id":"late","method":"session/request_permission","params":{
+            "sessionId":"s","toolCall":{"toolCallId":"edit-1"},"options":[{"kind":"allow_once","optionId":"a","name":"Allow"}]
+        }})).await.unwrap();
+        let late: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(late["id"], "late");
+        assert_eq!(late["result"]["outcome"]["outcome"], "cancelled");
+        assert!(feed.try_recv().is_err());
+        d.frame(json!({"jsonrpc":"2.0","id":steer["id"],"result":{"stopReason":"cancelled"}}))
+            .await
+            .unwrap();
         assert_eq!(ack.await.unwrap(), Ok(()));
         assert!(d.turn.is_none());
         assert!(d.decisions.is_empty());
-        d.frame(json!({"jsonrpc":"2.0","id":steer["id"],"result":{"stopReason":"end_turn"}}))
-            .await
-            .unwrap();
-        assert_eq!(steer_rx.await.unwrap().unwrap().stop, TurnStop::EndTurn);
+        assert_eq!(steer_rx.await.unwrap().unwrap().stop, TurnStop::Cancelled);
         assert_eq!(turn.await.unwrap().unwrap().stop, TurnStop::Cancelled);
     }
 }
