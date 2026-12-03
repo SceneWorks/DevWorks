@@ -55,6 +55,7 @@ DEVWORKS_LIVE_ANTIGRAVITY=1 cargo test --locked -p devworks-desktop \
 | --- | --- |
 | Chat approval | Antigravity streamed a reply after the approved edit. The next turn used the same native process and required a distinct approval. DevWorks made zero native model inference requests for the conversation. |
 | Chat denial and Stop | Neither case created its file. Stop reaped the process and rejected a late approval. |
+| Chat steering | The user sent one instruction after Gemini began streaming. Gemini included the requested marker, and DevWorks saved the instruction once in the active chat. Send now stayed unavailable during each pending approval in the approval, denial and Stop cases. |
 | Auto approval | The coordinator assigned the issue through `agents.delegate`. Antigravity wrote the marker in the separate child checkout. The coordinator acknowledged one handoff and completed on its existing route. |
 | Auto denial and Stop | Denial left no file and gave the coordinator one failed child result. Stop revoked the pending approval, prevented the file write, reaped the process, and rejected a late approval. |
 
