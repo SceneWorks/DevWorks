@@ -1145,9 +1145,6 @@ fn the_view_model_round_trips_through_the_gateway() {
         1,
         &entries,
     );
-    view.set_query("base DIRECTORY");
-    let visible: Vec<&str> = view.visible().iter().map(|i| i.descriptor.key).collect();
-    assert_eq!(visible, ["repositories.baseDirectory"]);
     let item = view.item("repositories.baseDirectory").unwrap();
     assert_eq!(item.status, Status::Default);
     assert!(

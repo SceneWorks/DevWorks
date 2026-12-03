@@ -29,13 +29,15 @@ pub enum SettingsSlot {
     /// Transient native credential intake; no raw value is serialized with this slot.
     SettingsSecret(String),
     SettingsExplain(String),
-    /// A page fetch from Settings > Agent tools.
+    /// A page fetch from Settings > Tools & web.
     WebFetch,
-    /// A search from Settings > Agent tools.
+    /// A search from Settings > Tools & web.
     WebSearch,
     /// The recent web activity record.
     WebActivity,
     McpServers(String, Option<String>),
+    /// A page of the MCP servers search looks through (project, load generation).
+    McpSearch(Option<String>, u64),
     McpOperation(String),
     McpCapabilities(String, String, Option<String>),
     /// A resource or prompt read from Settings (scope key, server ID).
@@ -45,6 +47,8 @@ pub enum SettingsSlot {
     McpRelease,
     IncomingMcpLoad,
     IncomingMcpSave,
+    /// The incoming MCP listener, saved from the bar.
+    IncomingMcpListener,
     IncomingMcpCredential,
     /// A page of `router.connections` for Settings → Provider connections (load generation).
     Connections(u64),

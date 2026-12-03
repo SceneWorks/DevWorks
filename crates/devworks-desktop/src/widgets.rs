@@ -74,7 +74,10 @@ pub fn chip(ui: &mut Ui, text: impl Into<String>, tone: Tone) -> egui::Response 
 
 /// A quieter secondary action.
 pub fn secondary_button(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(theme::MUTED)))
+    ui.add(secondary(text))
+}
+fn secondary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(theme::MUTED))
 }
 
 /// A designed non-success state. Every variant says what is missing and why; none renders a
@@ -273,6 +276,250 @@ pub fn divider(ui: &mut Ui) {
     ui.add_space(1.0);
 }
 
+/// The title of a part of a page, with an optional line under it.
+pub fn section_title(ui: &mut Ui, title: &str, note: &str) {
+    let r = ui.label(RichText::new(title).size(15.0).color(theme::TEXT));
+    show_if_wanted(&r, title);
+    if !note.is_empty() {
+        caption(ui, note);
+    }
+}
+
+/// The least width a [`Row`] gives its title beside the controls.
+const TITLE_ROOM: f32 = 150.0;
+
+/// The bordered surface [`Row`]s stand in. Returns what `rows` returns.
+pub fn row_group<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::BG)
+        .stroke(theme::soft_line())
+        .corner_radius(theme::radius())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            rows(ui)
+        })
+        .inner
+}
+
+/// One thing in a [`row_group`]: its title and a line under it, with `controls` on the right (or
+/// below, where there is no room) and
+/// `details` below while `open` is true. `None` is a row without details. The arrow flips `open`
+/// and is named for `title`; a row whose details must stay visible passes `pinned`.
+#[derive(Clone, Copy, Default)]
+pub struct Row<'a> {
+    /// What [`want`] knows it by, when that is not its title.
+    pub id: &'a str,
+    pub title: &'a str,
+    pub caption: &'a str,
+    /// Draws a divider above the row (every row but the first).
+    pub divided: bool,
+    pub pinned: bool,
+    /// What is wrong with it, under the caption whether or not the details are open.
+    pub alert: Option<(&'a str, Tone)>,
+}
+impl Row<'_> {
+    /// `st` is what both `controls` and `details` work on.
+    pub fn show<S>(
+        self,
+        ui: &mut Ui,
+        open: Option<&mut bool>,
+        st: &mut S,
+        controls: impl FnOnce(&mut Ui, &mut S),
+        details: impl FnOnce(&mut Ui, &mut S),
+    ) {
+        if self.divided {
+            divider(ui);
+        }
+        let shown = open.as_deref().copied().unwrap_or(false) || self.pinned;
+        let row = egui::Frame::new()
+            .inner_margin(theme::margin(14, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                // Controls that would leave the title too little room go below it. What counts is
+                // the width they take beside it, which is known from when they were last there;
+                // below it, a field can be narrower, so only a change of that width counts.
+                let id = ui.make_persistent_id(("row-controls", self.title));
+                let (mut wide, below): (f32, Option<f32>) =
+                    ui.data(|d| d.get_temp(id)).unwrap_or_default();
+                let arrow = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+                let room = ui.available_width() - arrow - TITLE_ROOM;
+                let beside = wide <= room;
+                let mut controls = Some(controls);
+                let mut draw = |ui: &mut Ui, st: &mut S| {
+                    let Some(controls) = controls.take() else {
+                        return 0.0;
+                    };
+                    let before = ui.min_rect().width();
+                    controls(ui, st);
+                    ui.min_rect().width() - before
+                };
+                let (_, drawn) = egui::Sides::new().shrink_left().wrap().show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new(self.title).color(theme::TEXT));
+                            if !self.caption.is_empty() {
+                                caption(ui, self.caption);
+                            }
+                            if let Some((text, tone)) = self.alert {
+                                ui.label(RichText::new(text).small().color(tone.colors().0));
+                            }
+                        });
+                    },
+                    |ui| {
+                        if let Some(open) = open
+                            && disclosure(ui, shown, !self.pinned, self.title).clicked()
+                        {
+                            *open = !shown;
+                        }
+                        if beside { draw(ui, st) } else { 0.0 }
+                    },
+                );
+                let below = if beside {
+                    wide = drawn;
+                    None
+                } else {
+                    let drawn = ui.horizontal_wrapped(|ui| draw(ui, st)).inner;
+                    wide += drawn - below.unwrap_or(drawn);
+                    Some(drawn)
+                };
+                ui.data_mut(|d| d.insert_temp(id, (wide, below)));
+                if (wide <= room) != beside {
+                    ui.ctx()
+                        .request_discard("a settings row moved its controls");
+                }
+                if shown {
+                    ui.add_space(2.0);
+                    details(ui, st);
+                }
+            });
+        let id = if self.id.is_empty() {
+            self.title
+        } else {
+            self.id
+        };
+        show_if_wanted(&row.response, id);
+    }
+}
+
+impl Row<'_> {
+    /// A row with one button, named `name` for screen readers.
+    pub fn show_button(self, ui: &mut Ui, text: &str, name: &str, on: impl FnOnce()) {
+        let mut clicked = false;
+        let controls = |ui: &mut Ui, clicked: &mut bool| {
+            *clicked = named_button(ui, true, text, name);
+        };
+        self.show(ui, None, &mut clicked, controls, |_, _| {});
+        if clicked {
+            on();
+        }
+    }
+}
+
+/// Gives a widget its accessible name.
+pub fn named(r: egui::Response, role: egui::Role, name: impl Into<String>) -> egui::Response {
+    let (enabled, name) = (r.enabled(), name.into());
+    r.widget_info(|| egui::WidgetInfo::labeled(role, enabled, name.clone()));
+    r
+}
+
+/// An on/off switch named for what it switches. Returns whether it was changed.
+pub fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
+    let r = ui.checkbox(on, if *on { "On" } else { "Off" });
+    let (enabled, on) = (r.enabled(), *on);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
+    r.changed()
+}
+
+/// A secondary button with a name that says more than its text. Returns whether it was clicked.
+pub fn named_button(ui: &mut Ui, enabled: bool, text: &str, name: &str) -> bool {
+    // Added to `ui` itself, so a wrapped row can put it on its next line.
+    let b = ui.add_enabled(enabled, secondary(text));
+    named(b, egui::Role::Button, name).clicked()
+}
+
+/// Widgets that read from left to right on either side of a [`Row`], in at most `width`.
+pub fn together<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = egui::vec2(
+        width.min(ui.available_width()),
+        ui.spacing().interact_size.y,
+    );
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, add).inner
+}
+
+/// While `id` is wanted, the row or section with it (or with it as its title) scrolls into view
+/// when it is drawn.
+pub fn want(ctx: &egui::Context, id: &str) {
+    ctx.data_mut(|d| d.insert_temp(wanted_id(), id.to_owned()));
+}
+/// Stops wanting it. Answers whether it was not drawn.
+pub fn unwant(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<String>(wanted_id()))
+        .is_some()
+}
+pub fn is_wanted(ctx: &egui::Context, id: &str) -> bool {
+    let wanted: Option<String> = ctx.data(|d| d.get_temp(wanted_id()));
+    wanted.as_deref() == Some(id)
+}
+/// Scrolls a drawn thing into view when it is the one wanted.
+pub fn show_if_wanted(r: &egui::Response, id: &str) {
+    if is_wanted(&r.ctx, id) {
+        r.scroll_to_me(Some(egui::Align::Center));
+        unwant(&r.ctx);
+    }
+}
+fn wanted_id() -> egui::Id {
+    egui::Id::unique("wanted-row")
+}
+
+/// Facts about one thing: each name with its value beside it.
+pub fn facts<N: Into<String>>(ui: &mut Ui, facts: impl IntoIterator<Item = (N, String)>) {
+    egui::Grid::new("facts")
+        .num_columns(2)
+        .min_row_height(0.0)
+        .spacing([18.0, 4.0])
+        .show(ui, |ui| {
+            for (name, value) in facts {
+                caption(ui, name);
+                ui.add(egui::Label::new(RichText::new(value).small()).wrap());
+                ui.end_row();
+            }
+        });
+}
+
+/// The arrow that shows or hides the details of `title`.
+pub fn disclosure(ui: &mut Ui, open: bool, enabled: bool, title: &str) -> egui::Response {
+    let size = egui::Vec2::splat(ui.spacing().interact_size.y);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let name = format!("Details of {title}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |n| n.set_expanded(open));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            theme::radius(),
+            Stroke::new(1.5, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon = response.clone().with_new_rect(egui::Rect::from_center_size(
+        rect.center(),
+        egui::Vec2::splat(ui.spacing().icon_width_inner + 4.0),
+    ));
+    egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+    response
+}
+
 /// Subview tabs: selectable buttons in a row, reachable with Tab and named for screen readers.
 pub fn tab_row(ui: &mut Ui, owner: &str, labels: &[&str], selected: &mut usize) {
     ui.horizontal_wrapped(|ui| {
@@ -369,6 +616,18 @@ pub fn with_right_sidebar<S>(
     ui.scope_builder(UiBuilder::new().max_rect(left), |ui| primary(ui, state));
     ui.scope_builder(UiBuilder::new().max_rect(right), |ui| secondary(ui, state));
     ui.allocate_rect(full, Sense::hover());
+}
+
+/// `272000` as `272,000`.
+pub(crate) fn grouped(digits: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A muted caption.

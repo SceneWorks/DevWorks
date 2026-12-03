@@ -90,12 +90,13 @@ fn sources_discovery_indexing_and_status_through_the_shared_commands() {
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
     settle(&mut h);
     // Settings › General shows the indexing sources; a new exclusion is saved as a revision.
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     settle(&mut h);
     step_until(&mut h, "the sources form", |s| {
         s.projects.indexing.sources.is_some()
     });
-    assert!(has_text(&h, "Repository indexing sources"));
+    assert!(has_text(&h, "Every language · ") && has_text(&h, "files up to 512 KiB"));
+    click(&mut h, Role::Button, "Edit indexing sources");
     let revision = h
         .state()
         .projects
@@ -103,22 +104,25 @@ fn sources_discovery_indexing_and_status_through_the_shared_commands() {
         .sources
         .as_ref()
         .unwrap()
-        .revision;
+        .revision()
+        .parse::<i64>()
+        .unwrap();
     h.state_mut()
         .projects
         .indexing
         .sources
         .as_mut()
         .unwrap()
+        .draft
         .excludes
         .push_str("\n**/generated/**");
-    click(&mut h, Role::Button, "Save indexing sources");
+    click(&mut h, Role::Button, "Save changes");
     step_until(&mut h, "the saved revision", |s| {
         s.projects
             .indexing
             .sources
             .as_ref()
-            .is_some_and(|f| f.revision == revision + 1)
+            .is_some_and(|f| f.revision() == (revision + 1).to_string())
     });
     // Discovery registers the checkout.
     click(&mut h, Role::Button, "Discover repositories");

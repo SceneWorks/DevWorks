@@ -1,6 +1,8 @@
 # MCP servers: connect outside tools
 
-An MCP server gives DevWorks extra tools, resources and prompts. DevWorks is the client. Use the outgoing MCP section to manage those connections. Use **Incoming MCP clients** in Agent tools to control which programs can request DevWorks data.
+An MCP server gives DevWorks extra tools, resources and prompts. DevWorks is the client. The **MCP & add-ons** page of Settings covers both directions. **Servers agents can use** lists the servers DevWorks connects to, for the workspace or the project you choose there. **Apps that connect to DevWorks** controls which programs can request DevWorks data. **Add-ons** opens the add-on library and holds the add-on sources and connections; see [Add-ons](help:addons).
+
+Select **Add** beside **Add a server** to configure one. Open the arrow on a server to connect it, discover what it offers, choose its tools, edit it, turn it off or remove it.
 
 ## Set up a server
 
@@ -29,15 +31,15 @@ If this build has no MCP client runtime running, connect and discover are refuse
 
 ## Scope and projects
 
-A workspace server is available to every project. A project server is available to that project only. An archived project's servers cannot be changed. When a project is purged, its servers go with it. See [Agent tools](help:settings-Tools), [Permissions](help:permissions), [Diagnostics](help:diagnostics) and [Add-ons](help:addons).
+A workspace server is available to every project. A project server is available to that project only. An archived project's servers cannot be changed. When a project is purged, its servers go with it. See [Tools & web](help:settings-Tools), [Permissions](help:permissions), [Diagnostics](help:diagnostics) and [Add-ons](help:addons).
 
 
 ## Manage incoming MCP clients
 
-Register each client separately. A new registration is disabled and has no grants. Edit its access to choose the exact projects, repositories and worktrees it may use. Select read operations and command operations separately. Choose only the commands you intend the client to run. DevWorks still applies the operation's revisions, approvals and other access checks.
+Turn on **Allow incoming connections**, and then **Local stdio bridge** or **Loopback HTTP** with a port. Save with **Save changes** in the bar below the page. Register each client separately with **Register an app**. A new registration is disabled and has no grants. Edit its access to choose the exact projects, repositories and worktrees it may use. Select read operations and command operations separately. Choose only the commands you intend the client to run. DevWorks still applies the operation's revisions, approvals and other access checks.
 
 Document sharing and moving use the decisions of the two project coordinators. Incoming MCP grants do not authorize a client to make those decisions.
 
 Use **Copy pairing credential** to place the enabled client's credential on the clipboard. Store it in your MCP client's protected credential configuration. A pairing credential expires 90 days after provisioning. Use **Rotate credential** to replace it, or **Revoke client** to close its access. Rotation invalidates the previous credential as soon as the change commits.
 
-**Copy setup** includes placeholders for credentials. Use the protocol versions and endpoint reported by Settings to determine what the current build supports. The HTTP profile uses manual local pairing and listens only on a loopback address when available. An OAuth-only client needs the local stdio bridge. If Settings reports that a binding is unavailable, it cannot accept connections. After a workspace restore, enable incoming MCP again and approve and pair each client in the restored workspace.
+**Copy setup** includes placeholders for credentials. Use the protocol versions and endpoint reported by Settings to determine what the current build supports. The HTTP profile uses manual local pairing and listens only on a loopback address when available. An OAuth-only client needs the local stdio bridge. If Settings reports that a binding is unavailable, it cannot accept connections. After a workspace restore, allow incoming connections again and approve and pair each client in the restored workspace.

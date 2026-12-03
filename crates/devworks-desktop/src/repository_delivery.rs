@@ -5,12 +5,14 @@
 //! decides nothing the settings service does not. `delivery.mandatoryReview` is shown as
 //! enforced: no scope, a repository included, can change it.
 use crate::projects_screen::Action;
+use crate::settings_screen::{rows, text};
+use crate::units::Entry;
 use crate::widgets::{self, Tone, ViewState, chip};
 use devworks_core::settings::catalog::{Category, ValueKind};
-use devworks_core::settings::view::{Item, SettingsView, Source, Status};
+use devworks_core::settings::view::{Item, SettingsView, Status};
 use eframe::egui::{self, Ui};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap};
 
 /// One repository's delivery settings, viewed at its repository scope.
 #[derive(Default)]
@@ -21,35 +23,19 @@ pub struct RepositoryDelivery {
     /// Reload after the save settles (drafts are cleared, not kept as a conflict).
     pub after_save: bool,
     pub error: Option<String>,
+    /// What is typed in the number fields.
+    numbers: HashMap<&'static str, Entry>,
 }
 
 /// Delivery state by (project ID, repository ID).
 pub type DeliveryByRepository = BTreeMap<(String, String), RepositoryDelivery>;
 
-/// The layer an effective value comes from, with its revision.
-pub fn source_text(source: &Source) -> String {
-    match source {
-        Source::Workspace { revision } => format!("Workspace (revision {revision})"),
-        Source::Project { revision } => format!("Project (revision {revision})"),
-        Source::Repository { revision } => format!("Repository (revision {revision})"),
-        other => other.label().to_owned(),
-    }
-}
-
-fn shown_text(value: &Value) -> String {
-    match value {
-        Value::Bool(true) => "On".into(),
-        Value::Bool(false) => "Off".into(),
-        other => other.to_string(),
-    }
-}
-
 /// The effective value of one setting and where it comes from, as one line.
 pub fn effective_line(item: &Item) -> String {
     format!(
         "Effective: {} · Source: {}",
-        shown_text(&item.effective),
-        source_text(&item.source)
+        text::value(item.descriptor, &item.effective),
+        text::source(&item.source)
     )
 }
 
@@ -88,15 +74,15 @@ pub(crate) fn section(
     };
     let busy = state.saving || !enabled;
     let keys: Vec<&'static str> = view
-        .visible()
-        .into_iter()
+        .items()
+        .iter()
         .filter(|i| i.descriptor.category == Category::Delivery)
         .map(|i| i.descriptor.key)
         .collect();
     for k in keys {
         let Some(item) = view.item(k) else { continue };
         let (label, line, editable, overridden, kind, shown) = (
-            item.descriptor.label,
+            text::label(item.descriptor),
             effective_line(item),
             item.editable,
             item.status == Status::Overridden,
@@ -126,12 +112,10 @@ pub(crate) fn section(
                     next = json!(on);
                 }
             }
-            ValueKind::Integer { min, max } => {
-                let mut n = shown.as_i64().unwrap_or(min);
-                let r = ui.add(egui::DragValue::new(&mut n).range(min..=max));
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, label));
-                if r.changed() {
-                    next = json!(n);
+            ValueKind::Integer { .. } => {
+                let id = egui::Id::unique(("repository-setting", &key, k));
+                if let Some(typed) = rows::number_editor(ui, id, item, &mut state.numbers) {
+                    next = typed;
                 }
             }
             _ => {}
@@ -139,12 +123,8 @@ pub(crate) fn section(
         if next != shown {
             let _ = view.edit(k, next);
         }
-        let issues: Vec<String> = view
-            .item(k)
-            .map(|i| i.issues.iter().map(|x| x.message.clone()).collect())
-            .unwrap_or_default();
-        for i in issues {
-            chip(ui, i, Tone::Bad);
+        if let Some((text, tone)) = view.item(k).and_then(|i| rows::alert(i, false)) {
+            chip(ui, text, tone);
         }
         let drafted = view.item(k).is_some_and(|i| i.draft.is_some());
         if ui
@@ -161,7 +141,7 @@ pub(crate) fn section(
             }
         }
     }
-    let dirty = !view.dirty_keys().is_empty();
+    let dirty = view.is_dirty() && !view.has_blocking_issues();
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(

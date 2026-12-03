@@ -35,7 +35,7 @@ Credential provisioning belongs to the application lifetime and stores only prot
 
 ### Client setup
 
-Start DevWorks and open Settings → Incoming MCP clients. Enable the desired listener, register the client, and grant its projects, repository views and operations. Use **Copy setup** to get the active path and argument array. For stdio, the harness runs the installed desktop executable with `mcp --data-dir <active data directory>` and supplies the pairing credential as `DEVWORKS_MCP_TOKEN` from its protected secret configuration. Keep the desktop open while the client is connected.
+Start DevWorks and open Settings → MCP & add-ons → Apps that connect to DevWorks. Turn on **Allow incoming connections** and **Local stdio bridge** or **Loopback HTTP**, select **Save changes**, register the app, and grant its projects, repository views and operations. Use **Copy setup** to get the active path and argument array. For stdio, the harness runs the installed desktop executable with `mcp --data-dir <active data directory>` and supplies the pairing credential as `DEVWORKS_MCP_TOKEN` from its protected secret configuration. Keep the desktop open while the client is connected.
 
 For Streamable HTTP, use the loopback `/mcp` URL shown in Settings. Configure the harness to send `Authorization: Bearer <pairing credential>` on every POST. Both protocol profiles use a JSON response on HTTP. Clients that need an independent event stream, or support only OAuth pairing, can use stdio if their client supports that transport.
 

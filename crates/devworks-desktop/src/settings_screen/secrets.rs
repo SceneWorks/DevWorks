@@ -25,12 +25,8 @@ pub(super) fn editor(
     actions: &mut Vec<SettingsAction>,
 ) {
     let d = item.descriptor;
-    ui.label(if item.effective.get("secretRef").is_some() {
-        "A saved credential is configured."
-    } else {
-        "No saved credential configured."
-    });
-    let label = ui.label(format!("Credential for {}", d.label));
+    let name = text::label(d);
+    let label = ui.label(format!("Credential for {name}"));
     let response = ui
         .add(
             egui::TextEdit::singleline(&mut input.0)
@@ -39,13 +35,11 @@ pub(super) fn editor(
         )
         .labelled_by(label.id);
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                !saving && !input.0.trim().is_empty(),
-                egui::Button::new(format!("Save credential for {}", d.label)),
-            )
-            .clicked()
-        {
+        let b = ui.add_enabled(
+            !saving && !input.0.trim().is_empty(),
+            egui::Button::new("Save credential"),
+        );
+        if widgets::named(b, egui::Role::Button, format!("Save credential for {name}")).clicked() {
             actions.push(SettingsAction::StoreSecret {
                 key: d.key.into(),
                 value: Some(Secret::new(std::mem::take(&mut input.0))),
@@ -55,12 +49,16 @@ pub(super) fn editor(
                 state.store(ui.ctx(), response.id);
             }
         }
-        if ui
-            .add_enabled(
-                !saving && item.shown().get("secretRef").is_some(),
-                egui::Button::new(format!("Remove credential for {}", d.label)),
-            )
-            .clicked()
+        let b = ui.add_enabled(
+            !saving && item.shown().get("secretRef").is_some(),
+            egui::Button::new("Remove credential"),
+        );
+        if widgets::named(
+            b,
+            egui::Role::Button,
+            format!("Remove credential for {name}"),
+        )
+        .clicked()
         {
             // A retained settings revision may still own the old handle for rollback.
             drop(Secret::new(std::mem::take(&mut input.0)));

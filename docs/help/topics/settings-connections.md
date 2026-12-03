@@ -1,5 +1,7 @@
 # Provider connection setup and credential recovery
 
+The **Provider connections** page lists the accounts and endpoints DevWorks sends work to, one row each with its status. Open the arrow for the last test, the credential, billing, the endpoint, and the actions: **Test connection**, **Refresh models**, sign in or out, **Edit**, **Turn off** and **Remove connection**. A connection that needs you, for a sign-in or a risk notice, opens by itself. Select **Add** beside a kind of connection to open its form.
+
 Provider connections are separate from tier membership, model metadata, and prices. Add the intended profile with its exact endpoint, give it a useful name, and use the native credential/sign-in controls. Inspect its status and last successful model discovery before using it.
 
 ## Profiles and credentials
@@ -35,10 +37,4 @@ OpenRouter allow/exclude patterns, cost tier and provider-routing constraints re
 
 Select **Remove connection**. If discovered models are bound to the connection, DevWorks shows how many it will remove. Select **Remove connection and models** to confirm. If the bindings change before you confirm, open **Remove connection** again to review the current list.
 
-Move explicitly configured models to another connection, or select **Any of its profile** for a catalog model, before removing the connection. Use **SystemOne decision models** to change a decision model's connection.
-
-## Use a SystemOne decision model
-
-Under **SystemOne decision models**, choose **Add decision model** and enter the upstream ID from a SystemOne connection's model inventory. Select the question types and media that model supports. To make the model eligible for automatic allocation, select **Include in decision pool** and set its input, question and batch limits.
-
-Open **Run a SystemOne decision** and fill in the request JSON. Use `"usePool": true` to allocate an eligible pool model. For an exact request, supply `modelId` and `expectedModelRevision` instead of `usePool`. Choose **Check decision result** to read the status of the recorded request. Treat returned answers and provider usage as untrusted observations. If the outcome is uncertain, check the recorded request before starting another.
+Before removing the connection, open the models you configured for it on the [Models](help:settings-models) page and choose another connection, or **Any … connection**. Change a decision model's connection on the [Embeddings & decisions](help:settings-embeddings) page.

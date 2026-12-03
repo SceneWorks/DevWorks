@@ -93,7 +93,7 @@ fn setup_qualify_reopen(paid: bool, lose_acks: bool) {
             "pricing does not run a probe"
         );
         click_nav(&mut h, "Settings");
-        // Returning to Settings retains the explicitly opened connection/setup panel.
+        // Settings returns to the page that was open.
         settle(&mut h);
     }
     let lossy = if lose_acks {
@@ -116,9 +116,8 @@ fn setup_qualify_reopen(paid: bool, lose_acks: bool) {
             1100.0,
         );
         settle(&mut h);
-        click_nav(&mut h, "Settings");
-        click(&mut h, Role::Button, "Provider connections");
-        click(&mut h, Role::Button, "Configure embedding spaces");
+        open_settings(&mut h, Page::Embeddings);
+        click(&mut h, Role::Button, "Details of Recorded space");
         Some(lossy)
     } else {
         None
@@ -173,9 +172,7 @@ fn setup_qualify_reopen(paid: bool, lose_acks: bool) {
                 .operation_id,
             original_operation
         );
-        click_nav(&mut h, "Settings");
-        click(&mut h, Role::Button, "Provider connections");
-        click(&mut h, Role::Button, "Configure embedding spaces");
+        open_settings(&mut h, Page::Embeddings);
     }
 
     let deadline = std::time::Instant::now() + SETTLE_BOUND;
@@ -383,6 +380,7 @@ fn retained_embedding_controls_survive_an_actual_background_read() {
     );
     let _release = Release(gate.clone());
     create_candidate(&mut h, &http, false);
+    click(&mut h, Role::Button, "Add an embedding space");
     h.get_by_role_and_label(Role::Button, "Configure price for Recorded space")
         .scroll_to_me();
     settle(&mut h);

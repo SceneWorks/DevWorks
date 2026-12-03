@@ -1,5 +1,6 @@
-//! The categorized Settings screen (SET-01/02, SET-07/08, the SET-03..06 surfaces the settings
-//! service supports today) rendered from core's toolkit-independent [`SettingsView`]. Values come
+//! The Settings screen (SET-01/02, SET-07/08, the SET-03..06 surfaces the settings service
+//! supports today): the pages of [`pages`], with their settings rendered from core's
+//! toolkit-independent [`SettingsView`] and the panels other modules draw. Values come
 //! from `settings.read_effective` / `.explain_source`; local checks reuse core validation through
 //! the view; saving submits the view's exact `settings.save_revision` input. Configured values,
 //! drafts, validation and runtime health are kept apart.
@@ -7,6 +8,7 @@ use crate::connections_screen::{ConnectionAction, ConnectionsPanel};
 use crate::mcp_panel::{McpAction, McpPanel};
 use crate::memory::SettingsMemory;
 use crate::theme;
+use crate::units;
 use crate::web_panel::{WebAction, WebPanel, WebSettings};
 use crate::widgets::{self, Tone, ViewState, chip};
 use devworks_core::protocol::records::{
@@ -14,16 +16,21 @@ use devworks_core::protocol::records::{
     SettingEntry,
 };
 use devworks_core::settings::catalog::{
-    Adoption, Category, ValueKind, WEB_FETCH_MAX_REDIRECTS_KEY, WEB_FETCH_PRIVATE_KEY,
-    WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY, WEB_TIMEOUT_KEY,
+    AgentRole, Category, ValueKind, WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY,
 };
-use devworks_core::settings::view::{Health, Item, SettingsView, Source, Status};
+use devworks_core::settings::view::{Health, Item, SettingsView, Status};
 use eframe::egui::{self, RichText, Ui};
+use pages::{Entry, Page, Panel};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod archives;
+pub mod pages;
+mod panels;
 pub(crate) mod retention;
+pub(crate) mod rows;
+mod search;
 mod secrets;
+pub(crate) mod text;
 
 /// The keys whose runtime health is checked: configured directories and keep-awake.
 pub const KEEP_AWAKE: &str = "power.keepAwake";
@@ -44,23 +51,36 @@ pub struct SettingsScreen {
     /// the save's follow-up read arrives were edited meanwhile and stay unsaved.
     pub submitted: BTreeMap<String, Value>,
     pub message: Option<(Tone, String)>,
-    pub category: Option<Category>,
+    /// What became of the other parts of the last save, by name.
+    parts: BTreeMap<String, (Tone, String)>,
+    /// The indexing sources were sent from here: their outcome is still to be told.
+    pub(crate) sources_sent: bool,
+    /// The height the save bar took, kept free below the scrolled page.
+    footer: f32,
+    pub page: Page,
     pub query: String,
+    /// What the current search looks through was asked for.
+    pub(crate) search_read: bool,
+    /// What a result asked to see on its page, until it is drawn.
+    wanted: Option<String>,
+    pub(crate) servers: search::Servers,
     pub(crate) retention: retention::Panel,
     pub(crate) archives: archives::Panel,
     /// Drafts restored from the previous launch, applied once the view loads.
     pub restored: BTreeMap<String, Value>,
     pub explained: BTreeSet<String>,
     pub scrolls: crate::virtual_list::Scrolls,
+    /// The settings whose details are open.
+    open: BTreeSet<&'static str>,
+    /// What is typed in the editors that do not show their value as it is stored, by setting.
     buffers: HashMap<&'static str, String>,
+    numbers: HashMap<&'static str, units::Entry>,
     secret_inputs: HashMap<&'static str, secrets::Input>,
     /// Only the key currently entering the native store; excluded from SettingsMemory.
     pub(crate) secret_intake: Option<String>,
     /// Settings → Provider connections (DW-18).
     pub connections: ConnectionsPanel,
-    /// The provider-connections topic is selected instead of a settings category.
-    pub show_connections: bool,
-    /// The web search and fetch section of Agent tools.
+    /// The web search and fetch section of Tools & web.
     pub web: WebPanel,
     pub mcp: McpPanel,
     pub github_account: Option<GithubAccountState>,
@@ -83,10 +103,31 @@ pub struct SettingsScreen {
     pub(crate) explained_at: BTreeMap<String, Option<i64>>,
 }
 
+/// How far one part of the save is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Saved,
+    Unsaved,
+    /// Sent, without an outcome yet.
+    Running,
+    /// Its outcome is not known until Confirm outcomes finds it.
+    Unconfirmed,
+}
+impl Part {
+    pub fn of<T: crate::edit::Fields>(edit: &crate::edit::Edit<T>) -> Self {
+        match (edit.is_pending(), edit.is_dirty()) {
+            (true, _) if edit.problem().is_some() => Self::Unconfirmed,
+            (true, _) => Self::Running,
+            (false, true) => Self::Unsaved,
+            (false, false) => Self::Saved,
+        }
+    }
+}
+
 /// A section Settings shows that another screen owns: it draws it in the space Settings gives.
 pub enum HostSection<'a> {
-    /// The repository indexing sources, with the repository paths (General).
-    Indexing,
+    /// The repository indexing sources, as rows below others when `divided`.
+    Indexing { divided: bool },
     /// Roles and skills.
     Instructions(&'a mut crate::instructions_screen::InstructionsPanel),
 }
@@ -100,7 +141,9 @@ pub enum SettingsAction {
     ChangeGithub(AccountAction),
     DiscoverGithubRepositories(Option<String>),
     Validate,
+    /// Saves every unsaved change Settings shows.
     Save,
+    DiscardAll,
     /// Native user input only; the worker stages it before preparing the reference-only save.
     StoreSecret {
         key: String,
@@ -109,39 +152,56 @@ pub enum SettingsAction {
     Explain(String),
     ChooseDirectory(String),
     OpenAddOns,
-    /// Scheduled jobs (schedules and their controls, JOB-01).
-    OpenJobs,
     OpenNotifications,
     OpenImports,
     OpenUpdates,
     OpenRetention,
     OpenWorkspaceArchives,
-    /// The provider-connections topic was opened (load connections and the catalog).
+    /// A page showing provider records was opened (load connections and the catalog).
     OpenConnections,
     OpenHelp(String),
     Connection(ConnectionAction),
-    /// A web search, fetch or activity load from the Agent tools section.
+    /// A web search, fetch or activity load from Tools & web.
     Web(WebAction),
     Mcp(McpAction),
     IncomingMcp(crate::mcp_inbound_panel::Action),
 }
 
 impl SettingsScreen {
-    /// Uses the same category IDs the shared settings catalog exposes to Help.
+    /// The local Help topic of the page shown.
     pub fn help_topic(&self) -> &'static str {
-        if self.show_connections {
-            "settings-connections"
-        } else {
-            self.category.map_or("settings", Category::help_id)
+        self.page.help_id()
+    }
+    /// Shows `page`, leaving a search.
+    pub fn show(&mut self, page: Page) {
+        if self.page != page {
+            self.forget_successes();
         }
+        self.wanted = None;
+        self.page = page;
+        self.set_query(String::new());
+    }
+    fn set_query(&mut self, query: String) {
+        self.query = query;
+        // The next search reads everything again.
+        self.search_read &= self.searching();
     }
     pub fn restore(&mut self, m: &SettingsMemory) {
-        self.category = m
-            .category
+        // An earlier version remembered the label of a category.
+        let category = || {
+            let label = m.category.as_deref()?;
+            Category::ALL.into_iter().find(|c| c.label() == label)
+        };
+        self.page = m
+            .page
             .as_deref()
-            .and_then(|l| Category::ALL.into_iter().find(|c| c.label() == l));
+            .and_then(Page::from_id)
+            .or_else(|| category().map(Page::of_category))
+            .unwrap_or_default();
         self.query = m.query.clone();
         self.restored = m.drafts.clone();
+        self.connections.restore_models(&m.models);
+        self.incoming_mcp.listener = m.listener.clone().map(crate::edit::Edit::restored);
         self.retention
             .restore_preview(m.retention_preview.as_deref());
     }
@@ -155,10 +215,18 @@ impl SettingsScreen {
             None => self.restored.clone(),
         };
         SettingsMemory {
-            category: self.category.map(|c| c.label().to_owned()),
+            page: Some(self.page.id().to_owned()),
+            category: None,
             query: self.query.clone(),
             drafts,
             retention_preview: self.retention.preview_id(),
+            models: self.connections.model_memory(),
+            listener: self
+                .incoming_mcp
+                .listener
+                .clone()
+                .filter(crate::edit::Edit::is_unsaved),
+            index_sources: None,
         }
     }
 
@@ -209,11 +277,6 @@ impl SettingsScreen {
             }
             Some(view) => view.refresh(revision, entries),
         }
-        self.buffers.clear();
-        if let Some(view) = &mut self.view {
-            view.set_query(&self.query);
-            view.set_category(self.category);
-        }
     }
 
     pub fn set_health(&mut self, key: &str, health: Health) {
@@ -227,23 +290,24 @@ impl SettingsScreen {
         let Some(view) = &self.view else {
             return Vec::new();
         };
-        view.visible_all()
-            .into_iter()
+        view.items()
+            .iter()
             .filter(|i| i.descriptor.kind == ValueKind::Directory)
             .map(|i| (i.descriptor.key, i.effective.clone()))
             .collect()
     }
 
-    /// The whole screen: categories and search on the left, the selected category on the right.
-    /// `host` draws the sections other screens own, in the same scrolled list: the repository
-    /// indexing sources after the General settings, and Roles and skills.
+    /// The whole screen: search and the page menu on the left, the page on the right. `host`
+    /// draws the sections other screens own, in the same scrolled page.
     pub fn ui(
         &mut self,
         ui: &mut Ui,
         online: Result<(), &str>,
+        sources: Part,
         actions: &mut Vec<SettingsAction>,
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
+        let mut found = self.found();
         let full = ui.available_rect_before_wrap();
         let nav_width = 230.0_f32.min(full.width() * 0.35);
         let gap = 16.0;
@@ -253,53 +317,22 @@ impl SettingsScreen {
             full.max,
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            widgets::secondary_pane(ui, "Settings topics", |ui| self.nav(ui, actions));
-        });
-        if self.show_connections {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-                let mut st = (&mut *self, &mut *actions);
-                widgets::pane(
-                    ui,
-                    widgets::Header {
-                        title: "Provider connections",
-                        summary: "Subscriptions, API keys and compatible endpoints the router \
-                                  uses. Credentials are kept in the OS secret store, never in \
-                                  the workspace.",
-                        tabs: &[],
-                        tab: 0,
-                    },
-                    &mut st,
-                    |ui, st| {
-                        if widgets::secondary_button(ui, "Help for Provider connections").clicked()
-                        {
-                            st.1.push(SettingsAction::OpenHelp(st.0.help_topic().into()));
-                        }
-                    },
-                    |ui, st, _| {
-                        if let Err(reason) = online {
-                            widgets::state_block(
-                                ui,
-                                &ViewState::Offline {
-                                    reason: reason.to_owned(),
-                                },
-                            );
-                            return;
-                        }
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as i64);
-                        let mut out = Vec::new();
-                        st.0.connections.ui(ui, now, &mut out);
-                        st.1.extend(out.into_iter().map(SettingsAction::Connection));
-                    },
-                );
+            widgets::secondary_pane(ui, "Settings pages", |ui| {
+                self.nav(ui, &mut found, actions);
             });
-            ui.allocate_rect(full, egui::Sense::hover());
-            return;
-        }
+        });
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-            let title = self.category.map_or("All settings", Category::label);
-            let summary = "Workspace scope · configured values, effective values and runtime health are shown separately.";
+            let searching = self.searching();
+            let results;
+            let (title, summary) = if searching {
+                results = format!("Results for “{}”", self.query.trim());
+                (
+                    results.as_str(),
+                    "On every page, with your connections, models and MCP servers.",
+                )
+            } else {
+                (self.page.title(), self.page.summary())
+            };
             let mut st = (&mut *self, &mut *actions);
             widgets::pane(
                 ui,
@@ -311,83 +344,87 @@ impl SettingsScreen {
                 },
                 &mut st,
                 |ui, st| {
-                    let label = format!("Help for {}", st.0.category.map_or("All settings", Category::label));
-                    if widgets::secondary_button(ui, &label).clicked() {
-                        st.1.push(SettingsAction::OpenHelp(st.0.help_topic().into()));
-                    }
-                    if widgets::secondary_button(ui, "Add-ons").clicked() {
-                        st.1.push(SettingsAction::OpenAddOns);
-                    }
-                    if widgets::secondary_button(ui, "Scheduled jobs").clicked() {
-                        st.1.push(SettingsAction::OpenJobs);
+                    if searching {
+                        if widgets::secondary_button(ui, "Clear search").clicked() {
+                            st.0.set_query(String::new());
+                        }
+                    } else {
+                        let label = format!("Help for {}", st.0.page.title());
+                        let b = widgets::secondary_button(ui, "Help");
+                        b.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+                        });
+                        if b.clicked() {
+                            st.1.push(SettingsAction::OpenHelp(st.0.help_topic().into()));
+                        }
                     }
                 },
-                |ui, st, _| st.0.body(ui, online, st.1, host),
+                |ui, st, _| st.0.body(ui, online, sources, &found, st.1, host),
             );
         });
         ui.allocate_rect(full, egui::Sense::hover());
     }
 
-    fn nav(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        if ui
-            .selectable_label(self.show_connections, "Provider connections")
-            .clicked()
-            && !self.show_connections
-        {
-            self.show_connections = true;
-            actions.push(SettingsAction::OpenConnections);
-        }
-        ui.add_space(4.0);
+    fn nav(
+        &mut self,
+        ui: &mut Ui,
+        found: &mut BTreeMap<Page, Vec<search::Found>>,
+        actions: &mut Vec<SettingsAction>,
+    ) {
+        let mut query = self.query.clone();
         let r = ui.add(
-            egui::TextEdit::singleline(&mut self.query)
+            egui::TextEdit::singleline(&mut query)
                 .hint_text("Search settings")
                 .desired_width(f32::INFINITY),
         );
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search settings"));
-        if r.changed()
-            && let Some(v) = &mut self.view
-        {
-            v.set_query(&self.query);
+        if r.changed() {
+            self.set_query(query);
+            *found = self.found();
         }
         ui.add_space(6.0);
-        let counts: Vec<(Category, usize)> = self
-            .view
-            .as_ref()
-            .map(SettingsView::categories)
-            .unwrap_or_default();
+        let searching = self.searching();
         let mut pick = None;
-        if ui
-            .selectable_label(
-                !self.show_connections && self.category.is_none(),
-                "All settings",
-            )
-            .clicked()
-        {
-            pick = Some(None);
-        }
-        for c in Category::ALL {
-            let n = counts.iter().find(|(k, _)| *k == c).map(|(_, n)| *n);
-            // A search hides categories with no match; without one every category is listed.
-            if !self.query.trim().is_empty() && n.is_none() && self.view.is_some() {
-                continue;
-            }
-            let text = match n {
-                Some(n) if !self.query.trim().is_empty() => format!("{} · {n}", c.label()),
-                _ => c.label().to_owned(),
-            };
-            if ui
-                .selectable_label(!self.show_connections && self.category == Some(c), text)
-                .clicked()
-            {
-                pick = Some(Some(c));
-            }
-        }
-        if let Some(c) = pick {
-            self.show_connections = false;
-            self.category = c;
-            if let Some(v) = &mut self.view {
-                v.set_category(c);
-            }
+        egui::ScrollArea::vertical()
+            .id_salt("settings-menu")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut group = "";
+                for page in Page::ALL {
+                    let n = found.get(&page).map_or(0, Vec::len);
+                    // A search hides pages with no match; without one every page is listed.
+                    if searching && n == 0 && self.view.is_some() {
+                        continue;
+                    }
+                    if page.group() != group {
+                        group = page.group();
+                        ui.add_space(8.0);
+                        widgets::caption(ui, group);
+                    }
+                    let text = if searching && n > 0 {
+                        format!("{} · {n}", page.title())
+                    } else {
+                        page.title().to_owned()
+                    };
+                    let selected = !searching && self.page == page;
+                    let r = ui.add_sized(
+                        [ui.available_width(), ui.spacing().interact_size.y],
+                        egui::Button::selectable(selected, text).right_text(""),
+                    );
+                    r.widget_info(|| {
+                        let mut name = page.menu_label();
+                        if searching {
+                            name.push_str(&format!(", {n} found"));
+                        }
+                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, name)
+                    });
+                    if r.clicked() {
+                        pick = Some(page);
+                    }
+                }
+            });
+        if let Some(page) = pick {
+            self.open_page(page, actions);
         }
     }
 
@@ -395,6 +432,8 @@ impl SettingsScreen {
         &mut self,
         ui: &mut Ui,
         online: Result<(), &str>,
+        sources: Part,
+        found: &BTreeMap<Page, Vec<search::Found>>,
         actions: &mut Vec<SettingsAction>,
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
@@ -407,302 +446,225 @@ impl SettingsScreen {
             );
             return;
         }
-        if let Some(e) = &self.error {
-            let state = if self.view.is_some() {
-                ViewState::Stale {
-                    what: "settings".into(),
-                }
-            } else {
-                ViewState::Failed {
-                    what: "settings".into(),
-                    error: e.clone(),
-                }
-            };
-            if widgets::state_block(ui, &state) == widgets::StateAction::Retry {
-                actions.push(SettingsAction::Reload);
-            }
-        }
-        if self.view.is_none() {
-            if self.error.is_none() {
-                widgets::state_block(
-                    ui,
-                    &ViewState::Loading {
+        let searching = self.searching();
+        // The pages of provider records do not read the settings, and a search says itself what
+        // it could not read.
+        let provider = self.page.router().is_some() && !searching;
+        if !provider && !searching {
+            if let Some(e) = &self.error {
+                let state = if self.view.is_some() {
+                    ViewState::Stale {
                         what: "settings".into(),
-                    },
-                );
+                    }
+                } else {
+                    ViewState::Failed {
+                        what: "settings".into(),
+                        error: e.clone(),
+                    }
+                };
+                if widgets::state_block(ui, &state) == widgets::StateAction::Retry {
+                    actions.push(SettingsAction::Reload);
+                }
             }
-            return;
+            if self.view.is_none() {
+                if self.error.is_none() {
+                    widgets::state_block(
+                        ui,
+                        &ViewState::Loading {
+                            what: "settings".into(),
+                        },
+                    );
+                }
+                return;
+            }
         }
-        self.scope_row(ui);
-        if let Some((tone, text)) = &self.message {
-            chip(ui, text.clone(), *tone);
+        if provider {
+            let mut out = Vec::new();
+            self.connections.status_ui(ui, &mut out);
+            actions.extend(out.into_iter().map(SettingsAction::Connection));
         }
-        self.conflict(ui);
-        self.save_bar(ui, actions);
         ui.add_space(6.0);
-        let keys: Vec<&'static str> = self
-            .view
-            .as_ref()
-            .map(|v| v.visible().iter().map(|i| i.descriptor.key).collect())
-            .unwrap_or_default();
+        let salt = if searching {
+            "settings-search".to_owned()
+        } else {
+            format!("settings-{}", self.page.id())
+        };
         let mut scrolls = std::mem::take(&mut self.scrolls);
-        let out = scrolls.area("settings-items").show(ui, |ui| {
-            if keys.is_empty() {
-                widgets::state_block(
-                    ui,
-                    &ViewState::Empty {
-                        title: "No settings match".into(),
-                        body: "Try another search or category.".into(),
-                    },
-                );
+        // The bar stands below the page, so nothing moves under the pointer when it appears.
+        let height = (ui.available_height() - self.footer).max(60.0);
+        let area = scrolls.area(&salt).max_height(height);
+        let out = area.show(ui, |ui| {
+            // Leaves the scroll bar a margin of its own.
+            ui.set_max_width(ui.available_width() - 14.0);
+            if searching {
+                self.results_ui(ui, found, actions);
+            } else {
+                if let Some(id) = &self.wanted {
+                    widgets::want(ui.ctx(), id);
+                }
+                self.page_ui(ui, online, actions, host);
+                if self.wanted.is_some() && !widgets::unwant(ui.ctx()) {
+                    self.wanted = None;
+                }
             }
-            if self.category == Some(Category::Instructions) || self.category.is_none() {
+        });
+        scrolls.record(&salt, out.state.clamped_offset().y);
+        self.scrolls = scrolls;
+        let footer = ui.scope(|ui| self.footer_ui(ui, sources, actions));
+        let footer = footer.response.rect.height();
+        let footer = if footer > 0.0 {
+            footer + ui.spacing().item_spacing.y
+        } else {
+            0.0
+        };
+        if (footer - self.footer).abs() > 0.5 {
+            self.footer = footer;
+            ui.ctx()
+                .request_discard("the save bar of Settings changed its height");
+        }
+    }
+
+    fn drafted(&self, key: &str) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|v| v.item(key))
+            .is_some_and(Item::is_dirty)
+    }
+
+    fn page_ui(
+        &mut self,
+        ui: &mut Ui,
+        online: Result<(), &str>,
+        actions: &mut Vec<SettingsAction>,
+        host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
+    ) {
+        for (i, section) in self.page.sections().iter().enumerate() {
+            if i > 0 {
+                ui.add_space(12.0);
+            }
+            if section.title == pages::ADVANCED {
+                self.advanced_ui(ui, section.entries, online, actions, host);
+                continue;
+            }
+            if !section.title.is_empty() {
+                let note = match section.title {
+                    pages::FIXED => "DevWorks always does this. It cannot be changed.",
+                    _ => "",
+                };
+                widgets::section_title(ui, section.title, note);
+                ui.add_space(4.0);
+            }
+            self.entries_ui(ui, section.entries, online, actions, host);
+        }
+    }
+
+    /// The settings few people change, folded until one of them has an unsaved change.
+    fn advanced_ui(
+        &mut self,
+        ui: &mut Ui,
+        entries: &'static [Entry],
+        online: Result<(), &str>,
+        actions: &mut Vec<SettingsAction>,
+        host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
+    ) {
+        let items = || {
+            let view = self.view.as_ref();
+            entries.iter().filter_map(move |e| match e {
+                Entry::Setting(key) => view?.item(key),
+                Entry::Panel(_) => None,
+            })
+        };
+        let unsaved = items().any(Item::is_dirty);
+        let changed = items().filter(|i| i.status == Status::Overridden).count();
+        let mut title = format!("{} · {}", pages::ADVANCED, entries.len());
+        if changed > 0 {
+            title.push_str(&format!(", {changed} changed"));
+        }
+        egui::CollapsingHeader::new(RichText::new(title).size(15.0).color(theme::TEXT))
+            .id_salt(("advanced", self.page.id()))
+            .open(unsaved.then_some(true))
+            .show_unindented(ui, |ui| {
+                self.entries_ui(ui, entries, online, actions, host);
+            });
+    }
+
+    /// Draws the settings and links that follow each other as the rows of one group, and every
+    /// other panel by itself.
+    fn entries_ui(
+        &mut self,
+        ui: &mut Ui,
+        entries: &'static [Entry],
+        online: Result<(), &str>,
+        actions: &mut Vec<SettingsAction>,
+        host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
+    ) {
+        let is_row = |e: &Entry| match e {
+            Entry::Setting(_) => true,
+            Entry::Panel(p) => p.is_row(),
+        };
+        for group in entries.chunk_by(|a, b| is_row(a) && is_row(b)) {
+            if let [Entry::Panel(panel)] = group
+                && !panel.is_row()
+            {
+                self.panel_ui(ui, *panel, online, actions, host);
+            } else {
+                widgets::row_group(ui, |ui| {
+                    for (i, entry) in group.iter().enumerate() {
+                        match entry {
+                            Entry::Setting(key) => self.item_ui(ui, key, i > 0, actions),
+                            Entry::Panel(p) => {
+                                self.panel_rows_ui(ui, *p, i > 0, online, actions, host);
+                            }
+                        }
+                    }
+                });
+            }
+            ui.add_space(8.0);
+        }
+    }
+
+    fn panel_ui(
+        &mut self,
+        ui: &mut Ui,
+        panel: Panel,
+        online: Result<(), &str>,
+        actions: &mut Vec<SettingsAction>,
+        host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
+    ) {
+        match panel {
+            Panel::Router(view) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                let mut out = Vec::new();
+                self.connections.ui(ui, view, now, &mut out);
+                actions.extend(out.into_iter().map(SettingsAction::Connection));
+            }
+            Panel::RolesAndSkills => {
+                // A draft an earlier version left in a role's text box stays in view until it is
+                // saved or discarded.
+                let drafted: Vec<&'static str> = pages::ROLE_KEYS
+                    .into_iter()
+                    .filter(|k| self.drafted(k))
+                    .collect();
+                if !drafted.is_empty() {
+                    self.rows_ui(ui, &drafted, actions);
+                    ui.add_space(8.0);
+                }
                 host(ui, HostSection::Instructions(&mut self.instructions));
             }
-            for key in keys {
-                self.item_ui(ui, key, actions);
-                if key == "containers.preferredRuntime" {
-                    self.container_status_ui(ui, actions);
-                }
-                if key == devworks_core::settings::catalog::MANAGED_AUTO_KEY {
-                    use devworks_core::services::router::auto_routing::{RUBRIC, RUBRIC_VERSION};
-                    egui::CollapsingHeader::new(format!(
-                        "DevWorks Auto rubric (version {RUBRIC_VERSION})"
-                    ))
-                    .show(ui, |ui| {
-                        for (tier, description) in RUBRIC {
-                            ui.label(format!("{tier} · {description}"));
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-            }
-            if matches!(self.category, None | Some(Category::General))
-                && self.query.trim().is_empty()
-            {
-                ui.heading("Notifications");
-                if widgets::secondary_button(ui, "Notification preferences").clicked() {
-                    actions.push(SettingsAction::OpenNotifications);
-                }
-                if widgets::secondary_button(ui, "Import work history").clicked() {
-                    actions.push(SettingsAction::OpenImports);
-                }
-                if widgets::secondary_button(ui, "App updates").clicked() {
-                    actions.push(SettingsAction::OpenUpdates);
-                }
-                host(ui, HostSection::Indexing);
-            }
-            if matches!(self.category, None | Some(Category::Storage))
-                && online.is_ok()
-                && widgets::secondary_button(ui, "Workspace backup and restore").clicked()
-            {
-                actions.push(SettingsAction::OpenWorkspaceArchives);
-            }
-            if matches!(self.category, None | Some(Category::Storage))
-                && self.query.trim().is_empty()
-                && widgets::secondary_button(ui, "Review operational retention").clicked()
-            {
-                actions.push(SettingsAction::OpenRetention);
-            }
-            if self.category == Some(Category::GitHub) {
-                self.github_account_ui(ui, actions);
-            }
-            if self.category == Some(Category::Tools) {
-                let settings = self.web_settings();
-                let mut web = Vec::new();
-                self.web.ui(ui, &settings, online, &mut web);
-                actions.extend(web.into_iter().map(SettingsAction::Web));
+            Panel::McpServers => {
                 let mut mcp = Vec::new();
                 self.mcp.ui(ui, online.is_ok(), &mut mcp);
                 actions.extend(mcp.into_iter().map(SettingsAction::Mcp));
+            }
+            Panel::IncomingMcp => {
                 let mut incoming = Vec::new();
                 self.incoming_mcp.ui(ui, online.is_ok(), &mut incoming);
                 actions.extend(incoming.into_iter().map(SettingsAction::IncomingMcp));
             }
-        });
-        scrolls.record("settings-items", out.state.clamped_offset().y);
-        self.scrolls = scrolls;
-    }
-
-    fn github_account_ui(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        ui.heading("GitHub.com account");
-        ui.label(
-            "Verify the GitHub API credential saved above. Git uses its own transport credentials.",
-        );
-        if let Some(error) = &self.github_error {
-            chip(ui, error.clone(), Tone::Bad);
-        }
-        if let Some(view) = &self.github_account {
-            if let Some(host) = &view.api_host {
-                ui.hyperlink_to(&host.0, "https://github.com");
-            }
-            if let Some(status) = &view.authorization_state {
-                ui.label(format!("Authorization · {}", status.0));
-            }
-            if let Some(account) = &view.account {
-                ui.hyperlink_to(
-                    &account.login.0,
-                    format!("https://github.com/{}", account.login.0),
-                );
-            }
-            if let Some(scopes) = &view.granted_scopes {
-                let scopes = scopes
-                    .0
-                    .iter()
-                    .map(|scope| scope.0.as_str())
-                    .collect::<Vec<_>>();
-                ui.label(format!(
-                    "Reported scopes · {}",
-                    if scopes.is_empty() {
-                        "None".into()
-                    } else {
-                        scopes.join(", ")
-                    }
-                ));
-            } else if view.account.is_some() {
-                ui.label("GitHub did not report token scopes.");
-            }
-            if let Some(error) = &view.failure {
-                chip(ui, error.0.clone(), Tone::Bad);
-            }
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !self.github_loading,
-                    egui::Button::new("Read account status"),
-                )
-                .clicked()
-            {
-                actions.push(SettingsAction::ReadGithub);
-            }
-            if ui
-                .add_enabled(
-                    !self.github_busy && !self.saving,
-                    egui::Button::new("Verify saved credential"),
-                )
-                .clicked()
-            {
-                actions.push(SettingsAction::ChangeGithub(AccountAction::Refresh));
-            }
-            if ui
-                .add_enabled(
-                    !self.github_busy
-                        && self
-                            .github_account
-                            .as_ref()
-                            .is_some_and(|view| view.account.is_some()),
-                    egui::Button::new("Disconnect"),
-                )
-                .clicked()
-            {
-                actions.push(SettingsAction::ChangeGithub(AccountAction::Disconnect));
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut self.github_org_filter)
-                    .hint_text("Organization filter (optional)")
-                    .desired_width(220.0),
-            );
-            input.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "GitHub organization filter")
-            });
-            if input.changed() {
-                self.github_repos_next_cursor = None;
-            }
-            let can_discover = !self.github_repos_loading
-                && self
-                    .github_account
-                    .as_ref()
-                    .is_some_and(|view| view.account.is_some());
-            if ui
-                .add_enabled(can_discover, egui::Button::new("Discover repositories"))
-                .clicked()
-            {
-                actions.push(SettingsAction::DiscoverGithubRepositories(None));
-            }
-            if let Some(cursor) = &self.github_repos_next_cursor
-                && ui
-                    .add_enabled(can_discover, egui::Button::new("Next repositories"))
-                    .clicked()
-            {
-                actions.push(SettingsAction::DiscoverGithubRepositories(Some(
-                    cursor.clone(),
-                )));
-            }
-        });
-        for repo in &self.github_repositories {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(url) = &repo.remote_url {
-                    let clean = url.0.strip_suffix(".git").unwrap_or(&url.0);
-                    let label =
-                        widgets::github_link_label(clean).unwrap_or_else(|| repo.name.0.clone());
-                    ui.hyperlink_to(label, clean);
-                } else {
-                    ui.label(&repo.name.0);
-                }
-            });
-        }
-    }
-
-    fn container_status_ui(&self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Container runtime health").strong());
-            if widgets::secondary_button(ui, "Refresh runtime status").clicked() {
-                actions.push(SettingsAction::RefreshContainers);
-            }
-        });
-        let selected = self
-            .view
-            .as_ref()
-            .and_then(|view| view.item("containers.preferredRuntime"))
-            .and_then(|item| item.effective.as_str())
-            .unwrap_or("unavailable");
-        let Some(capabilities) = &self.container_capabilities else {
-            widgets::caption(
-                ui,
-                self.container_error
-                    .as_deref()
-                    .unwrap_or("Checking runtime health…"),
-            );
-            return;
-        };
-        let effective = capabilities.iter().find(|record| {
-            record.engine_id.as_str() == selected && matches!(record.state, ItemState::Healthy)
-        });
-        widgets::caption(
-            ui,
-            format!(
-                "Selected: {selected} · Effective: {}",
-                effective.map_or("unavailable", |record| record.engine_id.as_str()),
-            ),
-        );
-        for record in capabilities {
-            let operations = record
-                .capabilities
-                .0
-                .iter()
-                .map(|name| name.0.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            widgets::caption(
-                ui,
-                format!(
-                    "{} · {:?} · Operations: {}",
-                    record.engine_id.as_str(),
-                    record.state,
-                    if operations.is_empty() {
-                        "none qualified"
-                    } else {
-                        &operations
-                    },
-                ),
-            );
-            for diagnostic in &record.diagnostics.0 {
-                widgets::caption(ui, diagnostic.message.0.clone());
-            }
+            // Drawn as rows.
+            _ => {}
         }
     }
 
@@ -723,26 +685,7 @@ impl SettingsScreen {
             credential_configured: effective(WEB_SEARCH_CREDENTIAL_KEY)
                 .get("secretRef")
                 .is_some(),
-            allow_private: effective(WEB_FETCH_PRIVATE_KEY).as_bool().unwrap_or(false),
-            max_redirects: effective(WEB_FETCH_MAX_REDIRECTS_KEY).as_i64(),
-            timeout_ms: effective(WEB_TIMEOUT_KEY).as_i64(),
         }
-    }
-
-    fn scope_row(&self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Scope:");
-            chip(ui, "Workspace", Tone::Accent);
-            ui.add_enabled(false, egui::Button::new("Project…"))
-                .on_disabled_hover_text(
-                    "A project's repository base directory override is edited from All \
-                     projects (select the project). Project-scope inheritance is enforced by the \
-                     settings service.",
-                );
-            if let Some(v) = &self.view {
-                widgets::caption(ui, format!("Revision {}", v.revision));
-            }
-        });
     }
 
     fn conflict(&self, ui: &mut Ui) {
@@ -764,20 +707,73 @@ impl SettingsScreen {
                     .color(theme::AMBER),
                 );
                 if !c.changed.is_empty() {
-                    ui.label(format!("Also changed: {}", c.changed.join(", ")));
+                        let names: Vec<&str> = c
+                        .changed
+                        .iter()
+                        .filter_map(|k| devworks_core::settings::catalog::descriptor(k))
+                        .map(text::label)
+                        .collect();
+                    ui.label(format!("Also changed: {}", names.join(", ")));
                 }
             });
     }
 
-    fn save_bar(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        let Some(view) = &mut self.view else { return };
-        if !view.is_dirty() {
+    /// What is unsaved outside the settings themselves, with the page it is on.
+    fn parts(&self, sources: Part) -> Vec<(Page, Part)> {
+        let models = self.connections.unsaved_models();
+        let mut parts: Vec<(Page, Part)> =
+            models.map(|(_, e)| (Page::Models, Part::of(e))).collect();
+        parts.push((Page::Repositories, sources));
+        if let Some(edit) = &self.incoming_mcp.listener {
+            parts.push((Page::Mcp, Part::of(edit)));
+        }
+        parts.retain(|(_, p)| *p != Part::Saved);
+        parts
+    }
+
+    /// Below the scrolled page: what became of the last save, what changed elsewhere, and
+    /// everything that is unsaved, whatever page it is on.
+    fn footer_ui(&mut self, ui: &mut Ui, sources: Part, actions: &mut Vec<SettingsAction>) {
+        let settings = self.view.as_ref().map_or(0, |v| v.dirty_keys().len());
+        let parts = self.parts(sources);
+        let count = settings + parts.len();
+        if count == 0 && self.message.is_none() && self.parts.is_empty() {
             return;
         }
-        let buffers = &mut self.buffers;
-        let secret_inputs = &mut self.secret_inputs;
-        let n = view.dirty_keys().len();
-        let blocked = view.has_blocking_issues();
+        ui.add_space(6.0);
+        if let Some((tone, text)) = &self.message {
+            chip(ui, text.clone(), *tone);
+        }
+        // One line for each kind of outcome, however many models were saved together.
+        for tone in [Tone::Good, Tone::Attention, Tone::Bad] {
+            let said = self.parts.values().filter(|(t, _)| *t == tone);
+            let said: Vec<&str> = said.map(|(_, text)| text.as_str()).collect();
+            let (first, more) = said.split_at(said.len().min(4));
+            if !first.is_empty() {
+                let mut text = first.join(" ");
+                if !more.is_empty() {
+                    text.push_str(&format!(" And {} more.", more.len()));
+                }
+                chip(ui, text, tone);
+            }
+        }
+        self.conflict(ui);
+        if count == 0 {
+            return;
+        }
+        let blocked = self
+            .view
+            .as_ref()
+            .is_some_and(SettingsView::has_blocking_issues);
+        let can_save = (settings > 0 && !blocked && !self.saving)
+            || parts.iter().any(|(_, p)| *p == Part::Unsaved);
+        let running =
+            (self.saving && !self.unconfirmed) || parts.iter().any(|(_, p)| *p == Part::Running);
+        let mut pages: Vec<Page> = parts.iter().map(|(page, _)| *page).collect();
+        let keys = self.view.iter().flat_map(SettingsView::dirty_keys);
+        pages.extend(keys.filter_map(Page::of_setting));
+        pages.sort_unstable();
+        pages.dedup();
         egui::Frame::new()
             .fill(theme::RAISED)
             .stroke(theme::line())
@@ -786,30 +782,25 @@ impl SettingsScreen {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "{n} unsaved change{}",
-                        if n == 1 { "" } else { "s" }
-                    ));
-                    if ui
-                        .add_enabled_ui(self.secret_intake.is_none(), |ui| {
-                            widgets::secondary_button(ui, "Discard all")
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        view.discard_all();
-                        // Editor text (model lists) shows drafts too: drop it with them.
-                        buffers.clear();
-                        secret_inputs.clear();
+                    let changes = if count == 1 { "change" } else { "changes" };
+                    ui.label(format!("{count} unsaved {changes} on"));
+                    for page in pages {
+                        if page == self.page && !self.searching() {
+                            ui.label(page.title());
+                            continue;
+                        }
+                        let r = ui.link(page.title());
+                        let name = format!("Go to {}", page.menu_label());
+                        if widgets::named(r, egui::Role::Link, name).clicked() {
+                            self.show(page);
+                        }
                     }
-                    if ui
-                        .add_enabled(!self.validating, egui::Button::new("Validate"))
-                        .clicked()
-                    {
-                        actions.push(SettingsAction::Validate);
-                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    // A button that does not fit goes to the next line whole.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     let save = ui
-                        .add_enabled(!blocked && !self.saving, egui::Button::new("Save changes"))
+                        .add_enabled(can_save, egui::Button::new("Save changes"))
                         .on_disabled_hover_text(if blocked {
                             "Fix the highlighted values first."
                         } else if self.unconfirmed {
@@ -820,135 +811,61 @@ impl SettingsScreen {
                     if save.clicked() {
                         actions.push(SettingsAction::Save);
                     }
-                    if self.saving && !self.unconfirmed {
+                    if settings > 0 {
+                        let b = egui::Button::new("Validate");
+                        if ui.add_enabled(!self.validating, b).clicked() {
+                            actions.push(SettingsAction::Validate);
+                        }
+                    }
+                    let discard = self.secret_intake.is_none();
+                    if widgets::named_button(ui, discard, "Discard all", "Discard all") {
+                        actions.push(SettingsAction::DiscardAll);
+                    }
+                    if running {
                         ui.add(egui::Spinner::new());
                     }
                 });
             });
     }
 
-    fn item_ui(&mut self, ui: &mut Ui, key: &'static str, actions: &mut Vec<SettingsAction>) {
-        let Some(view) = &mut self.view else { return };
-        let Some(item) = view.item(key).cloned() else {
-            return;
-        };
-        let d = item.descriptor;
-        let explained = self.explained.contains(key);
-        let intake_pending = self.secret_intake.as_deref() == Some(key);
-        let mut edit: Option<Value> = None;
-        let mut inherit = false;
-        let mut discard = false;
-        egui::Frame::new()
-            .fill(theme::BG)
-            .stroke(if item.is_dirty() {
-                egui::Stroke::new(1.0, theme::ACCENT)
-            } else {
-                theme::soft_line()
-            })
-            .corner_radius(theme::radius())
-            .inner_margin(theme::margin(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(d.label).strong());
-                    let (text, tone) = status(&item);
-                    chip(ui, text, tone);
-                    if d.not_yet_active() {
-                        chip(ui, "Not yet active", Tone::Attention);
-                    }
-                    if item.is_dirty() {
-                        chip(ui, "Unsaved", Tone::Accent);
-                    }
-                });
-                ui.label(RichText::new(d.description).color(theme::MUTED));
-                let enabled = item.editable;
-                ui.add_enabled_ui(enabled, |ui| {
-                    if d.kind == ValueKind::SecretRef {
-                        secrets::editor(
-                            ui,
-                            self.secret_inputs.entry(d.key).or_default(),
-                            &item,
-                            self.saving,
-                            self.connections.secret_store.as_ref(),
-                            actions,
-                        );
-                    } else {
-                        edit = self_editor(ui, &mut self.buffers, &item, actions);
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    widgets::caption(
-                        ui,
-                        format!(
-                            "Effective: {} · Source: {}",
-                            short(&item.effective),
-                            source_label(&item.source)
-                        ),
-                    );
-                    widgets::caption(ui, adoption_label(d.adoption));
-                });
-                health_line(ui, &item);
-                for issue in &item.issues {
-                    ui.label(RichText::new(&issue.message).color(if issue.blocking {
-                        theme::RED
-                    } else {
-                        theme::AMBER
-                    }));
-                }
-                if explained && item.chain.len() > 1 {
-                    for layer in &item.chain {
-                        widgets::caption(
-                            ui,
-                            format!("{}: {}", source_label(&layer.source), short(&layer.value)),
-                        );
-                    }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if item.is_dirty()
-                        && ui
-                            .add_enabled_ui(!intake_pending, |ui| {
-                                widgets::secondary_button(
-                                    ui,
-                                    &format!("Discard change to {}", d.label),
-                                )
-                            })
-                            .inner
-                            .clicked()
-                    {
-                        discard = true;
-                    }
-                    if item.editable
-                        && item.status == Status::Overridden
-                        && ui
-                            .add_enabled_ui(!intake_pending, |ui| {
-                                widgets::secondary_button(
-                                    ui,
-                                    &format!("Reset {} to default", d.label),
-                                )
-                            })
-                            .inner
-                            .clicked()
-                    {
-                        inherit = true;
-                    }
-                    if widgets::secondary_button(ui, &format!("Explain source of {}", d.label))
-                        .clicked()
-                    {
-                        actions.push(SettingsAction::Explain(key.to_owned()));
-                    }
-                });
-            });
-        if discard {
-            view.discard(key);
-            self.buffers.remove(key);
-            self.secret_inputs.remove(key);
-        } else if inherit {
-            let _ = view.inherit(key);
-            self.buffers.remove(key);
-            self.secret_inputs.remove(key);
-        } else if let Some(v) = edit {
-            let _ = view.edit(key, v);
+    /// Clears every edit the bar counts, except one whose outcome is open.
+    pub fn discard_all(&mut self) {
+        // Settings whose save is running, or not confirmed, stay what they are.
+        if !self.saving {
+            if let Some(view) = &mut self.view {
+                view.discard_all();
+            }
+            // Editor text (model lists) shows drafts too: drop it with them.
+            self.buffers.clear();
+            self.numbers.clear();
+            self.secret_inputs.clear();
+            self.message = None;
         }
+        self.connections.discard_models();
+        if let Some(edit) = &mut self.incoming_mcp.listener {
+            edit.discard();
+        }
+        self.parts.clear();
+    }
+
+    /// Drops what the last save told about what it saved. Why something is not saved stays until
+    /// that is sent again or discarded.
+    pub(crate) fn forget_successes(&mut self) {
+        let done = |tone: &Tone| matches!(tone, Tone::Good | Tone::Neutral);
+        self.message.take_if(|(tone, _)| done(tone));
+        self.parts.retain(|_, (tone, _)| !done(tone));
+    }
+    /// What became of one part of the save, besides the settings themselves.
+    pub(crate) fn part_saved(&mut self, name: &str, outcome: Result<(), bool>) {
+        let said = match outcome {
+            Ok(()) => (Tone::Good, format!("{name} saved.")),
+            Err(true) => (
+                Tone::Attention,
+                format!("{name}: not yet confirmed. Use Confirm outcomes to check again."),
+            ),
+            Err(false) => (Tone::Bad, format!("{name} not saved.")),
+        };
+        self.parts.insert(name.to_owned(), said);
     }
 
     /// The current drafts by key (what a validation or save would submit).
@@ -969,330 +886,5 @@ impl SettingsScreen {
         if let Some(v) = &mut self.view {
             let _ = v.edit(key, json!(path));
         }
-    }
-}
-
-fn self_editor(
-    ui: &mut Ui,
-    buffers: &mut HashMap<&'static str, String>,
-    item: &Item,
-    actions: &mut Vec<SettingsAction>,
-) -> Option<Value> {
-    let d = item.descriptor;
-    let shown = item.shown().clone();
-    let named = |r: egui::Response, typ: egui::Role| {
-        let label = d.label.to_owned();
-        let enabled = r.enabled();
-        r.widget_info(|| egui::WidgetInfo::labeled(typ, enabled, label.clone()));
-        r
-    };
-    match d.kind {
-        ValueKind::Bool => {
-            let mut v = shown.as_bool().unwrap_or(false);
-            let r = ui.checkbox(&mut v, "Enabled");
-            named(r, egui::Role::CheckBox).changed().then(|| json!(v))
-        }
-        ValueKind::Integer { min, max } => {
-            let mut v = shown.as_i64().unwrap_or(min);
-            let r = ui.add(egui::DragValue::new(&mut v).range(min..=max));
-            named(r, egui::Role::SpinButton).changed().then(|| json!(v))
-        }
-        ValueKind::Choice(options) => {
-            let current = shown.as_str().unwrap_or_default().to_owned();
-            let mut picked = None;
-            egui::ComboBox::from_id_salt(d.key)
-                .selected_text(&current)
-                .show_ui(ui, |ui| {
-                    for o in options {
-                        if ui.selectable_label(current == *o, *o).clicked() {
-                            picked = Some(json!(o));
-                        }
-                    }
-                })
-                .response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, d.label));
-            picked
-        }
-        ValueKind::Directory => {
-            let mut text = shown.as_str().unwrap_or_default().to_owned();
-            let mut out = None;
-            ui.horizontal(|ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .desired_width((ui.available_width() - 110.0).max(120.0)),
-                );
-                if named(r, egui::Role::TextInput).changed() {
-                    out = Some(json!(text));
-                }
-                let label = format!("Choose directory for {}", d.label);
-                let r = ui.button("Choose…").on_hover_text(&label);
-                r.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone())
-                });
-                if r.clicked() {
-                    actions.push(SettingsAction::ChooseDirectory(d.key.to_owned()));
-                }
-            });
-            out
-        }
-        ValueKind::Instructions => {
-            let mut text = shown.as_str().unwrap_or_default().to_owned();
-            let r = ui.add(
-                egui::TextEdit::multiline(&mut text)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-            named(r, egui::Role::TextInput)
-                .changed()
-                .then(|| json!(text))
-        }
-        ValueKind::ModelList | ValueKind::ExecutableNames => {
-            let buffer = buffers.entry(d.key).or_insert_with(|| {
-                shown
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default()
-            });
-            let r = ui.add(
-                egui::TextEdit::singleline(buffer)
-                    .hint_text(if d.kind == ValueKind::ModelList {
-                        "Model IDs, comma separated"
-                    } else {
-                        "Command names, comma separated"
-                    })
-                    .desired_width(f32::INFINITY),
-            );
-            named(r, egui::Role::TextInput).changed().then(|| {
-                json!(
-                    buffer
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                )
-            })
-        }
-        ValueKind::ToolOverrides => {
-            let mut choices = shown.as_object().cloned().unwrap_or_default();
-            let mut changed = false;
-            ui.collapsing("Built-in tools", |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Select all").clicked() {
-                        for tool in devworks_core::registry::all() {
-                            choices.insert(format!("devworks/{}", tool.name), json!(true));
-                        }
-                        changed = true;
-                    }
-                    if ui.button("Deselect all").clicked() {
-                        for tool in devworks_core::registry::all() {
-                            choices.insert(format!("devworks/{}", tool.name), json!(false));
-                        }
-                        changed = true;
-                    }
-                });
-                for tool in devworks_core::registry::all() {
-                    let key = format!("devworks/{}", tool.name);
-                    let mut selected = choices.get(&key).and_then(Value::as_bool).unwrap_or(true);
-                    if ui.checkbox(&mut selected, tool.name).changed() {
-                        choices.insert(key, json!(selected));
-                        changed = true;
-                    }
-                }
-            });
-            ui.label("Package tools use exact capability IDs. Select external MCP tools in the server panel below.");
-            let mut remove = None;
-            for (key, value) in &mut choices {
-                if key.starts_with("devworks/") {
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    let mut selected = value.as_bool().unwrap_or(false);
-                    if ui.checkbox(&mut selected, key.as_str()).changed() {
-                        *value = json!(selected);
-                        changed = true;
-                    }
-                    if ui.button("Remove").clicked() {
-                        remove = Some(key.clone());
-                    }
-                });
-            }
-            if let Some(key) = remove {
-                choices.remove(&key);
-                changed = true;
-            }
-            let buffer = buffers.entry(d.key).or_default();
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(buffer).hint_text("package/id"));
-                if ui.button("Add tool").clicked() && !buffer.is_empty() {
-                    choices.insert(std::mem::take(buffer), json!(true));
-                    changed = true;
-                }
-            });
-            changed.then_some(Value::Object(choices))
-        }
-        ValueKind::PackageIndexSources => {
-            // One row per source with its own location and key fields: a location (a directory
-            // path may contain spaces) is never split from its key by a delimiter.
-            let mut sources: Vec<(String, String)> = shown
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|s| {
-                            (
-                                s["location"].as_str().unwrap_or("").to_owned(),
-                                s["publicKey"].as_str().unwrap_or("").to_owned(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut changed = false;
-            let mut remove = None;
-            let labeled = |r: egui::Response, role: egui::Role, label: String| {
-                r.widget_info(|| egui::WidgetInfo::labeled(role, true, label.clone()));
-                r
-            };
-            for (n, (location, key)) in sources.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(location)
-                            .hint_text("https://… or /absolute/directory")
-                            .desired_width((ui.available_width() - 360.0).max(160.0)),
-                    );
-                    let label = format!("{} {} location", d.label, n + 1);
-                    changed |= labeled(r, egui::Role::TextInput, label).changed();
-                    let r = ui.add(
-                        egui::TextEdit::singleline(key)
-                            .hint_text("Publisher key (64 hex digits)")
-                            .desired_width(240.0),
-                    );
-                    let label = format!("{} {} key", d.label, n + 1);
-                    changed |= labeled(r, egui::Role::TextInput, label).changed();
-                    let label = format!("Remove {} {}", d.label, n + 1);
-                    if labeled(ui.button("Remove"), egui::Role::Button, label).clicked() {
-                        remove = Some(n);
-                    }
-                });
-            }
-            if let Some(n) = remove {
-                sources.remove(n);
-                changed = true;
-            }
-            let label = format!("Add {}", d.label);
-            if labeled(ui.button("Add source"), egui::Role::Button, label).clicked() {
-                sources.push((String::new(), String::new()));
-                changed = true;
-            }
-            changed.then(|| {
-                json!(
-                    sources
-                        .iter()
-                        .map(|(l, k)| json!({"location": l, "publicKey": k}))
-                        .collect::<Vec<_>>()
-                )
-            })
-        }
-        // Shown only: a connection's credential needs the secret intake, which this list does not
-        // offer yet. Connections are changed through the settings operations.
-        ValueKind::PackageConnections => {
-            let connections = shown.as_array().cloned().unwrap_or_default();
-            if connections.is_empty() {
-                ui.label("No connections.");
-            }
-            for c in connections {
-                ui.label(format!(
-                    "{}: {} (endpoint {}, {})",
-                    c["name"].as_str().unwrap_or(""),
-                    c["baseUrl"].as_str().unwrap_or(""),
-                    c["endpointId"].as_str().unwrap_or(""),
-                    if c.get("credential").is_some() {
-                        "credential in the secret store"
-                    } else {
-                        "no credential"
-                    }
-                ));
-            }
-            None
-        }
-        // Secret input uses the dedicated transient native-intake editor in item_ui.
-        ValueKind::SecretRef => None,
-    }
-}
-
-fn status(item: &Item) -> (&'static str, Tone) {
-    match item.status {
-        Status::Default => ("Default", Tone::Neutral),
-        Status::Inherited => ("Inherited", Tone::Neutral),
-        Status::Overridden => ("Configured", Tone::Accent),
-        Status::Enforced => ("Enforced by DevWorks", Tone::Good),
-        Status::WorkspaceOnly => ("Workspace only", Tone::Neutral),
-    }
-}
-
-fn source_label(s: &Source) -> String {
-    match s {
-        Source::Workspace { revision } => format!("Workspace (revision {revision})"),
-        Source::Project { revision } => format!("Project (revision {revision})"),
-        Source::Repository { revision } => format!("Repository (revision {revision})"),
-        other => other.label().to_owned(),
-    }
-}
-
-fn adoption_label(a: Adoption) -> &'static str {
-    match a {
-        Adoption::Immediate => "Applies immediately",
-        Adoption::NextSafeStep => "Running agents adopt it at their next safe step",
-        Adoption::NextAdmission => "Applies at the next admission decision",
-        Adoption::NewClonesOnly => {
-            "Used for new clones only; existing repositories keep their paths"
-        }
-    }
-}
-
-fn health_line(ui: &mut Ui, item: &Item) {
-    let relevant =
-        item.descriptor.kind == ValueKind::Directory || item.descriptor.key == KEEP_AWAKE;
-    if !relevant {
-        return;
-    }
-    let (text, tone) = match &item.health {
-        Health::NotChecked => ("Runtime health: not checked yet".to_owned(), Tone::Neutral),
-        Health::Available => ("Runtime health: available".to_owned(), Tone::Good),
-        Health::Unavailable(why) => (
-            format!("Runtime health: unavailable — {why}"),
-            Tone::Attention,
-        ),
-    };
-    chip(ui, text, tone);
-}
-
-fn short(v: &Value) -> String {
-    let s = match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    let first = s.lines().next().unwrap_or_default();
-    if first.chars().count() > 80 || s.lines().count() > 1 {
-        format!("{}…", first.chars().take(80).collect::<String>())
-    } else {
-        first.to_owned()
-    }
-}
-
-/// `SettingsView` exposes visible items for the current filter; health checks need every item.
-trait VisibleAll {
-    fn visible_all(&self) -> Vec<&Item>;
-}
-impl VisibleAll for SettingsView {
-    fn visible_all(&self) -> Vec<&Item> {
-        devworks_core::settings::catalog::catalog()
-            .iter()
-            .filter_map(|d| self.item(d.key))
-            .collect()
     }
 }

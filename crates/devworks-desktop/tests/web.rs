@@ -15,7 +15,7 @@ use devworks_core::ports::web::{
 };
 use devworks_core::services::web::WebPorts;
 use devworks_core::settings::catalog::{
-    Category, WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY, descriptor,
+    WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY, descriptor,
 };
 use devworks_desktop::host::Engine;
 use devworks_desktop::ops;
@@ -116,19 +116,19 @@ fn agent_tools_settings_fetch_search_and_show_web_activity() {
     let engine = Engine::start(config).expect("the runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1400.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    // The new settings are listed with the policy summary.
+    open_settings(&mut h, Page::Tools);
+    // The settings are listed with the policy summary; the rarely changed ones are folded.
+    assert!(!has_text(&h, "Redirect limit"));
+    click(&mut h, Role::DisclosureTriangle, "Advanced · 3");
     for label in [
         "Web page fetching",
-        "Web search provider",
-        "Fetch redirect limit",
+        "Search provider",
+        "Redirect limit",
         "Fetch from private networks",
     ] {
         assert!(has_text(&h, label), "{label}");
     }
     assert!(has_text(&h, "No search provider: search is unavailable"));
-    assert!(has_text(&h, "Loopback and private networks blocked"));
     // A fetch runs the shared use case and shows provenance and trust.
     type_into(&mut h, "Fetch URL", "http://docs.test/guide");
     click(&mut h, Role::Button, "Fetch");
@@ -156,6 +156,8 @@ fn agent_tools_settings_fetch_search_and_show_web_activity() {
     click(&mut h, Role::Button, "Search");
     assert!(has_text(&h, "UnsupportedCapability"));
     // The activity record lists every attempt.
+    assert!(!has_text(&h, "fetched"));
+    click(&mut h, Role::Button, "Details of Recent web activity");
     assert!(has_text(&h, "fetched"));
     assert!(has_text(&h, "web_destination_Loopback"));
     assert!(has_text(&h, "web_search_provider"));

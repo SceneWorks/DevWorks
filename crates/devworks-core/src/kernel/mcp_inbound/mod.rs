@@ -71,7 +71,7 @@ impl Configuration {
         let (state, diagnostic) = if restore_requires_approval {
             (
                 ItemState::Disabled,
-                Some("Enable incoming MCP again after restore."),
+                Some("Allow incoming connections again after restore."),
             )
         } else if settings.enabled {
             (

@@ -1,9 +1,13 @@
-# Review and delivery settings
+# Review & delivery settings
 
-Auto-Merge, final pull request review, release publishing and deployment each apply to the selected repository. A repository can override its project, and a project can override the workspace. Settings shows the effective value and its source.
+The **Review & delivery** page says what has to happen before work is merged, released or deployed.
 
-Release publishing and deployment each default to Ask me for agents. Automatic permits the action under the agent's current permissions. Disabled prevents the action. Each release or deployment requires its own permission.
+The page sets the workspace value of **Auto-merge**, **Review final pull requests**, **Publish releases** and **Deploy**. A project's value replaces the workspace's, and a repository's replaces its project's. Select a repository in the **Repositories** screen to see where its values come from, and to set **Auto-merge**, **Review rounds** and **Wait for the review bot** for that repository only.
 
-## Apply a change
+**Publish releases** and **Deploy** each start as Ask me for agents. Automatic permits the action under the agent's current permissions. Off prevents the action. Each release or deployment requires its own permission.
 
-Choose the scope, read the effective value, and validate and save the change. A revision conflict requires reviewing the current setting before retrying. See the [Complete settings reference](help:settings-reference), [Git and delivery](help:git-delivery), and [Permissions](help:permissions).
+**Review rounds** can lower the number of automated reviews. Feature pull requests allow up to five rounds, and standalone pull requests up to three. The wait for the review bot and the bot's ID are under **Advanced**. Independent local review of every feature task is fixed by DevWorks.
+
+## Save the change
+
+Change the values you want, on as many pages as you like, then select **Save changes** in the bar below the page. Open the arrow on a setting for its full description, its default, the value in effect, when a change takes effect, and its key. See [Settings](help:settings) for conflicts and uncertain saves, the [Complete settings reference](help:settings-reference) for every key, and [Permissions](help:permissions). Also see [Git and delivery](help:git-delivery).

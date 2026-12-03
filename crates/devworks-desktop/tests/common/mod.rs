@@ -9,6 +9,7 @@ use devworks_desktop::backend::Backend;
 use devworks_desktop::host::{DesktopConfig, Engine};
 use devworks_desktop::memory;
 use devworks_desktop::platform::HostIds;
+pub use devworks_desktop::settings_screen::pages::Page;
 use devworks_desktop::shell::{Dialogs, HostControl, Shell, ShellInit};
 use devworks_test_support::TempRoot;
 use eframe::egui;
@@ -280,6 +281,18 @@ pub fn nav<'t>(h: &'t Harness<'_, Shell>, label: &'t str) -> egui_kittest::Node<
 pub fn click_nav(h: &mut Harness<'_, Shell>, label: &str) {
     nav(h, label).click();
     settle(h);
+}
+
+/// Opens a page of Settings from anywhere.
+pub fn open_settings(h: &mut Harness<'_, Shell>, page: Page) {
+    h.state_mut()
+        .navigate(devworks_desktop::route::Route::Settings);
+    click(h, egui::accesskit::Role::Button, &page.menu_label());
+}
+
+/// The settings revision the Settings screen shows.
+pub fn settings_revision(h: &Harness<'_, Shell>) -> i64 {
+    h.state().settings.view.as_ref().map_or(0, |v| v.revision)
 }
 
 /// Scrolls the control into view (as a user would) and clicks it after layout converges.
@@ -835,6 +848,12 @@ impl Backend for LoseAcks {
             }
         }
         Ok(serde_json::from_value(serde_json::json!({"kind":"CommandStatusUnknown","protocol":"1.0-draft.1","requestKey":"lost","correlationId":"lost"})).unwrap())
+    }
+    fn index_sources(
+        &self,
+        project: Option<&str>,
+    ) -> Result<devworks_core::ports::storage::StoredSourceConfig, String> {
+        self.inner.index_sources(project)
     }
     fn refresh_packages(&self) -> Result<(), String> {
         self.inner.refresh_packages()

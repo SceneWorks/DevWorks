@@ -126,24 +126,25 @@ pub fn create_candidate(
     paid: bool,
 ) {
     settle(h);
-    click_nav(h, "Settings");
-    click(h, Role::Button, "Provider connections");
-    click(h, Role::ComboBox, "Kind");
-    click(h, Role::Button, "Compatible embedding endpoint");
+    open_settings(h, Page::Connections);
+    click(h, Role::Button, "Add Compatible embedding endpoint");
     type_into(h, NEW_NAME_LABEL, "Recorded embeddings");
     if !paid {
-        click(h, Role::CheckBox, "Local or free new connection");
+        click(h, Role::CheckBox, "Local or free to use");
     }
     click(h, Role::Button, ADD_LABEL);
+    click(h, Role::Button, "Details of Recorded embeddings");
     click(h, Role::Button, "Test connection");
-    click(h, Role::Button, "Configure embedding spaces");
+    open_settings(h, Page::Embeddings);
     assert!(http.requests.lock().unwrap().is_empty());
+    click(h, Role::Button, "Add an embedding space");
     type_into(h, "Embedding space name", "Recorded space");
     click(h, Role::ComboBox, "Embedding connection");
     click(h, Role::Button, "Recorded embeddings");
     type_into(h, "Embedding upstream model", "fixture-embedding");
     type_into(h, "Embedding dimensions (1–65536)", "2");
     click(h, Role::Button, "Create embedding space");
+    click(h, Role::Button, "Details of Recorded space");
     assert!(
         http.requests.lock().unwrap().is_empty(),
         "candidate creation performs no inference"
