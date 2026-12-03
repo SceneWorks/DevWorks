@@ -1487,7 +1487,10 @@ impl SessionRepository for Unit<'_> {
         }
         let changed = db(self.conn.execute(
             "UPDATE sessions SET hosted_native_session_json=?3 WHERE id=?1
-             AND closed_at IS NULL AND json_extract(hosted_agent_json, '$.kind')='Antigravity'
+             AND closed_at IS NULL
+             AND (json_extract(hosted_agent_json, '$.kind')='Antigravity'
+                  OR (json_extract(hosted_agent_json, '$.kind')='ClaudeCode'
+                      AND json_extract(?3, '$.binding.provider')='claude-code'))
              AND (hosted_native_session_json IS NULL OR hosted_native_session_json=?3)
              AND EXISTS (SELECT 1 FROM hosted_agent_turns
                          WHERE session_id=?1 AND turn_id=?2 AND state='Started')",
