@@ -277,6 +277,7 @@ fn schema_revisions_match_the_register_and_each_revision_has_its_own_schemas() {
             "addons.rollback",
             "addons.uninstall",
             "addons.update",
+            "agents.delegate",
             "analysis.archival_candidates",
             "analysis.cluster_detail",
             "analysis.clusters",
