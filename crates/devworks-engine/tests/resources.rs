@@ -40,6 +40,8 @@ fn boot_sweep_wake_and_shutdown_housekeeping() {
         tx.resources().insert_process(NewProcess {
             id: id("process-lost"),
             platform: NativeProcessHost.platform().into(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "sh".into(),
             argv_sha256: "c".repeat(64),
             operation_id: None,

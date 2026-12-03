@@ -3040,6 +3040,8 @@ mod tests {
             birth: Some("b".into()),
             group: None,
             platform: "unix".into(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "sh".into(),
             argv_sha256: String::new(),
             operation_id: Some(OperationId(id("op"))),

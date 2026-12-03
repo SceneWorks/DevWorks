@@ -14,7 +14,9 @@ use devworks_core::protocol::provider::Digest;
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::approvals::hosted_permission;
-use devworks_core::services::process::{LaunchPolicy, ProcessSupervisor, StopOutcome};
+use devworks_core::services::process::{
+    LaunchPolicy, ProcessSupervisor, ScopedCheckout, StopOutcome,
+};
 use devworks_core::services::sessions::hosted::{
     HostedAgentCatalog, HostedAgentPurpose, require_offer,
 };
@@ -206,12 +208,16 @@ impl Driver {
                 || &work.project_id != project
                 || grant.worktree.as_path() != std::path::Path::new(&tree.path)
                 || self.context.assignment_id().is_some_and(|id| {
-                    tree.owner_assignment_id.as_ref() != Some(id)
+                    self.context.worktree().is_none()
+                        || tree.owner_assignment_id.as_ref() != Some(id)
                         || tree.owner_root_id.as_ref() != self.context.root_id()
                         || &tree.owner != self.context.principal()
                 })
                 || self.context.worktree().is_some_and(|bound| {
-                    bound.id() != &tree.id || bound.ownership_revision() != tree.ownership_revision
+                    bound.id() != &tree.id
+                        || bound.repository_id() != &tree.repository_id
+                        || bound.work_id() != &tree.work_id
+                        || bound.ownership_revision() != tree.ownership_revision
                 })
             {
                 return Err(StorageError::ScopeDenied);
@@ -229,6 +235,10 @@ impl Driver {
         ) {
             return refused(ClaudeError::LaunchRefused);
         }
+        let checkout = ScopedCheckout {
+            id: tree.id.clone(),
+            revision: tree.revision,
+        };
         let worktree = hosted_permission::Worktree::from(tree);
         if self.stopped() || Instant::now() >= grant.deadline {
             return interrupted();
@@ -238,6 +248,7 @@ impl Driver {
         };
         let options = ClaudeSessionOptions {
             worktree: grant.worktree,
+            checkout: Some(checkout),
             model: model.as_str().to_owned(),
             session_id: self.turn.native_session_id.clone(),
             resume: self.turn.resume,

@@ -1,4 +1,4 @@
-//! Prepare the ordinary Git worktree request for an explicitly selected Antigravity child.
+//! Prepare the ordinary Git worktree request for an explicitly selected hosted child.
 use super::*;
 use crate::protocol::records::HostedAgentSelection;
 use crate::services::runs::control_of;
@@ -291,9 +291,7 @@ fn hosted_session(
     let Some(session_id) = ctx.session_id() else {
         return Ok(None);
     };
-    let Some(selection @ HostedAgentSelection::Antigravity { .. }) =
-        sessions.hosted_agent(session_id)?
-    else {
+    let Some(selection) = sessions.hosted_agent(session_id)? else {
         return Ok(None);
     };
     let session = sessions

@@ -1135,6 +1135,8 @@ fn queue_and_owned_process_health_come_from_the_queue_service_and_process_record
         tx.resources().insert_process(NewProcess {
             id: Id::new("proc-1").unwrap(),
             platform: "unix".into(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "tsserver".into(),
             argv_sha256: "a".repeat(64),
             operation_id: None,
@@ -1434,6 +1436,8 @@ fn process_health_reads_every_page_and_finds_a_problem_past_the_first() {
         let new = |id: String, project: &str| NewProcess {
             id: Id::new(id).unwrap(),
             platform: "unix".into(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "worker".into(),
             argv_sha256: "a".repeat(64),
             operation_id: None,

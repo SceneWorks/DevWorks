@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Observe DW-554's pinned Claude Code build offline. No model turns or product admission."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -108,7 +109,7 @@ def run_offline(command, project, env, data):
         return child.returncode, stdout
 
 
-def probe(binary, scratch):
+def probe(binary, scratch, native_profile=None):
     home = Path.home().resolve()  # dev-host: allow-path sandbox denies the existing credential paths
     empty_native = scratch / "empty-native"
     empty_anthropic = scratch / "empty-anthropic"
@@ -118,13 +119,15 @@ def probe(binary, scratch):
         path.mkdir()
     prefix = ["/usr/bin/sandbox-exec", "-D", f"CLI={binary}", "-D", f"SCRATCH={scratch}",
               "-D", f"DEFAULT_ANTHROPIC={home / '.config' / 'anthropic'}",
-              "-D", f"DEFAULT_CREDENTIALS={home / '.claude' / '.credentials.json'}",
+              "-D", f"DEFAULT_CREDENTIALS={(native_profile or home / '.claude') / '.credentials.json'}",
               "-D", f"SENTINEL_PROFILE={federation}", "-p"]
     env = dict(HOME=str(home), PATH=os.defpath, TMPDIR=str(scratch), CI="1",
                ANTHROPIC_CONFIG_DIR=str(empty_anthropic), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
                CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL="1")
     if "USER" in os.environ:
         env["USER"] = os.environ["USER"]
+    if native_profile is not None:
+        env["CLAUDE_CONFIG_DIR"] = str(native_profile)
 
     def run(args, extra, policy, data="", safe_mode=True):
         isolation = ["--safe-mode"] if safe_mode else []
@@ -234,6 +237,11 @@ def stage_binary(source, directory):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", type=Path, help="use this existing native Claude configuration directory")
+    profile = parser.parse_args().profile
+    if profile is not None and (not profile.is_absolute() or not profile.is_dir()):
+        parser.error("--profile must name an existing absolute directory")
     found = shutil.which("claude")
     if (sys.platform, platform.machine()) != ("darwin", "arm64") or found is None:
         sys.exit(f"This probe requires the official macOS arm64 Claude Code {VERSION} binary.")
@@ -243,7 +251,7 @@ def main():
             binary = stage_binary(Path(found), directory)
             scratch = directory / "scratch"
             scratch.mkdir()
-            report = probe(binary, scratch)
+            report = probe(binary, scratch, profile)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
         # Neither stderr nor invalid JSON is safe to include in a qualification receipt.
         sys.exit("Offline probe failed. Funding remains unverified and admission unavailable.")

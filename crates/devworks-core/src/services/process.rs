@@ -312,6 +312,24 @@ pub enum StopScope {
     Operation(OperationId),
 }
 
+/// A short, nonblocking observation from the host that owns the full containment scope.
+/// Success attests to this exact identity and to the closure of all further effect admission.
+/// The verifier may run under the live owner lock and must never call back into the supervisor.
+pub type ScopeVerifier = Arc<dyn Fn(&OwnedProcess) -> bool + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct ScopedCheckout {
+    pub id: Id,
+    pub revision: i64,
+}
+
+pub struct ProcessScope {
+    pub checkout: Option<ScopedCheckout>,
+    pub verify_empty: ScopeVerifier,
+}
+
+const UNVERIFIED_SCOPE: &str = "the full process scope could not be verified empty";
+
 struct Live {
     tree: Box<dyn ProcessTree>,
     record: StoredProcess,
@@ -320,6 +338,20 @@ struct Live {
     /// A stop found the tree running: kept until its settlement is recorded, so a retried poll
     /// or cancel still records that the stop ended it.
     stopped: bool,
+    verify_scope: Option<ScopeVerifier>,
+}
+
+impl Live {
+    fn scope_empty(&self) -> bool {
+        !self.record.scope_verification_required
+            || self.verify_scope.as_ref().is_some_and(|verify| {
+                verify(&OwnedProcess {
+                    id: self.record.id.clone(),
+                    identity: self.tree.identity().clone(),
+                    lease: self.record.lease_id.clone(),
+                })
+            })
+    }
 }
 
 pub struct ProcessSupervisor {
@@ -385,7 +417,19 @@ impl ProcessSupervisor {
         request: LaunchRequest,
         policy: &LaunchPolicy<'_>,
     ) -> Result<OwnedProcess, LaunchRefusal> {
-        self.launch_with_id(ctx, request, policy, None)
+        self.launch_with_id(ctx, request, policy, None, None)
+    }
+
+    /// Launch a process whose effects extend to a scope verified by the installed host.
+    /// Record the requirement before spawn so a crash cannot leave a native-tree-only record.
+    pub fn launch_scoped(
+        &self,
+        ctx: &InvocationContext,
+        request: LaunchRequest,
+        policy: &LaunchPolicy<'_>,
+        scope: ProcessScope,
+    ) -> Result<OwnedProcess, LaunchRefusal> {
+        self.launch_with_id(ctx, request, policy, None, Some(scope))
     }
 
     /// A journaled process tool reserves its public process ID with its operation receipt, so
@@ -397,7 +441,7 @@ impl ProcessSupervisor {
         policy: &LaunchPolicy<'_>,
         process_id: Id,
     ) -> Result<OwnedProcess, LaunchRefusal> {
-        self.launch_with_id(ctx, request, policy, Some(process_id))
+        self.launch_with_id(ctx, request, policy, Some(process_id), None)
     }
 
     /// The SEC-04/05 shell preflight verdict on launching `spec` now, without launching it.
@@ -437,6 +481,7 @@ impl ProcessSupervisor {
         request: LaunchRequest,
         policy: &LaunchPolicy<'_>,
         reserved_id: Option<Id>,
+        scope: Option<ProcessScope>,
     ) -> Result<OwnedProcess, LaunchRefusal> {
         let argv = request.spec.argv();
         let verdict = self.preflight(&request.spec, policy);
@@ -523,6 +568,9 @@ impl ProcessSupervisor {
         }
 
         let platform = self.host.platform();
+        let scope_verification_required = scope.is_some();
+        let checkout = scope.as_ref().and_then(|scope| scope.checkout.clone());
+        let cwd = request.spec.cwd.clone();
         let program = Redactor::new().redact_text(
             std::path::Path::new(&request.spec.program)
                 .file_name()
@@ -546,6 +594,34 @@ impl ProcessSupervisor {
                     Fence::Open(epoch) => Some(epoch),
                 },
             };
+            if let Some(checkout) = checkout.as_ref() {
+                let tree = tx
+                    .git()
+                    .git_worktree(&checkout.id)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let project = c.project_id().ok_or(StorageError::ScopeDenied)?;
+                if tree.revision != checkout.revision
+                    || tree.removed
+                    || tree.pending_operation_id.is_some()
+                    || tree.location.is_none()
+                    || cwd.as_deref() != Some(std::path::Path::new(&tree.path))
+                    || !tx
+                        .projects()
+                        .members(project)?
+                        .contains(&tree.repository_id)
+                    || tx
+                        .work()
+                        .work(&tree.work_id)?
+                        .is_none_or(|work| &work.project_id != project)
+                    || c.assignment_id().is_some_and(|id| {
+                        tree.owner_assignment_id.as_ref() != Some(id)
+                            || tree.owner_root_id.as_ref() != c.root_id()
+                            || &tree.owner != c.principal()
+                    })
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+            }
             let ticket = match &claim {
                 Some(claim) => {
                     match resources.authorize_dispatch(
@@ -567,6 +643,8 @@ impl ProcessSupervisor {
             let record = tx.resources().insert_process(NewProcess {
                 id,
                 platform: platform.to_owned(),
+                scope_verification_required,
+                scope_worktree_id: checkout.map(|checkout| checkout.id),
                 program: if program.is_empty() {
                     "program".into()
                 } else {
@@ -618,6 +696,9 @@ impl ProcessSupervisor {
                     // The identity could not be recorded: never leave an untracked tree running.
                     let mut tree = tree;
                     let _ = tree.kill();
+                    if scope_verification_required {
+                        return Err(LaunchRefusal::LateStopUnverified(record.id));
+                    }
                     return Err(LaunchRefusal::Storage(e));
                 }
                 let id = running.id.clone();
@@ -630,6 +711,7 @@ impl ProcessSupervisor {
                             epoch,
                             record: running.clone(),
                             stopped: false,
+                            verify_scope: scope.map(|scope| scope.verify_empty),
                         })),
                     );
                     self.pending_cancel.locked().remove(id.as_str())
@@ -782,6 +864,20 @@ impl ProcessSupervisor {
         };
         let mut live = entry.locked();
         match live.tree.poll() {
+            Ok(s) if s.empty && !live.scope_empty() => {
+                if live.record.phase != ProcessPhase::Uncertain
+                    || live.record.detail.as_deref() != Some(UNVERIFIED_SCOPE)
+                {
+                    self.settle(
+                        &mut live.record,
+                        ProcessPhase::Uncertain,
+                        None,
+                        Some(UNVERIFIED_SCOPE.into()),
+                        "ProcessUncertain",
+                    )?;
+                }
+                Ok(Some(StopOutcome::Uncertain(UNVERIFIED_SCOPE.into())))
+            }
             Ok(s) if s.empty => {
                 let mut record = live.record.clone();
                 self.settle(
@@ -923,7 +1019,7 @@ impl ProcessSupervisor {
             std::thread::sleep(POLL);
         }
         let (outcome, recorded) = match status {
-            Some(s) => (
+            Some(s) if live.scope_empty() => (
                 StopOutcome::Reaped {
                     graceful,
                     exit_code: s.exit_code,
@@ -937,13 +1033,17 @@ impl ProcessSupervisor {
                     "ProcessReaped",
                 ),
             ),
-            None => {
-                let detail = Redactor::new().redact_text(&format!(
-                    "the tree was not verified empty within {} ms{}{}",
-                    bound.as_millis(),
-                    if observed.is_empty() { "" } else { ": " },
-                    observed
-                ));
+            unverified => {
+                let detail = if unverified.is_some() {
+                    UNVERIFIED_SCOPE.into()
+                } else {
+                    Redactor::new().redact_text(&format!(
+                        "the tree was not verified empty within {} ms{}{}",
+                        bound.as_millis(),
+                        if observed.is_empty() { "" } else { ": " },
+                        observed
+                    ))
+                };
                 let recorded = self.settle(
                     &mut record,
                     ProcessPhase::Uncertain,
@@ -1097,6 +1197,16 @@ impl ProcessSupervisor {
                             other => (other, false),
                         };
                         match probe {
+                            Probe::Gone if p.scope_verification_required => {
+                                self.settle(
+                                    &mut p,
+                                    ProcessPhase::Uncertain,
+                                    None,
+                                    Some(UNVERIFIED_SCOPE.into()),
+                                    "ProcessUncertain",
+                                )?;
+                                report.uncertain += 1;
+                            }
                             Probe::Gone => {
                                 let detail = killed.then(|| "killed by boot recovery".to_owned());
                                 self.settle(

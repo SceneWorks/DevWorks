@@ -4,6 +4,7 @@ use std::io::Cursor;
 
 fn options() -> ClaudeSessionOptions {
     ClaudeSessionOptions {
+        checkout: None,
         worktree: std::env::temp_dir(),
         model: "haiku".into(),
         session_id: "d089551f-2753-49e5-870e-28fb3ff2651b".into(),

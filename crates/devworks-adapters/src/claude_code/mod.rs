@@ -14,7 +14,8 @@ use transport::Pipes;
 use devworks_core::context::InvocationContext;
 use devworks_core::ports::process::ProcessSpec;
 use devworks_core::services::process::{
-    LaunchPolicy, LaunchRequest, OwnedProcess, ProcessSupervisor, StopOutcome,
+    LaunchPolicy, LaunchRefusal, LaunchRequest, OwnedProcess, ProcessScope, ProcessSupervisor,
+    ScopedCheckout, StopOutcome,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub struct ClaudeSessionOptions {
     pub worktree: PathBuf,
+    pub checkout: Option<ScopedCheckout>,
     pub model: String,
     /// UUID bound to this DevWorks conversation or assignment attempt by its owner.
     pub session_id: String,
@@ -78,9 +80,9 @@ pub trait ClaudeCodeHost: Send + Sync {
         reported_plan: &str,
     ) -> Result<(), ClaudeError>;
 
-    /// Confirm settlement under the actual confinement. A reaped Unix group by itself cannot
-    /// settle descendants that could have left it. Return Uncertain for unresolved effects.
-    fn verify_stop(&self, options: &ClaudeSessionOptions, process: &OwnedProcess) -> StopOutcome;
+    /// Confirm settlement under the actual confinement without blocking or calling the supervisor.
+    /// Success means that every descendant has stopped and no further effects can be admitted.
+    fn verify_stop(&self, options: &ClaudeSessionOptions, process: &OwnedProcess) -> bool;
 }
 
 // A trusted launcher still cannot accidentally inherit a developer's provider overrides or
@@ -210,8 +212,10 @@ impl ClaudeCodeSession {
         spec.stdin = None;
         spec.capture_output = true;
         spec.merge_output = false;
+        let scoped_host = host.clone();
+        let scoped_options = options.clone();
         let process = supervisor
-            .launch(
+            .launch_scoped(
                 context,
                 LaunchRequest {
                     spec,
@@ -220,8 +224,17 @@ impl ClaudeCodeSession {
                     approved_hold: false,
                 },
                 policy,
+                ProcessScope {
+                    checkout: options.checkout.clone(),
+                    verify_empty: Arc::new(move |process| {
+                        scoped_host.verify_stop(&scoped_options, process)
+                    }),
+                },
             )
-            .map_err(|_| ClaudeError::LaunchRefused)?;
+            .map_err(|error| match error {
+                LaunchRefusal::LateStopUnverified(process) => ClaudeError::StartUncertain(process),
+                _ => ClaudeError::LaunchRefused,
+            })?;
         let mut session = Self {
             host,
             options,
@@ -391,13 +404,7 @@ impl ClaudeCodeSession {
             Duration::from_millis(300),
             Duration::from_secs(2),
         ) {
-            Ok(verified @ StopOutcome::Reaped { .. }) => {
-                match self.host.verify_stop(&self.options, &self.process) {
-                    StopOutcome::Reaped { .. } => verified,
-                    hold => hold,
-                }
-            }
-            Ok(hold) => hold,
+            Ok(outcome) => outcome,
             Err(_) => {
                 StopOutcome::Uncertain("Claude Code process stop could not be recorded".into())
             }

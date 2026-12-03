@@ -50,7 +50,8 @@ use devworks_core::services::process::tools::RegisteredCredential;
 use devworks_core::services::process::tools::{RegisteredExecutable, ToolBindings};
 use devworks_core::services::process::{
     ConfirmRefusal, LaunchPolicy, LaunchRefusal, LaunchRequest, LeaseClaim, OwnedProcess,
-    ProcessSupervisor, STOPPED_ON_REQUEST, StopFailure, StopOutcome, StopScope, all_recorded,
+    ProcessScope, ProcessSupervisor, STOPPED_ON_REQUEST, StopFailure, StopOutcome, StopScope,
+    all_recorded,
 };
 use devworks_core::services::resources::{
     DispatchFailure, DispatchRefusal, MachineResource, ReconcileCause, ResourceService,
@@ -775,7 +776,7 @@ impl ProcessHost for DelayedRegistrationHost {
         self.resume
             .lock()
             .unwrap()
-            .recv()
+            .recv_timeout(Duration::from_secs(15))
             .expect("resume registration");
         Ok(tree)
     }
@@ -3462,6 +3463,69 @@ fn cancellation_during_native_launch_stops_the_registered_tree() {
 }
 
 #[test]
+fn scoped_process_registered_after_project_archival_retains_its_cleanup_hold() {
+    let _serial = serial();
+    let fx = Fx::new();
+    let (spawned, child) = std::sync::mpsc::channel();
+    let (resume, registration) = std::sync::mpsc::channel();
+    let supervisor = ProcessSupervisor::new(
+        fx.store.clone(),
+        Arc::new(DelayedRegistrationHost {
+            spawned,
+            resume: Mutex::new(registration),
+        }),
+        fx.svc.clone(),
+    );
+    let (fs, roots) = policy_parts();
+    let actor = fx.agent("agent-a", "project-a", "s-a");
+    std::thread::scope(|scope| {
+        let launch = scope.spawn(|| {
+            supervisor.launch_scoped(
+                &actor,
+                LaunchRequest {
+                    spec: sleeping_tree(30),
+                    operation_id: None,
+                    lease: None,
+                    approved_hold: false,
+                },
+                &LaunchPolicy {
+                    fs: &fs,
+                    roots: &roots,
+                    protected_branches: &[],
+                },
+                ProcessScope {
+                    checkout: None,
+                    verify_empty: Arc::new(|_| false),
+                },
+            )
+        });
+        child.recv_timeout(Duration::from_secs(5)).unwrap();
+        let records = fx.read(|read| {
+            read.resources()
+                .processes(&ProcessFilter::UnsettledRoot(root("root-a")), None, 10)
+        });
+        let [intent] = records.as_slice() else {
+            panic!("expected one scoped launch intent, got {records:?}");
+        };
+        assert!(intent.scope_verification_required);
+        assert_eq!(intent.phase, ProcessPhase::Launching);
+        assert_eq!(intent.pid, None);
+        fx.h.sql(
+            "UPDATE projects SET lifecycle='Archived', revision=revision+1 WHERE id='project-a'",
+        );
+        resume.send(()).unwrap();
+        assert!(matches!(launch.join().unwrap(),
+            Err(LaunchRefusal::LateStopUnverified(id)) if id == intent.id));
+        let records = fx.read(|read| {
+            read.resources()
+                .processes(&ProcessFilter::UnsettledRoot(root("root-a")), None, 10)
+        });
+        assert!(matches!(records.as_slice(), [record]
+            if record.id == intent.id && record.phase == ProcessPhase::Uncertain));
+    });
+}
+
+#[test]
 fn generic_process_approval_cannot_bypass_owned_git_push_resolution() {
     let _serial = serial();
     let fx = Fx::new();
@@ -3942,6 +4006,137 @@ fn shutdown_cancels_every_owned_tree_within_one_bound() {
 }
 
 #[test]
+fn scoped_process_keeps_cleanup_held_until_full_quiescence_or_human_confirmation() {
+    let _serial = serial();
+    let fx = Fx::new();
+    let sup = fx.supervisor();
+    let (fs, roots) = policy_parts();
+    let policy = LaunchPolicy {
+        fs: &fs,
+        roots: &roots,
+        protected_branches: &[],
+    };
+    let agent = fx.agent("agent-a", "project-a", "s-a");
+    let user = fx.ctx("user-a", PrincipalKind::Human, None);
+    let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let launch = |spec| {
+        let verified = verified.clone();
+        sup.launch_scoped(
+            &agent,
+            LaunchRequest {
+                spec,
+                operation_id: None,
+                lease: None,
+                approved_hold: false,
+            },
+            &policy,
+            ProcessScope {
+                checkout: None,
+                verify_empty: Arc::new(move |process| {
+                    assert_ne!(process.identity.pid, 0);
+                    verified.load(Ordering::SeqCst)
+                }),
+            },
+        )
+        .unwrap()
+    };
+    let exited = launch(shell("exit 0"));
+    assert!(matches!(
+        sup.wait(&exited, Duration::from_secs(5)).unwrap(),
+        Some(StopOutcome::Uncertain(_))
+    ));
+    let running = launch(sleeping_tree(30));
+    let exited_id = exited.id.clone();
+    let running_id = running.id.clone();
+    let holds = |fx: &Fx| {
+        fx.read(move |read| {
+            read.resources()
+                .processes(&ProcessFilter::UnsettledRoot(root("root-a")), None, 10)
+        })
+    };
+    let stopped = all_recorded(sup.stop(
+        &StopScope::Root(root("root-a")),
+        Duration::from_millis(25),
+        Duration::from_secs(5),
+    ))
+    .unwrap();
+    assert_eq!(stopped.len(), 2);
+    assert!(
+        stopped
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, StopOutcome::Uncertain(_)))
+    );
+    assert_eq!(holds(&fx).len(), 2);
+    assert!(
+        holds(&fx)
+            .iter()
+            .all(|p| { p.phase == ProcessPhase::Uncertain && p.scope_verification_required })
+    );
+    assert!(matches!(
+        sup.confirm_stopped(&user, &exited_id),
+        Err(ConfirmRefusal::StillOwned)
+    ));
+    verified.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        sup.poll(&exited).unwrap(),
+        Some(StopOutcome::Reaped { .. })
+    ));
+    verified.store(false, Ordering::SeqCst);
+    let shutdown = sup
+        .shutdown(Duration::ZERO, Duration::from_secs(5))
+        .into_result()
+        .unwrap();
+    assert!(matches!(
+        shutdown.as_slice(),
+        [(_, StopOutcome::Uncertain(_))]
+    ));
+    assert_eq!(holds(&fx)[0].id, running_id);
+
+    fx.write(|tx| {
+        tx.resources().insert_process(NewProcess {
+            id: id("scoped-before-identity"),
+            platform: NativeProcessHost.platform().into(),
+            scope_verification_required: true,
+            scope_worktree_id: None,
+            program: "sh".into(),
+            argv_sha256: "a".repeat(64),
+            operation_id: None,
+            lease_id: None,
+            actor: actor("agent-a"),
+            session_id: None,
+            project_id: Some(project("project-a")),
+            root_id: Some(root("root-a")),
+            assignment_id: None,
+        })?;
+        Ok(())
+    });
+    drop(sup);
+    let fx = fx.restart();
+    let sup = fx.supervisor();
+    let report = sup.recover().unwrap();
+    assert_eq!(
+        (report.killed, report.lost, report.reaped, report.uncertain),
+        (0, 1, 0, 1)
+    );
+    let held = holds(&fx);
+    assert_eq!(held.len(), 2);
+    assert!(
+        held.iter()
+            .any(|p| p.id == running_id && p.phase == ProcessPhase::Uncertain)
+    );
+    assert!(
+        held.iter()
+            .any(|p| p.id == id("scoped-before-identity") && p.phase == ProcessPhase::Lost)
+    );
+    let user = fx.ctx("user-a", PrincipalKind::Human, None);
+    for held in held {
+        let record = sup.confirm_stopped(&user, &held.id).unwrap();
+        assert_eq!(record.phase, ProcessPhase::Reaped);
+    }
+    assert!(holds(&fx).is_empty());
+}
+
+#[test]
 fn recovery_kills_trees_of_an_earlier_boot_and_holds_lost_launches_for_a_person() {
     let _serial = serial();
     let fx = Fx::new();
@@ -3965,6 +4160,8 @@ fn recovery_kills_trees_of_an_earlier_boot_and_holds_lost_launches_for_a_person(
         let mut p = tx.resources().insert_process(NewProcess {
             id: Id::new("process-running").unwrap(),
             platform: platform.clone(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "sh".into(),
             argv_sha256: "a".repeat(64),
             operation_id: None,
@@ -3985,6 +4182,8 @@ fn recovery_kills_trees_of_an_earlier_boot_and_holds_lost_launches_for_a_person(
         tx.resources().insert_process(NewProcess {
             id: Id::new("process-lost").unwrap(),
             platform,
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "sh".into(),
             argv_sha256: "b".repeat(64),
             operation_id: None,

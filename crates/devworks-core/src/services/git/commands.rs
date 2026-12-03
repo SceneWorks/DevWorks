@@ -698,6 +698,17 @@ impl GitService {
                         worktree_id,
                     ));
                 }
+                if !tx
+                    .resources()
+                    .processes(&ProcessFilter::UnsettledWorktree(tree.id.clone()), None, 1)?
+                    .is_empty()
+                {
+                    return Err(refuse(
+                        DomainErrorCode::Conflict,
+                        "git_prior_writer_not_quiesced",
+                        worktree_id,
+                    ));
+                }
                 if cleanup_proof.is_none()
                     && ctx.assignment_id().is_some()
                     && crate::services::indexing::assigned::owned(tx.git(), ctx)?
@@ -1618,6 +1629,17 @@ impl GitService {
         proof: &delivery::CleanupProof,
     ) -> bool {
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |snapshot| {
+            if !snapshot
+                .resources()
+                .processes(
+                    &ProcessFilter::UnsettledWorktree(job.tree.id.clone()),
+                    None,
+                    1,
+                )?
+                .is_empty()
+            {
+                return Ok(false);
+            }
             let Some(control) = snapshot.runs().root_control(&proof.root)? else {
                 return Ok(false);
             };

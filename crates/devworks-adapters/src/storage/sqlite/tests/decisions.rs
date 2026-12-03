@@ -1157,6 +1157,8 @@ fn hosted_review(s: &SqliteStore, name: &str, delegated: bool, terminal: bool) -
         let mut owned = tx.resources().insert_process(NewProcess {
             id: process.clone(),
             platform: "unix".into(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "agy".into(),
             argv_sha256: "a".repeat(64),
             operation_id: None,

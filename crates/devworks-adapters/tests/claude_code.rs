@@ -74,10 +74,10 @@ impl ClaudeCodeHost for Offline {
     ) -> Result<(), ClaudeError> {
         Err(ClaudeError::UnverifiedFunding)
     }
-    fn verify_stop(&self, _: &ClaudeSessionOptions, _: &OwnedProcess) -> StopOutcome {
+    fn verify_stop(&self, _: &ClaudeSessionOptions, _: &OwnedProcess) -> bool {
         // This diagnostic policy cannot prove quiescence beyond the owned group. A reaped
         // process must still give the caller a visible hold under that policy.
-        StopOutcome::Uncertain("diagnostic host cannot attest descendant settlement".into())
+        false
     }
 }
 
@@ -123,6 +123,7 @@ fn supervised_native_controls_and_denied_turn() {
     let roots = ProtectedRoots::new(Vec::new(), Vec::new(), None);
     let fs = NativeFilesystem::default();
     let options = ClaudeSessionOptions {
+        checkout: None,
         worktree: work,
         model: "haiku".into(),
         session_id: "d089551f-2753-49e5-870e-28fb3ff2651b".into(),

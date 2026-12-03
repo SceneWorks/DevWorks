@@ -751,6 +751,49 @@ fn assigned_native_graph_refreshes_and_cleanup_retires_exact_worktree() {
         CommandReply::Recorded { receipt, .. } if matches!(receipt.decision, DomainDecision::Refused { .. })),
         "{sibling_removed:?}"
     );
+    let rootless_writer = id("hosted-chat-writer");
+    write(&*store, {
+        let writer = rootless_writer.clone();
+        let checkout = tree.id.clone();
+        let project = worker.project_id().cloned();
+        let actor = worker.principal().clone();
+        move |tx| {
+            tx.resources()
+                .insert_process(devworks_core::ports::storage::NewProcess {
+                    id: writer,
+                    platform: if cfg!(windows) { "windows" } else { "unix" }.into(),
+                    scope_verification_required: true,
+                    scope_worktree_id: Some(checkout),
+                    program: "fixture".into(),
+                    argv_sha256: "a".repeat(64),
+                    operation_id: None,
+                    lease_id: None,
+                    actor,
+                    session_id: None,
+                    project_id: project,
+                    root_id: None,
+                    assignment_id: None,
+                })?;
+            Ok(())
+        }
+    })
+    .unwrap();
+    let held = cleanup(&tree, "rootless-hosted-chat-hold");
+    assert!(
+        matches!(&held, CommandReply::Recorded { receipt, .. }
+        if matches!(&receipt.decision, DomainDecision::Refused { fault }
+            if fault.code == DomainErrorCode::Conflict && fault.target_kind.as_ref().is_some_and(|kind| kind.0 == "git_prior_writer_not_quiesced"))),
+        "{held:?}"
+    );
+    assert!(checkout.exists());
+    write(&*store, move |tx| {
+        let mut process = tx.resources().process(&rootless_writer)?.unwrap();
+        process.phase = devworks_core::ports::storage::ProcessPhase::Failed;
+        process.revision += 1;
+        tx.resources()
+            .update_process(&process, process.revision - 1)
+    })
+    .unwrap();
     let dirty = operation(cleanup(&tree, "dirty-cleanup"));
     let done = executor.block_on(settled(&*store, &dirty));
     assert_cleanup_refused(&done, "the worktree has tracked or untracked changes");

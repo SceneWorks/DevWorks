@@ -117,16 +117,8 @@ impl ClaudeCodeHost for FixturePolicy {
         }
         Ok(())
     }
-    fn verify_stop(&self, _: &ClaudeSessionOptions, _: &OwnedProcess) -> StopOutcome {
-        if self.uncertain {
-            StopOutcome::Uncertain("fixture could not attest descendants".into())
-        } else {
-            StopOutcome::Reaped {
-                graceful: true,
-                exit_code: None,
-                signal: None,
-            }
-        }
+    fn verify_stop(&self, _: &ClaudeSessionOptions, _: &OwnedProcess) -> bool {
+        !self.uncertain
     }
 }
 
@@ -456,6 +448,10 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         },
         fixture,
         ClaudeSessionOptions {
+            checkout: Some(ScopedCheckout {
+                id: worktree.id.clone(),
+                revision: 1,
+            }),
             worktree: work.clone(),
             model: "haiku".into(),
             session_id: SESSION.into(),
@@ -679,10 +675,16 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
     })
     .unwrap()
     .unwrap();
-    assert!(matches!(
+    assert!(row.scope_verification_required);
+    assert_eq!(row.scope_worktree_id.as_ref(), Some(&worktree.id));
+    assert_eq!(
         row.phase,
-        ProcessPhase::Reaped | ProcessPhase::Uncertain
-    ));
+        if uncertain {
+            ProcessPhase::Uncertain
+        } else {
+            ProcessPhase::Reaped
+        }
+    );
     if matches!(review, Review::Cancel | Review::ChangeWorktree) {
         let row = current_approval(&*store, &project).unwrap();
         assert_eq!(row.state, "Expired");
