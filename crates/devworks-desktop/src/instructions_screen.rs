@@ -4,6 +4,7 @@
 //! decided in Approvals, never here.
 use crate::instructions_ops::{self as iop, Kind, Origin, State};
 use crate::paged::{Fetch, Paged};
+use crate::settings_screen::text;
 use crate::theme;
 use crate::widgets::{self, Tone, ViewState, chip};
 use devworks_core::protocol::records::{
@@ -149,6 +150,10 @@ pub struct InstructionsPanel {
     pub sequence: u64,
     pub skill_delivery_pending: Option<u64>,
     pub skill_delivery: Option<Result<EvalSkillDeliveryPage, String>>,
+    /// The selected item was drawn this frame.
+    shown: bool,
+    folders_open: bool,
+    delivery_open: bool,
     /// A refresh is re-reading the selected item's record: its details load once that record
     /// arrives, so the shown text and the expected revision come from the same observation.
     pub reload_selected: bool,
@@ -215,161 +220,126 @@ impl InstructionsPanel {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<InstructionAction>) {
-        egui::Frame::new()
-            .stroke(theme::soft_line())
-            .corner_radius(theme::radius())
-            .inner_margin(theme::margin(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Roles and skills").strong());
+        if !online {
+            widgets::state_block(
+                ui,
+                &ViewState::Offline {
+                    reason: "Roles and skills need the running application.".into(),
+                },
+            );
+            return;
+        }
+        if !self.requested {
+            self.requested = true;
+            actions.push(InstructionAction::Load);
+        }
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Role instructions", "");
+            if widgets::named_button(ui, true, "Refresh", "Refresh roles and skills") {
+                actions.push(InstructionAction::Load);
+            }
+            if widgets::secondary_button(ui, "Open Approvals").clicked() {
+                actions.push(InstructionAction::OpenApprovals);
+            }
+            if let Some(p) = &self.pending {
+                ui.spinner();
                 widgets::caption(
                     ui,
-                    "Saved and restored changes are adopted by running agents at their next \
-                     safe step. Skills and role instructions never grant tools or permissions; \
-                     harness policies and selected tools still apply.",
+                    match p.stage {
+                        Stage::Preparing => "Preparing text…",
+                        Stage::Storing => "Storing text…",
+                        Stage::Saving => "Saving…",
+                        Stage::Unknown => "Outcome not confirmed; use Confirm outcomes.",
+                    },
                 );
-                widgets::caption(
-                    ui,
-                    "Shared skills: ~/.agents/skills (never written here). Harness skills: \
-                     <data folder>/skills. Project skills: <data folder>/project-skills/<project>, \
-                     offered only to agents working in that project; a project skill takes \
-                     precedence over a workspace skill of the same name there.",
-                );
-                widgets::caption(
-                    ui,
-                    "A change made in a skill folder on disk, or a new skill folder, waits for \
-                     you to confirm it in the skill's history; until then the previous version \
-                     stays active.",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    widgets::caption(
-                        ui,
-                        "Agent-proposed changes wait in Approvals (skills.rollback / \
-                         roles.rollback) and are activated only there.",
-                    );
-                    if widgets::secondary_button(ui, "Open Approvals").clicked() {
-                        actions.push(InstructionAction::OpenApprovals);
-                    }
-                });
-                if !online {
-                    widgets::state_block(
-                        ui,
-                        &ViewState::Offline {
-                            reason: "Roles and skills need the running application.".into(),
-                        },
-                    );
-                    return;
-                }
-                if !self.requested {
-                    self.requested = true;
-                    actions.push(InstructionAction::Load);
-                }
-                ui.horizontal(|ui| {
-                    if widgets::secondary_button(ui, "Refresh roles and skills").clicked() {
-                        actions.push(InstructionAction::Load);
-                    }
-                    if let Some(p) = &self.pending {
-                        ui.spinner();
-                        widgets::caption(
-                            ui,
-                            match p.stage {
-                                Stage::Preparing => "Preparing text…",
-                                Stage::Storing => "Storing text…",
-                                Stage::Saving => "Saving…",
-                                Stage::Unknown => "Outcome not confirmed; use Confirm outcomes.",
-                            },
-                        );
-                    }
-                });
-                if let Some((tone, text)) = &self.message {
-                    chip(ui, text.clone(), *tone);
-                }
-                ui.collapsing("Skill delivery and context size", |ui| {
-                    if ui.add_enabled(
-                        self.skill_delivery_pending.is_none(),
-                        egui::Button::new("Measure last 7 days"),
-                    ).clicked() {
-                        actions.push(InstructionAction::MeasureSkillDelivery { next: false });
-                    }
-                    if self.skill_delivery_pending.is_some() {
-                        ui.spinner();
-                    }
-                    match &self.skill_delivery {
-                        Some(Ok(page)) => {
-                            let scope = match &page.scope {
-                                devworks_core::protocol::data::DataScope::Workspace => "Workspace sessions",
-                                devworks_core::protocol::data::DataScope::Project { project_id } => project_id.0.as_str(),
-                            };
-                            ui.label(format!("{} · {} native sessions · {} external MCP records unavailable",
-                                scope, page.coverage.native_sessions.get(),
-                                page.coverage.external_mcp_records_evidence_unavailable.get()));
-                            ui.label(format!("Unavailable session evidence · eligibility {} · delivery {} · reads {} · context size {}",
-                                page.coverage.eligibility_evidence_unavailable.get(),
-                                page.coverage.delivery_evidence_unavailable.get(),
-                                page.coverage.opening_evidence_unavailable.get(),
-                                page.coverage.always_on_evidence_unavailable.get()));
-                            for row in &page.items.0 {
-                                match row {
-                                    EvalSkillDeliveryRow::Skill {
-                                        instruction_id, revision, eligible_sessions,
-                                        delivered_sessions, delivery_observed_sessions,
-                                        opened_sessions, opening_observed_sessions, unreachable, unused,
-                                    } => {
-                                        ui.label(format!("{} r{} · {} eligible · delivered {}/{} · opened {}/{}{}{}",
-                                            instruction_id.as_str(), revision.get(), eligible_sessions.get(),
-                                            delivered_sessions.get(), delivery_observed_sessions.get(),
-                                            opened_sessions.get(), opening_observed_sessions.get(),
-                                            if *unreachable { " · Unreachable" } else { "" },
-                                            if *unused { " · Unused" } else { "" }));
-                                    }
-                                    EvalSkillDeliveryRow::AlwaysOn {
-                                        role, role_revision, session_count, median_tokens_times_two,
-                                        min_tokens, max_tokens, ..
-                                    } => {
-                                        ui.label(format!("{} · {} · {} sessions · median {} tokens · range {}–{}",
-                                            role.as_str(),
-                                            role_revision.as_ref().map_or("Mixed revisions", |revision| revision.0.as_str()),
-                                            session_count.get(), median_tokens_times_two.get() as f64 / 2.0,
-                                            min_tokens.get(), max_tokens.get()));
-                                    }
-                                }
-                            }
-                            if page.has_more && ui.add_enabled(
-                                self.skill_delivery_pending.is_none(), egui::Button::new("Next page"),
-                            ).clicked() {
-                                actions.push(InstructionAction::MeasureSkillDelivery { next: true });
-                            }
-                        }
-                        Some(Err(error)) => { ui.label(error); }
-                        None => {}
-                    }
-                });
-                ui.add_space(6.0);
-                self.skills_ui(ui, actions);
-                ui.add_space(8.0);
-                self.roles_ui(ui, actions);
-                if self.selected.is_some() {
-                    ui.add_space(8.0);
-                    widgets::divider(ui);
-                    self.detail_ui(ui, actions);
-                }
+            }
+        });
+        widgets::caption(
+            ui,
+            "Instructions guide an agent; they never grant tools or permissions. Running agents \
+             adopt a change at their next safe step. Changes agents propose wait in Approvals.",
+        );
+        if let Some((tone, text)) = &self.message {
+            chip(ui, text.clone(), *tone);
+        }
+        ui.add_space(4.0);
+        self.shown = false;
+        self.roles_ui(ui, actions);
+        ui.add_space(16.0);
+        self.skills_ui(ui, actions);
+        // An item that left its list, or whose list is being read, keeps its edit in view.
+        if !self.shown
+            && let Some(selection) = self.selected.clone()
+        {
+            ui.add_space(8.0);
+            widgets::row_group(ui, |ui| {
+                let caption = "Not in the list right now.";
+                self.record_ui(ui, selection, caption, false, actions);
             });
+        }
         ui.add_space(8.0);
     }
 
+    /// Draws a role or a skill; the selected one shows its history, text and resources.
+    fn record_ui(
+        &mut self,
+        ui: &mut Ui,
+        selection: Selection,
+        caption: &str,
+        divided: bool,
+        actions: &mut Vec<InstructionAction>,
+    ) {
+        let skill = selection.kind == Kind::Skill;
+        let status = iop::record_status(&selection.record);
+        let selected = self.selected.as_ref();
+        let mut open = selected.is_some_and(|s| s.kind == selection.kind && s.id == selection.id);
+        let before = open;
+        self.shown |= open;
+        let row = widgets::Row {
+            title: &selection.title,
+            caption,
+            divided,
+            ..Default::default()
+        };
+        ui.push_id(&selection.id, |ui| {
+            row.show(
+                ui,
+                Some(&mut open),
+                &mut (&mut *self, &mut *actions),
+                |ui, _| status_chips(ui, &status, selection.record.revision.get(), skill, false),
+                |ui, (s, actions)| s.detail_ui(ui, actions),
+            );
+        });
+        if open && !before {
+            self.select(selection);
+            actions.push(InstructionAction::LoadDetail);
+        } else if before && !open {
+            self.selected = None;
+            self.editor = None;
+        }
+    }
+
     fn skills_ui(&mut self, ui: &mut Ui, actions: &mut Vec<InstructionAction>) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Skills").strong());
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Skills", "");
             if self.new_skill.is_none()
-                && ui
-                    .add_enabled(!self.busy(), egui::Button::new("New harness skill"))
-                    .clicked()
+                && widgets::named_button(ui, !self.busy(), "New skill", "New harness skill")
             {
                 self.new_skill = Some((String::new(), String::new()));
             }
         });
+        widgets::caption(
+            ui,
+            "Text agents can read when a task needs it. A change made on disk waits for you to \
+             confirm it in the skill's history; until then the previous version stays active.",
+        );
+        ui.add_space(4.0);
         self.new_skill_ui(ui, actions);
-        match self.skills.result() {
+        match self
+            .skills
+            .result()
+            .map(|r| r.cloned().map_err(String::clone))
+        {
             None => {
                 widgets::state_block(
                     ui,
@@ -379,14 +349,11 @@ impl InstructionsPanel {
                 );
             }
             Some(Err(e)) => {
-                if widgets::state_block(
-                    ui,
-                    &ViewState::Failed {
-                        what: "skills".into(),
-                        error: e.clone(),
-                    },
-                ) == widgets::StateAction::Retry
-                {
+                let failed = ViewState::Failed {
+                    what: "skills".into(),
+                    error: e,
+                };
+                if widgets::state_block(ui, &failed) == widgets::StateAction::Retry {
                     actions.push(InstructionAction::Load);
                 }
             }
@@ -402,36 +369,163 @@ impl InstructionsPanel {
                 );
             }
             Some(Ok(list)) => {
-                let mut pick = None;
-                for record in list {
-                    let s = iop::record_status(record);
-                    let selected = self
-                        .selected
-                        .as_ref()
-                        .is_some_and(|sel| sel.kind == Kind::Skill && sel.id == record.id.as_str());
-                    ui.horizontal_wrapped(|ui| {
-                        let r = ui.selectable_label(selected, record.name.0.as_str());
-                        if r.clicked() {
-                            pick = Some(record.clone());
-                        }
-                        status_chips(ui, &s, record.revision.get(), true);
+                widgets::row_group(ui, |ui| {
+                    for (i, record) in list.iter().enumerate() {
+                        let mut caption = Vec::new();
                         if let Some(project) = iop::record_project(record) {
-                            chip(
-                                ui,
-                                format!("Project: {}", self.project_name(&project)),
-                                Tone::Neutral,
-                            );
+                            caption.push(format!("Project: {}", self.project_name(&project)));
                         }
-                        if let Some(loc) = iop::location(record) {
-                            widgets::caption(ui, loc);
+                        caption.extend(iop::location(record));
+                        let selection = Self::skill_selection(record);
+                        self.record_ui(ui, selection, &caption.join(" · "), i > 0, actions);
+                    }
+                });
+            }
+        }
+        ui.add_space(8.0);
+        widgets::row_group(ui, |ui| {
+            let mut open = self.folders_open;
+            let row = widgets::Row {
+                title: "Where skills are kept",
+                caption: "Shared, harness and project folders, and which one wins.",
+                ..Default::default()
+            };
+            row.show(
+                ui,
+                Some(&mut open),
+                &mut (),
+                |_, _| {},
+                |ui, _| {
+                    let folders = [
+                        ("Shared", "~/.agents/skills. DevWorks never writes there."),
+                        ("Harness", "<data folder>/skills"),
+                        (
+                            "Project",
+                            "<data folder>/project-skills/<project>. Offered only to agents \
+                             working in that project, where it takes precedence over a workspace \
+                             skill of the same name.",
+                        ),
+                    ];
+                    widgets::facts(ui, folders.map(|(name, text)| (name, text.to_owned())));
+                },
+            );
+            self.folders_open = open;
+            let mut open = self.delivery_open;
+            let row = widgets::Row {
+                title: "Skill delivery and context size",
+                caption: "How often skills are offered and opened, and what they cost.",
+                divided: true,
+                ..Default::default()
+            };
+            row.show(
+                ui,
+                Some(&mut open),
+                self,
+                |_, _| {},
+                |ui, s| s.delivery_ui(ui, actions),
+            );
+            self.delivery_open = open;
+        });
+    }
+
+    fn delivery_ui(&mut self, ui: &mut Ui, actions: &mut Vec<InstructionAction>) {
+        if ui
+            .add_enabled(
+                self.skill_delivery_pending.is_none(),
+                egui::Button::new("Measure last 7 days"),
+            )
+            .clicked()
+        {
+            actions.push(InstructionAction::MeasureSkillDelivery { next: false });
+        }
+        if self.skill_delivery_pending.is_some() {
+            ui.spinner();
+        }
+        match &self.skill_delivery {
+            Some(Ok(page)) => {
+                let scope = match &page.scope {
+                    devworks_core::protocol::data::DataScope::Workspace => "Workspace sessions",
+                    devworks_core::protocol::data::DataScope::Project { project_id } => {
+                        project_id.0.as_str()
+                    }
+                };
+                ui.label(format!(
+                    "{} · {} native sessions · {} external MCP records unavailable",
+                    scope,
+                    page.coverage.native_sessions.get(),
+                    page.coverage
+                        .external_mcp_records_evidence_unavailable
+                        .get()
+                ));
+                ui.label(format!("Unavailable session evidence · eligibility {} · delivery {} · reads {} · context size {}",
+                                page.coverage.eligibility_evidence_unavailable.get(),
+                                page.coverage.delivery_evidence_unavailable.get(),
+                                page.coverage.opening_evidence_unavailable.get(),
+                                page.coverage.always_on_evidence_unavailable.get()));
+                for row in &page.items.0 {
+                    match row {
+                        EvalSkillDeliveryRow::Skill {
+                            instruction_id,
+                            revision,
+                            eligible_sessions,
+                            delivered_sessions,
+                            delivery_observed_sessions,
+                            opened_sessions,
+                            opening_observed_sessions,
+                            unreachable,
+                            unused,
+                        } => {
+                            ui.label(format!(
+                                "{} r{} · {} eligible · delivered {}/{} · opened {}/{}{}{}",
+                                instruction_id.as_str(),
+                                revision.get(),
+                                eligible_sessions.get(),
+                                delivered_sessions.get(),
+                                delivery_observed_sessions.get(),
+                                opened_sessions.get(),
+                                opening_observed_sessions.get(),
+                                if *unreachable { " · Unreachable" } else { "" },
+                                if *unused { " · Unused" } else { "" }
+                            ));
                         }
-                    });
+                        EvalSkillDeliveryRow::AlwaysOn {
+                            role,
+                            role_revision,
+                            session_count,
+                            median_tokens_times_two,
+                            min_tokens,
+                            max_tokens,
+                            ..
+                        } => {
+                            ui.label(format!(
+                                "{} · {} · {} sessions · median {} tokens · range {}–{}",
+                                role.as_str(),
+                                role_revision
+                                    .as_ref()
+                                    .map_or("Mixed revisions", |revision| revision.0.as_str()),
+                                session_count.get(),
+                                median_tokens_times_two.get() as f64 / 2.0,
+                                min_tokens.get(),
+                                max_tokens.get()
+                            ));
+                        }
+                    }
                 }
-                if let Some(record) = pick {
-                    self.select(Self::skill_selection(&record));
-                    actions.push(InstructionAction::LoadDetail);
+                if page.has_more
+                    && ui
+                        .add_enabled(
+                            self.skill_delivery_pending.is_none(),
+                            egui::Button::new("Next page"),
+                        )
+                        .clicked()
+                {
+                    actions.push(InstructionAction::MeasureSkillDelivery { next: true });
                 }
             }
+            Some(Err(error)) => {
+                ui.label(error);
+            }
+            None => {}
         }
     }
 
@@ -523,48 +617,40 @@ impl InstructionsPanel {
     }
 
     fn roles_ui(&mut self, ui: &mut Ui, actions: &mut Vec<InstructionAction>) {
-        ui.label(RichText::new("Roles").strong());
-        let mut pick = None;
-        for role in AgentRole::ALL {
-            let id = iop::role_id(role);
-            let selected = self
-                .selected
-                .as_ref()
-                .is_some_and(|s| s.kind == Kind::Role && s.id == id);
-            ui.horizontal_wrapped(|ui| {
-                match self.roles.get(&id) {
-                    None => {
-                        ui.label(iop::role_title(role));
-                        ui.spinner();
-                    }
-                    Some(Err(e)) => {
-                        ui.label(iop::role_title(role));
-                        chip(ui, e.clone(), Tone::Bad);
-                    }
-                    Some(Ok(record)) => {
-                        if ui
-                            .selectable_label(selected, iop::role_title(role))
-                            .clicked()
-                        {
-                            pick = Some((role, record.clone()));
-                        }
-                        status_chips(
-                            ui,
-                            &iop::record_status(record),
-                            record.revision.get(),
-                            false,
-                        );
-                    }
+        widgets::row_group(ui, |ui| {
+            for (i, role) in AgentRole::ALL.into_iter().enumerate() {
+                let title = iop::role_title(role);
+                let caption = text::line(role.instructions_key());
+                let record = self.roles.get(&iop::role_id(role)).cloned();
+                let (record, failed) = match record {
+                    Some(Ok(record)) => (Some(record), None),
+                    Some(Err(e)) => (None, Some(e)),
+                    None => (None, None),
+                };
+                if let Some(record) = record {
+                    let selection = Self::role_selection(role, &record);
+                    self.record_ui(ui, selection, caption, i > 0, actions);
+                    continue;
                 }
-                if role.read_only() {
-                    widgets::caption(ui, "Always read-only (harness policy)");
-                }
-            });
-        }
-        if let Some((role, record)) = pick {
-            self.select(Self::role_selection(role, &record));
-            actions.push(InstructionAction::LoadDetail);
-        }
+                let row = widgets::Row {
+                    title,
+                    caption,
+                    divided: i > 0,
+                    alert: failed.as_deref().map(|e| (e, Tone::Bad)),
+                    ..Default::default()
+                };
+                let loading = failed.is_none();
+                row.show(
+                    ui,
+                    None,
+                    &mut (),
+                    |ui, _| {
+                        ui.add_visible(loading, egui::Spinner::new());
+                    },
+                    |_, _| {},
+                );
+            }
+        });
     }
 
     fn detail_ui(&mut self, ui: &mut Ui, actions: &mut Vec<InstructionAction>) {
@@ -574,13 +660,18 @@ impl InstructionsPanel {
         let busy = self.busy();
         let status = iop::record_status(&sel.record);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&sel.title).strong());
             status_chips(
                 ui,
                 &status,
                 sel.record.revision.get(),
                 sel.kind == Kind::Skill,
+                true,
             );
+            if sel.kind == Kind::Role
+                && AgentRole::parse(&sel.draft_name).is_some_and(AgentRole::read_only)
+            {
+                widgets::caption(ui, "Always read-only (harness policy)");
+            }
         });
         if let Some(loc) = iop::location(&sel.record) {
             widgets::caption(ui, format!("Location: {loc}"));
@@ -662,10 +753,10 @@ impl InstructionsPanel {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("Revision {revision}"));
                         chip(ui, s.state.label(), state_tone(s.state));
-                        if record.approved {
-                            chip(ui, "approved", Tone::Good);
-                        } else {
+                        if !record.approved {
                             chip(ui, "not approved", Tone::Neutral);
+                        } else if s.state != State::Approved {
+                            chip(ui, "approved", Tone::Good);
                         }
                         if s.active {
                             chip(ui, "active", Tone::Accent);
@@ -925,18 +1016,22 @@ fn state_tone(state: State) -> Tone {
     }
 }
 
-fn status_chips(ui: &mut Ui, s: &iop::Status, revision: i64, skill: bool) {
+/// The state of a record: with `all`, the ordinary facts too; on a row, only what is unusual.
+fn status_chips(ui: &mut Ui, s: &iop::Status, revision: i64, skill: bool, all: bool) {
     if skill {
         chip(ui, s.origin.label(), Tone::Neutral);
     }
-    chip(ui, format!("revision {revision}"), Tone::Neutral);
-    if s.active {
-        chip(ui, "active", Tone::Accent);
+    if all {
+        chip(ui, format!("revision {revision}"), Tone::Neutral);
+        if s.active {
+            chip(ui, "active", Tone::Accent);
+        }
     }
     match s.effective {
-        Some(true) => {
+        Some(true) if all => {
             chip(ui, "effective", Tone::Good);
         }
+        Some(true) => {}
         Some(false) => {
             chip(ui, "overridden", Tone::Attention);
         }
@@ -996,7 +1091,7 @@ mod tests {
             );
         harness.run_steps(2);
         harness
-            .get_by_label("Skill delivery and context size")
+            .get_by_label("Details of Skill delivery and context size")
             .click();
         harness.run_steps(6);
         harness

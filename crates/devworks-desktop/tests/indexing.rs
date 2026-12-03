@@ -95,7 +95,8 @@ fn sources_discovery_indexing_and_status_through_the_shared_commands() {
     step_until(&mut h, "the sources form", |s| {
         s.projects.indexing.sources.is_some()
     });
-    assert!(has_text(&h, "Repository indexing sources"));
+    assert!(has_text(&h, "Every language · ") && has_text(&h, "files up to 512 KiB"));
+    click(&mut h, Role::Button, "Edit indexing sources");
     let revision = h
         .state()
         .projects

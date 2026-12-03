@@ -16,8 +16,7 @@ use devworks_core::protocol::records::{
     SettingEntry,
 };
 use devworks_core::settings::catalog::{
-    Category, ValueKind, WEB_FETCH_MAX_REDIRECTS_KEY, WEB_FETCH_PRIVATE_KEY,
-    WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY, WEB_TIMEOUT_KEY,
+    Category, ValueKind, WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY,
 };
 use devworks_core::settings::view::{Health, Item, SettingsView, Status};
 use eframe::egui::{self, RichText, Ui};
@@ -26,6 +25,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod archives;
 pub mod pages;
+mod panels;
 pub(crate) mod retention;
 pub(crate) mod rows;
 mod secrets;
@@ -93,8 +93,8 @@ pub struct SettingsScreen {
 
 /// A section Settings shows that another screen owns: it draws it in the space Settings gives.
 pub enum HostSection<'a> {
-    /// The repository indexing sources, with the repository paths (General).
-    Indexing,
+    /// The repository indexing sources, as rows below others when `divided`.
+    Indexing { divided: bool },
     /// Roles and skills.
     Instructions(&'a mut crate::instructions_screen::InstructionsPanel),
 }
@@ -130,70 +130,6 @@ pub enum SettingsAction {
     Web(WebAction),
     Mcp(McpAction),
     IncomingMcp(crate::mcp_inbound_panel::Action),
-}
-
-/// A panel that is a way to another screen: its title, what is there and where it goes.
-fn link(panel: Panel) -> Option<(&'static str, &'static str, SettingsAction)> {
-    Some(match panel {
-        Panel::Updates => (
-            "App updates",
-            "Check the release channel and review an update before it installs.",
-            SettingsAction::OpenUpdates,
-        ),
-        Panel::Notifications => (
-            "Notification preferences",
-            "Choose what DevWorks tells you about, and how.",
-            SettingsAction::OpenNotifications,
-        ),
-        Panel::AddOns => (
-            "Add-ons",
-            "Install packs, and review what they may do.",
-            SettingsAction::OpenAddOns,
-        ),
-        Panel::Archives => (
-            "Workspace backup and restore",
-            "Make a backup now, or restore one.",
-            SettingsAction::OpenWorkspaceArchives,
-        ),
-        Panel::Imports => (
-            "Import work history",
-            "Bring selected work in from another tracker.",
-            SettingsAction::OpenImports,
-        ),
-        Panel::Retention => (
-            "Operational retention",
-            "Review old operational records before they are removed.",
-            SettingsAction::OpenRetention,
-        ),
-        _ => return None,
-    })
-}
-
-fn link_ui(ui: &mut Ui, panel: Panel, divided: bool, actions: &mut Vec<SettingsAction>) {
-    let Some((title, caption, action)) = link(panel) else {
-        return;
-    };
-    let row = widgets::Row {
-        title,
-        caption,
-        divided,
-        ..Default::default()
-    };
-    row.show(
-        ui,
-        None,
-        &mut (),
-        |ui, _| {
-            let b = widgets::secondary_button(ui, "Open");
-            b.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open {title}"))
-            });
-            if b.clicked() {
-                actions.push(action);
-            }
-        },
-        |_, _| {},
-    );
 }
 
 impl SettingsScreen {
@@ -645,11 +581,11 @@ impl SettingsScreen {
     ) {
         let is_row = |e: &Entry| match e {
             Entry::Setting(_) => true,
-            Entry::Panel(p) => link(*p).is_some(),
+            Entry::Panel(p) => p.is_row(),
         };
         for group in entries.chunk_by(|a, b| is_row(a) && is_row(b)) {
             if let [Entry::Panel(panel)] = group
-                && link(*panel).is_none()
+                && !panel.is_row()
             {
                 self.panel_ui(ui, *panel, online, actions, host);
             } else {
@@ -657,7 +593,9 @@ impl SettingsScreen {
                     for (i, entry) in group.iter().enumerate() {
                         match entry {
                             Entry::Setting(key) => self.item_ui(ui, key, i > 0, actions),
-                            Entry::Panel(p) => link_ui(ui, *p, i > 0, actions),
+                            Entry::Panel(p) => {
+                                self.panel_rows_ui(ui, *p, i > 0, online, actions, host);
+                            }
                         }
                     }
                 });
@@ -675,13 +613,6 @@ impl SettingsScreen {
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
         match panel {
-            // Drawn as a row.
-            Panel::Updates
-            | Panel::Notifications
-            | Panel::AddOns
-            | Panel::Imports
-            | Panel::Archives
-            | Panel::Retention => {}
             Panel::Router(view) => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -689,17 +620,6 @@ impl SettingsScreen {
                 let mut out = Vec::new();
                 self.connections.ui(ui, view, now, &mut out);
                 actions.extend(out.into_iter().map(SettingsAction::Connection));
-            }
-            Panel::AutoRubric => {
-                use devworks_core::services::router::auto_routing::{RUBRIC, RUBRIC_VERSION};
-                egui::CollapsingHeader::new(format!(
-                    "DevWorks Auto rubric (version {RUBRIC_VERSION})"
-                ))
-                .show(ui, |ui| {
-                    for (tier, description) in RUBRIC {
-                        ui.label(format!("{tier} · {description}"));
-                    }
-                });
             }
             Panel::RolesAndSkills => {
                 // A draft an earlier version left in a role's text box stays in view until it is
@@ -714,12 +634,6 @@ impl SettingsScreen {
                 }
                 host(ui, HostSection::Instructions(&mut self.instructions));
             }
-            Panel::Web => {
-                let settings = self.web_settings();
-                let mut web = Vec::new();
-                self.web.ui(ui, &settings, online, &mut web);
-                actions.extend(web.into_iter().map(SettingsAction::Web));
-            }
             Panel::McpServers => {
                 let mut mcp = Vec::new();
                 self.mcp.ui(ui, online.is_ok(), &mut mcp);
@@ -730,191 +644,8 @@ impl SettingsScreen {
                 self.incoming_mcp.ui(ui, online.is_ok(), &mut incoming);
                 actions.extend(incoming.into_iter().map(SettingsAction::IncomingMcp));
             }
-            Panel::Indexing => host(ui, HostSection::Indexing),
-            Panel::ContainerHealth => self.container_status_ui(ui, actions),
-            Panel::GitHubAccount => self.github_account_ui(ui, actions),
-        }
-    }
-
-    fn github_account_ui(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        ui.heading("GitHub.com account");
-        ui.label(
-            "Verify the GitHub API credential saved above. Git uses its own transport credentials.",
-        );
-        if let Some(error) = &self.github_error {
-            chip(ui, error.clone(), Tone::Bad);
-        }
-        if let Some(view) = &self.github_account {
-            if let Some(host) = &view.api_host {
-                ui.hyperlink_to(&host.0, "https://github.com");
-            }
-            if let Some(status) = &view.authorization_state {
-                ui.label(format!("Authorization · {}", status.0));
-            }
-            if let Some(account) = &view.account {
-                ui.hyperlink_to(
-                    &account.login.0,
-                    format!("https://github.com/{}", account.login.0),
-                );
-            }
-            if let Some(scopes) = &view.granted_scopes {
-                let scopes = scopes
-                    .0
-                    .iter()
-                    .map(|scope| scope.0.as_str())
-                    .collect::<Vec<_>>();
-                ui.label(format!(
-                    "Reported scopes · {}",
-                    if scopes.is_empty() {
-                        "None".into()
-                    } else {
-                        scopes.join(", ")
-                    }
-                ));
-            } else if view.account.is_some() {
-                ui.label("GitHub did not report token scopes.");
-            }
-            if let Some(error) = &view.failure {
-                chip(ui, error.0.clone(), Tone::Bad);
-            }
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !self.github_loading,
-                    egui::Button::new("Read account status"),
-                )
-                .clicked()
-            {
-                actions.push(SettingsAction::ReadGithub);
-            }
-            if ui
-                .add_enabled(
-                    !self.github_busy && !self.saving,
-                    egui::Button::new("Verify saved credential"),
-                )
-                .clicked()
-            {
-                actions.push(SettingsAction::ChangeGithub(AccountAction::Refresh));
-            }
-            if ui
-                .add_enabled(
-                    !self.github_busy
-                        && self
-                            .github_account
-                            .as_ref()
-                            .is_some_and(|view| view.account.is_some()),
-                    egui::Button::new("Disconnect"),
-                )
-                .clicked()
-            {
-                actions.push(SettingsAction::ChangeGithub(AccountAction::Disconnect));
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut self.github_org_filter)
-                    .hint_text("Organization filter (optional)")
-                    .desired_width(220.0),
-            );
-            input.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "GitHub organization filter")
-            });
-            if input.changed() {
-                self.github_repos_next_cursor = None;
-            }
-            let can_discover = !self.github_repos_loading
-                && self
-                    .github_account
-                    .as_ref()
-                    .is_some_and(|view| view.account.is_some());
-            if ui
-                .add_enabled(can_discover, egui::Button::new("Discover repositories"))
-                .clicked()
-            {
-                actions.push(SettingsAction::DiscoverGithubRepositories(None));
-            }
-            if let Some(cursor) = &self.github_repos_next_cursor
-                && ui
-                    .add_enabled(can_discover, egui::Button::new("Next repositories"))
-                    .clicked()
-            {
-                actions.push(SettingsAction::DiscoverGithubRepositories(Some(
-                    cursor.clone(),
-                )));
-            }
-        });
-        for repo in &self.github_repositories {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(url) = &repo.remote_url {
-                    let clean = url.0.strip_suffix(".git").unwrap_or(&url.0);
-                    let label =
-                        widgets::github_link_label(clean).unwrap_or_else(|| repo.name.0.clone());
-                    ui.hyperlink_to(label, clean);
-                } else {
-                    ui.label(&repo.name.0);
-                }
-            });
-        }
-    }
-
-    fn container_status_ui(&self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Container runtime health").strong());
-            if widgets::secondary_button(ui, "Refresh runtime status").clicked() {
-                actions.push(SettingsAction::RefreshContainers);
-            }
-        });
-        let selected = self
-            .view
-            .as_ref()
-            .and_then(|view| view.item("containers.preferredRuntime"))
-            .and_then(|item| item.effective.as_str())
-            .unwrap_or("unavailable");
-        let Some(capabilities) = &self.container_capabilities else {
-            widgets::caption(
-                ui,
-                self.container_error
-                    .as_deref()
-                    .unwrap_or("Checking runtime health…"),
-            );
-            return;
-        };
-        let effective = capabilities.iter().find(|record| {
-            record.engine_id.as_str() == selected && matches!(record.state, ItemState::Healthy)
-        });
-        widgets::caption(
-            ui,
-            format!(
-                "Selected: {selected} · Effective: {}",
-                effective.map_or("unavailable", |record| record.engine_id.as_str()),
-            ),
-        );
-        for record in capabilities {
-            let operations = record
-                .capabilities
-                .0
-                .iter()
-                .map(|name| name.0.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            widgets::caption(
-                ui,
-                format!(
-                    "{} · {:?} · Operations: {}",
-                    record.engine_id.as_str(),
-                    record.state,
-                    if operations.is_empty() {
-                        "none qualified"
-                    } else {
-                        &operations
-                    },
-                ),
-            );
-            for diagnostic in &record.diagnostics.0 {
-                widgets::caption(ui, diagnostic.message.0.clone());
-            }
+            // Drawn as rows.
+            _ => {}
         }
     }
 
@@ -935,9 +666,6 @@ impl SettingsScreen {
             credential_configured: effective(WEB_SEARCH_CREDENTIAL_KEY)
                 .get("secretRef")
                 .is_some(),
-            allow_private: effective(WEB_FETCH_PRIVATE_KEY).as_bool().unwrap_or(false),
-            max_redirects: effective(WEB_FETCH_MAX_REDIRECTS_KEY).as_i64(),
-            timeout_ms: effective(WEB_TIMEOUT_KEY).as_i64(),
         }
     }
 

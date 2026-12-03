@@ -54,7 +54,7 @@ fn roles_are_drafted_and_reset_and_harness_skills_are_created() {
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1400.0);
     settle(&mut h);
     open_settings(&mut h, Page::Roles);
-    assert!(has_text(&h, "Roles and skills"));
+    assert!(has_text(&h, "Role instructions"));
     wait(&mut h, "every role read", |s| {
         s.settings.instructions.roles.len() == 7
             && s.settings.instructions.skills.result().is_some()
@@ -64,7 +64,7 @@ fn roles_are_drafted_and_reset_and_harness_skills_are_created() {
     }
 
     // Edit and save the implementation agent's instructions (roles.draft).
-    click(&mut h, Role::Button, "Implementation agent role");
+    click(&mut h, Role::Button, "Details of Implementation agent role");
     wait(&mut h, "role history and text", |s| {
         history_latest(s).is_some() && matches!(s.settings.instructions.detail.text, Some(Ok(_)))
     });
@@ -157,7 +157,7 @@ fn roles_are_drafted_and_reset_and_harness_skills_are_created() {
             .map(|s| s.name.clone())
             .collect()
     };
-    click(&mut h, Role::Button, "release-notes");
+    click(&mut h, Role::Button, "Details of release-notes");
     wait(&mut h, "skill history", |s| history_latest(s).is_some());
     assert!(effective().contains(&"release-notes".to_owned()));
     click(&mut h, Role::Button, "Disable skill");
@@ -201,7 +201,7 @@ fn a_skill_lists_its_resource_files_by_path() {
         "skills listed",
         |s| matches!(s.settings.instructions.skills.result(), Some(Ok(list)) if list.iter().any(|r| r.name.0 == "lint")),
     );
-    click(&mut h, Role::Button, "lint");
+    click(&mut h, Role::Button, "Details of lint");
     // skills.resources at schema revision 3 carries each resource's skill-relative path.
     wait(&mut h, "resources listed", |s| {
         matches!(s.settings.instructions.detail.resources.result(), Some(Ok(list))
@@ -283,7 +283,7 @@ fn a_person_creates_and_edits_a_skill_for_one_project() {
     assert!(names(None).is_empty(), "the workspace is not offered it");
     assert!(has_text(&h, "Project: Skill project"));
     // Editing it again keeps it in the project's store.
-    click(&mut h, Role::Button, "deploy");
+    click(&mut h, Role::Button, "Details of deploy");
     wait(&mut h, "skill history and text", |s| {
         history_latest(s).is_some() && matches!(s.settings.instructions.detail.text, Some(Ok(_)))
     });

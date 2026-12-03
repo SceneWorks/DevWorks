@@ -3,7 +3,7 @@
 use crate::backend::Backend;
 use crate::frame::{self, Negotiate};
 use crate::ops;
-use crate::widgets;
+use crate::widgets::{self, Tone, chip};
 use devworks_core::operations::{OperationInput, mcp_server as wire};
 use devworks_core::protocol::records::{
     ItemState, McpClientAccess, McpClientAccessAction, McpInboundStatus, McpServerBinding,
@@ -154,135 +154,259 @@ impl Panel {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<Action>) {
-        ui.separator();
-        ui.heading("Incoming MCP clients");
         if online && !self.load_requested {
             self.load_requested = true;
             actions.push(Action::Reload);
         }
-        if let Some(message) = &self.message {
-            ui.label(message);
-        }
-        ui.add_enabled_ui(online && !self.busy, |ui| {
-            if widgets::secondary_button(ui, "Refresh client access").clicked() {
+        ui.add_space(12.0);
+        let idle = online && !self.busy;
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Apps that connect to DevWorks", "");
+            if widgets::named_button(ui, idle, "Refresh", "Refresh client access") {
                 actions.push(Action::Reload);
             }
             if let Some(status) = &self.status {
-                if let Some(diagnostic) = &status.diagnostic {
-                    ui.label(&diagnostic.0);
+                let name = "Copy setup for connecting an app";
+                if widgets::named_button(ui, idle, "Copy setup", name) {
+                    ui.ctx().copy_text(setup(status, self.stdio_paths.as_ref()));
                 }
-                if let Some(endpoint) = &status.endpoint {
-                    ui.label(&endpoint.0);
-                }
-                ui.checkbox(&mut self.enabled, "Enable incoming MCP");
-                ui.checkbox(&mut self.stdio, "Local stdio bridge");
-                ui.checkbox(&mut self.http, "Loopback HTTP");
-                if self.http {
-                    text(ui, "HTTP port", &mut self.port);
-                }
-                ui.horizontal(|ui| {
-                    if widgets::secondary_button(ui, "Save listener settings").clicked() {
-                        let mut bindings = Vec::new();
-                        if self.stdio {
-                            bindings.push(McpServerBinding::Stdio);
-                        }
-                        if self.http {
-                            bindings.push(McpServerBinding::LoopbackHttp);
-                        }
-                        let port = self.port.trim().parse::<u32>().ok().and_then(Port::new);
-                        if self.http && port.is_none() {
-                            self.message = Some("Enter an HTTP port from 1 to 65535.".into());
-                        } else {
-                            actions.push(save(wire::Input::Configure(wire::ConfigureInput {
-                                expected_revision: status.settings.revision.clone(),
-                                enabled: self.enabled,
-                                bindings: BoundedList(bindings),
-                                http_port: if self.http { port } else { None },
-                            })));
-                        }
-                    }
-                    if widgets::secondary_button(ui, "Copy setup").clicked() {
-                        ui.ctx().copy_text(setup(status, self.stdio_paths.as_ref()));
-                    }
-                });
-            }
-
-            ui.horizontal(|ui| {
-                let label = ui.label("New client name");
-                ui.text_edit_singleline(&mut self.registration)
-                    .labelled_by(label.id);
-                if ui
-                    .add_enabled(
-                        !self.registration.trim().is_empty(),
-                        egui::Button::new("Register"),
-                    )
-                    .clicked()
-                {
-                    actions.push(access(McpClientAccessAction::Register {
-                        name: BoundedText(self.registration.trim().into()),
-                    }));
-                    self.registration.clear();
-                }
-            });
-            for client in &self.clients {
-                ui.horizontal(|ui| {
-                    ui.label(&client.name.0);
-                    ui.label(if client.enabled {
-                        "Enabled"
-                    } else {
-                        "Disabled"
-                    });
-                    if widgets::secondary_button(ui, "Edit access").clicked() {
-                        self.client = Some(client.into());
-                    }
-                });
-            }
-            if let Some(draft) = &mut self.client {
-                ui.separator();
-                text(ui, "Client name", &mut draft.name);
-                ui.checkbox(&mut draft.enabled, "Enable this client");
-                ui.label("Separate exact IDs or operation names with commas.");
-                text(ui, "Project IDs", &mut draft.projects);
-                text(ui, "Repository IDs", &mut draft.repositories);
-                text(ui, "Worktree IDs", &mut draft.worktrees);
-                text(ui, "Read operations", &mut draft.reads);
-                text(ui, "Command operations", &mut draft.commands);
-                ui.horizontal_wrapped(|ui| {
-                    if widgets::secondary_button(ui, "Save client access").clicked() {
-                        match draft.action() {
-                            Ok(action) => actions.push(access(action)),
-                            Err(_) => self.message = Some("Enter valid scope IDs.".into()),
-                        }
-                    }
-                    if widgets::secondary_button(ui, "Copy pairing credential").clicked() {
-                        actions.push(Action::CopyCredential(
-                            draft.id.clone(),
-                            draft.revision.clone(),
-                        ));
-                    }
-                    if widgets::secondary_button(ui, "Rotate credential").clicked() {
-                        actions.push(access(McpClientAccessAction::RotateCredential {
-                            client_id: draft.id.clone(),
-                            expected_revision: draft.revision.clone(),
-                        }));
-                    }
-                    if widgets::secondary_button(ui, "Revoke client").clicked() {
-                        actions.push(access(McpClientAccessAction::Revoke {
-                            client_id: draft.id.clone(),
-                            expected_revision: draft.revision.clone(),
-                        }));
-                    }
-                });
             }
         });
+        widgets::caption(ui, "Each app gets its own access and its own credential.");
+        if let Some(message) = &self.message {
+            widgets::caption(ui, message);
+        }
+        ui.add_space(4.0);
+        ui.add_enabled_ui(idle, |ui| {
+            widgets::row_group(ui, |ui| {
+                let listens = self.status.is_some();
+                if let Some(status) = self.status.clone() {
+                    self.listener_ui(ui, &status, actions);
+                }
+                for (i, client) in self.clients.clone().iter().enumerate() {
+                    ui.push_id(client.client_id.as_str(), |ui| {
+                        self.client_ui(ui, client, listens || i > 0, actions);
+                    });
+                }
+                self.register_ui(ui, listens || !self.clients.is_empty(), actions);
+            });
+        });
+        ui.add_space(8.0);
+    }
+
+    /// Whether and how DevWorks listens.
+    fn listener_ui(&mut self, ui: &mut Ui, status: &McpInboundStatus, actions: &mut Vec<Action>) {
+        let switch = |ui: &mut Ui, on: &mut bool, name: &str| {
+            let state = if *on { "On" } else { "Off" };
+            widgets::named(ui.checkbox(on, state), egui::Role::CheckBox, name);
+        };
+        let diagnostic = status.diagnostic.as_ref().map(|d| d.0.as_str());
+        let name = "Allow incoming connections";
+        widgets::Row {
+            title: name,
+            caption: "Registered apps can reach DevWorks over MCP.",
+            alert: diagnostic.map(|d| (d, Tone::Attention)),
+            ..Default::default()
+        }
+        .show(
+            ui,
+            None,
+            &mut self.enabled,
+            |ui, on| switch(ui, on, name),
+            |_, _| {},
+        );
+        let name = "Local stdio bridge";
+        widgets::Row {
+            title: name,
+            caption: "For apps that start a program on this computer.",
+            divided: true,
+            ..Default::default()
+        }
+        .show(
+            ui,
+            None,
+            &mut self.stdio,
+            |ui, on| switch(ui, on, name),
+            |_, _| {},
+        );
+        let name = "Loopback HTTP";
+        let endpoint = status
+            .endpoint
+            .as_ref()
+            .map(|e| format!("Listening at {}", e.0));
+        widgets::Row {
+            title: name,
+            caption: endpoint
+                .as_deref()
+                .unwrap_or("For apps on this computer that connect to a port."),
+            divided: true,
+            pinned: self.http,
+            ..Default::default()
+        }
+        .show(
+            ui,
+            None,
+            &mut (&mut self.http, &mut self.port),
+            |ui, (on, _)| switch(ui, on, name),
+            |ui, (_, port)| {
+                ui.horizontal(|ui| {
+                    let label = ui.label("HTTP port");
+                    let field = egui::TextEdit::singleline(*port)
+                        .id(egui::Id::unique("incoming-mcp-port"))
+                        .desired_width(80.0);
+                    ui.add(field).labelled_by(label.id);
+                });
+            },
+        );
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            if widgets::secondary_button(ui, "Save listener settings").clicked() {
+                let mut bindings = Vec::new();
+                if self.stdio {
+                    bindings.push(McpServerBinding::Stdio);
+                }
+                if self.http {
+                    bindings.push(McpServerBinding::LoopbackHttp);
+                }
+                let port = self.port.trim().parse::<u32>().ok().and_then(Port::new);
+                if self.http && port.is_none() {
+                    self.message = Some("Enter an HTTP port from 1 to 65535.".into());
+                } else {
+                    actions.push(save(wire::Input::Configure(wire::ConfigureInput {
+                        expected_revision: status.settings.revision.clone(),
+                        enabled: self.enabled,
+                        bindings: BoundedList(bindings),
+                        http_port: if self.http { port } else { None },
+                    })));
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    fn client_ui(
+        &mut self,
+        ui: &mut Ui,
+        client: &McpClientAccess,
+        divided: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let mut open = self
+            .client
+            .as_ref()
+            .is_some_and(|d| d.id == client.client_id);
+        let before = open;
+        let count = |n: usize, one: &str, many: &str| match n {
+            1 => format!("1 {one}"),
+            _ => format!("{n} {many}"),
+        };
+        let operations = client.read_operations.0.len() + client.command_operations.0.len();
+        let caption = format!(
+            "Registered app · {} · {}",
+            count(client.project_ids.0.len(), "project", "projects"),
+            count(operations, "operation", "operations"),
+        );
+        widgets::Row {
+            title: &client.name.0,
+            caption: &caption,
+            divided,
+            ..Default::default()
+        }
+        .show(
+            ui,
+            Some(&mut open),
+            &mut (&mut *self, &mut *actions),
+            |ui, _| {
+                let (text, tone) = if client.enabled {
+                    ("Enabled", Tone::Good)
+                } else {
+                    ("Disabled", Tone::Neutral)
+                };
+                chip(ui, text, tone);
+            },
+            |ui, (s, actions)| s.access_ui(ui, actions),
+        );
+        if open != before {
+            self.client = open.then(|| client.into());
+        }
+    }
+
+    /// What the open client may do, and its credential.
+    fn access_ui(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(draft) = &mut self.client else {
+            return;
+        };
+        ui.checkbox(&mut draft.enabled, "Enable this client");
+        text(ui, "Client name", &mut draft.name);
+        widgets::caption(ui, "Separate exact IDs or operation names with commas.");
+        text(ui, "Project IDs", &mut draft.projects);
+        text(ui, "Repository IDs", &mut draft.repositories);
+        text(ui, "Worktree IDs", &mut draft.worktrees);
+        text(ui, "Read operations", &mut draft.reads);
+        text(ui, "Command operations", &mut draft.commands);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Save client access").clicked() {
+                match draft.action() {
+                    Ok(action) => actions.push(access(action)),
+                    Err(_) => self.message = Some("Enter valid scope IDs.".into()),
+                }
+            }
+            if widgets::secondary_button(ui, "Copy pairing credential").clicked() {
+                actions.push(Action::CopyCredential(
+                    draft.id.clone(),
+                    draft.revision.clone(),
+                ));
+            }
+            if widgets::secondary_button(ui, "Rotate credential").clicked() {
+                actions.push(access(McpClientAccessAction::RotateCredential {
+                    client_id: draft.id.clone(),
+                    expected_revision: draft.revision.clone(),
+                }));
+            }
+            if widgets::secondary_button(ui, "Revoke client").clicked() {
+                actions.push(access(McpClientAccessAction::Revoke {
+                    client_id: draft.id.clone(),
+                    expected_revision: draft.revision.clone(),
+                }));
+            }
+        });
+    }
+
+    fn register_ui(&mut self, ui: &mut Ui, divided: bool, actions: &mut Vec<Action>) {
+        widgets::Row {
+            title: "Register an app",
+            caption: "It starts without access. You choose what it may do.",
+            divided,
+            ..Default::default()
+        }
+        .show(
+            ui,
+            None,
+            &mut self.registration,
+            |ui, name| {
+                widgets::together(ui, 320.0, |ui| {
+                    let field = egui::TextEdit::singleline(name)
+                        .hint_text("App name")
+                        .desired_width((ui.available_width() - 96.0).max(120.0));
+                    widgets::named(ui.add(field), egui::Role::TextInput, "New client name");
+                    let can = !name.trim().is_empty();
+                    if ui.add_enabled(can, egui::Button::new("Register")).clicked() {
+                        actions.push(access(McpClientAccessAction::Register {
+                            name: BoundedText(name.trim().into()),
+                        }));
+                        name.clear();
+                    }
+                });
+            },
+            |_, _| {},
+        );
     }
 }
 
 fn text(ui: &mut Ui, label: &str, buffer: &mut String) {
-    ui.horizontal(|ui| {
-        let label = ui.label(label);
-        ui.text_edit_singleline(buffer).labelled_by(label.id);
-    });
+    let label = ui.label(label);
+    let field = egui::TextEdit::singleline(buffer).desired_width(480.0);
+    ui.add(field).labelled_by(label.id);
 }
 
 /// Structural setup information only. A separately provisioned local credential is never

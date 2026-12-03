@@ -3,8 +3,8 @@
 use crate::backend::{Reply, TaskOutput};
 use crate::indexing_ops::IndexingSlot;
 pub use crate::indexing_screen::{
-    IndexAction, IndexingScreen, SourcesForm, StatusState, index_block, run_state_label,
-    sources_panel,
+    IndexAction, IndexingScreen, LARGEST_FILE, SourcesForm, StatusState, index_block,
+    run_state_label, sources_rows,
 };
 use crate::memory::RouteMemory;
 use crate::ops::{self, Failure};
@@ -48,7 +48,7 @@ impl Screen for IndexingScreen {
                 "languages": f.languages,
                 "packages": f.packages,
                 "excludes": f.excludes,
-                "max": f.max_bytes
+                "max": f.largest.draft(LARGEST_FILE.measure)
             });
         }
     }
@@ -178,10 +178,12 @@ impl IndexingCtl<'_, '_> {
                     let Some(form) = self.indexing.sources.clone() else {
                         continue;
                     };
-                    let Ok(max) = form.max_bytes.trim().parse::<i64>() else {
-                        self.indexing.sources_error =
-                            Some("The largest file must be a number of bytes.".into());
-                        continue;
+                    let max = match LARGEST_FILE.value(&form.largest) {
+                        Ok(max) => max,
+                        Err(why) => {
+                            self.indexing.sources_error = Some(format!("Largest file: {why}"));
+                            continue;
+                        }
                     };
                     self.indexing.sources_error = None;
                     self.command(
@@ -247,7 +249,7 @@ impl IndexingCtl<'_, '_> {
                     languages: c.structural_languages.join(", "),
                     packages: c.semantic_packages.join(", "),
                     excludes: c.exclude_patterns.join("\n"),
-                    max_bytes: c.max_file_bytes.to_string(),
+                    largest: LARGEST_FILE.entry(c.max_file_bytes),
                 });
                 self.indexing.sources_error = None;
             }

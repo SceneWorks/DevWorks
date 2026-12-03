@@ -129,7 +129,6 @@ fn agent_tools_settings_fetch_search_and_show_web_activity() {
         assert!(has_text(&h, label), "{label}");
     }
     assert!(has_text(&h, "No search provider: search is unavailable"));
-    assert!(has_text(&h, "Loopback and private networks blocked"));
     // A fetch runs the shared use case and shows provenance and trust.
     type_into(&mut h, "Fetch URL", "http://docs.test/guide");
     click(&mut h, Role::Button, "Fetch");

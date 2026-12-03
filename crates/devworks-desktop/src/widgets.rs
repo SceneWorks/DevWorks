@@ -331,15 +331,15 @@ impl Row<'_> {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
-                // Controls that would leave the title too little room go below it. Their width is
-                // known from the last time they were drawn; it differs by a few points between
-                // the two places, so going back beside the title takes some room to spare.
+                // Controls that would leave the title too little room go below it. What counts is
+                // the width they take beside it, which is known from when they were last there;
+                // below it, a field can be narrower, so only a change of that width counts.
                 let id = ui.make_persistent_id(("row-controls", self.title));
-                let (width, below): (f32, bool) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+                let (mut wide, below): (f32, Option<f32>) =
+                    ui.data(|d| d.get_temp(id)).unwrap_or_default();
                 let arrow = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
                 let room = ui.available_width() - arrow - TITLE_ROOM;
-                let fits = |width: f32, below: bool| width + if below { 24.0 } else { 0.0 } <= room;
-                let beside = fits(width, below);
+                let beside = wide <= room;
                 let mut controls = Some(controls);
                 let mut draw = |ui: &mut Ui, st: &mut S| {
                     let Some(controls) = controls.take() else {
@@ -372,13 +372,16 @@ impl Row<'_> {
                         if beside { draw(ui, st) } else { 0.0 }
                     },
                 );
-                let drawn = if beside {
-                    drawn
+                let below = if beside {
+                    wide = drawn;
+                    None
                 } else {
-                    ui.horizontal(|ui| draw(ui, st)).inner
+                    let drawn = ui.horizontal(|ui| draw(ui, st)).inner;
+                    wide += drawn - below.unwrap_or(drawn);
+                    Some(drawn)
                 };
-                ui.data_mut(|d| d.insert_temp(id, (drawn, !beside)));
-                if fits(drawn, !beside) != beside {
+                ui.data_mut(|d| d.insert_temp(id, (wide, below)));
+                if (wide <= room) != beside {
                     ui.ctx()
                         .request_discard("a settings row moved its controls");
                 }
@@ -388,6 +391,43 @@ impl Row<'_> {
                 }
             });
     }
+}
+
+impl Row<'_> {
+    /// A row with one button, named `name` for screen readers.
+    pub fn show_button(self, ui: &mut Ui, text: &str, name: &str, on: impl FnOnce()) {
+        let mut clicked = false;
+        let controls = |ui: &mut Ui, clicked: &mut bool| {
+            *clicked = named_button(ui, true, text, name);
+        };
+        self.show(ui, None, &mut clicked, controls, |_, _| {});
+        if clicked {
+            on();
+        }
+    }
+}
+
+/// Gives a widget its accessible name.
+pub fn named(r: egui::Response, role: egui::Role, name: impl Into<String>) -> egui::Response {
+    let (enabled, name) = (r.enabled(), name.into());
+    r.widget_info(|| egui::WidgetInfo::labeled(role, enabled, name.clone()));
+    r
+}
+
+/// A secondary button with a name that says more than its text. Returns whether it was clicked.
+pub fn named_button(ui: &mut Ui, enabled: bool, text: &str, name: &str) -> bool {
+    let b = ui.add_enabled_ui(enabled, |ui| secondary_button(ui, text));
+    named(b.inner, egui::Role::Button, name).clicked()
+}
+
+/// Widgets that read from left to right on either side of a [`Row`], in at most `width`.
+pub fn together<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = egui::vec2(
+        width.min(ui.available_width()),
+        ui.spacing().interact_size.y,
+    );
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, add).inner
 }
 
 /// Facts about one thing: each name with its value beside it.

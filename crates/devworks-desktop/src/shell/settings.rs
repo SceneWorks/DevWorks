@@ -77,14 +77,19 @@ impl Screen for SettingsScreen {
             .is_some_and(|i| i.sources.is_none() && i.sources_error.is_none());
         {
             let mut host = |ui: &mut Ui, section: HostSection| match section {
-                HostSection::Indexing => {
-                    ui.add_space(8.0);
+                HostSection::Indexing { divided } => {
                     if let Some(i) = indexing_screen.as_deref_mut() {
-                        indexing::sources_panel(ui, i, up, &mut index_actions);
+                        indexing::sources_rows(ui, i, divided, up, &mut index_actions);
                     }
-                    if widgets::secondary_button(ui, "Open indexing runs").clicked() {
+                    let runs = widgets::Row {
+                        title: "Indexing runs",
+                        caption: "Progress, failures and diagnostics of every run.",
+                        divided: true,
+                        ..Default::default()
+                    };
+                    runs.show_button(ui, "Open", "Open indexing runs", || {
                         index_actions.push(IndexAction::Runs);
-                    }
+                    });
                 }
                 // The panel is a screen of its own: it draws itself and runs its own actions.
                 HostSection::Instructions(panel) => Screen::ui(panel, cx, route, ui),
@@ -1124,9 +1129,9 @@ impl SettingsCtl<'_, '_> {
                 match ops::web_document(q) {
                     Ok(doc) => {
                         web.document = Some(doc);
-                        web.error = None;
+                        web.fetch_error = None;
                     }
-                    Err(e) => web.error = Some(e.describe()),
+                    Err(e) => web.fetch_error = Some(e.describe()),
                 }
                 self.web_action(WebAction::LoadActivity);
             }
@@ -1136,9 +1141,9 @@ impl SettingsCtl<'_, '_> {
                 match ops::web_results(q) {
                     Ok(results) => {
                         web.results = Some(results);
-                        web.error = None;
+                        web.search_error = None;
                     }
-                    Err(e) => web.error = Some(e.describe()),
+                    Err(e) => web.search_error = Some(e.describe()),
                 }
                 self.web_action(WebAction::LoadActivity);
             }

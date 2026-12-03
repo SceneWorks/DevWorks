@@ -966,6 +966,7 @@ fn index_sources_are_read_off_the_frame_thread() {
     held.assert_frames_advanced("index sources");
     settle(&mut h);
     assert!(h.state().projects.indexing.sources.is_some());
+    click(&mut h, Role::Button, "Edit indexing sources");
     assert!(has_text(&h, "Section revision"));
 }
 
@@ -997,6 +998,7 @@ fn edits_typed_during_the_re_read_after_a_save_are_kept() {
         .as_ref()
         .expect("the sources form")
         .revision;
+    click(&mut h, Role::Button, "Edit indexing sources");
     type_into(&mut h, "Exclusions", "\n**/saved/**");
     gate.close();
     h.get_by_role_and_label(Role::Button, "Save indexing sources")
@@ -1449,7 +1451,7 @@ fn settings_are_categorized_searchable_validated_saved_and_keep_unsaved_changes(
         );
     }
     // Roles and skills (DW-34) replaces the earlier unavailable placeholder.
-    assert!(has_text(&h, "Roles and skills"));
+    assert!(has_text(&h, "Role instructions") && has_text(&h, "Skills"));
     assert!(!has_text(&h, "DW-14 (approvals) and DW-34 (roles)"));
     assert!(
         h.query_by_role_and_label(Role::Button, "Open Approvals")

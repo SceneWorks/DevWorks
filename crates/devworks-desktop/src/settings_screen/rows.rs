@@ -4,6 +4,7 @@ use super::*;
 use crate::backend::SecretStoreStatus;
 use devworks_core::settings::catalog::{Adoption, ScopeKind};
 use devworks_core::settings::validate::codes;
+use widgets::{named, named_button, together};
 
 /// What the editors of one row work on.
 struct Editing<'a> {
@@ -203,16 +204,6 @@ pub(crate) fn number_editor(
     units::editor(ui, id, number, entry, text::label(d)).then(|| draft(entry))
 }
 
-pub(super) fn named(
-    r: egui::Response,
-    role: egui::Role,
-    name: impl Into<String>,
-) -> egui::Response {
-    let (enabled, name) = (r.enabled(), name.into());
-    r.widget_info(|| egui::WidgetInfo::labeled(role, enabled, name.clone()));
-    r
-}
-
 impl Editing<'_> {
     /// The text field of the setting, wherever on the page it stands.
     fn id(&self) -> egui::Id {
@@ -229,12 +220,6 @@ impl Editing<'_> {
             return;
         }
         let room = ui.available_width();
-        // Widgets that belong together keep their order on either side of the row.
-        let together = |ui: &mut Ui, width: f32, add: &mut dyn FnMut(&mut Ui)| {
-            let size = egui::vec2(width.min(room), ui.spacing().interact_size.y);
-            let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(size, layout, |ui| add(ui));
-        };
         match d.kind {
             ValueKind::Bool => {
                 let mut v = shown.as_bool().unwrap_or(false);
@@ -265,7 +250,7 @@ impl Editing<'_> {
                     .response;
                 named(r, egui::Role::ComboBox, self.label);
             }
-            ValueKind::Directory => together(ui, 340.0, &mut |ui| {
+            ValueKind::Directory => together(ui, 340.0, |ui| {
                 let mut path = shown.as_str().unwrap_or_default().to_owned();
                 let choose = 84.0;
                 let r = ui.add(
@@ -293,17 +278,13 @@ impl Editing<'_> {
                 } else {
                     ("Enter", Tone::Neutral)
                 };
-                let b = widgets::secondary_button(ui, what);
-                let b = named(b, egui::Role::Button, format!("{what} {}", self.label));
-                self.open |= b.clicked();
+                self.open |= named_button(ui, true, what, &format!("{what} {}", self.label));
                 chip(ui, text::value(d, shown), tone);
             }
             ValueKind::ExecutableNames
             | ValueKind::ToolOverrides
             | ValueKind::PackageIndexSources => {
-                let b = widgets::secondary_button(ui, "Edit");
-                let b = named(b, egui::Role::Button, format!("Edit {}", self.label));
-                self.open |= b.clicked();
+                self.open |= named_button(ui, true, "Edit", &format!("Edit {}", self.label));
                 widgets::caption(ui, text::value(d, shown));
             }
             ValueKind::PackageConnections => widgets::caption(ui, text::value(d, shown)),
@@ -381,12 +362,8 @@ impl Editing<'_> {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            let mut button = |enabled: bool, shown: &str, name: String| {
-                let b = ui
-                    .add_enabled_ui(enabled, |ui| widgets::secondary_button(ui, shown))
-                    .inner;
-                named(b, egui::Role::Button, name).clicked()
-            };
+            let mut button =
+                |enabled: bool, shown: &str, name: String| named_button(ui, enabled, shown, &name);
             let label = self.label;
             if item.is_dirty() {
                 let name = format!("Discard change to {label}");

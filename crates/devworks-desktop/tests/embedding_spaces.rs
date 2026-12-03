@@ -117,6 +117,7 @@ fn setup_qualify_reopen(paid: bool, lose_acks: bool) {
         );
         settle(&mut h);
         open_settings(&mut h, Page::Embeddings);
+        click(&mut h, Role::Button, "Details of Recorded space");
         Some(lossy)
     } else {
         None
@@ -379,6 +380,7 @@ fn retained_embedding_controls_survive_an_actual_background_read() {
     );
     let _release = Release(gate.clone());
     create_candidate(&mut h, &http, false);
+    click(&mut h, Role::Button, "Add an embedding space");
     h.get_by_role_and_label(Role::Button, "Configure price for Recorded space")
         .scroll_to_me();
     settle(&mut h);

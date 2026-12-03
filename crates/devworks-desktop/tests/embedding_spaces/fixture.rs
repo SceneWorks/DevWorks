@@ -137,12 +137,14 @@ pub fn create_candidate(
     click(h, Role::Button, "Test connection");
     open_settings(h, Page::Embeddings);
     assert!(http.requests.lock().unwrap().is_empty());
+    click(h, Role::Button, "Add an embedding space");
     type_into(h, "Embedding space name", "Recorded space");
     click(h, Role::ComboBox, "Embedding connection");
     click(h, Role::Button, "Recorded embeddings");
     type_into(h, "Embedding upstream model", "fixture-embedding");
     type_into(h, "Embedding dimensions (1–65536)", "2");
     click(h, Role::Button, "Create embedding space");
+    click(h, Role::Button, "Details of Recorded space");
     assert!(
         http.requests.lock().unwrap().is_empty(),
         "candidate creation performs no inference"

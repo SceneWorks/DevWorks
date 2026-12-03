@@ -39,7 +39,7 @@ pub(super) fn editor(
             !saving && !input.0.trim().is_empty(),
             egui::Button::new("Save credential"),
         );
-        if rows::named(b, egui::Role::Button, format!("Save credential for {name}")).clicked() {
+        if widgets::named(b, egui::Role::Button, format!("Save credential for {name}")).clicked() {
             actions.push(SettingsAction::StoreSecret {
                 key: d.key.into(),
                 value: Some(Secret::new(std::mem::take(&mut input.0))),
@@ -53,7 +53,7 @@ pub(super) fn editor(
             !saving && item.shown().get("secretRef").is_some(),
             egui::Button::new("Remove credential"),
         );
-        if rows::named(
+        if widgets::named(
             b,
             egui::Role::Button,
             format!("Remove credential for {name}"),

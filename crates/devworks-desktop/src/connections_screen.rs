@@ -267,11 +267,9 @@ impl DecisionDraft {
 }
 
 fn decision_field(ui: &mut Ui, label: &str, value: &mut String) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.text_edit_singleline(value)
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, label));
-    });
+    ui.label(label);
+    let field = egui::TextEdit::singleline(value).desired_width(320.0);
+    widgets::named(ui.add(field), egui::Role::TextInput, label);
 }
 
 #[derive(Default)]
@@ -284,6 +282,8 @@ pub struct ConnectionsPanel {
     pub decision_models: Paged<DecisionCatalogModel>,
     decision_draft: Option<DecisionDraft>,
     decision_request: Option<String>,
+    /// The request form is shown.
+    decision_request_open: bool,
     pub(crate) decision_operation: Option<devworks_core::protocol::OperationId>,
     pub(crate) decision_output: Option<String>,
     pub message: Option<(Tone, String)>,
@@ -697,8 +697,7 @@ impl ConnectionsPanel {
                 self.embedding_spaces
                     .ui(ui, &records, self.busy.is_empty(), actions);
                 ui.add_space(16.0);
-                self.decision_models_ui(ui, &records, actions);
-                self.decision_request_ui(ui, actions);
+                self.decisions_ui(ui, &records, actions);
             }
         }
     }
@@ -1080,151 +1079,256 @@ impl ConnectionsPanel {
         }
     }
 
-    fn decision_request_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
-        ui.collapsing("Run a SystemOne decision", |ui| {
-            let raw = self.decision_request.get_or_insert_with(|| {
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "usePool":true, "state":"", "questions":[{"name":"answer", "question":{"kind":"Noul","instructions":""}}],
-                    "images":[], "videos":[], "timeoutMs":"30000"
-                })).expect("decision request template")
-            });
-            ui.label("Decision request JSON");
-            ui.add(egui::TextEdit::multiline(raw).code_editor().desired_rows(8));
-            let input = serde_json::from_str::<devworks_core::operations::router::DecideInput>(raw);
-            if let Err(error) = &input { ui.label(error.to_string()); }
-            if ui.add_enabled(input.is_ok() && self.decision_operation.is_none(), egui::Button::new("Run decision")).clicked()
-                && let Ok(input) = input
-            {
-                actions.push(ConnectionAction::Decide(Box::new(input)));
-            }
-            if let Some(operation) = &self.decision_operation
-                && ui.button("Check decision result").clicked()
-            {
-                actions.push(ConnectionAction::DecisionCompletion(operation.clone()));
-            }
-            if let Some(output) = &self.decision_output { ui.label(output); }
-        });
-    }
-
-    fn decision_models_ui(
+    fn decisions_ui(
         &mut self,
         ui: &mut Ui,
         connections: &[ConnectionRecord],
         actions: &mut Vec<ConnectionAction>,
     ) {
-        widgets::section_title(ui, "SystemOne decision models", "");
+        widgets::section_title(
+            ui,
+            "SystemOne decisions",
+            "Models that answer typed questions, with their question types and limits.",
+        );
         if let Some(error) = &self.decision_models.error {
             chip(ui, error.clone(), Tone::Bad);
         }
-        for model in &self.decision_models.items {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(&model.display_name.0);
-                ui.label(model.id.as_str());
-                ui.label(format!("Revision {}", model.revision.get()));
-                chip(
-                    ui,
-                    if model.available == Some(true) {
-                        "Available"
-                    } else {
-                        model
-                            .availability_reason
-                            .as_ref()
-                            .map_or("Unavailable", |reason| reason.0.as_str())
-                    },
-                    if model.available == Some(true) {
-                        Tone::Good
-                    } else {
-                        Tone::Neutral
-                    },
-                );
-                if let Some(retry) = &model.retry_at_ms {
-                    ui.label(format!(
-                        "Retry after {}",
-                        crate::widgets::local_time_seconds(retry.get())
-                    ));
-                }
-                if model
-                    .decision_policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.pool_member)
-                {
-                    ui.label("In decision pool");
-                }
-                if ui
-                    .button(format!("Edit {}", model.display_name.0))
-                    .clicked()
-                {
-                    self.decision_draft = Some(DecisionDraft::from_model(model));
-                }
-            });
-        }
+        ui.add_space(4.0);
+        let models = self.decision_models.items.clone();
         let serving: Vec<_> = connections
             .iter()
             .filter(|connection| wire_name(&connection.profile) == "SystemOne")
+            .cloned()
             .collect();
-        if ui
-            .add_enabled(!serving.is_empty(), egui::Button::new("Add decision model"))
-            .clicked()
-        {
-            self.decision_draft = Some(DecisionDraft::new(serving[0].id.clone()));
+        widgets::row_group(ui, |ui| {
+            for (i, model) in models.iter().enumerate() {
+                ui.push_id(model.id.as_str(), |ui| {
+                    self.decision_model_ui(ui, model, i > 0, &serving, actions);
+                });
+            }
+            self.add_decision_model_ui(ui, !models.is_empty(), &serving, actions);
+            self.decision_request_ui(ui, actions);
+        });
+    }
+
+    fn decision_model_ui(
+        &mut self,
+        ui: &mut Ui,
+        model: &DecisionCatalogModel,
+        divided: bool,
+        serving: &[ConnectionRecord],
+        actions: &mut Vec<ConnectionAction>,
+    ) {
+        let editing = |s: &Self| {
+            let draft = s.decision_draft.as_ref();
+            draft.is_some_and(|d| d.revision.is_some() && d.id == model.id.as_str())
+        };
+        let mut open = editing(self);
+        let before = open;
+        let pooled = model
+            .decision_policy
+            .as_ref()
+            .is_some_and(|p| p.pool_member);
+        let mut caption = model.id.as_str().to_owned();
+        if pooled {
+            caption.push_str(" · in the decision pool");
         }
+        if let Some(retry) = &model.retry_at_ms {
+            let at = widgets::local_time_seconds(retry.get());
+            caption.push_str(&format!(" · retry after {at}"));
+        }
+        let available = model.available == Some(true);
+        let reason = model.availability_reason.as_ref().map(|r| r.0.as_str());
+        let row = widgets::Row {
+            title: &model.display_name.0,
+            caption: &caption,
+            divided,
+            ..Default::default()
+        };
+        row.show(
+            ui,
+            Some(&mut open),
+            &mut (&mut *self, &mut *actions),
+            |ui, _| {
+                if available {
+                    chip(ui, "Available", Tone::Good);
+                } else {
+                    chip(ui, reason.unwrap_or("Unavailable"), Tone::Neutral);
+                }
+            },
+            |ui, (s, actions)| s.decision_form_ui(ui, serving, actions),
+        );
+        // A saved model closes its own editor.
+        if open != before {
+            self.decision_draft = open.then(|| DecisionDraft::from_model(model));
+        }
+    }
+
+    fn add_decision_model_ui(
+        &mut self,
+        ui: &mut Ui,
+        divided: bool,
+        serving: &[ConnectionRecord],
+        actions: &mut Vec<ConnectionAction>,
+    ) {
+        let adding = self
+            .decision_draft
+            .as_ref()
+            .is_some_and(|d| d.revision.is_none());
+        let row = widgets::Row {
+            title: "Add a decision model",
+            caption: if serving.is_empty() {
+                "Add a SystemOne endpoint in Provider connections settings first."
+            } else {
+                "A model your SystemOne endpoint serves."
+            },
+            divided,
+            pinned: adding,
+            ..Default::default()
+        };
+        row.show(
+            ui,
+            None,
+            &mut (self, actions),
+            |ui, (s, _)| {
+                if adding {
+                    let name = "Close decision model editor";
+                    if widgets::named_button(ui, true, "Cancel", name) {
+                        s.decision_draft = None;
+                    }
+                } else if widgets::named_button(
+                    ui,
+                    !serving.is_empty(),
+                    "Add",
+                    "Add decision model",
+                ) {
+                    s.decision_draft = Some(DecisionDraft::new(serving[0].id.clone()));
+                }
+            },
+            |ui, (s, actions)| s.decision_form_ui(ui, serving, actions),
+        );
+    }
+
+    fn decision_form_ui(
+        &mut self,
+        ui: &mut Ui,
+        serving: &[ConnectionRecord],
+        actions: &mut Vec<ConnectionAction>,
+    ) {
         let Some(draft) = &mut self.decision_draft else {
             return;
         };
         let mut close = false;
-        ui.group(|ui| {
-            ui.add_enabled_ui(draft.revision.is_none(), |ui| {
-                decision_field(ui, "Model ID", &mut draft.id)
-            });
-            decision_field(ui, "Display name", &mut draft.name);
-            decision_field(ui, "Upstream model ID", &mut draft.upstream);
-            egui::ComboBox::from_id_salt("decision-connection")
-                .selected_text(draft.connection.as_str())
-                .show_ui(ui, |ui| {
-                    for connection in serving {
-                        ui.selectable_value(
-                            &mut draft.connection,
-                            connection.id.clone(),
-                            &connection.name.0,
-                        );
-                    }
-                });
-            ui.horizontal_wrapped(|ui| {
-                for (index, name) in ["Choice", "Noul", "Score", "Box"].into_iter().enumerate() {
-                    ui.checkbox(&mut draft.kinds[index], name);
-                }
-                ui.checkbox(&mut draft.images, "Images");
-                ui.checkbox(&mut draft.videos, "Videos");
-            });
-            ui.checkbox(&mut draft.enabled, "Enabled");
-            ui.checkbox(&mut draft.pooled, "Include in decision pool");
-            decision_field(ui, "Maximum input bytes", &mut draft.input_limit);
-            decision_field(ui, "Maximum questions", &mut draft.question_limit);
-            decision_field(ui, "Maximum batch bytes", &mut draft.batch_limit);
-            let action = draft.action();
-            if ui
-                .add_enabled(
-                    action.is_some() && self.busy.is_empty(),
-                    egui::Button::new("Save decision model"),
-                )
-                .clicked()
-                && let Some(action) = action
-            {
-                actions.push(ConnectionAction::Configure {
-                    label: "Saving decision model".into(),
-                    action,
-                    key: None,
-                    code: None,
-                });
-                close = true;
-            }
-            if ui.button("Close decision model editor").clicked() {
-                close = true;
-            }
+        ui.add_enabled_ui(draft.revision.is_none(), |ui| {
+            decision_field(ui, "Model ID", &mut draft.id)
         });
+        decision_field(ui, "Display name", &mut draft.name);
+        decision_field(ui, "Upstream model ID", &mut draft.upstream);
+        egui::ComboBox::from_id_salt("decision-connection")
+            .selected_text(draft.connection.as_str())
+            .show_ui(ui, |ui| {
+                for connection in serving {
+                    ui.selectable_value(
+                        &mut draft.connection,
+                        connection.id.clone(),
+                        &connection.name.0,
+                    );
+                }
+            });
+        ui.horizontal_wrapped(|ui| {
+            for (index, name) in ["Choice", "Noul", "Score", "Box"].into_iter().enumerate() {
+                ui.checkbox(&mut draft.kinds[index], name);
+            }
+            ui.checkbox(&mut draft.images, "Images");
+            ui.checkbox(&mut draft.videos, "Videos");
+        });
+        ui.checkbox(&mut draft.enabled, "Enabled");
+        ui.checkbox(&mut draft.pooled, "Include in decision pool");
+        decision_field(ui, "Maximum input bytes", &mut draft.input_limit);
+        decision_field(ui, "Maximum questions", &mut draft.question_limit);
+        decision_field(ui, "Maximum batch bytes", &mut draft.batch_limit);
+        let action = draft.action();
+        if ui
+            .add_enabled(
+                action.is_some() && self.busy.is_empty(),
+                egui::Button::new("Save decision model"),
+            )
+            .clicked()
+            && let Some(action) = action
+        {
+            actions.push(ConnectionAction::Configure {
+                label: "Saving decision model".into(),
+                action,
+                key: None,
+                code: None,
+            });
+            close = true;
+        }
         if close {
             self.decision_draft = None;
         }
+    }
+
+    fn decision_request_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
+        let mut open = self.decision_request_open;
+        let row = widgets::Row {
+            title: "Run a decision",
+            caption: "Send one request and read its recorded result.",
+            divided: true,
+            ..Default::default()
+        };
+        row.show(
+            ui,
+            Some(&mut open),
+            self,
+            |ui, s| {
+                if s.decision_operation.is_some() {
+                    chip(ui, "Waiting for its result", Tone::Accent);
+                }
+            },
+            |ui, s| {
+                let raw = s.decision_request.get_or_insert_with(|| {
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "usePool": true, "state": "",
+                        "questions": [
+                            {"name": "answer", "question": {"kind": "Noul", "instructions": ""}}
+                        ],
+                        "images": [], "videos": [], "timeoutMs": "30000"
+                    }))
+                    .expect("decision request template")
+                });
+                let label = ui.label("Decision request JSON");
+                let field = egui::TextEdit::multiline(raw)
+                    .code_editor()
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY);
+                ui.add(field).labelled_by(label.id);
+                let input =
+                    serde_json::from_str::<devworks_core::operations::router::DecideInput>(raw);
+                if let Err(error) = &input {
+                    ui.label(error.to_string());
+                }
+                ui.horizontal(|ui| {
+                    let can = input.is_ok() && s.decision_operation.is_none();
+                    if ui
+                        .add_enabled(can, egui::Button::new("Run decision"))
+                        .clicked()
+                        && let Ok(input) = input
+                    {
+                        actions.push(ConnectionAction::Decide(Box::new(input)));
+                    }
+                    if let Some(operation) = &s.decision_operation
+                        && ui.button("Check decision result").clicked()
+                    {
+                        actions.push(ConnectionAction::DecisionCompletion(operation.clone()));
+                    }
+                });
+                if let Some(output) = &s.decision_output {
+                    ui.label(output);
+                }
+            },
+        );
+        self.decision_request_open = open;
     }
 
     fn risk_ui(
