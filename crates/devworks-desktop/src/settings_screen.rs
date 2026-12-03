@@ -16,7 +16,7 @@ use devworks_core::protocol::records::{
     SettingEntry,
 };
 use devworks_core::settings::catalog::{
-    Category, ValueKind, WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY,
+    AgentRole, Category, ValueKind, WEB_SEARCH_CREDENTIAL_KEY, WEB_SEARCH_PROVIDER_KEY,
 };
 use devworks_core::settings::view::{Health, Item, SettingsView, Status};
 use eframe::egui::{self, RichText, Ui};
@@ -28,6 +28,7 @@ pub mod pages;
 mod panels;
 pub(crate) mod retention;
 pub(crate) mod rows;
+mod search;
 mod secrets;
 pub(crate) mod text;
 
@@ -58,6 +59,9 @@ pub struct SettingsScreen {
     footer: f32,
     pub page: Page,
     pub query: String,
+    /// What the current search looks through was asked for.
+    pub(crate) search_read: bool,
+    pub(crate) servers: search::Servers,
     pub(crate) retention: retention::Panel,
     pub(crate) archives: archives::Panel,
     /// Drafts restored from the previous launch, applied once the view loads.
@@ -176,6 +180,8 @@ impl SettingsScreen {
     }
     fn set_query(&mut self, query: String) {
         self.query = query;
+        // The next search reads everything again.
+        self.search_read &= self.searching();
     }
     pub fn restore(&mut self, m: &SettingsMemory) {
         // An earlier version remembered the label of a category.
@@ -298,6 +304,7 @@ impl SettingsScreen {
         actions: &mut Vec<SettingsAction>,
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
+        let found = self.found();
         let full = ui.available_rect_before_wrap();
         let nav_width = 230.0_f32.min(full.width() * 0.35);
         let gap = 16.0;
@@ -307,14 +314,17 @@ impl SettingsScreen {
             full.max,
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            widgets::secondary_pane(ui, "Settings pages", |ui| self.nav(ui, actions));
+            widgets::secondary_pane(ui, "Settings pages", |ui| self.nav(ui, &found, actions));
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
             let searching = self.searching();
-            let found;
+            let results;
             let (title, summary) = if searching {
-                found = format!("Results for “{}”", self.query.trim());
-                (found.as_str(), "Settings on every page.")
+                results = format!("Results for “{}”", self.query.trim());
+                (
+                    results.as_str(),
+                    "On every page, with your connections, models and MCP servers.",
+                )
             } else {
                 (self.page.title(), self.page.summary())
             };
@@ -344,43 +354,18 @@ impl SettingsScreen {
                         }
                     }
                 },
-                |ui, st, _| st.0.body(ui, online, sources, st.1, host),
+                |ui, st, _| st.0.body(ui, online, sources, &found, st.1, host),
             );
         });
         ui.allocate_rect(full, egui::Sense::hover());
     }
 
-    fn searching(&self) -> bool {
-        !self.query.trim().is_empty()
-    }
-
-    /// How many settings match the search, by page in menu order.
-    fn matches(&self) -> BTreeMap<Page, Vec<&'static str>> {
-        let query = self.query.to_lowercase();
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        let mut out: BTreeMap<Page, Vec<&'static str>> = BTreeMap::new();
-        for item in self.view.iter().flat_map(SettingsView::items) {
-            let d = item.descriptor;
-            let Some(page) = Page::of_setting(d.key) else {
-                continue;
-            };
-            let words = [
-                d.key,
-                text::label(d),
-                text::line(d.key),
-                d.label,
-                d.description,
-                page.title(),
-            ];
-            let words = words.join(" ").to_lowercase();
-            if terms.iter().all(|t| words.contains(t)) {
-                out.entry(page).or_default().push(d.key);
-            }
-        }
-        out
-    }
-
-    fn nav(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
+    fn nav(
+        &mut self,
+        ui: &mut Ui,
+        found: &BTreeMap<Page, Vec<search::Found>>,
+        actions: &mut Vec<SettingsAction>,
+    ) {
         let mut query = self.query.clone();
         let r = ui.add(
             egui::TextEdit::singleline(&mut query)
@@ -393,7 +378,6 @@ impl SettingsScreen {
         }
         ui.add_space(6.0);
         let searching = self.searching();
-        let matches = self.matches();
         let mut pick = None;
         egui::ScrollArea::vertical()
             .id_salt("settings-menu")
@@ -401,7 +385,7 @@ impl SettingsScreen {
             .show(ui, |ui| {
                 let mut group = "";
                 for page in Page::ALL {
-                    let n = matches.get(&page).map_or(0, Vec::len);
+                    let n = found.get(&page).map_or(0, Vec::len);
                     // A search hides pages with no match; without one every page is listed.
                     if searching && n == 0 && self.view.is_some() {
                         continue;
@@ -434,11 +418,7 @@ impl SettingsScreen {
                 }
             });
         if let Some(page) = pick {
-            let loaded = self.page.router().is_some() && !searching;
-            self.show(page);
-            if page.router().is_some() && !loaded {
-                actions.push(SettingsAction::OpenConnections);
-            }
+            self.open_page(page, actions);
         }
     }
 
@@ -447,6 +427,7 @@ impl SettingsScreen {
         ui: &mut Ui,
         online: Result<(), &str>,
         sources: Part,
+        found: &BTreeMap<Page, Vec<search::Found>>,
         actions: &mut Vec<SettingsAction>,
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
@@ -460,9 +441,10 @@ impl SettingsScreen {
             return;
         }
         let searching = self.searching();
-        // The pages of provider records do not read the settings.
+        // The pages of provider records do not read the settings, and a search says itself what
+        // it could not read.
         let provider = self.page.router().is_some() && !searching;
-        if !provider {
+        if !provider && !searching {
             if let Some(e) = &self.error {
                 let state = if self.view.is_some() {
                     ViewState::Stale {
@@ -509,7 +491,7 @@ impl SettingsScreen {
             // Leaves the scroll bar a margin of its own.
             ui.set_max_width(ui.available_width() - 14.0);
             if searching {
-                self.results_ui(ui, actions);
+                self.results_ui(ui, found, actions);
             } else {
                 self.page_ui(ui, online, actions, host);
             }
@@ -527,34 +509,6 @@ impl SettingsScreen {
             self.footer = footer;
             ui.ctx()
                 .request_discard("the save bar of Settings changed its height");
-        }
-    }
-
-    fn results_ui(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
-        let matches = self.matches();
-        if matches.is_empty() {
-            widgets::state_block(
-                ui,
-                &ViewState::Empty {
-                    title: "No settings match".into(),
-                    body: "Try another word, or clear the search.".into(),
-                },
-            );
-        }
-        for (page, keys) in matches {
-            ui.horizontal(|ui| {
-                widgets::section_title(ui, page.title(), "");
-                let b = widgets::secondary_button(ui, "Go to page");
-                b.widget_info(|| {
-                    let name = format!("Go to {}", page.menu_label());
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, name)
-                });
-                if b.clicked() {
-                    self.show(page);
-                }
-            });
-            self.rows_ui(ui, &keys, actions);
-            ui.add_space(12.0);
         }
     }
 

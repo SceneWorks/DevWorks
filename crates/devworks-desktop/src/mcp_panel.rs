@@ -419,6 +419,22 @@ impl McpPanel {
             .unwrap_or_default();
     }
 
+    /// Shows a server of `project` (`None`: the workspace) with its details. An open edit of
+    /// another server stays.
+    pub fn show(&mut self, project: Option<ProjectId>, id: &Id, actions: &mut Vec<McpAction>) {
+        if self.editing || self.adding {
+            return;
+        }
+        if self.project != project {
+            self.project = project;
+            self.change_scope(actions);
+        }
+        let server = self.servers.items.iter().find(|s| &s.id == id).cloned();
+        self.select(server.as_ref(), actions);
+        // A list that is still to be read keeps the selection once it has the server.
+        self.selected = Some(id.clone());
+    }
+
     /// Leaves the selected server, or takes another: nothing of the last one stays in view.
     fn select(&mut self, server: Option<&McpServer>, actions: &mut Vec<McpAction>) {
         self.selected = server.map(|s| s.id.clone());
@@ -486,12 +502,17 @@ impl McpPanel {
             .response;
         widgets::named(r, egui::Role::ComboBox, "MCP scope");
         if self.project != previous_project {
-            self.select(None, actions);
-            self.pending_server = None;
-            self.pending_operation = None;
-            self.servers.reset();
-            actions.push(McpAction::Reload);
+            self.change_scope(actions);
         }
+    }
+
+    /// Reads the servers of the scope chosen now.
+    fn change_scope(&mut self, actions: &mut Vec<McpAction>) {
+        self.select(None, actions);
+        self.pending_server = None;
+        self.pending_operation = None;
+        self.servers.reset();
+        actions.push(McpAction::Reload);
     }
 
     fn scope_name(&self) -> String {

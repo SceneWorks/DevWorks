@@ -369,6 +369,8 @@ pub struct ConnectionsPanel {
     refused_edits: BTreeMap<String, PendingEdit>,
     /// The editable fields of every model, by ID.
     models: BTreeMap<String, edit::Edit<ModelEdit>>,
+    /// A model to show although its group is folded.
+    shown_model: Option<String>,
     /// The model each running save is for, by its sequence number.
     model_saves: BTreeMap<u64, String>,
     /// The same for saves whose outcome is still to be confirmed.
@@ -407,7 +409,7 @@ pub(crate) struct NewModel {
     pub(crate) tools: bool,
 }
 
-fn profile_label(wire: &str) -> &'static str {
+pub(crate) fn profile_label(wire: &str) -> &'static str {
     profile(wire).map_or("Unknown profile", |p| p.label)
 }
 fn lifecycle_tone(l: &str) -> Tone {
@@ -690,6 +692,12 @@ impl ConnectionsPanel {
         }
         self.models
             .retain(|k, e| e.is_unsaved() || models.iter().any(|m| m.id.as_str() == k));
+    }
+
+    /// Opens the row of a model, wherever on the page it is folded away.
+    pub fn show_model(&mut self, id: &str) {
+        self.rows.insert(id.to_owned(), (true, false));
+        self.shown_model = Some(id.to_owned());
     }
 
     /// The models with an unsaved change, or one whose outcome is open.
@@ -2048,9 +2056,11 @@ impl ConnectionsPanel {
         if !waiting.is_empty() {
             ui.add_space(16.0);
             // An edit is never folded away.
-            let edited = waiting
-                .iter()
-                .any(|row| self.model_edited(row.model.id.as_str()));
+            let wanted = self.shown_model.take();
+            let edited = waiting.iter().any(|row| {
+                let id = row.model.id.as_str();
+                self.model_edited(id) || wanted.as_deref() == Some(id)
+            });
             egui::CollapsingHeader::new(format!("Not available yet · {}", waiting.len()))
                 .id_salt("waiting-models")
                 .open(edited.then_some(true))

@@ -22,7 +22,7 @@ use devworks_core::operations::{OperationInput as In, github, mcp};
 use devworks_core::protocol::records::{
     AccountAction, ConnectionLifecycle, ItemState, McpTransport, RouterConfigAction,
 };
-use devworks_core::protocol::{DomainErrorCode, Id};
+use devworks_core::protocol::{DomainErrorCode, Id, ProjectId};
 use devworks_core::settings::validate::codes;
 use devworks_core::settings::view::{Health, SettingsView};
 use eframe::egui::{self, Ui};
@@ -161,6 +161,15 @@ impl Screen for SettingsScreen {
             && ctl.settings.connections.last_load.is_none()
         {
             ctl.load_connections();
+        }
+        if up && ctl.settings.searching() {
+            let project = ctl.selected_project().map(str::to_owned);
+            let known = ctl.settings.servers.project.as_ref();
+            let moved = known.map(|(id, _)| id.0.as_str()) != project.as_deref();
+            if !ctl.settings.search_read || moved {
+                ctl.settings.search_read = true;
+                ctl.read_for_search(project);
+            }
         }
         if up
             && ctl.settings.incoming_mcp.listener.is_some()
@@ -564,6 +573,42 @@ impl SettingsCtl<'_, '_> {
                     });
             }
         }
+    }
+
+    /// Reads what a search looks through besides the settings themselves.
+    fn read_for_search(&mut self, project: Option<String>) {
+        if self.settings.view.is_none() && !self.settings.loading {
+            self.load_settings();
+        }
+        self.load_connections();
+        let servers = &mut self.settings.servers;
+        let project = project.and_then(|p| Id::new(p).ok()).map(ProjectId);
+        if servers.project.as_ref().map(|(id, _)| id) != project.as_ref() {
+            servers.project = project.clone().map(|id| (id, Default::default()));
+        }
+        for scope in std::iter::once(None).chain(project.map(Some)) {
+            if let Some(list) = self.settings.servers.of(scope.as_ref()) {
+                let fetch = list.reload_all();
+                self.send_search_servers(scope, fetch);
+            }
+        }
+    }
+    fn send_search_servers(&mut self, scope: Option<ProjectId>, fetch: crate::paged::Fetch) {
+        let slot = SettingsSlot::McpSearch(
+            scope.as_ref().map(|p| p.0.as_str().to_owned()),
+            fetch.generation,
+        );
+        let Some(list) = self.settings.servers.of(scope.as_ref()) else {
+            return;
+        };
+        self.cx.paged(
+            list,
+            fetch,
+            slot,
+            "Reading MCP servers",
+            "mcp.servers",
+            move |backend, cursor| ops::mcp_servers(backend, scope.as_ref(), cursor),
+        );
     }
 
     fn mcp_scope_key(&self) -> String {
@@ -1253,6 +1298,18 @@ impl SettingsCtl<'_, '_> {
                     .map(|entries| Page::new(entries, None))
                     .map_err(|e| e.describe());
                 self.settings.web.activity.apply_current(page);
+            }
+            (SettingsSlot::McpSearch(scope, g), Reply::Query(q)) => {
+                let scope = scope.and_then(|p| Id::new(p).ok()).map(ProjectId);
+                let page = ops::mcp_server_page(q)
+                    .map(|(servers, next)| Page::new(servers, next))
+                    .map_err(|error| error.describe());
+                // A reply for a project no longer current has no list.
+                if let Some(list) = self.settings.servers.of(scope.as_ref())
+                    && let Applied::Continue(fetch) = list.apply(g, page)
+                {
+                    self.send_search_servers(scope, fetch);
+                }
             }
             (SettingsSlot::McpServers(scope, _), Reply::Query(_))
                 if scope != self.mcp_scope_key() => {}

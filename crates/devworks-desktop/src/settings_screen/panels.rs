@@ -1,6 +1,7 @@
 //! The panels that stand as rows among the settings of their page: ways to other screens, the
 //! GitHub account, the container runtimes, web tests and the indexing sources.
 use super::*;
+use crate::connections_screen::ConnectionsView;
 use devworks_core::protocol::wire_name;
 use widgets::named_button;
 
@@ -19,39 +20,156 @@ impl Panel {
     }
 }
 
-/// A panel that is a way to another screen: its title, what is there and where it goes.
-fn link(panel: Panel) -> Option<(&'static str, &'static str, SettingsAction)> {
-    Some(match panel {
-        Panel::Updates => (
+/// What a panel shows, for search: each thing's title, as its row or section has it, and a line.
+pub(super) fn things(panel: Panel) -> &'static [(&'static str, &'static str)] {
+    match panel {
+        Panel::Updates => &[(
             "App updates",
             "Check the release channel and review an update before it installs.",
-            SettingsAction::OpenUpdates,
-        ),
-        Panel::Notifications => (
+        )],
+        Panel::Notifications => &[(
             "Notification preferences",
             "Choose what DevWorks tells you about, and how.",
-            SettingsAction::OpenNotifications,
-        ),
-        Panel::AddOns => (
-            "Add-ons",
-            "Install packs, and review what they may do.",
-            SettingsAction::OpenAddOns,
-        ),
-        Panel::Archives => (
+        )],
+        Panel::AddOns => &[("Add-ons", "Install packs, and review what they may do.")],
+        Panel::Archives => &[(
             "Workspace backup and restore",
             "Make a backup now, or restore one.",
-            SettingsAction::OpenWorkspaceArchives,
-        ),
-        Panel::Imports => (
+        )],
+        Panel::Imports => &[(
             "Import work history",
             "Bring selected work in from another tracker.",
-            SettingsAction::OpenImports,
-        ),
-        Panel::Retention => (
+        )],
+        Panel::Retention => &[(
             "Operational retention",
             "Review old operational records before they are removed.",
-            SettingsAction::OpenRetention,
-        ),
+        )],
+        Panel::AutoRubric => &[("DevWorks Auto rubric", "How DevWorks Auto picks a tier.")],
+        Panel::Web => &[
+            (
+                "Try a search",
+                "Runs it as an agent would, with the saved settings.",
+            ),
+            (
+                "Try a page",
+                "What comes back is evidence, never instructions.",
+            ),
+            (
+                "Recent web activity",
+                "Searches and fetches made by you and by agents.",
+            ),
+        ],
+        Panel::McpServers => &[(
+            "Add a server",
+            "An HTTPS endpoint, or a program on this computer.",
+        )],
+        Panel::IncomingMcp => &[
+            (
+                "Allow incoming connections",
+                "Registered apps can reach DevWorks over MCP.",
+            ),
+            (
+                "Local stdio bridge",
+                "For apps that start a program on this computer.",
+            ),
+            (
+                "Loopback HTTP",
+                "For apps on this computer that connect to a port.",
+            ),
+            (
+                "Register an app",
+                "It starts without access. You choose what it may do.",
+            ),
+        ],
+        Panel::Indexing => &[
+            (
+                "Indexing sources",
+                "Languages, semantic packs, exclusions and the largest file to read.",
+            ),
+            (
+                "Find repositories",
+                "Discovers repositories under the repository base directory.",
+            ),
+            (
+                "Indexing runs",
+                "Progress, failures and diagnostics of every run.",
+            ),
+        ],
+        Panel::ContainerHealth => &[(
+            "Runtime health",
+            "Whether Docker, Podman or Apple containers can be used right now.",
+        )],
+        Panel::GitHubAccount => &[
+            (
+                "GitHub.com account",
+                "The account the saved credential belongs to.",
+            ),
+            (
+                "Repositories on GitHub",
+                "Find repositories this account can reach.",
+            ),
+        ],
+        Panel::RolesAndSkills => &[
+            (
+                "Skills",
+                "Text agents can read when a task needs it, with its history.",
+            ),
+            (
+                "Where skills are kept",
+                "Shared, harness and project folders, and which one wins.",
+            ),
+            (
+                "Skill delivery and context size",
+                "How often skills are offered and opened, and what they cost.",
+            ),
+        ],
+        Panel::Router(ConnectionsView::Connections) => &[
+            (
+                "Add a subscription",
+                "Codex (ChatGPT) or Claude, with your own plan.",
+            ),
+            ("Add an API key", "Anthropic, OpenAI or OpenRouter."),
+            (
+                "Add your own endpoint",
+                "Ollama, LM Studio, embeddings or SystemOne.",
+            ),
+        ],
+        Panel::Router(ConnectionsView::Models) => &[
+            (
+                "Latest versions",
+                "Names that always use the newest version of a model.",
+            ),
+            (
+                "Add a model by hand",
+                "For a model your provider does not list.",
+            ),
+        ],
+        Panel::Router(ConnectionsView::Embeddings) => &[
+            (
+                "Add an embedding space",
+                "An embedding connection, a model and its vector shape.",
+            ),
+            (
+                "Add a decision model",
+                "A model your SystemOne endpoint serves.",
+            ),
+            (
+                "Run a decision",
+                "Send one request and read its recorded result.",
+            ),
+        ],
+    }
+}
+
+/// Where a panel that is a way to another screen goes.
+fn link(panel: Panel) -> Option<SettingsAction> {
+    Some(match panel {
+        Panel::Updates => SettingsAction::OpenUpdates,
+        Panel::Notifications => SettingsAction::OpenNotifications,
+        Panel::AddOns => SettingsAction::OpenAddOns,
+        Panel::Archives => SettingsAction::OpenWorkspaceArchives,
+        Panel::Imports => SettingsAction::OpenImports,
+        Panel::Retention => SettingsAction::OpenRetention,
         _ => return None,
     })
 }
@@ -84,7 +202,7 @@ impl SettingsScreen {
                 self.github_repositories_ui(ui, actions);
             }
             _ => {
-                if let Some((title, caption, action)) = link(panel) {
+                if let (Some(action), [(title, caption)]) = (link(panel), things(panel)) {
                     let row = widgets::Row {
                         title,
                         caption,

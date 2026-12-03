@@ -36,6 +36,8 @@ pub enum SettingsSlot {
     /// The recent web activity record.
     WebActivity,
     McpServers(String, Option<String>),
+    /// A page of the MCP servers search looks through (project, load generation).
+    McpSearch(Option<String>, u64),
     McpOperation(String),
     McpCapabilities(String, String, Option<String>),
     /// A resource or prompt read from Settings (scope key, server ID).

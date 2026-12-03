@@ -329,7 +329,7 @@ impl Row<'_> {
             divider(ui);
         }
         let shown = open.as_deref().copied().unwrap_or(false) || self.pinned;
-        egui::Frame::new()
+        let row = egui::Frame::new()
             .inner_margin(theme::margin(14, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -393,6 +393,11 @@ impl Row<'_> {
                     details(ui, st);
                 }
             });
+        let wanted: Option<String> = ui.data(|d| d.get_temp(revealed()));
+        if wanted.as_deref() == Some(self.title) {
+            row.response.scroll_to_me(Some(egui::Align::Center));
+            ui.data_mut(|d| d.remove_temp::<String>(revealed()));
+        }
     }
 }
 
@@ -440,6 +445,14 @@ pub fn together<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R
     );
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     ui.allocate_ui_with_layout(size, layout, add).inner
+}
+
+/// Scrolls the row titled `title` into view when it is next drawn.
+pub fn reveal(ctx: &egui::Context, title: &str) {
+    ctx.data_mut(|d| d.insert_temp(revealed(), title.to_owned()));
+}
+fn revealed() -> egui::Id {
+    egui::Id::unique("revealed-row")
 }
 
 /// Facts about one thing: each name with its value beside it.
