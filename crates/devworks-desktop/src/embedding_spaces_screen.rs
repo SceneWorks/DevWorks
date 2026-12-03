@@ -61,7 +61,10 @@ pub(crate) fn create_action(
 }
 fn field(ui: &mut Ui, label: &str, text: &mut String) {
     let name = ui.label(label);
-    let field = egui::TextEdit::singleline(text).desired_width(320.0);
+    // A fixed id keeps the keyboard here while the list above changes.
+    let field = egui::TextEdit::singleline(text)
+        .id(egui::Id::unique(("embedding-space", label)))
+        .desired_width(320.0);
     ui.add(field).labelled_by(name.id);
 }
 fn configure(actions: &mut Vec<ConnectionAction>, label: String, action: RouterConfigAction) {
@@ -71,6 +74,23 @@ fn configure(actions: &mut Vec<ConnectionAction>, label: String, action: RouterC
         key: None,
         code: None,
     });
+}
+fn stop_using(
+    ui: &mut Ui,
+    page: &EmbeddingSpacePage,
+    enabled: bool,
+    actions: &mut Vec<ConnectionAction>,
+) {
+    let name = "Stop using embedding space";
+    if widgets::named_button(ui, enabled, "Stop using", name) {
+        configure(
+            actions,
+            "Clear embedding selection".into(),
+            RouterConfigAction::ClearEmbeddingSpace {
+                expected_selection_revision: page.selection_revision.clone(),
+            },
+        );
+    }
 }
 impl EmbeddingSpacesPanel {
     /// The page of spaces shown.
@@ -131,6 +151,26 @@ impl EmbeddingSpacesPanel {
                 });
                 divided = true;
             }
+            // The space in use can be on another page than the one shown.
+            if let Some(page) = &page
+                && let Some(id) = &page.selected_candidate_id
+                && !page.items.0.iter().any(|r| &r.id == id)
+            {
+                let row = widgets::Row {
+                    title: id.as_str(),
+                    caption: "In use. Its details are on another page of this list.",
+                    divided,
+                    ..Default::default()
+                };
+                row.show(
+                    ui,
+                    None,
+                    &mut *actions,
+                    |ui, actions| stop_using(ui, page, actionable, actions),
+                    |_, _| {},
+                );
+                divided = true;
+            }
             self.add_ui(ui, connections, divided, actionable, actions);
         });
         if let Some(page) = &page
@@ -180,16 +220,7 @@ impl EmbeddingSpacesPanel {
             |ui, actions| {
                 let name = &record.name.0;
                 if used {
-                    let stop = "Stop using embedding space";
-                    if widgets::named_button(ui, actionable, "Stop using", stop) {
-                        configure(
-                            actions,
-                            "Clear embedding selection".into(),
-                            RouterConfigAction::ClearEmbeddingSpace {
-                                expected_selection_revision: page.selection_revision.clone(),
-                            },
-                        );
-                    }
+                    stop_using(ui, page, actionable, actions);
                     chip(ui, "In use", Tone::Good);
                     return;
                 }

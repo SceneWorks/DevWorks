@@ -682,6 +682,24 @@ fn settings_shows_tool_annotations_and_saves_a_read_only_classification() {
         "the tool's title and destructive hint are shown"
     );
 
+    // A changed selection keeps its row open until it is saved or discarded.
+    let tool = "Purge records (purge) · destructive hint";
+    click(&mut h, Role::CheckBox, tool);
+    let details = "Details of Records server";
+    h.get_by_role_and_label(Role::Button, details).click();
+    settle(&mut h);
+    assert!(is_on(&h.get_by_role_and_label(Role::CheckBox, tool)));
+    // Another form is not closed by a change of this server.
+    click(&mut h, Role::Button, "Add an MCP server");
+    type_into(&mut h, "MCP server name", "Half typed");
+    click(&mut h, Role::Button, "Save tool selection");
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, "MCP server name")
+            .value()
+            .as_deref(),
+        Some("Half typed")
+    );
+    click(&mut h, Role::Button, "Cancel adding an MCP server");
     h.get_by_role_and_label(Role::ComboBox, "Read-only classification for purge")
         .click_accesskit();
     h.step();

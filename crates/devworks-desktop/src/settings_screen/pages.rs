@@ -234,7 +234,7 @@ impl Page {
         match self {
             Self::General => {
                 const A: &[Section] = &[section(
-                    "",
+                    "App",
                     &[
                         P(Panel::Updates),
                         P(Panel::Notifications),

@@ -41,6 +41,7 @@ pub struct Panel {
     client: Option<GrantDraft>,
 }
 
+#[derive(PartialEq)]
 struct GrantDraft {
     id: Id,
     revision: Revision,
@@ -296,6 +297,12 @@ impl Panel {
             .as_ref()
             .is_some_and(|d| d.id == client.client_id);
         let before = open;
+        // An edit is never folded away.
+        let stored = GrantDraft::from(client);
+        let changed = self
+            .client
+            .as_ref()
+            .is_some_and(|d| d.id == client.client_id && *d != stored);
         let count = |n: usize, one: &str, many: &str| match n {
             1 => format!("1 {one}"),
             _ => format!("{n} {many}"),
@@ -310,6 +317,7 @@ impl Panel {
             title: &client.name.0,
             caption: &caption,
             divided,
+            pinned: changed,
             ..Default::default()
         }
         .show(
@@ -324,7 +332,12 @@ impl Panel {
                 };
                 chip(ui, text, tone);
             },
-            |ui, (s, actions)| s.access_ui(ui, actions),
+            |ui, (s, actions)| {
+                s.access_ui(ui, actions);
+                if changed && widgets::secondary_button(ui, "Discard access changes").clicked() {
+                    s.client = Some(stored);
+                }
+            },
         );
         if open != before {
             self.client = open.then(|| client.into());

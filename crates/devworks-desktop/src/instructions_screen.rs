@@ -299,6 +299,8 @@ impl InstructionsPanel {
             title: &selection.title,
             caption,
             divided,
+            // An edit is never folded away.
+            pinned: open && self.editor.is_some(),
             ..Default::default()
         };
         ui.push_id(&selection.id, |ui| {
@@ -311,6 +313,7 @@ impl InstructionsPanel {
             );
         });
         if open && !before {
+            self.shown = true;
             self.select(selection);
             actions.push(InstructionAction::LoadDetail);
         } else if before && !open {

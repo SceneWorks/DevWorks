@@ -148,6 +148,24 @@ struct DecisionDraft {
 }
 
 impl DecisionDraft {
+    /// Whether the form would show the same for `other`.
+    fn shows(&self, other: &Self) -> bool {
+        let text = |d: &Self| {
+            [
+                &d.id,
+                &d.name,
+                &d.upstream,
+                &d.input_limit,
+                &d.question_limit,
+                &d.batch_limit,
+            ]
+            .map(String::clone)
+        };
+        let choices = |d: &Self| (d.kinds, d.images, d.videos, d.enabled, d.pooled);
+        text(self) == text(other)
+            && choices(self) == choices(other)
+            && self.connection == other.connection
+    }
     fn new(connection: Id) -> Self {
         Self {
             id: String::new(),
@@ -1125,6 +1143,10 @@ impl ConnectionsPanel {
         };
         let mut open = editing(self);
         let before = open;
+        // An edit is never folded away.
+        let stored = DecisionDraft::from_model(model);
+        let draft = self.decision_draft.as_ref();
+        let changed = open && draft.is_some_and(|d| !d.shows(&stored));
         let pooled = model
             .decision_policy
             .as_ref()
@@ -1143,6 +1165,7 @@ impl ConnectionsPanel {
             title: &model.display_name.0,
             caption: &caption,
             divided,
+            pinned: changed,
             ..Default::default()
         };
         row.show(
@@ -1156,7 +1179,10 @@ impl ConnectionsPanel {
                     chip(ui, reason.unwrap_or("Unavailable"), Tone::Neutral);
                 }
             },
-            |ui, (s, actions)| s.decision_form_ui(ui, serving, actions),
+            |ui, (s, actions)| {
+                widgets::facts(ui, [("Revision", model.revision.get().to_string())]);
+                s.decision_form_ui(ui, serving, actions);
+            },
         );
         // A saved model closes its own editor.
         if open != before {
@@ -1262,6 +1288,10 @@ impl ConnectionsPanel {
                 key: None,
                 code: None,
             });
+            close = true;
+        }
+        // The row of a new model has its own Cancel.
+        if draft.revision.is_some() && ui.button("Close decision model editor").clicked() {
             close = true;
         }
         if close {

@@ -291,6 +291,9 @@ impl SettingsScreen {
         });
         let name = text::choice(&selected).to_owned();
         let (caption, state) = match healthy {
+            None if self.container_error.is_some() => {
+                ("Runtime health is not known.".to_owned(), None)
+            }
             None => ("Checking the container runtimes…".to_owned(), None),
             Some(true) => (
                 format!("Agents use {name}."),

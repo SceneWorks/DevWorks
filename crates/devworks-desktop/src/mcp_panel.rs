@@ -329,7 +329,11 @@ impl McpPanel {
     /// After a saved change, an open update form follows the saved server, so a later update
     /// never resends a removed or replaced credential handle.
     pub fn saved(&mut self, server: &McpServer) {
-        self.adding = false;
+        // The form for a new server closes when that server is there, not when another one is
+        // changed meanwhile.
+        if !self.servers.items.iter().any(|s| s.id == server.id) {
+            self.adding = false;
+        }
         if self.editing {
             self.form_from = Some(server.clone());
         }
@@ -507,6 +511,8 @@ impl McpPanel {
     ) {
         let mut open = self.selected.as_ref() == Some(&server.id);
         let before = open;
+        // An edit is never folded away.
+        let changed = open && (self.editing || self.selection_changed(server));
         let transport = match server.configuration {
             Some(McpTransport::Stdio { .. }) => "Program on this computer",
             _ => "HTTPS endpoint",
@@ -520,8 +526,8 @@ impl McpPanel {
             title: &server.name.0,
             caption: &format!("{transport} · {}", self.scope_name()),
             divided,
+            pinned: changed,
             alert: alert.as_ref().map(|(text, tone)| (text.as_str(), *tone)),
-            ..Default::default()
         }
         .show(
             ui,
@@ -539,6 +545,12 @@ impl McpPanel {
         if open != before {
             self.select(open.then_some(server), actions);
         }
+    }
+
+    /// Whether the ticked tools differ from the saved selection.
+    fn selection_changed(&self, server: &McpServer) -> bool {
+        let saved = &server.selected_tool_ids.0;
+        self.selection.len() != saved.len() || self.selection.iter().any(|id| !saved.contains(id))
     }
 
     fn server_details_ui(
@@ -763,21 +775,22 @@ impl McpPanel {
                     }
                 });
             }
-            if ui
-                .add_enabled(
-                    online && !self.busy && server_idle,
-                    egui::Button::new("Save tool selection"),
-                )
-                .clicked()
-            {
-                self.busy = true;
-                actions.push(McpAction::Select(
-                    server_id.clone(),
-                    revision,
-                    catalog_revision,
-                    self.selection.clone(),
-                ));
-            }
+            let changed = self.selection_changed(server);
+            ui.horizontal(|ui| {
+                let save = egui::Button::new("Save tool selection");
+                if ui.add_enabled(can, save).clicked() {
+                    self.busy = true;
+                    actions.push(McpAction::Select(
+                        server_id.clone(),
+                        revision,
+                        catalog_revision,
+                        self.selection.clone(),
+                    ));
+                }
+                if changed && widgets::secondary_button(ui, "Discard tool changes").clicked() {
+                    self.selection = saved.clone();
+                }
+            });
         }
         self.content_ui(
             ui,
@@ -836,36 +849,41 @@ impl McpPanel {
         if let Some(server) = self.form_from.take() {
             self.fill_form(&server);
         }
-        ui.label("Server name");
-        ui.text_edit_singleline(&mut self.name).widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP server name")
-        });
+        // Fixed ids keep the keyboard here while the list above changes.
+        let field = |ui: &mut Ui, label: &str, name: &'static str, text: &mut String| {
+            ui.label(label);
+            let edit = egui::TextEdit::singleline(text).id(egui::Id::unique(name));
+            widgets::named(ui.add(edit), egui::Role::TextInput, name);
+        };
+        field(ui, "Server name", "MCP server name", &mut self.name);
         ui.checkbox(&mut self.stdio, "Launch a registered local process (stdio)");
         if self.stdio {
             ui.label("Process spec JSON: registered executable, working root, arguments, environment, profile and limits");
-            ui.add(egui::TextEdit::multiline(&mut self.process_spec).desired_rows(5))
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP process spec JSON")
-                });
+            let name = "MCP process spec JSON";
+            let edit = egui::TextEdit::multiline(&mut self.process_spec)
+                .id(egui::Id::unique(name))
+                .desired_rows(5)
+                .desired_width(480.0);
+            widgets::named(ui.add(edit), egui::Role::TextInput, name);
         } else {
-            ui.label("HTTPS MCP endpoint");
-            ui.text_edit_singleline(&mut self.endpoint).widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP HTTPS endpoint")
-            });
-            ui.label("OS secret reference (optional)");
-            ui.text_edit_singleline(&mut self.credential_ref)
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP secret reference")
-                });
+            field(
+                ui,
+                "HTTPS MCP endpoint",
+                "MCP HTTPS endpoint",
+                &mut self.endpoint,
+            );
+            field(
+                ui,
+                "OS secret reference (optional)",
+                "MCP secret reference",
+                &mut self.credential_ref,
+            );
             ui.label("New bearer token (optional; stored in the OS secret store)");
-            ui.add(egui::TextEdit::singleline(&mut self.credential).password(true))
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::PasswordInput,
-                        true,
-                        "New MCP bearer token",
-                    )
-                });
+            let name = "New MCP bearer token";
+            let edit = egui::TextEdit::singleline(&mut self.credential)
+                .id(egui::Id::unique(name))
+                .password(true);
+            widgets::named(ui.add(edit), egui::Role::PasswordInput, name);
         }
         if ui
             .add_enabled(
