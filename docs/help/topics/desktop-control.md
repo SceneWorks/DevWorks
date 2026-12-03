@@ -36,4 +36,4 @@ When the request runs inside a task's Git worktree, DevWorks records the tested 
 
 ## Which agents can use it
 
-The desktop tools are off by default for agents. Turn them on in the agent tool selection under [Agent tools](help:settings-Tools) before an agent can call them. A read-only reviewer cannot request control or send input, because both change state. Read the reason before you approve, and release control when the work is done. See [Resources](help:resources), [Approvals](help:approvals), [Browser](help:browser) and [Permissions](help:permissions).
+The desktop tools are off by default for agents. Turn them on in the agent tool selection under **Selected tools** in [Tools & web](help:settings-Tools) before an agent can call them. A read-only reviewer cannot request control or send input, because both change state. Read the reason before you approve, and release control when the work is done. See [Resources](help:resources), [Approvals](help:approvals), [Browser](help:browser) and [Permissions](help:permissions).

@@ -186,7 +186,11 @@ pub struct RouteMemory {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsMemory {
-    /// Selected category label (`None`: all categories).
+    /// The page shown last ([`crate::settings_screen::pages::Page::id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// The category an earlier version remembered instead of a page; `None` once a page is.
+    #[serde(default)]
     pub category: Option<String>,
     pub query: String,
     /// Unsaved drafts by setting key; re-applied (and re-validated) once settings load.
@@ -194,6 +198,15 @@ pub struct SettingsMemory {
     /// Most recently reviewed retention preview, including an accepted operation after restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_preview: Option<String>,
+    /// Unsaved edits of models, by model ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, crate::edit::Edit<crate::connections_screen::ModelEdit>>,
+    /// An unsaved edit of the incoming MCP listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener: Option<crate::edit::Edit<crate::mcp_inbound_panel::Listener>>,
+    /// An unsaved edit of the repository indexing sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_sources: Option<crate::edit::Edit<crate::indexing_screen::SourcesForm>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

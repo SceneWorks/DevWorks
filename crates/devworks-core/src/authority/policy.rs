@@ -267,9 +267,11 @@ impl DenialReason {
                 "Code review agents may only use verified reads; this tool cannot be verified read-only."
             }
             Self::ToolNotSelected => "This tool is not selected for this agent.",
-            Self::ShellToolsDisabled => "Shell commands are turned off in Agent tools settings.",
-            Self::WebToolsDisabled => "Web search is turned off in Agent tools settings.",
-            Self::WebFetchDisabled => "Web page fetching is turned off in Agent tools settings.",
+            Self::ShellToolsDisabled => {
+                "Shell commands are turned off in Access & safety settings."
+            }
+            Self::WebToolsDisabled => "Web search is turned off in Tools & web settings.",
+            Self::WebFetchDisabled => "Web page fetching is turned off in Tools & web settings.",
             Self::OutOfProjectScope => "The request is outside the agent's project.",
             Self::OutOfAssignmentScope => "The request is outside this agent's assigned work.",
             Self::EnforcementUnavailable => {

@@ -4,7 +4,6 @@ mod common;
 use common::*;
 use devworks_core::locks::LockExt;
 use devworks_core::protocol::records::{HelpProvenance, HelpReadView};
-use devworks_core::settings::catalog::Category;
 use devworks_desktop::{
     backend::Backend,
     help_ops as hops,
@@ -96,7 +95,13 @@ fn native_every_registered_screen_opens_its_exact_local_help_topic() {
         settle(&mut h);
         press(&mut h, "Help for current screen");
         assert_eq!(h.state().route(), Route::Help);
-        assert_eq!(selected(&h).0, screen.help_topic, "screen {}", screen.id);
+        // Settings opens the topic of the page shown.
+        let topic = if screen.route == Route::Settings {
+            h.state().settings.page.help_id()
+        } else {
+            screen.help_topic
+        };
+        assert_eq!(selected(&h).0, topic, "screen {}", screen.id);
         assert!(
             matches!(h.state().help.read, Some(HelpReadView::Available { ref topic, .. }) if matches!(topic.provenance, Some(HelpProvenance::Bundled { .. })))
         );
@@ -114,30 +119,24 @@ fn native_settings_sections_open_exact_topics_and_keep_unsaved_settings() {
     let mut h = open(&engine, &root);
     h.state_mut().navigate(Route::Settings);
     settle(&mut h);
-    click(&mut h, Role::Button, Category::Power.label());
-    click(
-        &mut h,
-        Role::CheckBox,
-        "Keep the computer awake while DevWorks is open",
-    );
+    open_settings(&mut h, Page::General);
+    click(&mut h, Role::CheckBox, "Keep the computer awake");
     let drafts = h.state().settings.drafts();
     assert!(!drafts.is_empty());
-    for category in Category::ALL {
-        h.state_mut().navigate(Route::Settings);
-        settle(&mut h);
-        click(&mut h, Role::Button, category.label());
-        press(&mut h, &format!("Help for {}", category.label()));
-        assert_eq!(selected(&h).0, category.help_id());
+    for page in Page::ALL {
+        open_settings(&mut h, page);
+        press(&mut h, &format!("Help for {}", page.title()));
+        assert_eq!(selected(&h).0, page.help_id());
         press(&mut h, "Back to previous screen");
         assert_eq!(h.state().route(), Route::Settings);
-        assert_eq!(h.state().settings.category, Some(category));
+        assert_eq!(h.state().settings.page, page);
         assert_eq!(
             h.state().settings.drafts(),
             drafts,
             "Help never submits/discards a settings draft"
         );
     }
-    click(&mut h, Role::Button, "Provider connections");
+    open_settings(&mut h, Page::Connections);
     press(&mut h, "Help for Provider connections");
     assert_eq!(selected(&h).0, "settings-connections");
     assert!(h.query_by_label("Default endpoints").is_some());
@@ -147,7 +146,7 @@ fn native_settings_sections_open_exact_topics_and_keep_unsaved_settings() {
     click(&mut h, Role::Link, "Routing");
     assert_eq!(selected(&h).0, "routing-context");
     press(&mut h, "Back to previous screen");
-    assert!(h.state().settings.show_connections);
+    assert_eq!(h.state().settings.page, Page::Connections);
     assert_eq!(h.state().settings.drafts(), drafts);
 }
 #[test]

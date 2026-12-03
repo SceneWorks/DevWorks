@@ -86,16 +86,27 @@ fn type_into(h: &mut Harness<'_, Shell>, role: Role, label: &str, text: &str) {
     h.get_by_role_and_label(role, label).type_text(text);
     h.step();
 }
+fn label_of(key: &str) -> &'static str {
+    match key {
+        WEB_SEARCH_CREDENTIAL_KEY => "Search API key",
+        "github.credential" => "GitHub credential",
+        "knowledge.visionExtraction" => "Read scanned documents",
+        _ => "Auto-merge",
+    }
+}
+/// Settings searched for `key`, with the details of the setting open.
 fn screen(engine: &Engine, root: &Root, key: &str) -> Harness<'static, Shell> {
     let mut h = harness(shell(engine, root, Script::default()), 1440.0, 1200.0);
     settle(&mut h);
     click_nav(&mut h, "Settings");
     type_into(&mut h, Role::TextInput, "Search settings", key);
     settle(&mut h);
+    let details = format!("Details of {}", label_of(key));
+    click(&mut h, Role::Button, &details);
     h
 }
 fn enter(h: &mut Harness<'_, Shell>, key: &str, secret: &str) {
-    let label = descriptor(key).unwrap().label;
+    let label = label_of(key);
     type_into(
         h,
         Role::PasswordInput,
@@ -179,7 +190,7 @@ fn actual_settings_ui_enters_replaces_removes_and_resolves_through_native_brave(
         Role::Button,
         &format!(
             "Remove credential for {}",
-            descriptor(WEB_SEARCH_CREDENTIAL_KEY).unwrap().label
+            label_of(WEB_SEARCH_CREDENTIAL_KEY)
         ),
     );
     assert!(effective(&*backend, WEB_SEARCH_CREDENTIAL_KEY).is_null());
@@ -352,7 +363,7 @@ fn reset_controls_wait_for_native_credential_intake_then_allow_explicit_removal(
         .unwrap();
     settle(&mut h);
     secrets.pause_next();
-    let label = descriptor("github.credential").unwrap().label;
+    let label = label_of("github.credential");
     type_into(
         &mut h,
         Role::PasswordInput,
@@ -416,7 +427,7 @@ fn secret_intake_keeps_captured_revision_and_reference_across_conflict_without_r
         .unwrap();
     // The draft banner changes layout; render it before focusing the password field.
     settle(&mut h);
-    let label = descriptor("github.credential").unwrap().label;
+    let label = label_of("github.credential");
     type_into(
         &mut h,
         Role::PasswordInput,

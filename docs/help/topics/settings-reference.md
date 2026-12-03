@@ -10,6 +10,7 @@ Use [Settings](help:settings) for safe edits and [Recovery](help:recovery) for c
 
 Repository base directory.
 
+- In Settings: Repositories → Clone new repositories into
 - Default: `"~/DevWorks/Repositories"`
 - Scope: Workspace → Project
 - Adoption: NewClonesOnly
@@ -22,6 +23,7 @@ Default destination for new repository clones. Changing it never moves existing 
 
 Repository documentation delivery.
 
+- In Settings: Repositories → After writing repository documentation
 - Default: `"Stage"`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -34,6 +36,7 @@ What to request after successful repository synthesis in an owned worktree. Git 
 
 DevWorks Auto for new managed sessions.
 
+- In Settings: Tiers & Auto → DevWorks Auto for new sessions
 - Default: `false`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -46,6 +49,7 @@ Classify each new managed assignment once before its first reply. Existing pins 
 
 Tier Max members.
 
+- In Settings: Tiers & Auto → Max
 - Default: `["fable-latest", "astra-latest"]`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -58,6 +62,7 @@ Configured models allocated round-robin for Tier Max.
 
 Tier High members.
 
+- In Settings: Tiers & Auto → High
 - Default: `["opus-latest", "sol-latest"]`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -70,6 +75,7 @@ Configured models allocated round-robin for Tier High.
 
 Tier Mid members.
 
+- In Settings: Tiers & Auto → Mid
 - Default: `["sonnet-latest", "terra-latest"]`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -82,6 +88,7 @@ Configured models allocated round-robin for Tier Mid.
 
 Tier Low members.
 
+- In Settings: Tiers & Auto → Low
 - Default: `["haiku-latest", "luna-latest"]`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -94,6 +101,7 @@ Configured models allocated round-robin for Tier Low.
 
 Selected agent tools.
 
+- In Settings: Tools & web → Selected tools
 - Default: `serde_json::Map::<String, Value>::new()`
 - Scope: Workspace only
 - Adoption: NextSafeStep
@@ -106,6 +114,7 @@ Explicit per-tool choices shared by agents. Missing tools use their origin's def
 
 Web search.
 
+- In Settings: Tools & web → Web search
 - Default: `true`
 - Scope: Workspace only
 - Adoption: NextSafeStep
@@ -118,6 +127,7 @@ Allow agents the shared web search tool (code review agents included). Searches 
 
 Web page fetching.
 
+- In Settings: Tools & web → Web page fetching
 - Default: `true`
 - Scope: Workspace only
 - Adoption: NextSafeStep
@@ -130,6 +140,7 @@ Allow agents the shared web page and documentation fetch tool (code review agent
 
 Web search provider.
 
+- In Settings: Tools & web → Search provider
 - Default: `"none"`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -142,6 +153,7 @@ The external search service web search uses. None turns searching off: a search 
 
 Web search API key.
 
+- In Settings: Tools & web → Search API key
 - Default: `Value::Null`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -154,6 +166,7 @@ Reference to the search provider's API key in the OS secret store. The key itsel
 
 Fetch redirect limit.
 
+- In Settings: Tools & web → Redirect limit
 - Default: `5`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -166,6 +179,7 @@ Most redirects one fetch follows. Every hop is checked against the network polic
 
 Web request time limit (ms).
 
+- In Settings: Tools & web → Web request time limit
 - Default: `30_000`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -178,6 +192,7 @@ Longest a web fetch or search may take end to end, whatever the caller asks: nam
 
 Fetch from private networks.
 
+- In Settings: Tools & web → Fetch from private networks
 - Default: `false`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -190,6 +205,7 @@ Allow fetching from loopback and private network addresses, for example a local 
 
 Package index sources.
 
+- In Settings: MCP & add-ons → Add-on sources
 - Default: `Vec::<serde_json::Value>::new()`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -202,6 +218,7 @@ Signed publisher indexes the Add-ons screen lists available packs from: an https
 
 Package connections.
 
+- In Settings: MCP & add-ons → Add-on connections
 - Default: `Vec::<serde_json::Value>::new()`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -214,6 +231,7 @@ Named connections add-ons reach over HTTPS: each has a name, the network endpoin
 
 Shell commands.
 
+- In Settings: Access & safety → Shell commands
 - Default: `true`
 - Scope: Workspace only
 - Adoption: NextSafeStep
@@ -226,6 +244,7 @@ Allow agents the authorized process execution tools.
 
 Process executables.
 
+- In Settings: Access & safety → Programs agents may start
 - Default: `[ "git", "sh", "bash", "make", "cargo", "rustc", "node", "npm", "npx", "pnpm", "yarn", "deno", "bun", "bunx", "python3", "python", "uv", "uvx", "pipx", "go", "bundle", "composer", "java", "dotnet", "swift", "docker", "podman", "container" ]`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -238,6 +257,7 @@ Command names that process tools, project dependency installs, container backend
 
 Agent access.
 
+- In Settings: Access & safety → Agent access
 - Default: `"full"`
 - Scope: Workspace → Project
 - Adoption: Immediate
@@ -250,6 +270,7 @@ Full access, the initial default, lets agents use their selected tools with your
 
 Code review agents are read-only.
 
+- In Settings: Access & safety → Code review agents are read-only
 - Default: `true`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -262,6 +283,7 @@ Reviewers receive read tools only; write/edit and indirect mutations are always 
 
 Main branch protection.
 
+- In Settings: Access & safety → Main branch protection
 - Default: `true`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -274,6 +296,7 @@ Never force-push main; feature branch force-push requests require approval.
 
 Destructive operation guard.
 
+- In Settings: Access & safety → Destructive operation guard
 - Default: `true`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -286,6 +309,7 @@ Check tool calls before dispatch to prevent whole-drive or repository deletion.
 
 GitHub credential.
 
+- In Settings: GitHub → GitHub credential
 - Default: `Value::Null`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -298,6 +322,7 @@ Reference to the GitHub credential in the OS secret store. The credential value 
 
 Poll GitHub for changes.
 
+- In Settings: GitHub → Watch for changes
 - Default: `true`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -310,6 +335,7 @@ Pushes, merges, reviews and checks notify agents through authenticated polling.
 
 Import open issues.
 
+- In Settings: GitHub → Import open issues
 - Default: `true`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -322,6 +348,7 @@ Existing open issues are imported when a repository is connected, and newly repo
 
 Receive linked issue updates.
 
+- In Settings: GitHub → Receive linked issue updates
 - Default: `true`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -334,6 +361,7 @@ Remote issue updates are reflected locally; intermediate execution details stay 
 
 Issue triage interval (seconds).
 
+- In Settings: GitHub → Issue triage interval
 - Default: `1800`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -346,6 +374,7 @@ The app-wide minimum interval between automatic issue triage admissions.
 
 Auto-Merge.
 
+- In Settings: Review & delivery → Auto-merge
 - Default: `true`
 - Scope: Workspace → Project → Repository
 - Adoption: NextAdmission
@@ -358,6 +387,7 @@ Allow DevWorks to submit a merge after the required checks, review, approval and
 
 Release publishing.
 
+- In Settings: Review & delivery → Publish releases
 - Default: `"AskMe"`
 - Scope: Workspace → Project → Repository
 - Adoption: NextAdmission
@@ -370,6 +400,7 @@ Choose whether agents can publish a prepared release, must ask for approval, or 
 
 Deployment.
 
+- In Settings: Review & delivery → Deploy
 - Default: `"AskMe"`
 - Scope: Workspace → Project → Repository
 - Adoption: NextAdmission
@@ -382,6 +413,7 @@ Choose whether agents can deploy a prepared revision, must ask for approval, or 
 
 Independent local review.
 
+- In Settings: Review & delivery → Independent local review
 - Default: `true`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -394,6 +426,7 @@ Every feature task requires one independent review before integration.
 
 Require final pull request review.
 
+- In Settings: Review & delivery → Review final pull requests
 - Default: `true`
 - Scope: Workspace → Project → Repository
 - Adoption: NextAdmission
@@ -406,6 +439,7 @@ Require exact-head review evidence for final GitHub pull requests. Local feature
 
 Review rounds.
 
+- In Settings: Review & delivery → Review rounds
 - Default: `5`
 - Scope: Workspace → Project → Repository
 - Adoption: NextAdmission
@@ -418,6 +452,7 @@ Set a lower limit for automated reviews. Feature pull requests allow up to five 
 
 Watcher backup check.
 
+- In Settings: Limits & watchers → Backup check
 - Default: `true`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -430,6 +465,7 @@ Periodically re-check every unfinished or unacknowledged watcher by a separate p
 
 Watcher backup check interval (ms).
 
+- In Settings: Limits & watchers → Backup check interval
 - Default: `900_000`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -442,6 +478,7 @@ How often the watcher backup check runs while some agent has an unfinished or un
 
 Polling watcher lifetime (ms).
 
+- In Settings: Limits & watchers → Polling watcher lifetime
 - Default: `86_400_000`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -454,6 +491,7 @@ Longest a polling watcher (a probe command) keeps checking before it ends TimedO
 
 Automated review wait (seconds).
 
+- In Settings: Review & delivery → Wait for the review bot
 - Default: `900`
 - Scope: Workspace → Project → Repository
 - Adoption: NextAdmission
@@ -466,6 +504,7 @@ After this time, DevWorks may use one independent in-app reviewer for the same r
 
 GitHub review bot ID.
 
+- In Settings: Review & delivery → GitHub review bot ID
 - Default: `0`
 - Scope: Workspace → Project → Repository
 - Adoption: NextAdmission
@@ -478,6 +517,7 @@ The registered bot's numeric GitHub actor ID. Set to zero to use an independent 
 
 Default maximum subagents.
 
+- In Settings: Limits & watchers → Most subagents
 - Default: `10`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -490,6 +530,7 @@ Applies independently per feature and issue coordinator.
 
 Context compaction threshold (%).
 
+- In Settings: Limits & watchers → Compact context at
 - Default: `80`
 - Scope: Workspace only
 - Adoption: NextSafeStep
@@ -502,6 +543,7 @@ Context usage at which conversations are compacted.
 
 Preferred container runtime.
 
+- In Settings: Repositories → Container runtime
 - Default: `"docker"`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -514,6 +556,7 @@ Detect availability and capabilities; never silently switch to a different backe
 
 Vision extraction fallback.
 
+- In Settings: Knowledge → Read scanned documents
 - Default: `true`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -526,6 +569,7 @@ Extracts existing text directly. An image-capable model can transcribe scanned P
 
 Vision extraction models.
 
+- In Settings: Knowledge → Vision models
 - Default: `Vec::<String>::new()`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -538,6 +582,7 @@ Choose model IDs in preference order for scanned documents. An empty list uses t
 
 Lesson recurrence threshold.
 
+- In Settings: Knowledge → A lesson becomes a rule after
 - Default: `3`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -550,6 +595,7 @@ Distinct source events after which a lesson an agent or reviewer inferred takes 
 
 Knowledge search token budget.
 
+- In Settings: Knowledge → Search page size
 - Default: `8000`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -562,6 +608,7 @@ Approximate tokens of claim text (characters divided by 4) one Knowledge search 
 
 Largest search token budget.
 
+- In Settings: Knowledge → Largest search page
 - Default: `32000`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -574,6 +621,7 @@ The largest token budget any caller, a person or an agent, may name on one Knowl
 
 Keep the computer awake while DevWorks is open.
 
+- In Settings: General → Keep the computer awake
 - Default: `false`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -586,6 +634,7 @@ While DevWorks is open, ask the operating system not to sleep when idle, even wi
 
 Backups.
 
+- In Settings: Storage & backup → Backups
 - Default: `"manual"`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -598,6 +647,7 @@ Manual backup and restore only; there is no automatic backup.
 
 Artifact storage location.
 
+- In Settings: Storage & backup → Artifact location
 - Default: `"applicationData"`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -610,6 +660,7 @@ Artifact contents are managed files under the application data root (artifacts/,
 
 Artifact retention.
 
+- In Settings: Storage & backup → Artifact retention
 - Default: `"untilExplicitDeletion"`
 - Scope: Workspace only
 - Adoption: Immediate
@@ -622,6 +673,7 @@ Artifacts are kept until they are explicitly deleted. Age, feature completion, w
 
 Artifact storage limit (bytes).
 
+- In Settings: Storage & backup → Storage limit per project
 - Default: `0`
 - Scope: Workspace → Project
 - Adoption: NextAdmission
@@ -634,6 +686,7 @@ Bytes of artifact content a project may hold; 0 means no limit. Reaching it refu
 
 Largest artifact file (bytes).
 
+- In Settings: Storage & backup → Largest artifact file
 - Default: `67_108_864`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -646,6 +699,7 @@ Largest single file an artifact save or import reads. Larger sources are refused
 
 Diagnostic log retention (days).
 
+- In Settings: Storage & backup → Keep diagnostic logs for
 - Default: `30`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -658,6 +712,7 @@ Diagnostic and log records older than this are removed by the hourly retention p
 
 Diagnostic log size (records).
 
+- In Settings: Storage & backup → Most log records
 - Default: `50_000`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -670,6 +725,7 @@ Most diagnostic and log records kept; the oldest beyond it are removed by the re
 
 Ended ref overlay retention (days).
 
+- In Settings: Storage & backup → Keep ended ref overlays for
 - Default: `14`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -682,6 +738,7 @@ An ended ref overlay (expired, retired or failed) is pruned once it ended longer
 
 Ended ref overlays kept per repository.
 
+- In Settings: Storage & backup → Ended overlays always kept
 - Default: `32`
 - Scope: Workspace only
 - Adoption: NextAdmission
@@ -694,6 +751,7 @@ The most recently ended ref overlays each repository keeps whatever their age; o
 
 WorkspaceCoordinator.
 
+- In Settings: Roles & skills → Workspace coordinator role
 - Default: `"Coordinate work across projects. Delegate to feature and issue coordinators. Before answering consequential status questions, read current authoritative work, operation and relevant provider records. State when the records were read or which revision you observed, and explain uncertainty when evidence is missing or stale. Distinguish a planned step, a tool attempt, an observed result and a verified outcome. Claim a verified outcome only when the records support it. Link actions and status reports to stable work IDs, sessions and exact artifact versions. Preserve explicit human directions and explain material consequences of requested changes. Resolve references from reliable context. Ask for clarification only when materially different actions remain possible. Carry out routine reversible work within policy without repeated approval prompts."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -706,6 +764,7 @@ Editable role instructions; policies and selected tools still apply.
 
 FeatureCoordinator.
 
+- In Settings: Roles & skills → Feature coordinator role
 - Default: `"Plan and coordinate one feature against its approved plan. Publish each owned feature branch before task checkout. Take the highest-priority task with verified prerequisites. Use a local task worktree and one independent review of its exact diff. Resolve findings, integrate locally and verify the candidate. For a conflict, verify that both the task and existing feature behaviors survive. Publish with git.push taskIntegration and advance only when DevWorks verifies publication. Open one final PR to main per affected repository after integrated acceptance."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -718,6 +777,7 @@ Editable role instructions; policies and selected tools still apply.
 
 IssueCoordinator.
 
+- In Settings: Roles & skills → Issue coordinator role
 - Default: `"Triage, reproduce and coordinate one standalone issue."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -730,6 +790,7 @@ Editable role instructions; policies and selected tools still apply.
 
 Worker.
 
+- In Settings: Roles & skills → Implementation agent role
 - Default: `"Implement the assigned task card and report verifiable evidence."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -742,6 +803,7 @@ Editable role instructions; policies and selected tools still apply.
 
 CodeReviewer.
 
+- In Settings: Roles & skills → Code review agent role
 - Default: `"Review the exact head for correctness and report findings."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -754,6 +816,7 @@ Editable role instructions; policies and selected tools still apply.
 
 Dreaming.
 
+- In Settings: Roles & skills → Dreaming agent role
 - Default: `"Consolidate Knowledge into checkpointed proposals."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep
@@ -766,6 +829,7 @@ Editable role instructions; policies and selected tools still apply.
 
 Scheduled.
 
+- In Settings: Roles & skills → Scheduled agent role
 - Default: `"Run the scheduled job definition within its recorded scope."`
 - Scope: Workspace → Project
 - Adoption: NextSafeStep

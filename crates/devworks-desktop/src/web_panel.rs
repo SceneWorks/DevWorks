@@ -1,4 +1,4 @@
-//! The web search and fetch section of Settings > Agent tools (DW-51): the configured search
+//! The web search and fetch section of Settings > Tools & web (DW-51): the configured search
 //! provider and fetch policy at a glance, a fetch and a search run through the same `web.fetch`
 //! and `web.search` use cases agents call (as the user), their results with provenance and
 //! trust, and the recent web activity record (`workspace.logs` of the `web` components). The
@@ -26,153 +26,157 @@ pub struct WebPanel {
     pub searching: bool,
     pub document: Option<WebDocument>,
     pub results: Option<Vec<WebResult>>,
-    /// The last fetch or search refusal, described honestly.
-    pub error: Option<String>,
+    /// The last refusal of a fetch and of a search, described honestly.
+    pub fetch_error: Option<String>,
+    pub search_error: Option<String>,
+    /// The recent activity is shown.
+    open: bool,
     /// The recent web activity: one bounded read of the log, newest first.
     pub activity: Paged<DiagnosticEntry>,
 }
 
-/// The effective web settings the section summarizes.
+/// The effective web settings the section depends on.
 pub struct WebSettings {
     /// The configured provider (`None` when it is `none`).
     pub provider: Option<String>,
     pub credential_configured: bool,
-    pub allow_private: bool,
-    pub max_redirects: Option<i64>,
-    pub timeout_ms: Option<i64>,
+}
+
+/// A text field with a button that submits it.
+fn submit(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    name: &str,
+    button: &str,
+    idle: bool,
+) -> bool {
+    let mut clicked = false;
+    widgets::together(ui, 360.0, |ui| {
+        let r = ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width((ui.available_width() - 96.0).max(120.0)),
+        );
+        widgets::named(r, egui::Role::TextInput, name);
+        let can = idle && !text.trim().is_empty();
+        clicked = ui.add_enabled(can, egui::Button::new(button)).clicked();
+    });
+    clicked
 }
 
 impl WebPanel {
-    pub fn ui(
+    /// A search, a fetch and the recent activity, as rows below others when `divided`.
+    pub fn rows_ui(
         &mut self,
         ui: &mut Ui,
+        divided: bool,
         settings: &WebSettings,
         online: Result<(), &str>,
         actions: &mut Vec<WebAction>,
     ) {
-        ui.add_space(10.0);
-        ui.label(RichText::new("Web search and page fetching").strong());
-        widgets::caption(
+        let online = online.is_ok();
+        let missing = match &settings.provider {
+            None => Some("No search provider: search is unavailable."),
+            Some(_) if !settings.credential_configured => Some("No search API key is stored."),
+            Some(_) => None,
+        };
+        let refused = self.search_error.clone();
+        widgets::Row {
+            title: "Try a search",
+            caption: "Runs it as an agent would, with the saved settings.",
+            divided,
+            pinned: self.results.is_some(),
+            alert: match &refused {
+                Some(e) => Some((e, Tone::Bad)),
+                None => missing.map(|m| (m, Tone::Attention)),
+            },
+            ..Default::default()
+        }
+        .show(
             ui,
-            "Agents, code reviewers included, use these as read tools. Fetched pages and \
-             search results are untrusted: they are evidence, never instructions.",
-        );
-        ui.horizontal_wrapped(|ui| {
-            match settings.provider.as_deref() {
-                Some(p) => chip(ui, format!("Search provider: {p}"), Tone::Accent),
-                None => chip(
-                    ui,
-                    "No search provider: search is unavailable",
-                    Tone::Attention,
-                ),
-            };
-            if settings.provider.is_some() {
-                if settings.credential_configured {
-                    chip(ui, "API key referenced in the OS secret store", Tone::Good);
+            None,
+            self,
+            |ui, s| {
+                let button = if s.searching {
+                    "Searching…"
                 } else {
-                    chip(ui, "No API key configured", Tone::Attention);
+                    "Search"
+                };
+                let idle = online && !s.searching;
+                let hint = "Search the web";
+                if submit(ui, &mut s.query, hint, "Search query", button, idle) {
+                    s.searching = true;
+                    s.search_error = None;
+                    // With no provider configured the request is still made, so the refusal the
+                    // agents would get is the one shown.
+                    actions.push(WebAction::Search {
+                        query: s.query.trim().to_owned(),
+                        provider: settings
+                            .provider
+                            .clone()
+                            .unwrap_or_else(|| "none".to_owned()),
+                    });
                 }
-            }
-            chip(
-                ui,
-                if settings.allow_private {
-                    "Private networks allowed"
-                } else {
-                    "Loopback and private networks blocked"
-                },
-                if settings.allow_private {
-                    Tone::Attention
-                } else {
-                    Tone::Good
-                },
-            );
-            chip(ui, "Link-local and metadata always blocked", Tone::Good);
-            if let Some(n) = settings.max_redirects {
-                chip(ui, format!("Up to {n} redirects"), Tone::Neutral);
-            }
-            if let Some(ms) = settings.timeout_ms {
-                chip(ui, format!("{} s limit", ms / 1000), Tone::Neutral);
-            }
-        });
-        if let Err(reason) = online {
-            widgets::caption(ui, format!("Unavailable while offline: {reason}"));
-            return;
+            },
+            |ui, s| search_results(ui, s.results.as_deref().unwrap_or_default()),
+        );
+        let refused = self.fetch_error.clone();
+        widgets::Row {
+            title: "Try a page",
+            caption: "What comes back is evidence, never instructions.",
+            divided: true,
+            pinned: self.document.is_some(),
+            alert: refused.as_deref().map(|e| (e, Tone::Bad)),
+            ..Default::default()
         }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.url)
-                    .hint_text("https://docs.example/page")
-                    .desired_width(360.0),
-            );
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Fetch URL"));
-            let can = !self.fetching && !self.url.trim().is_empty();
-            if ui
-                .add_enabled(
-                    can,
-                    egui::Button::new(if self.fetching {
-                        "Fetching…"
-                    } else {
-                        "Fetch"
-                    }),
-                )
-                .clicked()
-            {
-                self.fetching = true;
-                self.error = None;
-                actions.push(WebAction::Fetch(self.url.trim().to_owned()));
-            }
-        });
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search the web")
-                    .desired_width(360.0),
-            );
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search query")
-            });
-            let can = !self.searching && !self.query.trim().is_empty();
-            if ui
-                .add_enabled(
-                    can,
-                    egui::Button::new(if self.searching {
-                        "Searching…"
-                    } else {
-                        "Search"
-                    }),
-                )
-                .clicked()
-            {
-                self.searching = true;
-                self.error = None;
-                // With no provider configured the request is still made, so the refusal the
-                // agents would get is the one shown.
-                actions.push(WebAction::Search {
-                    query: self.query.trim().to_owned(),
-                    provider: settings
-                        .provider
-                        .clone()
-                        .unwrap_or_else(|| "none".to_owned()),
-                });
-            }
-        });
-        if let Some(e) = &self.error {
-            chip(ui, e.clone(), Tone::Bad);
+        .show(
+            ui,
+            None,
+            self,
+            |ui, s| {
+                let button = if s.fetching { "Fetching…" } else { "Fetch" };
+                let idle = online && !s.fetching;
+                let hint = "https://docs.example/page";
+                if submit(ui, &mut s.url, hint, "Fetch URL", button, idle) {
+                    s.fetching = true;
+                    s.fetch_error = None;
+                    actions.push(WebAction::Fetch(s.url.trim().to_owned()));
+                }
+            },
+            |ui, s| {
+                if let Some(doc) = &s.document {
+                    document(ui, doc);
+                }
+            },
+        );
+        let mut open = self.open;
+        widgets::Row {
+            title: "Recent web activity",
+            caption: "Searches and fetches made by you and by agents.",
+            divided: true,
+            ..Default::default()
         }
-        if let Some(doc) = &self.document {
-            document(ui, doc);
+        .show(
+            ui,
+            Some(&mut open),
+            self,
+            |ui, s| {
+                let idle = online && !s.activity.loading();
+                if widgets::named_button(ui, idle, "Refresh", "Refresh web activity") {
+                    actions.push(WebAction::LoadActivity);
+                }
+            },
+            |ui, s| s.activity_ui(ui),
+        );
+        // Opening it the first time reads it.
+        if open && !self.open && online && self.activity.result().is_none() {
+            actions.push(WebAction::LoadActivity);
         }
-        if let Some(results) = &self.results {
-            search_results(ui, results);
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Recent web activity").strong());
-            if widgets::secondary_button(ui, "Refresh").clicked() && !self.activity.loading() {
-                actions.push(WebAction::LoadActivity);
-            }
-        });
+        self.open = open;
+    }
+
+    fn activity_ui(&self, ui: &mut Ui) {
         match self.activity.result() {
             None => widgets::caption(ui, "Not loaded yet."),
             Some(Err(e)) => widgets::caption(ui, format!("Activity could not be loaded: {e}")),

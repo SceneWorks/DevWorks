@@ -200,18 +200,18 @@ fn an_unknown_settings_save_is_confirmed_without_a_conflict() {
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy.clone(), &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
-        "Choose directory for Repository base directory",
+        "Choose directory for Clone new repositories into",
     );
     click(&mut h, Role::Button, "Save changes");
     assert!(
         has_text(&h, "Settings saved."),
         "replayed, not refused as a conflict"
     );
-    assert!(has_text(&h, "Revision 2"));
+    assert_eq!(settings_revision(&h), 2);
     assert!(!has_text(&h, "unsaved change"));
     assert!(all_same(&lossy.request_keys()));
 }
@@ -227,11 +227,11 @@ fn an_unconfirmed_settings_save_keeps_saving_until_confirm_outcomes_replays_it()
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy.clone(), &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
-        "Choose directory for Repository base directory",
+        "Choose directory for Clone new repositories into",
     );
     click(&mut h, Role::Button, "Save changes");
     assert!(has_text(
@@ -247,7 +247,7 @@ fn an_unconfirmed_settings_save_keeps_saving_until_confirm_outcomes_replays_it()
     assert!(has_text(&h, "1 outcome not confirmed"));
     click(&mut h, Role::Button, "Confirm outcomes");
     assert!(has_text(&h, "Settings saved."));
-    assert!(has_text(&h, "Revision 2"));
+    assert_eq!(settings_revision(&h), 2);
     assert!(!has_text(&h, "unsaved change"));
     assert!(all_same(&lossy.request_keys()));
 }
@@ -352,8 +352,8 @@ fn a_validation_report_for_older_drafts_is_not_applied_to_newer_ones() {
         900.0,
     );
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    let label = "Repository base directory";
+    open_settings(&mut h, Page::Repositories);
+    let label = "Clone new repositories into";
     click(
         &mut h,
         Role::Button,
@@ -400,15 +400,16 @@ fn a_source_explanation_read_before_a_save_is_explained_again_at_the_new_revisio
         900.0,
     );
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    let label = "Repository base directory";
+    open_settings(&mut h, Page::Repositories);
+    let label = "Clone new repositories into";
     click(
         &mut h,
         Role::Button,
         &format!("Choose directory for {label}"),
     );
     click(&mut h, Role::Button, "Save changes");
-    assert!(has_text(&h, "Revision 2"));
+    assert_eq!(settings_revision(&h), 2);
+    click(&mut h, Role::Button, &format!("Details of {label}"));
     // The explanation reads revision 2; its reply is held while revision 3 is saved.
     gate.close();
     h.get_by_role_and_label(Role::Button, &format!("Explain source of {label}"))
@@ -821,11 +822,11 @@ fn an_unknown_settings_save_survives_close_and_is_confirmed_at_the_next_launch()
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy.clone(), &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
-        "Choose directory for Repository base directory",
+        "Choose directory for Clone new repositories into",
     );
     click(&mut h, Role::Button, "Save changes");
     assert!(has_text(
@@ -835,7 +836,7 @@ fn an_unknown_settings_save_survives_close_and_is_confirmed_at_the_next_launch()
     let again = LoseAcks::over(real.clone(), "settings.save_revision", 0);
     let h = relaunch(h, again.clone(), &root, Script::default());
     assert!(
-        has_text(&h, "Revision 2"),
+        settings_revision(&h) == 2,
         "saved once, not refused as a conflict"
     );
     assert!(!has_text(&h, "unsaved change"));
@@ -855,11 +856,11 @@ fn a_replayed_settings_save_answered_before_the_first_read_still_finishes_saving
     script.folders.lock().unwrap().push(root.dir("repos"));
     let mut h = harness(shell_over(lossy, &root, script), 1440.0, 900.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
+    open_settings(&mut h, Page::Repositories);
     click(
         &mut h,
         Role::Button,
-        "Choose directory for Repository base directory",
+        "Choose directory for Clone new repositories into",
     );
     click(&mut h, Role::Button, "Save changes");
     h.state_mut().on_exit();
@@ -883,7 +884,7 @@ fn a_replayed_settings_save_answered_before_the_first_read_still_finishes_saving
     h.step();
     read.open();
     settle(&mut h);
-    assert!(has_text(&h, "Revision 2"));
+    assert_eq!(settings_revision(&h), 2);
     assert!(!has_text(&h, "unsaved change"));
     assert!(!h.state().settings.saving, "the save finished");
     assert!(!has_text(&h, "Not yet confirmed"));
@@ -1560,7 +1561,7 @@ fn every_route_keeps_its_essential_controls_on_the_minimum_window_at_the_largest
                 assert!(in_content(rect), "@{scale} {r:?}: {label} at {rect:?}");
             }
             let title = match r {
-                Route::Settings => "All settings",
+                Route::Settings => Page::General.title(),
                 _ => r.screen().title,
             };
             let heading = h

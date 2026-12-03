@@ -46,7 +46,7 @@ pub enum ScreenId {
     Decisions,
     /// Overview, Features and Issues.
     Work,
-    /// Settings: categories, Provider connections, Agent tools and MCP servers.
+    /// Settings: its pages, with provider connections, web tools and MCP servers.
     Settings,
     AddOns,
     Knowledge,
@@ -143,7 +143,7 @@ pub enum Effect {
     ReviewEvalBuildRollback(devworks_core::protocol::Id),
     /// Opens Settings on the embedding setup.
     OpenEmbeddingSetup,
-    /// Opens Settings on the Instructions category.
+    /// Opens Settings on Roles & skills.
     OpenInstructions,
     /// Opens Settings on Provider connections.
     OpenConnections,

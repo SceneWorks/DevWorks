@@ -7,7 +7,6 @@ use devworks_core::ports::storage::{
 };
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::mcp::credential_references;
-use devworks_core::settings::catalog::Category;
 use devworks_desktop::host::Engine;
 use eframe::egui::accesskit::Role;
 use egui_kittest::{
@@ -34,9 +33,8 @@ fn settings_adds_and_lists_an_outgoing_mcp_server() {
     let engine = Engine::start(configuration).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Read server");
     type_into(&mut h, "MCP HTTPS endpoint", "https://mcp.example.test/mcp");
     h.get_by_role_and_label(Role::PasswordInput, "New MCP bearer token")
@@ -99,8 +97,7 @@ fn settings_can_select_and_configure_a_project_scoped_server() {
     .unwrap();
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
     assert!(
         h.state()
@@ -136,6 +133,7 @@ fn settings_can_select_and_configure_a_project_scoped_server() {
         .click_accesskit();
     settle(&mut h);
     assert_eq!(h.state().settings.mcp.project, Some(project.clone()));
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Project server");
     type_into(
         &mut h,
@@ -162,9 +160,8 @@ fn settings_sampling_toggle_saves_the_selection_then_reconnects() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Sampling server");
     // A closed loopback port: the reconnect fails locally without leaving this machine.
     type_into(&mut h, "MCP HTTPS endpoint", "http://127.0.0.1:9/mcp");
@@ -259,9 +256,8 @@ fn settings_shows_a_saved_server_renames_it_in_place_and_removes_its_token() {
     let engine = Engine::start(configuration).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Read server");
     type_into(&mut h, "MCP HTTPS endpoint", "https://mcp.example.test/mcp");
     h.get_by_role_and_label(Role::PasswordInput, "New MCP bearer token")
@@ -280,13 +276,10 @@ fn settings_shows_a_saved_server_renames_it_in_place_and_removes_its_token() {
     else {
         panic!("saved transport not returned: {saved:?}");
     };
-    assert!(has_text(
-        &h,
-        "Endpoint: https://mcp.example.test/mcp · Bearer token: set"
-    ));
+    assert!(has_text(&h, "https://mcp.example.test/mcp") && has_text(&h, "Stored"));
 
     // The update form starts from the saved server, so a rename resends the same transport.
-    click(&mut h, Role::CheckBox, "Update selected server");
+    click(&mut h, Role::Button, "Edit Read server");
     assert_eq!(
         h.state().settings.mcp.endpoint,
         "https://mcp.example.test/mcp"
@@ -328,10 +321,7 @@ fn settings_shows_a_saved_server_renames_it_in_place_and_removes_its_token() {
             ..
         })
     ));
-    assert!(has_text(
-        &h,
-        "Endpoint: https://mcp.example.test/mcp · Bearer token: not set"
-    ));
+    assert!(has_text(&h, "https://mcp.example.test/mcp") && has_text(&h, "Not set"));
     assert_eq!(secrets.len(), 0);
     let references = read_snapshot(
         &**engine.host().runtime().store(),
@@ -352,9 +342,8 @@ fn settings_disables_enables_and_removes_a_server_and_deletes_its_token() {
     let engine = Engine::start(configuration).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Lifecycle server");
     // A closed loopback port: connecting fails locally without leaving this machine.
     type_into(&mut h, "MCP HTTPS endpoint", "https://127.0.0.1:9/mcp");
@@ -372,20 +361,23 @@ fn settings_disables_enables_and_removes_a_server_and_deletes_its_token() {
     };
 
     // Disable: the server shows it was disabled by the human and offers Enable.
-    click(&mut h, Role::Button, "Disable");
+    click(&mut h, Role::Button, "Turn off");
     step_until(&mut h, "the disconnect settles", idle);
     assert_eq!(h.state().settings.mcp.servers.items[0].disabled, Some(true));
-    assert!(has_text(
-        &h,
-        "Status: Disabled by you · Transport: http · Catalog revision: 1"
-    ));
-    assert!(h.query_by_role_and_label(Role::Button, "Disable").is_none());
+    assert!(has_text(&h, "Turned off by you"));
+    assert!(
+        h.query_by_role_and_label(Role::Button, "Turn off")
+            .is_none()
+    );
 
     // Enable connects it again; the unreachable endpoint fails, but it is no longer disabled.
-    click(&mut h, Role::Button, "Enable");
+    click(&mut h, Role::Button, "Turn on");
     step_until(&mut h, "the reconnect settles", idle);
     assert_eq!(h.state().settings.mcp.servers.items[0].disabled, None);
-    assert!(h.query_by_role_and_label(Role::Button, "Disable").is_some());
+    assert!(
+        h.query_by_role_and_label(Role::Button, "Turn off")
+            .is_some()
+    );
 
     // Remove asks once more, then deletes the server and its stored token.
     click(&mut h, Role::Button, "Remove server");
@@ -469,9 +461,8 @@ fn settings_opens_a_servers_resources_and_prompts_as_untrusted_content() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 2400.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Notes server");
     type_into(&mut h, "MCP HTTPS endpoint", "http://127.0.0.1:9/mcp");
     click(&mut h, Role::Button, "Add server");
@@ -621,7 +612,9 @@ fn settings_opens_a_servers_resources_and_prompts_as_untrusted_content() {
     );
 
     // Adding another server selects it; the first server's content is not shown as its own.
-    type_into(&mut h, "MCP server name", " two");
+    click(&mut h, Role::Button, "Add an MCP server");
+    type_into(&mut h, "MCP server name", "Second server");
+    type_into(&mut h, "MCP HTTPS endpoint", "http://127.0.0.1:9/other");
     click(&mut h, Role::Button, "Add server");
     settle(&mut h);
     assert_ne!(h.state().settings.mcp.selected.as_ref(), Some(&server));
@@ -646,9 +639,8 @@ fn settings_shows_tool_annotations_and_saves_a_read_only_classification() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Records server");
     type_into(&mut h, "MCP HTTPS endpoint", "http://127.0.0.1:9/mcp");
     click(&mut h, Role::Button, "Add server");
@@ -690,6 +682,24 @@ fn settings_shows_tool_annotations_and_saves_a_read_only_classification() {
         "the tool's title and destructive hint are shown"
     );
 
+    // A changed selection keeps its row open until it is saved or discarded.
+    let tool = "Purge records (purge) · destructive hint";
+    click(&mut h, Role::CheckBox, tool);
+    let details = "Details of Records server";
+    h.get_by_role_and_label(Role::Button, details).click();
+    settle(&mut h);
+    assert!(is_on(&h.get_by_role_and_label(Role::CheckBox, tool)));
+    // Another form is not closed by a change of this server.
+    click(&mut h, Role::Button, "Add an MCP server");
+    type_into(&mut h, "MCP server name", "Half typed");
+    click(&mut h, Role::Button, "Save tool selection");
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, "MCP server name")
+            .value()
+            .as_deref(),
+        Some("Half typed")
+    );
+    click(&mut h, Role::Button, "Cancel adding an MCP server");
     h.get_by_role_and_label(Role::ComboBox, "Read-only classification for purge")
         .click_accesskit();
     h.step();
@@ -725,9 +735,8 @@ fn settings_names_a_stdio_servers_missing_runtime_before_connecting() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
-    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
     type_into(&mut h, "MCP server name", "Local server");
     click(
         &mut h,
@@ -777,8 +786,7 @@ fn settings_registers_an_incoming_client_with_no_grants() {
     let engine = Engine::start(config(&root.0)).expect("desktop runtime boots");
     let mut h = harness(shell(&engine, &root, Script::default()), 1600.0, 1800.0);
     settle(&mut h);
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, Category::Tools.label());
+    open_settings(&mut h, Page::Mcp);
     settle(&mut h);
 
     type_into(&mut h, "New client name", "Read-only external client");
@@ -786,7 +794,7 @@ fn settings_registers_an_incoming_client_with_no_grants() {
     settle(&mut h);
     assert!(has_text(&h, "Incoming MCP settings saved."));
     assert!(has_text(&h, "Read-only external client"));
-    click(&mut h, Role::Button, "Edit access");
+    click(&mut h, Role::Button, "Details of Read-only external client");
     settle(&mut h);
 
     let result = devworks_desktop::ops::query_result(engine.backend().query(

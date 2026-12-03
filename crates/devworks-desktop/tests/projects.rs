@@ -323,7 +323,7 @@ fn a_repository_delivery_setting_is_set_for_that_repository_only_and_shows_its_s
     assert!(has_text(&h, "Effective: On · Source: Default"));
     assert!(has_text(&h, "Enforced by DevWorks"));
     // Turning Auto-Merge off for this repository saves a repository-scope revision.
-    click(&mut h, Role::CheckBox, "Auto-Merge");
+    click(&mut h, Role::CheckBox, "Auto-merge");
     click(&mut h, Role::Button, "Save repository delivery settings");
     settle(&mut h);
     assert!(has_text(
@@ -335,6 +335,31 @@ fn a_repository_delivery_setting_is_set_for_that_repository_only_and_shows_its_s
         source(&own[0]),
         (serde_json::json!(false), Some("repo-a".into()))
     );
+    // A number is typed in readable units, one character at a time; following the project
+    // again drops what was typed.
+    let wait = "Wait for the review bot";
+    let typed = |h: &egui_kittest::Harness<'_, devworks_desktop::shell::Shell>| {
+        h.get_by_role_and_label(Role::TextInput, wait).value()
+    };
+    assert_eq!(typed(&h).as_deref(), Some("15"));
+    h.get_by_role_and_label(Role::TextInput, wait)
+        .scroll_to_me();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::TextInput, wait).focus();
+    h.step();
+    h.key_press(eframe::egui::Key::End);
+    for c in [".", "5"] {
+        h.step();
+        h.event(eframe::egui::Event::Text(c.into()));
+        h.run_steps(3);
+    }
+    assert_eq!(typed(&h).as_deref(), Some("15.5"));
+    click(
+        &mut h,
+        Role::Button,
+        &format!("Use the project value for {wait}"),
+    );
+    assert_eq!(typed(&h).as_deref(), Some("15"));
     // The mandate is read-only whatever the repository says.
     assert_eq!(source(&own[1]), (serde_json::json!(true), None));
     // The other repository of the project, and the project itself, keep the default.
@@ -347,7 +372,7 @@ fn a_repository_delivery_setting_is_set_for_that_repository_only_and_shows_its_s
     .1;
     assert_eq!(project_level[0].value.value.0, serde_json::json!(true));
     // Using the project value again clears the repository's own value.
-    click(&mut h, Role::Button, "Use the project value for Auto-Merge");
+    click(&mut h, Role::Button, "Use the project value for Auto-merge");
     click(&mut h, Role::Button, "Save repository delivery settings");
     settle(&mut h);
     assert!(has_text(&h, "Effective: On · Source: Default"));

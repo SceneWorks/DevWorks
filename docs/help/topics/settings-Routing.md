@@ -1,15 +1,15 @@
-# Providers and routing settings
+# Tiers & Auto settings
 
-Tier membership is workspace-scoped and allocates eligible configured members round-robin. Defaults are Max: fable-latest/astra-latest; High: opus-latest/sol-latest; Mid: sonnet-latest/terra-latest; Low: haiku-latest/luna-latest. These names do not establish availability; connection inventory, enabled state, constraints, current capability, effort and cooldown checks still decide eligibility. Model labels must not encode effort.
+The **Tiers & Auto** page decides which model handles which size of work. Each of **Max**, **High**, **Mid** and **Low** lists model IDs, separated by commas. Eligible models of a tier take turns. Use a latest-version name such as `sol-latest`, and you never have to update the list.
+
+The defaults are Max: fable-latest and astra-latest; High: opus-latest and sol-latest; Mid: sonnet-latest and terra-latest; Low: haiku-latest and luna-latest. A name in a tier does not make a model available. Its connection, whether it is enabled, its constraints, current capabilities, effort and cooldown still decide. The [Models](help:settings-models) page shows what can be used now. Model names must not encode effort.
 
 ## DevWorks Auto
 
-Choose **DevWorks Auto** in the conversation route selector. To apply it by default to new managed assignments, enable **DevWorks Auto for new managed sessions** in Providers & routing. Expand **DevWorks Auto rubric** to see how the classifier chooses Low, Mid, High, or Max.
+Choose **DevWorks Auto** in the conversation route selector. To apply it by default to new managed assignments, turn on **DevWorks Auto for new sessions** on the **Tiers & Auto** page. Open **DevWorks Auto rubric** to see how the classifier chooses Low, Mid, High, or Max.
 
 The first assignment supplies the prompt and its role or task context. DevWorks tries eligible SystemOne models first, then eligible Low models. It saves the selected tier for the session. If a generation model becomes unavailable, DevWorks can choose another eligible model in that tier. OpenRouter Auto and Auto Beta are separate route choices.
 
-## Apply a change
+## Save the change
 
-Choose the intended scope, read the effective value/source, edit, validate, and save or propose through the app. Keep the original draft and operation identity if the result is uncertain. For a revision conflict, refresh and explicitly review/rebase before retrying. Adoption timing and harness-enforced restrictions are listed in the [Complete settings reference](help:settings-reference).
-
-See [Settings overview](help:settings), [Permissions](help:permissions), and [Recovery](help:recovery).
+Change the values you want, on as many pages as you like, then select **Save changes** in the bar below the page. Open the arrow on a setting for its full description, its default, the value in effect, when a change takes effect, and its key. See [Settings](help:settings) for conflicts and uncertain saves, the [Complete settings reference](help:settings-reference) for every key, and [Permissions](help:permissions).

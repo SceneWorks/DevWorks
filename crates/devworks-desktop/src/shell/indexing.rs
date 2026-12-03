@@ -1,21 +1,21 @@
 //! Repository indexing requests and replies: index status, runs, the section's sources and
 //! discovery. Every change is the same `indexing.*` command an agent submits.
-use crate::backend::{Reply, TaskOutput};
+use crate::backend::{Reply, TaskOutput, Unresolved};
+use crate::connections_screen::is_conflict;
+use crate::edit::{Edit, UNCONFIRMED};
 use crate::indexing_ops::IndexingSlot;
 pub use crate::indexing_screen::{
-    IndexAction, IndexingScreen, SourcesForm, StatusState, index_block, run_state_label,
-    sources_panel,
+    IndexAction, IndexingScreen, LARGEST_FILE, SourcesForm, StatusState, index_block,
+    run_state_label, sources_rows,
 };
 use crate::memory::RouteMemory;
 use crate::ops::{self, Failure};
 use crate::paged::Applied;
-use crate::project_purge::Live;
 use crate::route::Route;
 use crate::screen::{Cx, Screen, ScreenContext, ScreenId, controller};
 use crate::widgets::Tone;
 use devworks_core::ports::storage::ProjectPurgeClientScope;
 use eframe::egui::Ui;
-use serde_json::json;
 
 controller!(IndexingCtl, indexing: IndexingScreen);
 
@@ -24,8 +24,8 @@ impl Screen for IndexingScreen {
     const ID: ScreenId = ScreenId::Indexing;
     fn load(&mut self, cx: &mut Cx, _route: Route) {
         let mut ctl = IndexingCtl { indexing: self, cx };
-        if ctl.indexing.sources.is_none() {
-            ctl.load_index_sources(false);
+        if !ctl.indexing.sources_read {
+            ctl.load_index_sources();
         }
         ctl.act(vec![IndexAction::Runs]);
     }
@@ -40,29 +40,15 @@ impl Screen for IndexingScreen {
     fn ui(&mut self, cx: &mut Cx, _route: Route, ui: &mut Ui) {
         IndexingCtl { indexing: self, cx }.indexing_screen(ui);
     }
-    fn purge_live(&self, out: &mut Live) {
-        if let Some(f) = &self.sources
-            && let Some(p) = &f.project
-        {
-            out.projects.entry(p.clone()).or_insert_with(|| json!({}))["indexSources"] = json!({
-                "languages": f.languages,
-                "packages": f.packages,
-                "excludes": f.excludes,
-                "max": f.max_bytes
-            });
-        }
-    }
-    fn remove_purged(&mut self, scope: &ProjectPurgeClientScope) {
-        let p = scope.project_id.0.as_str();
-        if self
-            .sources
-            .as_ref()
-            .is_some_and(|f| f.project.as_deref() == Some(p))
-        {
-            self.sources = None;
-            self.message = None;
-        }
+    fn remove_purged(&mut self, _scope: &ProjectPurgeClientScope) {
         self.runs = Default::default();
+    }
+    fn restore_in_flight(&mut self, slot: &IndexingSlot, _u: &Unresolved) {
+        if *slot == IndexingSlot::IndexSourcesSave
+            && let Some(edit) = &mut self.sources
+        {
+            edit.in_flight();
+        }
     }
     fn context(&self, _route: Route, mem: &RouteMemory) -> ScreenContext {
         ScreenContext {
@@ -173,34 +159,14 @@ impl IndexingCtl<'_, '_> {
                         move |b| ops::retire_view(b, &o, &revision),
                     );
                 }
-                IndexAction::LoadSources => self.load_index_sources(false),
-                IndexAction::SaveSources => {
-                    let Some(form) = self.indexing.sources.clone() else {
-                        continue;
-                    };
-                    let Ok(max) = form.max_bytes.trim().parse::<i64>() else {
-                        self.indexing.sources_error =
-                            Some("The largest file must be a number of bytes.".into());
-                        continue;
-                    };
-                    self.indexing.sources_error = None;
-                    self.command(
-                        IndexingSlot::IndexSourcesSave,
-                        "Saving indexing sources",
-                        "indexing.configure_sources",
-                        move |b| {
-                            ops::configure_sources(
-                                b,
-                                form.project.as_deref(),
-                                form.revision,
-                                &lines(&form.languages),
-                                &lines(&form.packages),
-                                &lines(&form.excludes),
-                                max,
-                            )
-                        },
-                    );
+                IndexAction::LoadSources => self.load_index_sources(),
+                IndexAction::DiscardSources => {
+                    if let Some(edit) = &mut self.indexing.sources {
+                        edit.discard();
+                    }
+                    self.load_index_sources();
                 }
+                IndexAction::SaveSources => self.save_index_sources(),
                 IndexAction::Discover => {
                     self.indexing.discovered = Some("Scanning…".into());
                     self.query(
@@ -216,14 +182,57 @@ impl IndexingCtl<'_, '_> {
 
     /// The workspace section's configuration revision (what `expectedSourceRevision` names).
     fn section_revision(&self) -> i64 {
-        self.indexing.sources.as_ref().map_or(1, |f| f.revision)
+        self.indexing
+            .sources
+            .as_ref()
+            .and_then(|e| e.stored_revision().parse().ok())
+            .unwrap_or(1)
+    }
+
+    /// Saves the sources' edit. One that cannot be sent as it is stays with its reason.
+    fn save_index_sources(&mut self) {
+        let Some(edit) = &mut self.indexing.sources else {
+            return;
+        };
+        if !edit.is_dirty() || edit.is_pending() {
+            return;
+        }
+        // Held back unless it is sent below.
+        self.indexing.sources_outcome = Some(Err(false));
+        let largest = match LARGEST_FILE.value(&edit.draft.largest) {
+            Ok(largest) => largest,
+            Err(why) => return edit.invalid(format!("Largest file: {why}")),
+        };
+        let revision = edit.revision().parse().unwrap_or(1);
+        let Some(form) = edit.submit().cloned() else {
+            return;
+        };
+        let sent = self.command(
+            IndexingSlot::IndexSourcesSave,
+            "Saving indexing sources",
+            "indexing.configure_sources",
+            move |b| {
+                ops::configure_sources(
+                    b,
+                    None,
+                    revision,
+                    &lines(&form.languages),
+                    &lines(&form.packages),
+                    &lines(&form.excludes),
+                    largest,
+                )
+            },
+        );
+        if sent {
+            self.indexing.sources_outcome = None;
+        } else if let Some(edit) = &mut self.indexing.sources {
+            edit.refused("DevWorks is offline or closing.".into(), false);
+        }
     }
 
     /// Reads the workspace section's sources off the frame thread; a newer read supersedes an
-    /// older one, so the form shows the latest configuration. With `keep_edits` (the re-read
-    /// after a save), the reply does not replace a form edited since the read was submitted.
-    fn load_index_sources(&mut self, keep_edits: bool) {
-        self.indexing.sources_at_read = keep_edits.then(|| self.indexing.sources.clone());
+    /// older one.
+    fn load_index_sources(&mut self) {
         self.task(
             IndexingSlot::IndexSources,
             "Reading indexing sources",
@@ -232,23 +241,20 @@ impl IndexingCtl<'_, '_> {
     }
 
     fn apply_index_sources(&mut self, result: Result<TaskOutput, String>) {
-        let edited = self
-            .indexing
-            .sources_at_read
-            .take()
-            .is_some_and(|at| at != self.indexing.sources);
         match result {
-            // Typed since the read was submitted: the edits stay (their revision is current).
-            Ok(TaskOutput::IndexSources(_)) if edited => {}
             Ok(TaskOutput::IndexSources(c)) => {
-                self.indexing.sources = Some(SourcesForm {
-                    project: None,
-                    revision: c.revision,
+                let revision = c.revision.to_string();
+                let stored = SourcesForm {
                     languages: c.structural_languages.join(", "),
                     packages: c.semantic_packages.join(", "),
                     excludes: c.exclude_patterns.join("\n"),
-                    max_bytes: c.max_file_bytes.to_string(),
-                });
+                    largest: LARGEST_FILE.entry(c.max_file_bytes),
+                };
+                match &mut self.indexing.sources {
+                    Some(edit) => edit.read(stored, revision),
+                    none => *none = Some(Edit::new(stored, revision)),
+                }
+                self.indexing.sources_read = true;
                 self.indexing.sources_error = None;
             }
             Ok(_) => self.indexing.sources_error = Some("Unexpected reply".into()),
@@ -320,20 +326,35 @@ impl IndexingCtl<'_, '_> {
                 self.act(repos.into_iter().map(IndexAction::Status).collect());
             }
             (IndexingSlot::IndexSourcesSave, Reply::Command(c)) => {
-                match ops::index_mutation_result(c) {
-                    Ok(m) => {
-                        ix.message = Some((
-                            Tone::Good,
-                            format!("Indexing sources saved (revision {})", m.revision.get()),
-                        ));
-                        // The form holds what was saved (and anything typed since).
-                        if let Some(form) = &mut ix.sources {
-                            form.revision = m.revision.get();
-                        }
+                let outcome = ops::index_mutation_result(c);
+                let said = match &outcome {
+                    Ok(m) => (
+                        Tone::Good,
+                        format!("Indexing sources saved (revision {})", m.revision.get()),
+                    ),
+                    Err(Failure::Unknown) => (Tone::Attention, UNCONFIRMED.to_owned()),
+                    Err(_) => (Tone::Bad, "Indexing sources were not saved.".to_owned()),
+                };
+                ix.sources_outcome = Some(match &outcome {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(matches!(e, Failure::Unknown)),
+                });
+                if let Some(edit) = &mut ix.sources {
+                    match outcome {
+                        Ok(m) => edit.saved(Some(m.revision.get().to_string())),
+                        Err(Failure::Unknown) => edit.unconfirmed(),
+                        Err(e) => edit.refused(e.describe(), is_conflict(&e)),
                     }
-                    Err(e) => ix.sources_error = Some(failure_text(e)),
                 }
-                self.load_index_sources(true);
+                ix.message = Some(said);
+                self.load_index_sources();
+            }
+            // The worker failed: the client still holds the exact command.
+            (IndexingSlot::IndexSourcesSave, Reply::Task(_)) => {
+                ix.sources_outcome = Some(Err(true));
+                if let Some(edit) = &mut ix.sources {
+                    edit.unconfirmed();
+                }
             }
             (IndexingSlot::IndexDiscover, Reply::Query(q)) => {
                 ix.discovered = Some(match ops::discover_result(q) {

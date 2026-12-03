@@ -55,8 +55,7 @@ fn unconfirmed_schemas_configure_and_skills_draft_are_confirmed_at_the_next_laun
         configure_lossy.frames.lock().unwrap().len() >= 4
     });
 
-    click_nav(&mut h, "Settings");
-    click(&mut h, Role::Button, "Role instructions");
+    open_settings(&mut h, Page::Roles);
     click(&mut h, Role::Button, "New harness skill");
     replace_text(&mut h, "New skill name", "restored-skill");
     replace_text(&mut h, "New skill text", "# Restored\nBody.");

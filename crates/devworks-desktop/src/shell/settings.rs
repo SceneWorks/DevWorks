@@ -1,5 +1,5 @@
-//! Settings requests and replies: categories and their drafts (`settings.*`), Agent tools (web
-//! and MCP servers), Provider connections and embedding spaces (`router.*`) and credential
+//! Settings requests and replies: settings and their drafts (`settings.*`), web tools and MCP
+//! servers, Provider connections and embedding spaces (`router.*`) and credential
 //! intake. Every change is the same command an agent tool submits; a save whose outcome is not
 //! known keeps its exact frame (Confirm outcomes, and the next launch, resubmit it). Roles and
 //! skills, and the repository indexing sources, are drawn inside it by their own screens.
@@ -14,20 +14,24 @@ use crate::projects_ops::ProjectsSlot;
 use crate::route::Route;
 use crate::screen::{Cx, Effect, Screen, ScreenContext, ScreenId, controller};
 use crate::settings_ops::SettingsSlot;
-use crate::settings_screen::{HostSection, KEEP_AWAKE, SettingsAction, SettingsScreen};
+use crate::settings_screen::pages::Page as SettingsPage;
+use crate::settings_screen::{HostSection, KEEP_AWAKE, Part, SettingsAction, SettingsScreen};
 use crate::web_panel::WebAction;
 use crate::widgets::{self, Tone};
 use devworks_core::operations::{OperationInput as In, github, mcp};
 use devworks_core::protocol::records::{
     AccountAction, ConnectionLifecycle, ItemState, McpTransport, RouterConfigAction,
 };
-use devworks_core::protocol::{DomainErrorCode, Id};
+use devworks_core::protocol::{DomainErrorCode, Id, ProjectId};
 use devworks_core::settings::validate::codes;
-use devworks_core::settings::view::Health;
+use devworks_core::settings::view::{Health, SettingsView};
 use eframe::egui::{self, Ui};
 use std::time::{Duration, Instant};
 
 controller!(SettingsCtl, settings: SettingsScreen);
+
+/// What the save bar calls the incoming MCP listener.
+const LISTENER: &str = "Incoming connections";
 
 impl Screen for SettingsScreen {
     type Slot = SettingsSlot;
@@ -41,13 +45,10 @@ impl Screen for SettingsScreen {
     /// inventory is read on normal hints and periodic repair. Loading keeps unsaved model edits
     /// and leaves unknown configure outcomes untouched.
     fn refresh(&mut self, cx: &mut Cx, _route: Route) {
-        if self.category == Some(devworks_core::settings::catalog::Category::GitHub)
-            && !self.github_loading
-            && !self.github_busy
-        {
+        if self.page == SettingsPage::GitHub && !self.github_loading && !self.github_busy {
             SettingsCtl { settings: self, cx }.load_github_account();
         }
-        if self.show_connections && !self.connections.connections.loading() {
+        if self.page.router().is_some() && !self.connections.connections.loading() {
             SettingsCtl { settings: self, cx }.load_connections();
         }
     }
@@ -76,17 +77,35 @@ impl Screen for SettingsScreen {
         let mut indexing_screen = cx.indexing.take();
         let load_sources = indexing_screen
             .as_ref()
-            .is_some_and(|i| i.sources.is_none() && i.sources_error.is_none());
+            .is_some_and(|i| !i.sources_read && i.sources_error.is_none());
+        let sources = indexing_screen
+            .as_ref()
+            .and_then(|i| i.sources.as_ref())
+            .map_or(Part::Saved, Part::of);
+        // What became of the sources this bar sent (their own screen applies the reply).
+        if self.sources_sent
+            && let Some(outcome) = indexing_screen
+                .as_mut()
+                .and_then(|i| i.sources_outcome.take())
+        {
+            self.sources_sent = outcome == Err(true);
+            self.part_saved("Indexing sources", outcome);
+        }
         {
             let mut host = |ui: &mut Ui, section: HostSection| match section {
-                HostSection::Indexing => {
-                    ui.add_space(8.0);
+                HostSection::Indexing { divided } => {
                     if let Some(i) = indexing_screen.as_deref_mut() {
-                        indexing::sources_panel(ui, i, up, &mut index_actions);
+                        indexing::sources_rows(ui, i, divided, up, false, &mut index_actions);
                     }
-                    if widgets::secondary_button(ui, "Open indexing runs").clicked() {
+                    let runs = widgets::Row {
+                        title: "Indexing runs",
+                        caption: "Progress, failures and diagnostics of every run.",
+                        divided: true,
+                        ..Default::default()
+                    };
+                    runs.show_button(ui, "Open", "Open indexing runs", || {
                         index_actions.push(IndexAction::Runs);
-                    }
+                    });
                 }
                 // The panel is a screen of its own: it draws itself and runs its own actions.
                 HostSection::Instructions(panel) => Screen::ui(panel, cx, route, ui),
@@ -95,12 +114,27 @@ impl Screen for SettingsScreen {
                 self,
                 ui,
                 online.as_ref().map(|_| ()).map_err(String::as_str),
+                sources,
                 &mut actions,
                 &mut host,
             );
         }
+        for a in &actions {
+            match a {
+                SettingsAction::Save if sources == Part::Unsaved => {
+                    index_actions.push(IndexAction::SaveSources);
+                }
+                SettingsAction::DiscardAll if sources == Part::Unsaved => {
+                    index_actions.push(IndexAction::DiscardSources);
+                }
+                _ => {}
+            }
+        }
         let mut ctl = SettingsCtl { settings: self, cx };
         ctl.settings_actions(actions, ui.ctx());
+        ctl.settings.sources_sent |= index_actions
+            .iter()
+            .any(|a| matches!(a, IndexAction::SaveSources));
         if index_actions.iter().any(|a| matches!(a, IndexAction::Runs)) {
             ctl.effects.push(Effect::SetRoute(Route::Indexing));
         }
@@ -111,13 +145,37 @@ impl Screen for SettingsScreen {
             ctl.index(action);
         }
         if up
-            && ctl.settings.category == Some(devworks_core::settings::catalog::Category::GitHub)
+            && ctl.settings.page == SettingsPage::GitHub
             && ctl.settings.github_account.is_none()
             && ctl.settings.github_error.is_none()
             && !ctl.settings.github_loading
             && !ctl.settings.github_busy
         {
             ctl.load_github_account();
+        }
+        // A remembered page of provider records reads them once the runtime is up.
+        // So does an edit an earlier run left: it is saved against what is stored now.
+        let edited = ctl.settings.connections.unsaved_models().next().is_some();
+        if up
+            && (ctl.settings.page.router().is_some() || edited)
+            && ctl.settings.connections.last_load.is_none()
+        {
+            ctl.load_connections();
+        }
+        if up && ctl.settings.searching() {
+            let project = ctl.selected_project().map(str::to_owned);
+            let known = ctl.settings.servers.project.as_ref();
+            let moved = known.map(|(id, _)| id.0.as_str()) != project.as_deref();
+            if !ctl.settings.search_read || moved {
+                ctl.settings.search_read = true;
+                ctl.read_for_search(project);
+            }
+        }
+        if up
+            && ctl.settings.incoming_mcp.listener.is_some()
+            && let Some(action) = ctl.settings.incoming_mcp.first_load()
+        {
+            ctl.incoming_mcp_action(action, ui.ctx());
         }
         let ctx = ui.ctx().clone();
         ctl.poll_connections(&ctx);
@@ -132,9 +190,15 @@ impl Screen for SettingsScreen {
                 let p = &mut self.connections;
                 p.sequence = p.sequence.max(*n);
                 p.restore_edit(*n, u.frame());
+                p.restore_model_save(*n, u.frame());
                 p.busy.push((*n, u.label.clone()));
             }
             SettingsSlot::IncomingMcpSave => self.incoming_mcp.busy = true,
+            SettingsSlot::IncomingMcpListener => {
+                if let Some(edit) = &mut self.incoming_mcp.listener {
+                    edit.in_flight();
+                }
+            }
             SettingsSlot::SettingsSave => {
                 self.saving = true;
                 self.unconfirmed = true;
@@ -161,21 +225,17 @@ impl SettingsScreen {
     }
     /// Shows Provider connections and reads them.
     pub(crate) fn show_connections_topic(&mut self, cx: &mut Cx) {
-        self.show_connections = true;
+        self.show(SettingsPage::Connections);
         SettingsCtl { settings: self, cx }.load_connections();
     }
-    /// Shows the embedding setup of Provider connections and reads it.
+    /// Shows Embeddings & decisions and reads it.
     pub(crate) fn show_embedding_setup(&mut self, cx: &mut Cx) {
-        self.show_connections = true;
-        self.connections.embedding_spaces.open = true;
+        self.show(SettingsPage::Embeddings);
         SettingsCtl { settings: self, cx }.load_connections();
     }
-    /// Shows the Instructions category.
+    /// Shows Roles & skills.
     pub(crate) fn show_instructions(&mut self) {
-        self.category = Some(devworks_core::settings::catalog::Category::Instructions);
-        if let Some(v) = &mut self.view {
-            v.set_category(self.category);
-        }
+        self.show(SettingsPage::Roles);
     }
     /// Confirm outcomes resubmits a save: it runs again (and says so) until its outcome arrives.
     pub(crate) fn outcomes_confirmed(&mut self) {
@@ -322,6 +382,74 @@ impl SettingsCtl<'_, '_> {
         );
     }
 
+    fn save_settings(&mut self) {
+        let view = self.settings.view.as_ref();
+        if self.settings.saving || view.is_none_or(SettingsView::has_blocking_issues) {
+            return;
+        }
+        let Some(b) = self.backend() else { return };
+        let Some(frame) = self
+            .settings
+            .view
+            .as_ref()
+            .and_then(|v| ops::settings_submit(&*b, v, false))
+        else {
+            return;
+        };
+        self.settings.saving = true;
+        self.settings.message = None;
+        self.settings.submitted = self.settings.drafts();
+        if let Some(c) = self.client.as_deref_mut() {
+            c.command(
+                SettingsSlot::SettingsSave.into(),
+                "Saving settings",
+                "settings.save_revision",
+                frame,
+            );
+        }
+    }
+
+    fn save_models(&mut self) {
+        let (changes, held) = self.settings.connections.model_changes();
+        for name in held {
+            self.settings.part_saved(&name, Err(false));
+        }
+        for (id, name, action) in changes {
+            let sequence = self.configure(format!("Saving {name}"), action, None, None, false);
+            let panel = &mut self.settings.connections;
+            panel.saving_model(sequence.unwrap_or_default(), id);
+            if sequence.is_none() {
+                let offline = Failure::Other("DevWorks is offline or closing.".into());
+                panel.model_saved(0, Err(&offline));
+                self.settings.part_saved(&name, Err(false));
+            }
+        }
+    }
+
+    fn save_listener(&mut self) {
+        let panel = &mut self.settings.incoming_mcp;
+        let Some(input) = panel.listener_change() else {
+            // Changed, but not to be sent as it is.
+            let edit = panel.listener.as_ref();
+            if edit.is_some_and(|e| Part::of(e) == Part::Unsaved) {
+                self.settings.part_saved(LISTENER, Err(false));
+            }
+            return;
+        };
+        let operation = input.operation();
+        let sent = self.command(
+            SettingsSlot::IncomingMcpListener,
+            "Saving the incoming MCP listener",
+            operation,
+            move |backend| ops::mcp_command(backend, input),
+        );
+        if !sent {
+            let offline = Failure::Other("DevWorks is offline or closing.".into());
+            self.settings.incoming_mcp.listener_saved(Err(&offline));
+            self.settings.part_saved(LISTENER, Err(false));
+        }
+    }
+
     fn settings_actions(&mut self, actions: Vec<SettingsAction>, ui: &egui::Context) {
         for a in actions {
             match a {
@@ -354,36 +482,12 @@ impl SettingsCtl<'_, '_> {
                     }
                 }
                 SettingsAction::Save => {
-                    let Some(b) = self.backend() else { continue };
-                    let Some(frame) = self
-                        .settings
-                        .view
-                        .as_ref()
-                        .and_then(|v| ops::settings_submit(&*b, v, false))
-                    else {
-                        continue;
-                    };
-                    self.settings.saving = true;
-                    self.settings.submitted = self
-                        .settings
-                        .view
-                        .as_ref()
-                        .map(|v| {
-                            v.dirty_keys()
-                                .into_iter()
-                                .filter_map(|k| Some((k.to_owned(), v.item(k)?.draft.clone()?)))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if let Some(c) = self.client.as_deref_mut() {
-                        c.command(
-                            SettingsSlot::SettingsSave.into(),
-                            "Saving settings",
-                            "settings.save_revision",
-                            frame,
-                        );
-                    }
+                    self.settings.forget_successes();
+                    self.save_settings();
+                    self.save_models();
+                    self.save_listener();
                 }
+                SettingsAction::DiscardAll => self.settings.discard_all(),
                 SettingsAction::StoreSecret { key, value } => {
                     self.store_setting_secret(&key, value)
                 }
@@ -400,7 +504,6 @@ impl SettingsCtl<'_, '_> {
                     }
                 }
                 SettingsAction::OpenAddOns => self.navigate(Route::AddOns),
-                SettingsAction::OpenJobs => self.navigate(Route::Jobs),
                 SettingsAction::OpenNotifications => {
                     self.effects.push(Effect::OpenNotifications);
                 }
@@ -470,6 +573,43 @@ impl SettingsCtl<'_, '_> {
                     });
             }
         }
+    }
+
+    /// Reads what a search looks through besides the settings themselves.
+    fn read_for_search(&mut self, project: Option<String>) {
+        let unread = self.settings.view.is_none() || self.settings.error.is_some();
+        if unread && !self.settings.loading {
+            self.load_settings();
+        }
+        self.load_connections();
+        let servers = &mut self.settings.servers;
+        let project = project.and_then(|p| Id::new(p).ok()).map(ProjectId);
+        if servers.project.as_ref().map(|(id, _)| id) != project.as_ref() {
+            servers.project = project.clone().map(|id| (id, Default::default()));
+        }
+        for scope in std::iter::once(None).chain(project.map(Some)) {
+            if let Some(list) = self.settings.servers.of(scope.as_ref()) {
+                let fetch = list.reload_all();
+                self.send_search_servers(scope, fetch);
+            }
+        }
+    }
+    fn send_search_servers(&mut self, scope: Option<ProjectId>, fetch: crate::paged::Fetch) {
+        let slot = SettingsSlot::McpSearch(
+            scope.as_ref().map(|p| p.0.as_str().to_owned()),
+            fetch.generation,
+        );
+        let Some(list) = self.settings.servers.of(scope.as_ref()) else {
+            return;
+        };
+        self.cx.paged(
+            list,
+            fetch,
+            slot,
+            "Reading MCP servers",
+            "mcp.servers",
+            move |backend, cursor| ops::mcp_servers(backend, scope.as_ref(), cursor),
+        );
     }
 
     fn mcp_scope_key(&self) -> String {
@@ -789,8 +929,8 @@ impl SettingsCtl<'_, '_> {
         use crate::connections_screen::ConnectionAction as A;
         let saving_editor = matches!(&action, A::ConfigureEdit { .. });
         match action {
+            A::ShowModels => self.settings.show(SettingsPage::Models),
             A::Reload => self.load_connections(),
-            A::EmbeddingSetup => self.open_embedding_setup(),
             A::EmbeddingPrice(model) => {
                 self.effects.push(Effect::OpenPrices(model));
             }
@@ -851,48 +991,60 @@ impl SettingsCtl<'_, '_> {
                 key,
                 code,
             } => {
-                if self.online().is_err() {
-                    self.settings.connections.message =
-                        Some((Tone::Bad, "DevWorks is offline or closing.".into()));
-                    return;
-                }
-                let p = &mut self.settings.connections;
-                p.sequence += 1;
-                let n = p.sequence;
-                if saving_editor {
-                    p.preparing_edit(n, &action);
-                }
-                let submitted = self.client.as_deref_mut().is_some_and(|c| {
-                    c.task(SettingsSlot::Configure(n).into(), &label, move |b| {
-                        let mut action = action;
-                        // The key goes to the OS secret store first; only its handle travels.
-                        if let Some(key) = key {
-                            let handle = b
-                                .stage_api_key(key)
-                                .map_err(|e| format!("the secret store refused the key: {e}"))?;
-                            if let RouterConfigAction::Connection { credential_ref, .. } =
-                                &mut action
-                            {
-                                *credential_ref = Some(handle);
-                            }
-                        }
-                        if let Some((flow, pasted)) = code {
-                            b.submit_sign_in_code(&flow, pasted)?;
-                        }
-                        Ok(TaskOutput::Prepared {
-                            frame: ops::router_configure(b, action),
-                        })
-                    })
-                });
-                if submitted {
-                    self.settings.connections.busy.push((n, label));
-                } else {
-                    self.settings.connections.edit_finished(n, false, false);
-                    self.settings.connections.message =
-                        Some((Tone::Bad, "The change was not submitted.".into()));
-                }
+                self.configure(label, action, key, code, saving_editor);
             }
         }
+    }
+
+    /// Submits one change of the router's configuration. Answers its sequence number, or `None`
+    /// when it could not be submitted.
+    fn configure(
+        &mut self,
+        label: String,
+        action: RouterConfigAction,
+        key: Option<devworks_core::ports::secrets::Secret>,
+        code: Option<(Id, devworks_core::ports::secrets::Secret)>,
+        saving_editor: bool,
+    ) -> Option<u64> {
+        if self.online().is_err() {
+            self.settings.connections.message =
+                Some((Tone::Bad, "DevWorks is offline or closing.".into()));
+            return None;
+        }
+        let p = &mut self.settings.connections;
+        p.sequence += 1;
+        let n = p.sequence;
+        if saving_editor {
+            p.preparing_edit(n, &action);
+        }
+        let submitted = self.client.as_deref_mut().is_some_and(|c| {
+            c.task(SettingsSlot::Configure(n).into(), &label, move |b| {
+                let mut action = action;
+                // The key goes to the OS secret store first; only its handle travels.
+                if let Some(key) = key {
+                    let handle = b
+                        .stage_api_key(key)
+                        .map_err(|e| format!("the secret store refused the key: {e}"))?;
+                    if let RouterConfigAction::Connection { credential_ref, .. } = &mut action {
+                        *credential_ref = Some(handle);
+                    }
+                }
+                if let Some((flow, pasted)) = code {
+                    b.submit_sign_in_code(&flow, pasted)?;
+                }
+                Ok(TaskOutput::Prepared {
+                    frame: ops::router_configure(b, action),
+                })
+            })
+        });
+        if submitted {
+            self.settings.connections.busy.push((n, label));
+        } else {
+            self.settings.connections.edit_finished(n, false, false);
+            self.settings.connections.message =
+                Some((Tone::Bad, "The change was not submitted.".into()));
+        }
+        submitted.then_some(n)
     }
 
     /// Reloads the connections panel while a sign-in is open (a device code finishes in the
@@ -908,7 +1060,7 @@ impl SettingsCtl<'_, '_> {
             })
         });
         let qualifying = p.embedding_spaces.qualifying();
-        if !self.settings.show_connections || (!signing_in && !qualifying) {
+        if self.settings.page.router().is_none() || (!signing_in && !qualifying) {
             return;
         }
         let due =
@@ -1124,9 +1276,9 @@ impl SettingsCtl<'_, '_> {
                 match ops::web_document(q) {
                     Ok(doc) => {
                         web.document = Some(doc);
-                        web.error = None;
+                        web.fetch_error = None;
                     }
-                    Err(e) => web.error = Some(e.describe()),
+                    Err(e) => web.fetch_error = Some(e.describe()),
                 }
                 self.web_action(WebAction::LoadActivity);
             }
@@ -1136,9 +1288,9 @@ impl SettingsCtl<'_, '_> {
                 match ops::web_results(q) {
                     Ok(results) => {
                         web.results = Some(results);
-                        web.error = None;
+                        web.search_error = None;
                     }
-                    Err(e) => web.error = Some(e.describe()),
+                    Err(e) => web.search_error = Some(e.describe()),
                 }
                 self.web_action(WebAction::LoadActivity);
             }
@@ -1147,6 +1299,18 @@ impl SettingsCtl<'_, '_> {
                     .map(|entries| Page::new(entries, None))
                     .map_err(|e| e.describe());
                 self.settings.web.activity.apply_current(page);
+            }
+            (SettingsSlot::McpSearch(scope, g), Reply::Query(q)) => {
+                let scope = scope.and_then(|p| Id::new(p).ok()).map(ProjectId);
+                let page = ops::mcp_server_page(q)
+                    .map(|(servers, next)| Page::new(servers, next))
+                    .map_err(|error| error.describe());
+                // A reply for a project no longer current has no list.
+                if let Some(list) = self.settings.servers.of(scope.as_ref())
+                    && let Applied::Continue(fetch) = list.apply(g, page)
+                {
+                    self.send_search_servers(scope, fetch);
+                }
             }
             (SettingsSlot::McpServers(scope, _), Reply::Query(_))
                 if scope != self.mcp_scope_key() => {}
@@ -1279,6 +1443,21 @@ impl SettingsCtl<'_, '_> {
                     }
                     Err(error) => panel.message = Some(error.describe()),
                 }
+            }
+            (SettingsSlot::IncomingMcpListener, Reply::Command(result)) => {
+                let outcome = ops::command_result(result).map(|_| ());
+                self.settings
+                    .incoming_mcp
+                    .listener_saved(outcome.as_ref().map(|_| ()));
+                let outcome = outcome.map_err(|e| matches!(e, Failure::Unknown));
+                self.settings.part_saved(LISTENER, outcome);
+                self.load_incoming_mcp();
+            }
+            // The worker failed: the client still holds the exact command.
+            (SettingsSlot::IncomingMcpListener, Reply::Task(_)) => {
+                let panel = &mut self.settings.incoming_mcp;
+                panel.listener_saved(Err(&Failure::Unknown));
+                self.settings.part_saved(LISTENER, Err(true));
             }
             (SettingsSlot::IncomingMcpCredential, Reply::Task(result)) => {
                 let panel = &mut self.settings.incoming_mcp;
@@ -1464,13 +1643,21 @@ impl SettingsCtl<'_, '_> {
                     .unwrap_or_else(|| "Configuring provider".into());
                 // Preparation has no router effects. The client owns the exact frame before
                 // admission, including when a close has already stopped new requests.
-                if let Some(client) = self.client.as_deref_mut() {
-                    client.command(
-                        SettingsSlot::Configure(n).into(),
-                        &label,
-                        "router.configure",
-                        frame,
-                    );
+                let slot = crate::backend::Slot::from(SettingsSlot::Configure(n));
+                let kept = self.client.as_deref_mut().is_some_and(|client| {
+                    client.command(slot.clone(), &label, "router.configure", frame)
+                        || client.unconfirmed().iter().any(|u| u.slot == slot)
+                });
+                if !kept {
+                    let why = "DevWorks could not send this change. Try again.";
+                    let p = &mut self.settings.connections;
+                    p.busy.retain(|(k, _)| *k != n);
+                    p.edit_finished(n, false, false);
+                    let failure = Failure::Other(why.into());
+                    match p.model_saved(n, Err(&failure)) {
+                        Some(name) => self.settings.part_saved(&name, Err(false)),
+                        None => p.message = Some((Tone::Bad, format!("{label}: {why}"))),
+                    }
                 }
             }
             (SettingsSlot::Configure(n), Reply::Command(outcome)) => {
@@ -1487,6 +1674,17 @@ impl SettingsCtl<'_, '_> {
                     p.busy.retain(|(k, _)| *k != n);
                 }
                 p.edit_finished(n, result.is_ok(), unknown);
+                if let Some(name) = p.model_saved(n, result.as_ref().map(|_| ())) {
+                    let more = p.saving_models();
+                    let outcome = result.map(|_| ()).map_err(|_| unknown);
+                    self.settings.part_saved(&name, outcome);
+                    // One read follows the last of the models saved together.
+                    if !more {
+                        self.load_connections();
+                    }
+                    self.cx.invalidate_routing();
+                    return None;
+                }
                 p.message = Some(match result {
                     Ok(true) => (Tone::Good, format!("{label}: done.")),
                     Ok(false) => (Tone::Neutral, format!("{label}: nothing changed.")),
@@ -1510,6 +1708,26 @@ impl SettingsCtl<'_, '_> {
                 });
                 let p = &mut self.settings.connections;
                 p.edit_finished(n, false, unconfirmed);
+                let why = match &t {
+                    Err(e) => e.clone(),
+                    Ok(_) => "unexpected reply".to_owned(),
+                };
+                let failure = if unconfirmed {
+                    Failure::Unknown
+                } else {
+                    Failure::Other(why)
+                };
+                if let Some(name) = p.model_saved(n, Err(&failure)) {
+                    if !unconfirmed {
+                        p.busy.retain(|(k, _)| *k != n);
+                    }
+                    let more = p.saving_models();
+                    self.settings.part_saved(&name, Err(unconfirmed));
+                    if !more {
+                        self.load_connections();
+                    }
+                    return None;
+                }
                 let label = p
                     .busy
                     .iter()

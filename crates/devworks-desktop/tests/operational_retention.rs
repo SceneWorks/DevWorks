@@ -521,8 +521,8 @@ fn settings_shows_native_preview_and_requires_confirmation() {
         1040.0,
     );
     settle(&mut ui);
-    click_nav(&mut ui, "Settings");
-    click(&mut ui, Role::Button, "Review operational retention");
+    open_settings(&mut ui, Page::Storage);
+    click(&mut ui, Role::Button, "Open Operational retention");
     click(&mut ui, Role::Button, "Preview eligible records");
     assert!(has_text(&ui, "2 selected · 1 held"));
     assert!(exists(&conn, "diagnostic_records", "diag-old"));
@@ -552,7 +552,7 @@ fn settings_shows_native_preview_and_requires_confirmation() {
     let restarted = start(&root);
     let mut ui = harness(shell(&restarted, &root, Script::default()), 1440.0, 1040.0);
     settle(&mut ui);
-    click_nav(&mut ui, "Settings");
-    click(&mut ui, Role::Button, "Review operational retention");
+    open_settings(&mut ui, Page::Storage);
+    click(&mut ui, Role::Button, "Open Operational retention");
     assert!(has_text(&ui, "Removed 2 records"));
 }

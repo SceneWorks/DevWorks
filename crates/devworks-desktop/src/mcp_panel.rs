@@ -1,12 +1,13 @@
-//! Outgoing MCP configuration and effective tool selection in Settings > Agent tools.
+//! Outgoing MCP configuration and effective tool selection in Settings > MCP & add-ons.
 //! All mutations go through the same domain gateway used by agents.
 use crate::frame;
 use crate::ops::{McpContentRequest, mcp_data_scope};
 use crate::paged::Paged;
+use crate::widgets::{self, Tone, chip};
 use devworks_core::operations::{OperationInput as In, mcp};
 use devworks_core::ports::secrets::Secret;
 use devworks_core::protocol::records::{
-    McpCapability, McpServer, McpTransport, ProjectRecord, SchemaValue,
+    ItemState, McpCapability, McpServer, McpTransport, ProjectRecord, SchemaValue,
 };
 use devworks_core::protocol::support::DynamicJson;
 use devworks_core::protocol::{Id, OperationId, OperationState, ProjectId};
@@ -166,44 +167,56 @@ pub fn missing_runtime_notice(executable: &str) -> String {
     match runtime_of(executable) {
         Some(runtime) => format!(
             "Runtime not found: `{executable}` ({runtime}) is not available on this computer. \
-             Install {runtime}, make `{executable}` available on PATH and list it under Process \
-             executables in Agent tools settings, then connect (restart DevWorks if you changed \
-             PATH)."
+             Install {runtime}, make `{executable}` available on PATH and list it under Programs \
+             agents may start in Access & safety settings, then connect (restart DevWorks if you \
+             changed PATH)."
         ),
         None => format!(
             "Runtime not found: `{executable}` is not available on this computer. Install it, \
-             make it available on PATH and list it under Process executables in Agent tools \
-             settings, then connect (restart DevWorks if you changed PATH)."
+             make it available on PATH and list it under Programs agents may start in Access & \
+             safety settings, then connect (restart DevWorks if you changed PATH)."
         ),
     }
 }
 
-/// One line describing a saved transport without any secret value.
-fn describe(configuration: &McpTransport) -> String {
+/// A saved transport without any secret value.
+fn describe(configuration: &McpTransport) -> Vec<(&'static str, String)> {
     match configuration {
         McpTransport::Http {
             endpoint,
             credential_ref,
-        } => format!(
-            "Endpoint: {} · Bearer token: {}",
-            endpoint.0,
-            if credential_ref.is_some() {
-                "set"
-            } else {
-                "not set"
-            }
-        ),
-        McpTransport::Stdio { process } => format!(
-            "Executable: {} · {} argument(s) · {} environment entr{}",
-            process.executable_ref.as_str(),
-            process.args.0.len(),
-            process.environment.0.len(),
-            if process.environment.0.len() == 1 {
-                "y"
-            } else {
-                "ies"
-            }
-        ),
+        } => vec![
+            ("Endpoint", endpoint.0.clone()),
+            (
+                "Bearer token",
+                if credential_ref.is_some() {
+                    "Stored"
+                } else {
+                    "Not set"
+                }
+                .into(),
+            ),
+        ],
+        McpTransport::Stdio { process } => vec![
+            ("Executable", process.executable_ref.as_str().to_owned()),
+            ("Arguments", process.args.0.len().to_string()),
+            (
+                "Environment entries",
+                process.environment.0.len().to_string(),
+            ),
+        ],
+    }
+}
+
+/// The state a server's row shows.
+fn state(server: &McpServer) -> (&'static str, Tone) {
+    if server.disabled == Some(true) {
+        return ("Turned off", Tone::Neutral);
+    }
+    match server.state {
+        ItemState::Healthy => ("Connected", Tone::Good),
+        ItemState::Failed => ("Failed", Tone::Bad),
+        _ => ("Not connected", Tone::Neutral),
     }
 }
 
@@ -287,7 +300,10 @@ pub struct McpPanel {
     pub credential: String,
     pub stdio: bool,
     pub process_spec: String,
+    /// The form changes the selected server.
     pub editing: bool,
+    /// The form describes a new server.
+    adding: bool,
     /// A saved sampling selection reconnects its server, so the next handshake advertises the
     /// changed client capabilities.
     pub reconnect: Option<Id>,
@@ -313,6 +329,11 @@ impl McpPanel {
     /// After a saved change, an open update form follows the saved server, so a later update
     /// never resends a removed or replaced credential handle.
     pub fn saved(&mut self, server: &McpServer) {
+        // The form for a new server closes when that server is there, not when another one is
+        // changed meanwhile.
+        if !self.servers.items.iter().any(|s| s.id == server.id) {
+            self.adding = false;
+        }
         if self.editing {
             self.form_from = Some(server.clone());
         }
@@ -398,136 +419,281 @@ impl McpPanel {
             .unwrap_or_default();
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<McpAction>) {
-        ui.add_space(12.0);
-        ui.heading("External MCP servers");
-        ui.label("Choose the tools agents can use. Read-only tools start selected after discovery; other tools need an explicit selection.");
-        if ui.button("Refresh MCP servers").clicked() {
+    /// Shows a server of `project` (`None`: the workspace) with its details, unless that would
+    /// drop an unsaved change.
+    pub fn show(&mut self, project: Option<ProjectId>, id: &Id, actions: &mut Vec<McpAction>) {
+        if self.project == project && self.selected.as_ref() == Some(id) {
+            return;
+        }
+        if self.has_changes() {
+            self.message = Some(
+                "Save or discard the open change here first. Then the server you looked for can \
+                 be shown."
+                    .into(),
+            );
+            return;
+        }
+        self.adding = false;
+        let moved = self.project != project;
+        if moved {
+            self.project = project;
+            self.change_scope(actions);
+        }
+        let server = self.servers.items.iter().find(|s| &s.id == id).cloned();
+        if server.is_none() && !moved && !self.servers.loading() {
             actions.push(McpAction::Reload);
         }
-        if self.servers.loading() {
-            ui.spinner();
+        self.select(server.as_ref(), actions);
+        // A list that is still to be read keeps the selection once it has the server.
+        self.selected = Some(id.clone());
+    }
+
+    /// Whether the form or the ticked tools hold something that is not saved.
+    fn has_changes(&self) -> bool {
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.servers.items.iter().find(|s| &s.id == id));
+        if self.adding {
+            return [
+                &self.name,
+                &self.endpoint,
+                &self.credential_ref,
+                &self.credential,
+                &self.process_spec,
+            ]
+            .iter()
+            .any(|text| !text.is_empty());
         }
+        selected.is_some_and(|server| {
+            self.selection_changed(server) || (self.editing && self.form_changed(server))
+        })
+    }
+
+    fn form_changed(&self, server: &McpServer) -> bool {
+        let mut saved = McpPanel::default();
+        saved.fill_form(server);
+        let transport = if saved.stdio {
+            self.process_spec == saved.process_spec
+        } else {
+            self.endpoint == saved.endpoint && self.credential_ref == saved.credential_ref
+        };
+        // The form is filled when it is next drawn.
+        self.form_from.is_none()
+            && (self.name != saved.name
+                || self.stdio != saved.stdio
+                || !self.credential.is_empty()
+                || !transport)
+    }
+
+    /// Leaves the selected server, or takes another: nothing of the last one stays in view.
+    fn select(&mut self, server: Option<&McpServer>, actions: &mut Vec<McpAction>) {
+        self.selected = server.map(|s| s.id.clone());
+        self.editing = false;
+        self.confirm_remove = None;
+        self.opening = None;
+        self.content = None;
+        self.capabilities.reset();
+        self.selection.clear();
+        self.keep_selection = false;
+        if let Some(server) = server {
+            self.selection = server.selected_tool_ids.0.clone();
+            actions.push(McpAction::Catalog(
+                server.id.clone(),
+                server.catalog_revision.get(),
+            ));
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<McpAction>) {
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Servers agents can use", "");
+            self.scope_ui(ui, actions);
+            let refresh = "Refresh MCP servers";
+            if widgets::named_button(ui, !self.servers.loading(), "Refresh", refresh) {
+                actions.push(McpAction::Reload);
+            }
+            if self.servers.loading() {
+                ui.spinner();
+            }
+        });
+        widgets::caption(
+            ui,
+            "Read-only tools are selected when a server is discovered. You choose the others.",
+        );
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            chip(ui, error, Tone::Bad);
         }
         if let Some(message) = &self.message {
-            ui.label(message);
+            widgets::caption(ui, message);
         }
+        ui.add_space(4.0);
+        let servers = self.servers.items.clone();
+        widgets::row_group(ui, |ui| {
+            for (i, server) in servers.iter().enumerate() {
+                ui.push_id(server.id.as_str(), |ui| {
+                    self.server_ui(ui, server, i > 0, online, actions);
+                });
+            }
+            self.add_ui(ui, !servers.is_empty(), online, actions);
+        });
+    }
+
+    fn scope_ui(&mut self, ui: &mut Ui, actions: &mut Vec<McpAction>) {
         let previous_project = self.project.clone();
-        let scope_name = self
-            .project
-            .as_ref()
-            .and_then(|id| self.projects.iter().find(|p| &p.id == id))
-            .map_or("Workspace".to_owned(), |p| p.name.0.clone());
-        egui::ComboBox::from_id_salt("mcp-scope")
-            .selected_text(scope_name)
+        let r = egui::ComboBox::from_id_salt("mcp-scope")
+            .selected_text(self.scope_name())
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.project, None, "Workspace");
                 for project in &self.projects {
-                    ui.selectable_value(
-                        &mut self.project,
-                        Some(project.id.clone()),
-                        &project.name.0,
-                    );
+                    let id = Some(project.id.clone());
+                    ui.selectable_value(&mut self.project, id, &project.name.0);
                 }
             })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "MCP scope"));
+            .response;
+        widgets::named(r, egui::Role::ComboBox, "MCP scope");
         if self.project != previous_project {
-            self.selected = None;
-            self.pending_server = None;
-            self.pending_operation = None;
-            self.opening = None;
-            self.content = None;
-            self.capabilities.reset();
-            self.selection.clear();
-            self.servers.reset();
-            actions.push(McpAction::Reload);
+            self.change_scope(actions);
         }
-        let chosen = self
-            .selected
+    }
+
+    /// Reads the servers of the scope chosen now.
+    fn change_scope(&mut self, actions: &mut Vec<McpAction>) {
+        self.select(None, actions);
+        self.pending_server = None;
+        self.pending_operation = None;
+        self.servers.reset();
+        actions.push(McpAction::Reload);
+    }
+
+    fn scope_name(&self) -> String {
+        self.project
             .as_ref()
-            .and_then(|id| self.servers.items.iter().find(|server| &server.id == id));
-        egui::ComboBox::from_id_salt("mcp-server")
-            .selected_text(
-                chosen.map_or("Choose a server".to_owned(), |server| server.name.0.clone()),
-            )
-            .show_ui(ui, |ui| {
-                for server in &self.servers.items {
-                    if ui
-                        .selectable_label(
-                            self.selected.as_ref() == Some(&server.id),
-                            &server.name.0,
-                        )
-                        .clicked()
-                    {
-                        self.selected = Some(server.id.clone());
-                        self.opening = None;
-                        self.content = None;
-                        self.capabilities.reset();
-                        self.selection = server.selected_tool_ids.0.clone();
-                        self.keep_selection = false;
-                        self.form_from = Some(server.clone());
-                        actions.push(McpAction::Catalog(
-                            server.id.clone(),
-                            server.catalog_revision.get(),
-                        ));
-                    }
+            .and_then(|id| self.projects.iter().find(|p| &p.id == id))
+            .map_or("Workspace".to_owned(), |p| p.name.0.clone())
+    }
+
+    fn server_ui(
+        &mut self,
+        ui: &mut Ui,
+        server: &McpServer,
+        divided: bool,
+        online: bool,
+        actions: &mut Vec<McpAction>,
+    ) {
+        let mut open = self.selected.as_ref() == Some(&server.id);
+        let before = open;
+        // An edit is never folded away.
+        let changed = open && (self.editing || self.selection_changed(server));
+        let transport = match server.configuration {
+            Some(McpTransport::Stdio { .. }) => "Program on this computer",
+            _ => "HTTPS endpoint",
+        };
+        let alert = match (&server.missing_runtime, &server.last_failure) {
+            (Some(executable), _) => Some((missing_runtime_notice(&executable.0), Tone::Attention)),
+            (None, Some(failure)) => Some((failure.0.clone(), Tone::Bad)),
+            (None, None) => None,
+        };
+        widgets::Row {
+            id: server.id.as_str(),
+            title: &server.name.0,
+            caption: &format!("{transport} · {}", self.scope_name()),
+            divided,
+            pinned: changed,
+            alert: alert.as_ref().map(|(text, tone)| (text.as_str(), *tone)),
+        }
+        .show(
+            ui,
+            Some(&mut open),
+            &mut (&mut *self, &mut *actions),
+            |ui, (s, _)| {
+                let (text, tone) = state(server);
+                chip(ui, text, tone);
+                if s.pending_server.as_ref() == Some(&server.id) {
+                    ui.spinner();
                 }
-            })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "MCP server"));
-        if let Some(server) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.servers.items.iter().find(|record| &record.id == id))
-        {
-            let server_id = server.id.clone();
-            let server_idle = self.pending_server.as_ref() != Some(&server_id);
-            let revision = server.revision.get();
-            let catalog_revision = server.catalog_revision.get();
-            let saved = server.selected_tool_ids.0.clone();
-            let disabled = server.disabled == Some(true);
-            let server_name = server.name.0.clone();
-            ui.label(format!(
-                "Status: {} · Transport: {} · Catalog revision: {}",
-                if disabled {
-                    "Disabled by you".to_owned()
-                } else {
-                    format!("{:?}", server.state)
-                },
-                server.transport.0,
-                catalog_revision
-            ));
+            },
+            |ui, (s, actions)| s.server_details_ui(ui, server, online, actions),
+        );
+        if open != before {
+            self.select(open.then_some(server), actions);
+        }
+    }
+
+    /// Whether the ticked tools differ from the saved selection.
+    fn selection_changed(&self, server: &McpServer) -> bool {
+        let saved = &server.selected_tool_ids.0;
+        self.selection.len() != saved.len() || self.selection.iter().any(|id| !saved.contains(id))
+    }
+
+    fn server_details_ui(
+        &mut self,
+        ui: &mut Ui,
+        server: &McpServer,
+        online: bool,
+        actions: &mut Vec<McpAction>,
+    ) {
+        let server_id = server.id.clone();
+        let server_idle = self.pending_server.as_ref() != Some(&server_id);
+        let revision = server.revision.get();
+        let catalog_revision = server.catalog_revision.get();
+        let saved = server.selected_tool_ids.0.clone();
+        let disabled = server.disabled == Some(true);
+        let server_name = server.name.0.clone();
+        let can = online && !self.busy && server_idle;
+        let mut facts = vec![(
+            "Status",
             if disabled {
-                ui.label(
-                    "Its tools are not offered to agents. Enable it to reconnect with the same \
-                     tool selection.",
-                );
+                "Turned off by you. Its tools are not offered to agents; turn it on to \
+                     reconnect with the same tool selection."
+                    .to_owned()
+            } else {
+                format!("{:?}", server.state)
+            },
+        )];
+        facts.extend(server.configuration.iter().flat_map(describe));
+        facts.push(("Catalog revision", catalog_revision.to_string()));
+        widgets::facts(ui, facts);
+        if !server_idle {
+            widgets::caption(ui, "Connecting or discovering…");
+        }
+        ui.horizontal_wrapped(|ui| {
+            let button =
+                |ui: &mut Ui, text: &str| ui.add_enabled(can, egui::Button::new(text)).clicked();
+            if button(
+                ui,
+                if disabled {
+                    "Turn on"
+                } else {
+                    "Connect or reconnect"
+                },
+            ) {
+                self.busy = true;
+                actions.push(McpAction::Connect(server_id.clone(), revision));
             }
-            if let Some(configuration) = &server.configuration {
-                ui.label(describe(configuration));
+            if !disabled && button(ui, "Discover capabilities") {
+                self.busy = true;
+                actions.push(McpAction::Discover(server_id.clone(), catalog_revision));
             }
-            if let Some(executable) = &server.missing_runtime {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    missing_runtime_notice(&executable.0),
-                );
+            if widgets::secondary_button(ui, "Refresh capabilities").clicked() {
+                actions.push(McpAction::Catalog(server_id.clone(), catalog_revision));
             }
-            if let Some(failure) = &server.last_failure {
-                ui.colored_label(ui.visuals().error_fg_color, &failure.0);
+            let edit = if self.editing { "Close editor" } else { "Edit" };
+            if widgets::named_button(ui, true, edit, &format!("{edit} {server_name}")) {
+                self.editing = !self.editing;
+                self.adding = false;
+                self.form_from = self.editing.then(|| server.clone());
+            }
+            if !disabled && button(ui, "Turn off") {
+                self.busy = true;
+                self.error = None;
+                actions.push(McpAction::Disable(server_id.clone(), revision));
             }
             if let Some(McpTransport::Http {
                 endpoint,
                 credential_ref: Some(_),
             }) = &server.configuration
-                && ui
-                    .add_enabled(
-                        online && !self.busy && server_idle,
-                        egui::Button::new("Remove token"),
-                    )
-                    .clicked()
+                && button(ui, "Remove token")
             {
                 self.busy = true;
                 self.error = None;
@@ -545,201 +711,147 @@ impl McpPanel {
                     secret: None,
                 });
             }
-            if !server_idle {
-                ui.label("MCP connection or discovery is running…");
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        online && !self.busy && server_idle,
-                        egui::Button::new(if disabled {
-                            "Enable"
-                        } else {
-                            "Connect or reconnect"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.busy = true;
-                    actions.push(McpAction::Connect(server_id.clone(), revision));
-                }
-                if !disabled
-                    && ui
-                        .add_enabled(
-                            online && !self.busy && server_idle,
-                            egui::Button::new("Disable"),
-                        )
-                        .clicked()
-                {
+            if self.confirm_remove.as_ref() == Some(&server_id) {
+                if button(ui, "Confirm remove") {
                     self.busy = true;
                     self.error = None;
-                    actions.push(McpAction::Disable(server_id.clone(), revision));
-                }
-                if self.confirm_remove.as_ref() == Some(&server_id) {
-                    if ui
-                        .add_enabled(
-                            online && !self.busy && server_idle,
-                            egui::Button::new("Confirm remove"),
-                        )
-                        .clicked()
-                    {
-                        self.busy = true;
-                        self.error = None;
-                        self.confirm_remove = None;
-                        actions.push(McpAction::Remove(
-                            server_id.clone(),
-                            revision,
-                            credential_handles(server),
-                        ));
-                    }
-                    if ui.button("Keep server").clicked() {
-                        self.confirm_remove = None;
-                    }
-                } else if ui
-                    .add_enabled(
-                        online && !self.busy && server_idle,
-                        egui::Button::new("Remove server"),
-                    )
-                    .clicked()
-                {
-                    self.confirm_remove = Some(server_id.clone());
-                }
-                if ui
-                    .add_enabled(
-                        online && !self.busy && server_idle && !disabled,
-                        egui::Button::new("Discover capabilities"),
-                    )
-                    .clicked()
-                {
-                    self.busy = true;
-                    actions.push(McpAction::Discover(server_id.clone(), catalog_revision));
-                }
-                if ui.button("Refresh capabilities").clicked() {
-                    actions.push(McpAction::Catalog(server_id.clone(), catalog_revision));
-                }
-            });
-            let sampling: Vec<McpCapability> = self
-                .capabilities
-                .items
-                .iter()
-                .filter(|cap| cap.kind.0 == "sampling")
-                .cloned()
-                .collect();
-            for cap in &sampling {
-                let mut checked = self.selection.contains(&cap.id);
-                if ui
-                    .add_enabled(
-                        online && !self.busy && server_idle,
-                        egui::Checkbox::new(
-                            &mut checked,
-                            "Let this server request model text during selected tool calls",
-                        ),
-                    )
-                    .on_hover_text(&cap.description.0)
-                    .changed()
-                {
-                    let mut selection = saved.clone();
-                    selection.retain(|id| id != &cap.id);
-                    if checked {
-                        selection.push(cap.id.clone());
-                    }
-                    self.selection.retain(|id| id != &cap.id);
-                    if checked {
-                        self.selection.push(cap.id.clone());
-                    }
-                    self.busy = true;
-                    actions.push(McpAction::Sampling(
+                    self.confirm_remove = None;
+                    actions.push(McpAction::Remove(
                         server_id.clone(),
                         revision,
-                        catalog_revision,
-                        selection,
+                        credential_handles(server),
                     ));
                 }
+                if ui.button("Keep server").clicked() {
+                    self.confirm_remove = None;
+                }
+            } else if button(ui, "Remove server") {
+                self.confirm_remove = Some(server_id.clone());
             }
-            let tools: Vec<_> = self
-                .capabilities
-                .items
-                .iter()
-                .filter(|cap| cap.kind.0 == "tool")
-                .collect();
-            if !tools.is_empty() {
-                ui.horizontal(|ui| {
-                    if ui.button("Select all").clicked() {
-                        self.selection
-                            .retain(|id| sampling.iter().any(|cap| &cap.id == id));
-                        self.selection
-                            .extend(tools.iter().map(|cap| cap.id.clone()));
+        });
+        if self.editing {
+            ui.add_space(4.0);
+            self.form_ui(ui, online, actions);
+        }
+        let sampling: Vec<McpCapability> = self
+            .capabilities
+            .items
+            .iter()
+            .filter(|cap| cap.kind.0 == "sampling")
+            .cloned()
+            .collect();
+        for cap in &sampling {
+            let mut checked = self.selection.contains(&cap.id);
+            if ui
+                .add_enabled(
+                    online && !self.busy && server_idle,
+                    egui::Checkbox::new(
+                        &mut checked,
+                        "Let this server request model text during selected tool calls",
+                    ),
+                )
+                .on_hover_text(&cap.description.0)
+                .changed()
+            {
+                let mut selection = saved.clone();
+                selection.retain(|id| id != &cap.id);
+                if checked {
+                    selection.push(cap.id.clone());
+                }
+                self.selection.retain(|id| id != &cap.id);
+                if checked {
+                    self.selection.push(cap.id.clone());
+                }
+                self.busy = true;
+                actions.push(McpAction::Sampling(
+                    server_id.clone(),
+                    revision,
+                    catalog_revision,
+                    selection,
+                ));
+            }
+        }
+        let tools: Vec<_> = self
+            .capabilities
+            .items
+            .iter()
+            .filter(|cap| cap.kind.0 == "tool")
+            .collect();
+        if !tools.is_empty() {
+            ui.horizontal(|ui| {
+                if ui.button("Select all").clicked() {
+                    self.selection
+                        .retain(|id| sampling.iter().any(|cap| &cap.id == id));
+                    self.selection
+                        .extend(tools.iter().map(|cap| cap.id.clone()));
+                }
+                if ui.button("Deselect all").clicked() {
+                    self.selection
+                        .retain(|id| sampling.iter().any(|cap| &cap.id == id));
+                }
+            });
+            for cap in tools {
+                let mut checked = self.selection.contains(&cap.id);
+                // A selected tool the server stopped listing keeps its selection without a
+                // schema; agents are not offered it until the server lists it again.
+                let label = format!(
+                    "{}{}{}",
+                    tool_title(cap),
+                    tool_tags(cap),
+                    if cap.input_schema.is_none() {
+                        " · unavailable: the server no longer lists it"
+                    } else {
+                        ""
                     }
-                    if ui.button("Deselect all").clicked() {
-                        self.selection
-                            .retain(|id| sampling.iter().any(|cap| &cap.id == id));
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut checked, label)
+                        .on_hover_text(&cap.description.0)
+                        .changed()
+                    {
+                        if checked {
+                            self.selection.push(cap.id.clone());
+                        } else {
+                            self.selection.retain(|id| id != &cap.id);
+                        }
+                    }
+                    let current = cap.read_only_override;
+                    let mut chosen = current;
+                    let shown = match current {
+                        Some(true) => "Read-only",
+                        Some(false) => "Not read-only",
+                        None => "Server hint",
+                    };
+                    let name = format!("Read-only classification for {}", cap.name.0);
+                    egui::ComboBox::from_id_salt(("mcp-classify", cap.id.as_str()))
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut chosen, None, "Server hint");
+                            ui.selectable_value(&mut chosen, Some(true), "Read-only");
+                            ui.selectable_value(&mut chosen, Some(false), "Not read-only");
+                        })
+                        .response
+                        .widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name)
+                        });
+                    if chosen != current && online && !self.busy && server_idle {
+                        self.busy = true;
+                        self.error = None;
+                        self.keep_selection = true;
+                        actions.push(McpAction::Classify(
+                            server_id.clone(),
+                            revision,
+                            cap.id.clone(),
+                            chosen,
+                        ));
                     }
                 });
-                for cap in tools {
-                    let mut checked = self.selection.contains(&cap.id);
-                    // A selected tool the server stopped listing keeps its selection without a
-                    // schema; agents are not offered it until the server lists it again.
-                    let label = format!(
-                        "{}{}{}",
-                        tool_title(cap),
-                        tool_tags(cap),
-                        if cap.input_schema.is_none() {
-                            " · unavailable: the server no longer lists it"
-                        } else {
-                            ""
-                        }
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .checkbox(&mut checked, label)
-                            .on_hover_text(&cap.description.0)
-                            .changed()
-                        {
-                            if checked {
-                                self.selection.push(cap.id.clone());
-                            } else {
-                                self.selection.retain(|id| id != &cap.id);
-                            }
-                        }
-                        let current = cap.read_only_override;
-                        let mut chosen = current;
-                        let shown = match current {
-                            Some(true) => "Read-only",
-                            Some(false) => "Not read-only",
-                            None => "Server hint",
-                        };
-                        let name = format!("Read-only classification for {}", cap.name.0);
-                        egui::ComboBox::from_id_salt(("mcp-classify", cap.id.as_str()))
-                            .selected_text(shown)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut chosen, None, "Server hint");
-                                ui.selectable_value(&mut chosen, Some(true), "Read-only");
-                                ui.selectable_value(&mut chosen, Some(false), "Not read-only");
-                            })
-                            .response
-                            .widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name)
-                            });
-                        if chosen != current && online && !self.busy && server_idle {
-                            self.busy = true;
-                            self.error = None;
-                            self.keep_selection = true;
-                            actions.push(McpAction::Classify(
-                                server_id.clone(),
-                                revision,
-                                cap.id.clone(),
-                                chosen,
-                            ));
-                        }
-                    });
-                }
-                if ui
-                    .add_enabled(
-                        online && !self.busy && server_idle,
-                        egui::Button::new("Save tool selection"),
-                    )
-                    .clicked()
-                {
+            }
+            let changed = self.selection_changed(server);
+            ui.horizontal(|ui| {
+                let save = egui::Button::new("Save tool selection");
+                if ui.add_enabled(can, save).clicked() {
                     self.busy = true;
                     actions.push(McpAction::Select(
                         server_id.clone(),
@@ -748,61 +860,103 @@ impl McpPanel {
                         self.selection.clone(),
                     ));
                 }
-            }
-            self.content_ui(
-                ui,
-                online && !disabled && self.opening.is_none(),
-                &server_id,
-                &server_name,
-                catalog_revision,
-                actions,
-            );
+                if changed && widgets::secondary_button(ui, "Discard tool changes").clicked() {
+                    self.selection = saved.clone();
+                }
+            });
         }
-        ui.separator();
-        if ui
-            .checkbox(&mut self.editing, "Update selected server")
-            .changed()
-            && self.editing
-        {
-            self.form_from = self
-                .selected
-                .as_ref()
-                .and_then(|id| self.servers.items.iter().find(|record| &record.id == id))
-                .cloned();
+        self.content_ui(
+            ui,
+            online && !disabled && self.opening.is_none(),
+            &server_id,
+            &server_name,
+            catalog_revision,
+            actions,
+        );
+    }
+
+    fn add_ui(&mut self, ui: &mut Ui, divided: bool, online: bool, actions: &mut Vec<McpAction>) {
+        let row = widgets::Row {
+            title: "Add a server",
+            caption: "An HTTPS endpoint, or a program on this computer.",
+            divided,
+            pinned: self.adding,
+            ..Default::default()
+        };
+        row.show(
+            ui,
+            None,
+            &mut (self, actions),
+            |ui, (s, _)| {
+                let (text, name) = if s.adding {
+                    ("Cancel", "Cancel adding an MCP server")
+                } else {
+                    ("Add", "Add an MCP server")
+                };
+                if widgets::named_button(ui, true, text, name) {
+                    s.adding = !s.adding;
+                    s.editing = false;
+                    s.clear_form();
+                }
+            },
+            |ui, (s, actions)| s.form_ui(ui, online, actions),
+        );
+    }
+
+    fn clear_form(&mut self) {
+        self.form_from = None;
+        self.stdio = false;
+        for field in [
+            &mut self.name,
+            &mut self.endpoint,
+            &mut self.credential_ref,
+            &mut self.credential,
+            &mut self.process_spec,
+        ] {
+            field.clear();
         }
+    }
+
+    /// The server being added, or the selected one being changed.
+    fn form_ui(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<McpAction>) {
         if let Some(server) = self.form_from.take() {
             self.fill_form(&server);
         }
-        ui.label("Server name");
-        ui.text_edit_singleline(&mut self.name).widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP server name")
-        });
+        // Fixed ids keep the keyboard here while the list above changes.
+        let field = |ui: &mut Ui, label: &str, name: &'static str, text: &mut String| {
+            ui.label(label);
+            let edit = egui::TextEdit::singleline(text).id(egui::Id::unique(name));
+            widgets::named(ui.add(edit), egui::Role::TextInput, name);
+        };
+        field(ui, "Server name", "MCP server name", &mut self.name);
         ui.checkbox(&mut self.stdio, "Launch a registered local process (stdio)");
         if self.stdio {
             ui.label("Process spec JSON: registered executable, working root, arguments, environment, profile and limits");
-            ui.add(egui::TextEdit::multiline(&mut self.process_spec).desired_rows(5))
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP process spec JSON")
-                });
+            let name = "MCP process spec JSON";
+            let edit = egui::TextEdit::multiline(&mut self.process_spec)
+                .id(egui::Id::unique(name))
+                .desired_rows(5)
+                .desired_width(480.0);
+            widgets::named(ui.add(edit), egui::Role::TextInput, name);
         } else {
-            ui.label("HTTPS MCP endpoint");
-            ui.text_edit_singleline(&mut self.endpoint).widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP HTTPS endpoint")
-            });
-            ui.label("OS secret reference (optional)");
-            ui.text_edit_singleline(&mut self.credential_ref)
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "MCP secret reference")
-                });
+            field(
+                ui,
+                "HTTPS MCP endpoint",
+                "MCP HTTPS endpoint",
+                &mut self.endpoint,
+            );
+            field(
+                ui,
+                "OS secret reference (optional)",
+                "MCP secret reference",
+                &mut self.credential_ref,
+            );
             ui.label("New bearer token (optional; stored in the OS secret store)");
-            ui.add(egui::TextEdit::singleline(&mut self.credential).password(true))
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::PasswordInput,
-                        true,
-                        "New MCP bearer token",
-                    )
-                });
+            let name = "New MCP bearer token";
+            let edit = egui::TextEdit::singleline(&mut self.credential)
+                .id(egui::Id::unique(name))
+                .password(true);
+            widgets::named(ui.add(edit), egui::Role::PasswordInput, name);
         }
         if ui
             .add_enabled(

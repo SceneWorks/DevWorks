@@ -4,7 +4,7 @@ The container tools let an agent, or you, build images and run containers throug
 
 ## Which engine is used
 
-The **Preferred runtime** setting (`containers.preferredRuntime`) names Docker, Podman or Apple. See [Container runtime preferences](help:settings-Containers). Each container request names an engine ID, and that ID must be the engine selected for the project. A different engine is refused as a conflict, and an unknown engine name is refused as unsupported.
+The **Container runtime** setting (`containers.preferredRuntime`) names Docker, Podman or Apple. See [Container runtime preferences](help:settings-Containers). Each container request names an engine ID, and that ID must be the engine selected for the project. A different engine is refused as a conflict, and an unknown engine name is refused as unsupported.
 
 The engine's program must be registered with the host. DevWorks does not search your PATH. If the program is missing or has changed since registration, the engine is reported unavailable.
 
