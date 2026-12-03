@@ -291,14 +291,6 @@ impl SettingsScreen {
             }
             Some(view) => view.refresh(revision, entries),
         }
-        // What is being typed stays as typed, however its value would be written.
-        let drafted: BTreeSet<&str> = self
-            .view
-            .iter()
-            .flat_map(SettingsView::dirty_keys)
-            .collect();
-        self.buffers.retain(|k, _| drafted.contains(k));
-        self.numbers.retain(|k, _| drafted.contains(k));
     }
 
     pub fn set_health(&mut self, key: &str, health: Health) {

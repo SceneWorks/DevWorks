@@ -57,7 +57,13 @@ impl SettingsScreen {
             .conflict
             .as_ref()
             .is_some_and(|c| c.changed.contains(&key));
-        let alert = alert(&item, changed);
+        let mut alert = alert(&item, changed);
+        if d.kind == ValueKind::SecretRef
+            && let Some(store) = &self.connections.secret_store
+            && let Some(why) = &store.unavailable
+        {
+            alert = Some((format!("Credential store unavailable: {why}"), Tone::Bad));
+        }
         let row = widgets::Row {
             title: label,
             caption: text::line(key),
@@ -170,25 +176,31 @@ fn number_draft(item: &Item) -> Option<(units::Number, units::Entry)> {
     Some((number, units::Entry::restore(number.measure, typed)))
 }
 
-/// The number editor of a setting. Returns the new draft when it changed: the stored value, or
-/// the text itself while that is no value.
+/// The number editor of a setting; `id` keeps the keyboard in it while the page around it moves.
+/// Returns the new draft when it changed: the stored value, or the text itself while that is no
+/// value.
 pub(crate) fn number_editor(
     ui: &mut Ui,
+    id: egui::Id,
     item: &Item,
     numbers: &mut HashMap<&'static str, units::Entry>,
 ) -> Option<Value> {
     let d = item.descriptor;
     let number = text::number_of(d.key);
-    let entry = numbers.entry(d.key).or_insert_with(|| {
-        number_draft(item).map_or_else(
-            || number.entry(item.shown().as_i64().unwrap_or_default()),
-            |(_, entry)| entry,
-        )
-    });
-    units::editor(ui, number, entry, text::label(d)).then(|| match number.value(entry) {
+    let draft = |entry: &units::Entry| match number.value(entry) {
         Ok(v) => json!(v),
         Err(_) => json!(entry.draft(number.measure)),
-    })
+    };
+    // What is typed stays as typed for as long as it means the value the setting has.
+    if numbers.get(d.key).map(draft).as_ref() != Some(item.shown()) {
+        let entry = number_draft(item).map_or_else(
+            || number.entry(item.shown().as_i64().unwrap_or_default()),
+            |(_, entry)| entry,
+        );
+        numbers.insert(d.key, entry);
+    }
+    let entry = numbers.get_mut(d.key)?;
+    units::editor(ui, id, number, entry, text::label(d)).then(|| draft(entry))
 }
 
 pub(super) fn named(
@@ -202,6 +214,11 @@ pub(super) fn named(
 }
 
 impl Editing<'_> {
+    /// The text field of the setting, wherever on the page it stands.
+    fn id(&self) -> egui::Id {
+        egui::Id::unique(("setting", self.item.descriptor.key))
+    }
+
     /// The control on the row, then (to its left) what is unusual about the setting.
     fn controls_ui(&mut self, ui: &mut Ui) {
         let item = self.item;
@@ -227,7 +244,9 @@ impl Editing<'_> {
                     self.edit = Some(json!(v));
                 }
             }
-            ValueKind::Integer { .. } => self.edit = number_editor(ui, item, self.numbers),
+            ValueKind::Integer { .. } => {
+                self.edit = number_editor(ui, self.id(), item, self.numbers)
+            }
             ValueKind::Choice(options) => {
                 let current = shown.as_str().unwrap_or_default();
                 let r = egui::ComboBox::from_id_salt(d.key)
@@ -251,6 +270,7 @@ impl Editing<'_> {
                 let choose = 84.0;
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut path)
+                        .id(self.id())
                         .desired_width((ui.available_width() - choose).max(120.0)),
                 );
                 if named(r, egui::Role::TextInput, self.label).changed() {
@@ -384,28 +404,28 @@ impl Editing<'_> {
 
     /// A list typed as names between commas.
     fn list_editor(&mut self, ui: &mut Ui, hint: &str, width: f32, rows: usize) -> Option<Value> {
+        let id = self.id();
+        let key = self.item.descriptor.key;
         let shown = self.item.shown();
-        let buffer = self
-            .buffers
-            .entry(self.item.descriptor.key)
-            .or_insert_with(|| {
-                let names = shown.as_array().into_iter().flatten();
-                names
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            });
+        let draft = |typed: &String| {
+            let names = typed.split([',', '\n']).map(str::trim);
+            json!(names.filter(|s| !s.is_empty()).collect::<Vec<_>>())
+        };
+        // As for a number: typed text stays while it means the value the setting has.
+        if self.buffers.get(key).map(draft).as_ref() != Some(shown) {
+            let names = shown.as_array().into_iter().flatten();
+            let names: Vec<&str> = names.filter_map(Value::as_str).collect();
+            self.buffers.insert(key, names.join(", "));
+        }
+        let buffer = self.buffers.get_mut(key)?;
         let field = if rows > 1 {
             egui::TextEdit::multiline(buffer).desired_rows(rows)
         } else {
             egui::TextEdit::singleline(buffer)
         };
-        let r = ui.add(field.hint_text(hint).desired_width(width));
+        let r = ui.add(field.id(id).hint_text(hint).desired_width(width));
         let changed = named(r, egui::Role::TextInput, self.label).changed();
-        changed.then(|| {
-            let names = buffer.split([',', '\n']).map(str::trim);
-            json!(names.filter(|s| !s.is_empty()).collect::<Vec<_>>())
-        })
+        changed.then(|| draft(buffer))
     }
 
     /// The editors that need the width of the page.
@@ -417,6 +437,7 @@ impl Editing<'_> {
                 let mut text = shown.as_str().unwrap_or_default().to_owned();
                 let r = ui.add(
                     egui::TextEdit::multiline(&mut text)
+                        .id(self.id())
                         .desired_rows(4)
                         .desired_width(f32::INFINITY),
                 );
@@ -579,7 +600,7 @@ fn adoption_label(a: Adoption) -> &'static str {
     match a {
         Adoption::Immediate => "Right away",
         Adoption::NextSafeStep => "At each running agent's next safe step",
-        Adoption::NextAdmission => "For work that starts after you save",
+        Adoption::NextAdmission => "The next time DevWorks needs it, running work included",
         Adoption::NewClonesOnly => "For new clones only; existing repositories keep their paths",
     }
 }

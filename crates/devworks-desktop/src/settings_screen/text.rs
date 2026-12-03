@@ -271,7 +271,7 @@ const WORDS: &[Words] = &[
     number(
         "delivery.maxReviewFixCycles",
         "Review rounds",
-        "The most automated review rounds per pull request.",
+        "Lowers the limit of 5 for features and 3 for other pull requests.",
         Measure::Count("rounds"),
     ),
     number(

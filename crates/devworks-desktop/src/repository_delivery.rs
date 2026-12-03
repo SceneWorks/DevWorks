@@ -79,9 +79,6 @@ pub(crate) fn section(
         .filter(|i| i.descriptor.category == Category::Delivery)
         .map(|i| i.descriptor.key)
         .collect();
-    state
-        .numbers
-        .retain(|k, _| view.item(k).is_some_and(Item::is_dirty));
     for k in keys {
         let Some(item) = view.item(k) else { continue };
         let (label, line, editable, overridden, kind, shown) = (
@@ -116,7 +113,8 @@ pub(crate) fn section(
                 }
             }
             ValueKind::Integer { .. } => {
-                if let Some(typed) = rows::number_editor(ui, item, &mut state.numbers) {
+                let id = egui::Id::unique(("repository-setting", &key, k));
+                if let Some(typed) = rows::number_editor(ui, id, item, &mut state.numbers) {
                     next = typed;
                 }
             }

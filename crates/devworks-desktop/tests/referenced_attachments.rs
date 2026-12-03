@@ -6,7 +6,6 @@ mod common;
 use common::*;
 use devworks_core::protocol::DomainErrorCode;
 use devworks_core::protocol::provider::{TranscriptBody, UserContent};
-use devworks_core::settings::catalog::descriptor;
 use devworks_desktop::backend::Backend;
 use devworks_desktop::chat::{ATTACH_LABEL, AttachState, SEND_LABEL};
 use devworks_desktop::ops;
@@ -237,7 +236,7 @@ fn discard_all_resets_model_list_editors() {
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
     settle(&mut h);
     open_settings(&mut h, Page::Tiers);
-    let label = descriptor("routing.tierMax.members").unwrap().label;
+    let label = "Max";
     let before = h
         .get_by_role_and_label(Role::TextInput, label)
         .value()

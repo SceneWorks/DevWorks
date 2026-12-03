@@ -1502,7 +1502,7 @@ fn a_setting_shows_what_is_unusual_about_it_and_keeps_the_rest_behind_its_arrow(
     for fact in [
         "On · Default",
         "The workspace, a project or a repository",
-        "For work that starts after you save",
+        "The next time DevWorks needs it, running work included",
         "delivery.autoMerge",
     ] {
         assert!(has_text(&h, fact), "{fact}");
@@ -1611,6 +1611,47 @@ fn numbers_are_entered_in_readable_units_and_stored_exactly() {
     replace_text(&mut h, limit, " ");
     click(&mut h, Role::Button, "Save changes");
     assert_eq!(stored(quota), json!(0));
+}
+
+/// Types as a person does: one character a frame.
+fn type_slowly(
+    h: &mut egui_kittest::Harness<'_, devworks_desktop::shell::Shell>,
+    label: &str,
+    text: &str,
+) {
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    h.step();
+    h.key_press(Key::End);
+    for c in text.chars() {
+        h.step();
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.run_steps(3);
+    }
+}
+
+#[test]
+fn typing_keeps_the_keyboard_while_the_page_around_the_field_moves() {
+    let root = Root::new("typing");
+    let engine = start(&root);
+    // At the narrower widths a row moves its controls below its title as the state appears.
+    for width in [1440.0, 1060.0, 1020.0, 980.0, 760.0] {
+        let mut h = harness(shell(&engine, &root, Script::default()), width, 1000.0);
+        settle(&mut h);
+        open_settings(&mut h, Page::Limits);
+        type_slowly(&mut h, "Most subagents", "25");
+        assert_eq!(field(&h, "Most subagents"), "1025", "{width}");
+        open_settings(&mut h, Page::Tiers);
+        type_slowly(&mut h, "Max", ", b-1,");
+        assert_eq!(
+            field(&h, "Max"),
+            "fable-latest, astra-latest, b-1,",
+            "{width}"
+        );
+        open_settings(&mut h, Page::Repositories);
+        type_slowly(&mut h, "Clone new repositories into", "/x");
+        let path = field(&h, "Clone new repositories into");
+        assert!(path.ends_with("Repositories/x"), "{width}: {path}");
+    }
 }
 
 #[test]

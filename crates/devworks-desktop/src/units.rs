@@ -216,8 +216,8 @@ impl Entry {
 const FIELD: f32 = 100.0;
 const UNIT: f32 = 104.0;
 
-/// A number field with its unit. Returns whether the entry changed.
-pub fn editor(ui: &mut Ui, number: Number, entry: &mut Entry, label: &str) -> bool {
+/// A number field, `id`, with its unit. Returns whether the entry changed.
+pub fn editor(ui: &mut Ui, id: egui::Id, number: Number, entry: &mut Entry, label: &str) -> bool {
     let measure = number.measure;
     let mut changed = false;
     let unit_width = match measure {
@@ -229,6 +229,7 @@ pub fn editor(ui: &mut Ui, number: Number, entry: &mut Entry, label: &str) -> bo
         ui.set_min_width(size.x);
         let r = ui.add(
             egui::TextEdit::singleline(&mut entry.text)
+                .id(id)
                 .hint_text(number.zero.unwrap_or_default())
                 .align(egui::Align2::RIGHT_CENTER)
                 .desired_width(FIELD - 2.0 * ui.spacing().button_padding.x),
