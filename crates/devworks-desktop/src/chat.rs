@@ -1318,7 +1318,7 @@ fn hosted_activity(ui: &mut Ui, activity: &[serde_json::Value]) {
     }) {
         widgets::caption(
             ui,
-            "The reply finished before Antigravity applied the steering instruction.",
+            "Antigravity did not confirm the instruction. Check the reply before sending it again.",
         );
     }
     egui::CollapsingHeader::new("Project agent activity").show(ui, |ui| {
@@ -1587,8 +1587,9 @@ fn composer(
                                             && draft.text.len() <= devworks_engine::hosted_agent::MAX_STEERING_BYTES
                                             && draft.attachments.is_empty()
                                     }),
-                                egui::Button::new("Steer reply"),
+                                egui::Button::new("Send now"),
                             )
+                            .on_hover_text("Steers the running reply or sends a follow-up in this chat if it has finished.")
                             .on_disabled_hover_text(
                                 "Write a text instruction of up to 8 KiB to steer the active reply.",
                             )

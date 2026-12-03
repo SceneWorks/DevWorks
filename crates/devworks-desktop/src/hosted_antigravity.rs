@@ -869,8 +869,7 @@ impl ActiveTurn<'_> {
         } else {
             HostedAgentPurpose::Chat
         };
-        let mut steering_slot = if session.supports_turn_bound_steering()
-            && self.driver.context.assignment_id().is_none()
+        let mut steering_slot = if self.driver.context.assignment_id().is_none()
             && let (Some(project), Some(id)) = (
                 self.driver.context.project_id(),
                 self.driver.context.session_id(),
@@ -884,9 +883,10 @@ impl ActiveTurn<'_> {
         } else {
             None
         };
-        type Steering<'a> = Pin<Box<dyn Future<Output = Result<(), HostedTurnEnd>> + Send + 'a>>;
+        type Steering<'a> = Pin<Box<dyn Future<Output = Result<bool, HostedTurnEnd>> + Send + 'a>>;
         let mut steering: Option<Steering<'_>> = None;
-        let mut original_end = None;
+        let mut original_result = None;
+        let mut continuation_completed = false;
         let prompt = session.prompt(content);
         tokio::pin!(prompt);
         loop {
@@ -903,36 +903,21 @@ impl ActiveTurn<'_> {
                         return end;
                     }
                 }
-                result = &mut prompt, if original_end.is_none() => {
-                    let mut end = match result {
-                        Ok(result) => turn_end(result.stop, std::mem::take(&mut response), purpose, human_denied),
-                        Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => stopped(),
-                        Err(fault) => {
-                            if purpose == HostedAgentPurpose::Chat && quota_fault(&fault)
-                                && let Err(end) = self.driver.record(HostedEvent::RateLimit {
-                                    status: Some("quota_limited".into()), overage_status: None, overage: None,
-                                }).await
-                            {
-                                return end;
-                            }
-                            ambiguous(fault)
+                result = &mut prompt, if original_result.is_none() => {
+                    if let Some(message) = steering_slot.take().and_then(|slot| slot.finish()) {
+                        if let Err(end) = self.save_steering(message).await {
+                            return end;
                         }
-                    };
-                    if let Some(slot) = steering_slot.take()
-                        && slot.finish()
-                        && let Err(outcome) = self.steering_refused().await
-                    {
-                        end = outcome;
+                        if let Err(end) = self.steering_refused().await {
+                            return end;
+                        }
                     }
-                    if steering.is_none() || !matches!(end, HostedTurnEnd::Completed(_)) {
-                        return end;
-                    }
-                    // ACP may acknowledge a live steering prompt after completing the original
-                    // prompt. Keep its journal open until the in-flight steering settles.
-                    original_end = Some(end);
+                    // Google can apply the instruction to an active turn or answer it as a
+                    // follow-up. Keep collecting text and decisions until both RPCs settle.
+                    original_result = Some(result);
                 },
                 queued = async { steering_slot.as_mut().expect("steering slot").receive.recv().await },
-                    if steering_slot.is_some() && steering.is_none() && original_end.is_none() =>
+                    if steering_slot.is_some() && steering.is_none() =>
                 {
                     match queued {
                         Some(queued) => steering = Some(Box::pin(self.steer(session, queued))),
@@ -941,11 +926,9 @@ impl ActiveTurn<'_> {
                 }
                 result = async { steering.as_mut().expect("steering request").await }, if steering.is_some() => {
                     steering.take();
-                    if let Err(end) = result {
-                        return end;
-                    }
-                    if let Some(end) = original_end.take() {
-                        return end;
+                    match result {
+                        Ok(applied) => continuation_completed = original_result.is_some() && applied,
+                        Err(end) => return end,
                     }
                 }
                 _ = interval.tick(), if !pending.is_empty() => {
@@ -955,6 +938,39 @@ impl ActiveTurn<'_> {
                     }
                 }
             }
+            if steering.is_none()
+                && let Some(result) = original_result.take()
+            {
+                if self.driver.owner.stopped() {
+                    return stopped();
+                }
+                return match result {
+                    Ok(result) => {
+                        let stop = if continuation_completed && result.stop == TurnStop::Cancelled {
+                            TurnStop::EndTurn
+                        } else {
+                            result.stop
+                        };
+                        turn_end(stop, response, purpose, human_denied)
+                    }
+                    Err(fault) => {
+                        if purpose == HostedAgentPurpose::Chat
+                            && quota_fault(&fault)
+                            && let Err(end) = self
+                                .driver
+                                .record(HostedEvent::RateLimit {
+                                    status: Some("quota_limited".into()),
+                                    overage_status: None,
+                                    overage: None,
+                                })
+                                .await
+                        {
+                            return end;
+                        }
+                        ambiguous(fault)
+                    }
+                };
+            }
         }
     }
 
@@ -962,34 +978,37 @@ impl ActiveTurn<'_> {
         &self,
         session: &AntigravitySession,
         mut queued: QueuedSteering,
-    ) -> Result<(), HostedTurnEnd> {
+    ) -> Result<bool, HostedTurnEnd> {
         let message = queued.message.take().ok_or_else(unsettled)?;
+        let content = vec![json!({"type":"text","text":message.text()})];
+        self.save_steering(message).await?;
         if self.driver.owner.stopped() {
             return Err(stopped());
         }
-        match session
-            .steer(vec![json!({"type":"text","text":message.text()})])
-            .await
-        {
-            Ok(result) if result.stop == TurnStop::EndTurn => self
-                .driver
-                .turn
-                .events
-                .append_steering(message)
-                .await
-                .map_err(|_| {
-                    if self.driver.owner.stopped() {
-                        stopped()
-                    } else {
-                        unsettled()
-                    }
-                }),
+        match session.steer(content).await {
+            Ok(result) if result.stop == TurnStop::EndTurn => Ok(true),
             Ok(_) | Err(RuntimeFault::InvalidInput | RuntimeFault::CommandUnavailable) => {
-                self.steering_refused().await
+                self.steering_refused().await?;
+                Ok(false)
             }
             Err(RuntimeFault::StaleScope) if self.driver.owner.stopped() => Err(stopped()),
             Err(fault) => Err(ambiguous(fault)),
         }
+    }
+
+    async fn save_steering(&self, message: HostedSteering) -> Result<(), HostedTurnEnd> {
+        self.driver
+            .turn
+            .events
+            .append_steering(message)
+            .await
+            .map_err(|_| {
+                if self.driver.owner.stopped() {
+                    stopped()
+                } else {
+                    unsettled()
+                }
+            })
     }
 
     async fn steering_refused(&self) -> Result<(), HostedTurnEnd> {
@@ -1028,11 +1047,15 @@ impl ActiveTurn<'_> {
                 let tool_name = tool["name"].as_str().unwrap_or("unavailable");
                 let option = approved_option(&decision, &self.path);
                 let Some(option) = option.filter(|_| !self.driver.owner.stopped()) else {
-                    session.dismiss(decision.ticket).await.map_err(ambiguous)?;
+                    let outcome = match session.dismiss(decision.ticket).await {
+                        Ok(()) => HostedPermissionDecision::Denied,
+                        Err(RuntimeFault::DecisionWithdrawn) => HostedPermissionDecision::Cancelled,
+                        Err(fault) => return Err(ambiguous(fault)),
+                    };
                     record(HostedEvent::Permission {
                         id: *ordinal,
                         tool: tool_name.to_owned(),
-                        decision: HostedPermissionDecision::Denied,
+                        decision: outcome,
                     })
                     .await?;
                     return Ok(());
@@ -1121,14 +1144,13 @@ impl ActiveTurn<'_> {
                 return Err(stopped());
             }
             let request = &pending[&ticket];
-            human_denied |= state.as_deref() == Some("Rejected");
             let allowed = state.as_deref() == Some("Approved")
                 && approved_option(&request.decision, &self.path).as_deref()
                     == Some(&request.option);
             if self.driver.owner.stopped() {
                 return Err(stopped());
             }
-            if allowed {
+            let result = if allowed {
                 let proposal = request.request.proposal_id();
                 self.driver.owner.receipt.locked().replace(Receipt {
                     proposal: proposal.clone(),
@@ -1146,9 +1168,18 @@ impl ActiveTurn<'_> {
                     )
                     .await;
                 self.driver.owner.receipt.locked().take();
-                result.map_err(ambiguous)?;
+                result
             } else {
-                session.reject(ticket.clone()).await.map_err(ambiguous)?;
+                session.reject(ticket.clone()).await
+            };
+            if matches!(result, Err(RuntimeFault::DecisionWithdrawn)) {
+                self.withdraw(request).await?;
+                pending.remove(&ticket);
+                continue;
+            }
+            result.map_err(ambiguous)?;
+            human_denied |= state.as_deref() == Some("Rejected");
+            if !allowed {
                 self.write(
                     WriteOptions::settlement(),
                     request.request.clone(),

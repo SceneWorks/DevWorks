@@ -245,8 +245,8 @@ impl HostedTurnEvents {
 }
 
 impl HostedTurnEvents {
-    /// Attribute a steering message acknowledged by the live provider to the same
-    /// conversation. It is a normal user entry owned by the existing reply operation.
+    /// Save an authorized steering message before dispatch. It is a user entry
+    /// owned by the existing reply operation and creates no new delivery to replay.
     pub async fn append_steering(&self, steering: HostedSteering) -> Result<(), StorageError> {
         let owner = self.owner.clone();
         store::write(&self.store, WriteOptions::observed(), move |tx| {

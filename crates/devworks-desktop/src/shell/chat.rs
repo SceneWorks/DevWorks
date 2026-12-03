@@ -911,7 +911,7 @@ impl ChatCtl<'_, '_> {
         let received = client.control_epoch();
         client.network_task(
             slot.into(),
-            "Steering the active Antigravity reply",
+            "Sending an instruction to Antigravity",
             move |backend| {
                 backend
                     .steer_hosted_chat(&steer, &text, received)
@@ -2632,7 +2632,7 @@ impl ChatCtl<'_, '_> {
                             draft.text.clear();
                         }
                         if self.chat.selected.as_deref() == Some(&id) {
-                            self.announce("Steering instruction submitted to the active reply.");
+                            self.announce("Instruction submitted to this Antigravity chat.");
                             self.load_transcript(&id);
                         }
                     }

@@ -80,10 +80,10 @@ pub(super) struct ActiveSteering {
     pub(super) receive: mpsc::Receiver<QueuedSteering>,
 }
 impl ActiveSteering {
-    pub(super) fn finish(mut self) -> bool {
+    pub(super) fn finish(mut self) -> Option<HostedSteering> {
         self.revoke();
         self.receive.close();
-        self.receive.try_recv().is_ok()
+        self.receive.try_recv().ok()?.message.take()
     }
 
     fn revoke(&self) {
@@ -299,7 +299,7 @@ mod tests {
             .unwrap();
         assert!(custody.can_steer(&project, &chat, &next));
         assert!(!custody.can_steer(&project, &chat, &turn));
-        assert!(!current.finish());
+        assert!(current.finish().is_none());
         assert!(!custody.can_steer(&project, &chat, &next));
     }
 }

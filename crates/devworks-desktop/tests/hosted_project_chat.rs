@@ -659,7 +659,7 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
     });
     send(&mut h, "Check this attachment");
     wait_for(&mut h, "steering the same active reply", |h| {
-        has_text(h, "Steer reply")
+        has_text(h, "Send now")
             && !h
                 .get_by_role_and_label(Role::TextInput, HOSTED_COMPOSER_LABEL)
                 .accesskit_node()
@@ -671,7 +671,7 @@ fn project_chat_keeps_antigravity_model_thinking_scope_and_verified_attachment()
     h.get_by_role_and_label(Role::TextInput, HOSTED_COMPOSER_LABEL)
         .type_text("Follow the original scope");
     h.step();
-    h.get_by_role_and_label(Role::Button, "Steer reply")
+    h.get_by_role_and_label(Role::Button, "Send now")
         .click_accesskit();
     wait_for(
         &mut h,
