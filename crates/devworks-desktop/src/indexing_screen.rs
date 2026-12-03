@@ -57,6 +57,9 @@ pub struct IndexingScreen {
     /// The project the runs were read for (`None`: every project).
     pub runs_project: Option<Option<String>>,
     pub sources: Option<Edit<SourcesForm>>,
+    /// What became of the last save of the sources: saved, refused (`false`) or not confirmed
+    /// (`true`). Settings tells it when it sent them.
+    pub sources_outcome: Option<Result<(), bool>>,
     /// The sources were read in this run (an edit can be older).
     pub sources_read: bool,
     /// Why the sources could not be read.
@@ -386,7 +389,7 @@ pub fn sources_rows(
     actions: &mut Vec<IndexAction>,
 ) {
     let edit = indexing.sources.as_ref();
-    let problem = edit.and_then(|e| e.problem.clone());
+    let problem = edit.and_then(|e| e.problem().map(str::to_owned));
     let alert = match (&indexing.sources_error, &problem) {
         (Some(e), _) => Some((e.clone(), Tone::Bad)),
         (None, Some(p)) => Some((p.clone(), Tone::Attention)),

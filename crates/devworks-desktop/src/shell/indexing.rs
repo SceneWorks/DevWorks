@@ -1,8 +1,8 @@
 //! Repository indexing requests and replies: index status, runs, the section's sources and
 //! discovery. Every change is the same `indexing.*` command an agent submits.
 use crate::backend::{Reply, TaskOutput, Unresolved};
-use crate::connections_screen::{UNCONFIRMED, is_conflict};
-use crate::edit::Edit;
+use crate::connections_screen::is_conflict;
+use crate::edit::{Edit, UNCONFIRMED};
 use crate::indexing_ops::IndexingSlot;
 pub use crate::indexing_screen::{
     IndexAction, IndexingScreen, LARGEST_FILE, SourcesForm, StatusState, index_block,
@@ -48,7 +48,6 @@ impl Screen for IndexingScreen {
             && let Some(edit) = &mut self.sources
         {
             edit.in_flight();
-            edit.problem = Some(UNCONFIRMED.into());
         }
     }
     fn context(&self, _route: Route, mem: &RouteMemory) -> ScreenContext {
@@ -186,7 +185,7 @@ impl IndexingCtl<'_, '_> {
         self.indexing
             .sources
             .as_ref()
-            .and_then(|e| e.revision().parse().ok())
+            .and_then(|e| e.stored_revision().parse().ok())
             .unwrap_or(1)
     }
 
@@ -198,6 +197,8 @@ impl IndexingCtl<'_, '_> {
         if !edit.is_dirty() || edit.is_pending() {
             return;
         }
+        // Held back unless it is sent below.
+        self.indexing.sources_outcome = Some(Err(false));
         let largest = match LARGEST_FILE.value(&edit.draft.largest) {
             Ok(largest) => largest,
             Err(why) => return edit.invalid(format!("Largest file: {why}")),
@@ -222,7 +223,9 @@ impl IndexingCtl<'_, '_> {
                 )
             },
         );
-        if !sent && let Some(edit) = &mut self.indexing.sources {
+        if sent {
+            self.indexing.sources_outcome = None;
+        } else if let Some(edit) = &mut self.indexing.sources {
             edit.refused("DevWorks is offline or closing.".into(), false);
         }
     }
@@ -332,15 +335,26 @@ impl IndexingCtl<'_, '_> {
                     Err(Failure::Unknown) => (Tone::Attention, UNCONFIRMED.to_owned()),
                     Err(_) => (Tone::Bad, "Indexing sources were not saved.".to_owned()),
                 };
+                ix.sources_outcome = Some(match &outcome {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(matches!(e, Failure::Unknown)),
+                });
                 if let Some(edit) = &mut ix.sources {
                     match outcome {
                         Ok(m) => edit.saved(Some(m.revision.get().to_string())),
-                        Err(Failure::Unknown) => edit.problem = Some(UNCONFIRMED.into()),
+                        Err(Failure::Unknown) => edit.unconfirmed(),
                         Err(e) => edit.refused(e.describe(), is_conflict(&e)),
                     }
                 }
                 ix.message = Some(said);
                 self.load_index_sources();
+            }
+            // The worker failed: the client still holds the exact command.
+            (IndexingSlot::IndexSourcesSave, Reply::Task(_)) => {
+                ix.sources_outcome = Some(Err(true));
+                if let Some(edit) = &mut ix.sources {
+                    edit.unconfirmed();
+                }
             }
             (IndexingSlot::IndexDiscover, Reply::Query(q)) => {
                 ix.discovered = Some(match ops::discover_result(q) {

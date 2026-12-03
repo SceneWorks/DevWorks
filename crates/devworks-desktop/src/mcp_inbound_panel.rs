@@ -1,7 +1,7 @@
 //! Native settings for external clients connecting to DevWorks.
 
 use crate::backend::Backend;
-use crate::connections_screen::{UNCONFIRMED, edit_chip, is_conflict};
+use crate::connections_screen::{edit_chip, is_conflict};
 use crate::edit::{Edit, Fields, pick};
 use crate::frame::{self, Negotiate};
 use crate::ops;
@@ -76,7 +76,7 @@ impl Fields for Listener {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct GrantDraft {
     id: Id,
     revision: Revision,
@@ -166,14 +166,24 @@ impl Panel {
             none => *none = Some(Edit::new(stored, revision)),
         }
         self.status = Some(status);
-        self.clients = clients;
+        let before = std::mem::replace(&mut self.clients, clients);
         self.stdio_paths = stdio_paths;
-        if let Some(draft) = &self.client {
-            self.client = self
-                .clients
-                .iter()
-                .find(|c| c.client_id == draft.id)
-                .map(GrantDraft::from);
+        if let Some(draft) = self.client.take() {
+            let record = |all: &[McpClientAccess]| {
+                all.iter()
+                    .find(|c| c.client_id == draft.id)
+                    .map(GrantDraft::from)
+            };
+            // Only an untouched form, or one that is now saved, follows what is stored.
+            let shows = |r: &GrantDraft| {
+                let mut r = r.clone();
+                r.revision = draft.revision.clone();
+                r == draft
+            };
+            let stored = record(&self.clients);
+            let follows =
+                stored.as_ref().is_none_or(&shows) || record(&before).as_ref().is_none_or(&shows);
+            self.client = if follows { stored } else { Some(draft) };
         }
     }
 
@@ -218,7 +228,7 @@ impl Panel {
         };
         match outcome {
             Ok(()) => edit.saved(None),
-            Err(ops::Failure::Unknown) => edit.problem = Some(UNCONFIRMED.into()),
+            Err(ops::Failure::Unknown) => edit.unconfirmed(),
             Err(e) => edit.refused(e.describe(), is_conflict(e)),
         }
     }
@@ -268,7 +278,7 @@ impl Panel {
         let Some(edit) = &mut self.listener else {
             return;
         };
-        let problem = edit.problem.clone();
+        let problem = edit.problem().map(str::to_owned);
         let diagnostic = status.diagnostic.as_ref().map(|d| d.0.as_str());
         let name = "Allow incoming connections";
         widgets::Row {

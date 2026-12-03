@@ -353,3 +353,60 @@ fn typing_in_a_model_keeps_the_keyboard_when_the_bar_appears() {
     assert_eq!(field(&h, &tokens), format!("{}123", context(&first)));
     assert!(has_text(&h, "1 unsaved change on"));
 }
+
+#[test]
+fn settings_whose_save_is_not_confirmed_are_not_discarded() {
+    let root = Root::new("save-open-settings");
+    let engine = start(&root);
+    let real = engine.backend();
+    let lossy = LoseAcks::losing_requests(real.clone(), "settings.save_revision", 4);
+    let mut h = open(lossy, &root);
+    open_settings(&mut h, Page::Delivery);
+    click(&mut h, Role::CheckBox, "Auto-merge");
+    save(&mut h);
+    let open_outcome = "Not yet confirmed whether the settings were saved";
+    assert!(has_text(&h, open_outcome));
+    // Another page has an edit to drop: the open save stays, with what it says.
+    open_settings(&mut h, Page::Mcp);
+    assert!(has_text(&h, open_outcome));
+    click(&mut h, Role::CheckBox, "Local stdio bridge");
+    assert!(has_text(&h, "2 unsaved changes on"));
+    click(&mut h, Role::Button, "Discard all");
+    assert!(has_text(&h, "1 unsaved change on") && has_text(&h, open_outcome));
+    assert_eq!(setting(&*real, "delivery.autoMerge"), json!(true));
+    click(&mut h, Role::Button, "Confirm outcomes");
+    assert!(!has_text(&h, "unsaved change"));
+    assert_eq!(setting(&*real, "delivery.autoMerge"), json!(false));
+}
+
+#[test]
+fn an_unconfirmed_model_does_not_keep_the_others_from_following_the_store() {
+    let root = Root::new("save-open-model");
+    let engine = runtime(&root);
+    let real = engine.backend();
+    let all = models(&*real);
+    let [first, second, ..] = all.as_slice() else {
+        panic!("two models");
+    };
+    let lossy = LoseAcks::over(real.clone(), "router.configure", 4);
+    let mut h = open(lossy, &root);
+    edit_models(&mut h);
+    let tokens = |m: &RouteCatalogModel| format!("{} context tokens", m.display_name.0);
+    for m in [first, second] {
+        let name = format!("Details of {}", m.display_name.0);
+        click(&mut h, Role::Button, &name);
+    }
+    replace(&mut h, &tokens(first), "111000");
+    save(&mut h);
+    assert!(has_text(&h, "Not confirmed"));
+    replace(&mut h, &tokens(second), "222000");
+    // Saved from a page that does not read the models again by itself.
+    open_settings(&mut h, Page::General);
+    configure(&*real, second, |m| m["contextTokens"] = json!("9000"));
+    save(&mut h);
+    if context(&model(&*real, second.id.as_str())) == "9000" {
+        save(&mut h);
+    }
+    assert_eq!(context(&model(&*real, second.id.as_str())), "222000");
+    assert!(has_text(&h, "1 unsaved change on"));
+}

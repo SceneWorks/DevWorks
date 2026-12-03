@@ -60,12 +60,7 @@ impl Screen for ProjectsScreen {
             _ => {
                 ctl.load_projects();
                 ctl.load_repositories();
-                if ctl
-                    .cx
-                    .projects
-                    .indexing
-                    .is_some_and(|i| i.sources.is_none())
-                {
+                if ctl.cx.projects.indexing.is_some_and(|i| !i.sources_read) {
                     ctl.index(IndexAction::LoadSources);
                 }
             }

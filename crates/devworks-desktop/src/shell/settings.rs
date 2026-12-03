@@ -5,7 +5,6 @@
 //! skills, and the repository indexing sources, are drawn inside it by their own screens.
 use super::CONNECTION_POLL;
 use crate::backend::{Reply, TaskOutput, Unresolved, is_unknown};
-use crate::connections_screen::UNCONFIRMED;
 use crate::indexing_screen::{self as indexing, IndexAction};
 use crate::mcp_panel::McpAction;
 use crate::memory::RouteMemory;
@@ -84,11 +83,13 @@ impl Screen for SettingsScreen {
             .and_then(|i| i.sources.as_ref())
             .map_or(Part::Saved, Part::of);
         // What became of the sources this bar sent (their own screen applies the reply).
-        if self.sources_sent && sources != Part::Running {
-            let open = sources == Part::Unconfirmed;
-            self.sources_sent = open;
-            let saved = sources == Part::Saved;
-            self.part_saved("Indexing sources", if saved { Ok(()) } else { Err(open) });
+        if self.sources_sent
+            && let Some(outcome) = indexing_screen
+                .as_mut()
+                .and_then(|i| i.sources_outcome.take())
+        {
+            self.sources_sent = outcome == Err(true);
+            self.part_saved("Indexing sources", outcome);
         }
         {
             let mut host = |ui: &mut Ui, section: HostSection| match section {
@@ -187,7 +188,6 @@ impl Screen for SettingsScreen {
             SettingsSlot::IncomingMcpListener => {
                 if let Some(edit) = &mut self.incoming_mcp.listener {
                     edit.in_flight();
-                    edit.problem = Some(UNCONFIRMED.into());
                 }
             }
             SettingsSlot::SettingsSave => {
@@ -388,6 +388,7 @@ impl SettingsCtl<'_, '_> {
             return;
         };
         self.settings.saving = true;
+        self.settings.message = None;
         self.settings.submitted = self.settings.drafts();
         if let Some(c) = self.client.as_deref_mut() {
             c.command(
@@ -472,7 +473,7 @@ impl SettingsCtl<'_, '_> {
                     }
                 }
                 SettingsAction::Save => {
-                    self.settings.save_started();
+                    self.settings.forget_successes();
                     self.save_settings();
                     self.save_models();
                     self.save_listener();
@@ -1394,6 +1395,12 @@ impl SettingsCtl<'_, '_> {
                 self.settings.part_saved(LISTENER, outcome);
                 self.load_incoming_mcp();
             }
+            // The worker failed: the client still holds the exact command.
+            (SettingsSlot::IncomingMcpListener, Reply::Task(_)) => {
+                let panel = &mut self.settings.incoming_mcp;
+                panel.listener_saved(Err(&Failure::Unknown));
+                self.settings.part_saved(LISTENER, Err(true));
+            }
             (SettingsSlot::IncomingMcpCredential, Reply::Task(result)) => {
                 let panel = &mut self.settings.incoming_mcp;
                 panel.busy = false;
@@ -1578,13 +1585,21 @@ impl SettingsCtl<'_, '_> {
                     .unwrap_or_else(|| "Configuring provider".into());
                 // Preparation has no router effects. The client owns the exact frame before
                 // admission, including when a close has already stopped new requests.
-                if let Some(client) = self.client.as_deref_mut() {
-                    client.command(
-                        SettingsSlot::Configure(n).into(),
-                        &label,
-                        "router.configure",
-                        frame,
-                    );
+                let slot = crate::backend::Slot::from(SettingsSlot::Configure(n));
+                let kept = self.client.as_deref_mut().is_some_and(|client| {
+                    client.command(slot.clone(), &label, "router.configure", frame)
+                        || client.unconfirmed().iter().any(|u| u.slot == slot)
+                });
+                if !kept {
+                    let why = "DevWorks could not send this change. Try again.";
+                    let p = &mut self.settings.connections;
+                    p.busy.retain(|(k, _)| *k != n);
+                    p.edit_finished(n, false, false);
+                    let failure = Failure::Other(why.into());
+                    match p.model_saved(n, Err(&failure)) {
+                        Some(name) => self.settings.part_saved(&name, Err(false)),
+                        None => p.message = Some((Tone::Bad, format!("{label}: {why}"))),
+                    }
                 }
             }
             (SettingsSlot::Configure(n), Reply::Command(outcome)) => {
@@ -1602,7 +1617,7 @@ impl SettingsCtl<'_, '_> {
                 }
                 p.edit_finished(n, result.is_ok(), unknown);
                 if let Some(name) = p.model_saved(n, result.as_ref().map(|_| ())) {
-                    let more = p.saving_models() && !unknown;
+                    let more = p.saving_models();
                     let outcome = result.map(|_| ()).map_err(|_| unknown);
                     self.settings.part_saved(&name, outcome);
                     // One read follows the last of the models saved together.
@@ -1648,7 +1663,11 @@ impl SettingsCtl<'_, '_> {
                     if !unconfirmed {
                         p.busy.retain(|(k, _)| *k != n);
                     }
+                    let more = p.saving_models();
                     self.settings.part_saved(&name, Err(unconfirmed));
+                    if !more {
+                        self.load_connections();
+                    }
                     return None;
                 }
                 let label = p

@@ -19,6 +19,10 @@ pub fn pick<T: Clone + PartialEq>(draft: &T, base: &T, stored: &T) -> T {
 pub const CHANGED: &str = "This changed elsewhere while you edited it. What you did not edit now shows the stored value; \
      save again to keep your change.";
 
+/// What a part says while the outcome of its save is open.
+pub const UNCONFIRMED: &str =
+    "Not yet confirmed whether this was saved. Use Confirm outcomes to check again.";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "T: Serialize", deserialize = "T: Deserialize<'de>"))]
 pub struct Edit<T> {
@@ -31,7 +35,7 @@ pub struct Edit<T> {
     submitted: Option<T>,
     /// Why the last save did not save it.
     #[serde(default)]
-    pub problem: Option<String>,
+    problem: Option<String>,
     /// The store refused the revision: the next read shows what changed.
     #[serde(default)]
     refused: bool,
@@ -60,14 +64,33 @@ impl<T: Fields> Edit<T> {
     /// [`Edit::in_flight`]; without one, nothing was sent.
     pub fn restored(mut self) -> Self {
         self.sent = self.submitted.take();
+        if self.sent.is_some() {
+            // What it said was about that command.
+            self.problem = None;
+        }
         self
     }
     /// The command an earlier run sent for this edit is still open.
     pub fn in_flight(&mut self) {
         self.submitted = Some(self.sent.take().unwrap_or_else(|| self.draft.clone()));
+        self.unconfirmed();
+    }
+    /// The outcome of the save is not known: the original command is still to be confirmed.
+    pub fn unconfirmed(&mut self) {
+        if self.is_pending() {
+            self.problem = Some(UNCONFIRMED.to_owned());
+        }
+    }
+    /// Why it is not saved, while there is something to save.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref().filter(|_| self.is_unsaved())
     }
     pub fn revision(&self) -> &str {
         &self.revision
+    }
+    /// The revision stored now, as far as it was read. It can be newer than the edit's.
+    pub fn stored_revision(&self) -> &str {
+        self.latest.as_ref().map_or(&self.revision, |(_, r)| r)
     }
     pub fn is_dirty(&self) -> bool {
         self.draft != self.base
@@ -92,6 +115,7 @@ impl<T: Fields> Edit<T> {
             self.base = stored;
             self.revision = revision;
             self.refused = false;
+            self.problem = None;
         } else if self.refused {
             self.rebase(stored, revision);
         } else if stored == self.base {
@@ -155,6 +179,13 @@ impl<T: Fields> Edit<T> {
         self.problem = Some(why);
     }
 
+    /// One of these reasons no longer holds.
+    pub fn settled(&mut self, reasons: &[&str]) {
+        if self.problem().is_some_and(|p| reasons.contains(&p)) {
+            self.problem = None;
+        }
+    }
+
     /// Back to the stored values, unless the outcome of a save is open.
     pub fn discard(&mut self) {
         if self.is_pending() {
@@ -208,12 +239,12 @@ mod tests {
         e.read(Pair(1, 9), "3".into());
         assert_eq!((e.draft.clone(), e.revision()), (Pair(5, 1), "2"));
         assert!(e.submit().is_none());
-        assert_eq!(e.problem.as_deref(), Some(CHANGED));
+        assert_eq!(e.problem(), Some(CHANGED));
         assert_eq!((e.draft.clone(), e.revision()), (Pair(5, 9), "3"));
         // Repeated, it changes only the field the person edited.
         assert_eq!(e.submit(), Some(&Pair(5, 9)));
         e.saved(Some("4".into()));
-        assert!(!e.is_unsaved() && e.problem.is_none());
+        assert!(!e.is_unsaved() && e.problem().is_none());
         assert_eq!(e.revision(), "4");
     }
 
@@ -222,16 +253,16 @@ mod tests {
         let mut e = edit(Pair(5, 1));
         assert!(e.submit().is_some());
         e.refused("The revision changed.".into(), true);
-        assert_eq!(e.problem.as_deref(), Some("The revision changed."));
+        assert_eq!(e.problem(), Some("The revision changed."));
         e.read(Pair(7, 8), "2".into());
-        assert_eq!(e.problem.as_deref(), Some(CHANGED));
+        assert_eq!(e.problem(), Some(CHANGED));
         assert_eq!((e.draft.clone(), e.revision()), (Pair(5, 8), "2"));
         // The stored value is now what the person wanted: nothing is left to save.
         let mut e = edit(Pair(5, 1));
         e.submit();
         e.refused("The revision changed.".into(), true);
         e.read(Pair(5, 1), "2".into());
-        assert!(!e.is_unsaved() && e.problem.is_none());
+        assert!(!e.is_unsaved() && e.problem().is_none());
     }
 
     #[test]
@@ -250,6 +281,7 @@ mod tests {
     fn an_open_outcome_is_neither_discarded_nor_sent_again_and_survives_a_restart() {
         let mut e = edit(Pair(5, 1));
         e.submit();
+        e.unconfirmed();
         e.discard();
         assert_eq!(e.draft, Pair(5, 1));
         let saved = serde_json::to_value(&e).unwrap();
@@ -258,7 +290,8 @@ mod tests {
                 .unwrap()
                 .restored()
         };
-        // Without an open command it was never sent.
+        // Without an open command it was never sent, and there is nothing to confirm.
+        assert_eq!(restored().problem(), None);
         assert!(restored().submit().is_some());
         let mut e = restored();
         e.in_flight();
@@ -266,8 +299,27 @@ mod tests {
         e.refused("No.".into(), false);
         assert!(e.is_dirty());
         e.discard();
-        assert!(!e.is_unsaved() && e.problem.is_none());
+        assert!(!e.is_unsaved() && e.problem().is_none());
         assert_eq!(e.draft, Pair(1, 1));
+    }
+
+    #[test]
+    fn an_edit_taken_back_says_nothing_any_more() {
+        let mut e = edit(Pair(5, 1));
+        e.invalid("Not a number.".into());
+        assert_eq!(e.problem(), Some("Not a number."));
+        e.draft = Pair(1, 1);
+        assert_eq!(e.problem(), None);
+        e.read(Pair(1, 1), "1".into());
+        e.draft = Pair(6, 1);
+        assert_eq!(e.problem(), None);
+    }
+
+    #[test]
+    fn an_edit_knows_the_stored_revision_it_has_not_taken() {
+        let mut e = edit(Pair(5, 1));
+        e.read(Pair(1, 9), "3".into());
+        assert_eq!((e.revision(), e.stored_revision()), ("1", "3"));
     }
 
     #[test]

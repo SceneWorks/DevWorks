@@ -110,7 +110,7 @@ pub enum Part {
 impl Part {
     pub fn of<T: crate::edit::Fields>(edit: &crate::edit::Edit<T>) -> Self {
         match (edit.is_pending(), edit.is_dirty()) {
-            (true, _) if edit.problem.is_some() => Self::Unconfirmed,
+            (true, _) if edit.problem().is_some() => Self::Unconfirmed,
             (true, _) => Self::Running,
             (false, true) => Self::Unsaved,
             (false, false) => Self::Saved,
@@ -169,8 +169,7 @@ impl SettingsScreen {
     /// Shows `page`, leaving a search.
     pub fn show(&mut self, page: Page) {
         if self.page != page {
-            self.message = None;
-            self.parts.clear();
+            self.forget_successes();
         }
         self.page = page;
         self.set_query(String::new());
@@ -865,25 +864,30 @@ impl SettingsScreen {
 
     /// Clears every edit the bar counts, except one whose outcome is open.
     pub fn discard_all(&mut self) {
-        if let Some(view) = &mut self.view {
-            view.discard_all();
+        // Settings whose save is running, or not confirmed, stay what they are.
+        if !self.saving {
+            if let Some(view) = &mut self.view {
+                view.discard_all();
+            }
+            // Editor text (model lists) shows drafts too: drop it with them.
+            self.buffers.clear();
+            self.numbers.clear();
+            self.secret_inputs.clear();
+            self.message = None;
         }
-        // Editor text (model lists) shows drafts too: drop it with them.
-        self.buffers.clear();
-        self.numbers.clear();
-        self.secret_inputs.clear();
         self.connections.discard_models();
         if let Some(edit) = &mut self.incoming_mcp.listener {
             edit.discard();
         }
-        self.message = None;
         self.parts.clear();
     }
 
-    /// Another save starts: what the last one told is no longer current.
-    pub(crate) fn save_started(&mut self) {
-        self.message = None;
-        self.parts.clear();
+    /// Drops what the last save told about what it saved. Why something is not saved stays until
+    /// that is sent again or discarded.
+    pub(crate) fn forget_successes(&mut self) {
+        let done = |tone: &Tone| matches!(tone, Tone::Good | Tone::Neutral);
+        self.message.take_if(|(tone, _)| done(tone));
+        self.parts.retain(|_, (tone, _)| !done(tone));
     }
     /// What became of one part of the save, besides the settings themselves.
     pub(crate) fn part_saved(&mut self, name: &str, outcome: Result<(), bool>) {

@@ -117,20 +117,20 @@ struct PendingEdit {
 
 /// What is unusual about an edited part, on its row.
 pub fn edit_chip<T: Fields>(ui: &mut Ui, edit: &edit::Edit<T>) {
-    if edit.is_pending() && edit.problem.is_some() {
+    if edit.is_pending() && edit.problem().is_some() {
         chip(ui, "Not confirmed", Tone::Attention);
     } else if edit.is_pending() {
         chip(ui, "Saving", Tone::Accent);
-    } else if edit.problem.is_some() {
+    } else if edit.problem().is_some() {
         chip(ui, "Not saved", Tone::Bad);
     } else if edit.is_dirty() {
         chip(ui, "Unsaved", Tone::Accent);
     }
 }
 
-/// What a part says while the outcome of its save is open.
-pub const UNCONFIRMED: &str =
-    "Not yet confirmed whether this was saved. Use Confirm outcomes to check again.";
+/// Why a model's change was held back; the catalog can settle it.
+const NOT_READ: &str = "The models are still being read. Save again in a moment.";
+const NOT_LISTED: &str = "This model is no longer in the catalog.";
 /// Whether the store refused the revision a save named.
 pub fn is_conflict(e: &crate::ops::Failure) -> bool {
     matches!(e, crate::ops::Failure::Refused(f)
@@ -371,6 +371,8 @@ pub struct ConnectionsPanel {
     models: BTreeMap<String, edit::Edit<ModelEdit>>,
     /// The model each running save is for, by its sequence number.
     model_saves: BTreeMap<u64, String>,
+    /// The same for saves whose outcome is still to be confirmed.
+    open_saves: BTreeMap<u64, String>,
     /// Connections and models whose details the user showed or hid, and whether the row needed
     /// the user then: a need that appears later opens it again.
     rows: BTreeMap<String, (bool, bool)>,
@@ -676,7 +678,10 @@ impl ConnectionsPanel {
         for m in models {
             let (stored, revision) = (ModelEdit::stored(m), m.revision.as_str().to_owned());
             match self.models.get_mut(m.id.as_str()) {
-                Some(edit) => edit.read(stored, revision),
+                Some(edit) => {
+                    edit.read(stored, revision);
+                    edit.settled(&[NOT_READ, NOT_LISTED]);
+                }
                 None => {
                     let edit = edit::Edit::new(stored, revision);
                     self.models.insert(m.id.as_str().to_owned(), edit);
@@ -716,7 +721,12 @@ impl ConnectionsPanel {
                 continue;
             }
             let Some(m) = self.catalog.items.iter().find(|m| m.id.as_str() == id) else {
-                edit.invalid("This model is no longer in the catalog.".into());
+                let why = if self.catalog.loaded {
+                    NOT_LISTED
+                } else {
+                    NOT_READ
+                };
+                edit.invalid(why.into());
                 held.push(id.clone());
                 continue;
             };
@@ -747,22 +757,21 @@ impl ConnectionsPanel {
         outcome: Result<(), &crate::ops::Failure>,
     ) -> Option<String> {
         use crate::ops::Failure;
-        let id = self.model_saves.get(&sequence)?.clone();
+        let running = self.model_saves.remove(&sequence);
+        let id = running.or_else(|| self.open_saves.remove(&sequence))?;
         let edit = self.models.get_mut(&id);
         match outcome {
             Err(Failure::Unknown) => {
                 if let Some(edit) = edit {
-                    edit.problem = Some(UNCONFIRMED.into());
+                    edit.unconfirmed();
                 }
+                self.open_saves.insert(sequence, id.clone());
             }
-            outcome => {
-                self.model_saves.remove(&sequence);
-                match (edit, outcome) {
-                    (Some(edit), Ok(())) => edit.saved(None),
-                    (Some(edit), Err(e)) => edit.refused(e.describe(), is_conflict(e)),
-                    (None, _) => {}
-                }
-            }
+            outcome => match (edit, outcome) {
+                (Some(edit), Ok(())) => edit.saved(None),
+                (Some(edit), Err(e)) => edit.refused(e.describe(), is_conflict(e)),
+                (None, _) => {}
+            },
         }
         let m = self.catalog.items.iter().find(|m| m.id.as_str() == id);
         Some(m.map_or(id, |m| m.display_name.0.clone()))
@@ -773,8 +782,7 @@ impl ConnectionsPanel {
             && let Some(edit) = self.models.get_mut(model.id.as_str())
         {
             edit.in_flight();
-            edit.problem = Some(UNCONFIRMED.into());
-            self.model_saves.insert(sequence, model.id.as_str().into());
+            self.open_saves.insert(sequence, model.id.as_str().into());
         }
     }
 
@@ -2133,7 +2141,7 @@ impl ConnectionsPanel {
         let Some(mut edit) = self.models.get(&key).cloned() else {
             return;
         };
-        let problem = edit.problem.clone();
+        let problem = edit.problem().map(str::to_owned);
         let mut discard = false;
         widgets::Row {
             title: &name,
