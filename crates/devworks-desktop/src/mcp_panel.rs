@@ -419,20 +419,71 @@ impl McpPanel {
             .unwrap_or_default();
     }
 
-    /// Shows a server of `project` (`None`: the workspace) with its details. An open edit of
-    /// another server stays.
+    /// Shows a server of `project` (`None`: the workspace) with its details, unless that would
+    /// drop an unsaved change.
     pub fn show(&mut self, project: Option<ProjectId>, id: &Id, actions: &mut Vec<McpAction>) {
-        if self.editing || self.adding {
+        if self.project == project && self.selected.as_ref() == Some(id) {
             return;
         }
-        if self.project != project {
+        if self.has_changes() {
+            self.message = Some(
+                "Save or discard the open change here first. Then the server you looked for can \
+                 be shown."
+                    .into(),
+            );
+            return;
+        }
+        self.adding = false;
+        let moved = self.project != project;
+        if moved {
             self.project = project;
             self.change_scope(actions);
         }
         let server = self.servers.items.iter().find(|s| &s.id == id).cloned();
+        if server.is_none() && !moved && !self.servers.loading() {
+            actions.push(McpAction::Reload);
+        }
         self.select(server.as_ref(), actions);
         // A list that is still to be read keeps the selection once it has the server.
         self.selected = Some(id.clone());
+    }
+
+    /// Whether the form or the ticked tools hold something that is not saved.
+    fn has_changes(&self) -> bool {
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.servers.items.iter().find(|s| &s.id == id));
+        if self.adding {
+            return [
+                &self.name,
+                &self.endpoint,
+                &self.credential_ref,
+                &self.credential,
+                &self.process_spec,
+            ]
+            .iter()
+            .any(|text| !text.is_empty());
+        }
+        selected.is_some_and(|server| {
+            self.selection_changed(server) || (self.editing && self.form_changed(server))
+        })
+    }
+
+    fn form_changed(&self, server: &McpServer) -> bool {
+        let mut saved = McpPanel::default();
+        saved.fill_form(server);
+        let transport = if saved.stdio {
+            self.process_spec == saved.process_spec
+        } else {
+            self.endpoint == saved.endpoint && self.credential_ref == saved.credential_ref
+        };
+        // The form is filled when it is next drawn.
+        self.form_from.is_none()
+            && (self.name != saved.name
+                || self.stdio != saved.stdio
+                || !self.credential.is_empty()
+                || !transport)
     }
 
     /// Leaves the selected server, or takes another: nothing of the last one stays in view.
@@ -544,6 +595,7 @@ impl McpPanel {
             (None, None) => None,
         };
         widgets::Row {
+            id: server.id.as_str(),
             title: &server.name.0,
             caption: &format!("{transport} · {}", self.scope_name()),
             divided,

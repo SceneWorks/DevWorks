@@ -13,6 +13,7 @@ pub(super) enum Found {
 }
 
 /// Something that is opened on its page.
+#[derive(Clone)]
 pub(super) struct Thing {
     title: String,
     caption: String,
@@ -22,8 +23,10 @@ pub(super) struct Thing {
 /// What to show once its page is open.
 #[derive(Clone)]
 enum Target {
-    /// A row of the page, by its title.
-    Row,
+    /// A row or section of the page, by its title.
+    Titled,
+    /// A row of the page, by the ID of its record.
+    Record(String),
     Model(String),
     Server(Option<ProjectId>, devworks_core::protocol::Id),
 }
@@ -87,7 +90,7 @@ impl SettingsScreen {
                         .map_or(label, crate::instructions_ops::role_title)
                         .into(),
                     caption: line.into(),
-                    target: Target::Row,
+                    target: Target::Titled,
                 })
             } else {
                 Found::Setting(d.key)
@@ -108,7 +111,7 @@ impl SettingsScreen {
             for entry in page.sections().iter().flat_map(|s| s.entries) {
                 if let Entry::Panel(panel) = entry {
                     for (title, caption) in panels::things(*panel) {
-                        add(page, &[], title, caption, Target::Row);
+                        add(page, &[], title, caption, Target::Titled);
                     }
                 }
             }
@@ -118,18 +121,24 @@ impl SettingsScreen {
             let kind = crate::connections_screen::profile_label(&wire_name(&c.profile));
             let endpoint = c.endpoint.as_ref().map_or("", |e| e.0.as_str());
             let words = [c.id.as_str(), endpoint];
-            add(Page::Connections, &words, &c.name.0, kind, Target::Row);
+            let target = Target::Record(c.id.as_str().to_owned());
+            add(Page::Connections, &words, &c.name.0, kind, target);
         }
         for m in &providers.catalog.items {
             let (id, upstream) = (m.id.as_str(), m.upstream_model_id.0.as_str());
             let kind = crate::connections_screen::profile_label(&wire_name(&m.endpoint_profile));
-            let caption = format!("{upstream} · {kind}");
+            // The connection tells models apart that a provider names alike.
+            let mut connections = providers.connections.items.iter();
+            let bound = connections.find(|c| Some(&c.id) == m.connection_id.as_ref());
+            let from = bound.map_or(kind, |c| c.name.0.as_str());
+            let caption = format!("{upstream} · {from}");
             let target = Target::Model(id.to_owned());
             add(Page::Models, &[id], &m.display_name.0, &caption, target);
         }
         for m in &providers.decision_models.items {
             let (id, name) = (m.id.as_str(), &m.display_name.0);
-            add(Page::Embeddings, &[], name, id, Target::Row);
+            let target = Target::Record(id.to_owned());
+            add(Page::Embeddings, &[], name, id, target);
         }
         for s in providers
             .embedding_spaces
@@ -138,7 +147,8 @@ impl SettingsScreen {
             .flat_map(|p| &p.items.0)
         {
             let model = &s.upstream_model_id.0;
-            add(Page::Embeddings, &[], &s.name.0, model, Target::Row);
+            let target = Target::Record(s.id.as_str().to_owned());
+            add(Page::Embeddings, &[], &s.name.0, model, target);
         }
         let workspace = self.servers.workspace.items.iter().map(|s| (None, s));
         let project = self.servers.project.iter().flat_map(|(id, list)| {
@@ -170,17 +180,19 @@ impl SettingsScreen {
             list: &Paged<T>,
             unread: &mut (Vec<&'static str>, Vec<String>),
         ) {
-            if let Some(e) = &list.error {
+            if list.loading() {
+                unread.0.push(name);
+            } else if let Some(e) = &list.error {
                 unread.1.push(format!("{name}: {e}"));
-            } else if !list.loaded || list.more() {
+            } else if !list.loaded {
                 unread.0.push(name);
             }
         }
         let mut unread = (Vec::new(), Vec::new());
         match (&self.view, &self.error) {
+            (_, Some(e)) => unread.1.push(format!("settings: {e}")),
             (None, None) => unread.0.push("settings"),
-            (None, Some(e)) => unread.1.push(format!("settings: {e}")),
-            _ => {}
+            (Some(_), None) => {}
         }
         look(
             "provider connections",
@@ -213,8 +225,21 @@ impl SettingsScreen {
         actions: &mut Vec<SettingsAction>,
     ) {
         let (loading, failed) = self.unread();
-        if !loading.is_empty() {
-            widgets::caption(ui, format!("Still reading: {}.", loading.join(", ")));
+        // Its line is always there: a read that comes and goes must not move the results.
+        widgets::caption(
+            ui,
+            if loading.is_empty() {
+                " ".to_owned()
+            } else {
+                format!("Still reading: {}.", loading.join(", "))
+            },
+        );
+        let spaces = self.connections.embedding_spaces.page();
+        if spaces.is_some_and(|p| p.has_more) {
+            widgets::caption(
+                ui,
+                "Only the first embedding spaces are searched. Their page lists the others.",
+            );
         }
         if !failed.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -237,7 +262,14 @@ impl SettingsScreen {
                 },
             );
         }
+        let mut chosen = None;
         for (page, results) in found {
+            let mut titles: BTreeMap<&str, usize> = BTreeMap::new();
+            for result in results {
+                if let Found::Thing(thing) = result {
+                    *titles.entry(&thing.title).or_default() += 1;
+                }
+            }
             ui.push_id(page.id(), |ui| {
                 ui.horizontal(|ui| {
                     widgets::section_title(ui, page.title(), "");
@@ -251,7 +283,12 @@ impl SettingsScreen {
                         match result {
                             Found::Setting(key) => self.item_ui(ui, key, i > 0, actions),
                             Found::Thing(thing) => {
-                                ui.push_id(i, |ui| self.thing_ui(ui, *page, thing, i > 0, actions));
+                                let alike = titles[thing.title.as_str()] > 1;
+                                let shown =
+                                    ui.push_id(i, |ui| thing_ui(ui, *page, thing, i > 0, alike));
+                                if shown.inner {
+                                    chosen = Some((*page, thing.clone()));
+                                }
                             }
                         }
                     }
@@ -259,39 +296,28 @@ impl SettingsScreen {
             });
             ui.add_space(12.0);
         }
+        // After the results, so none of them is taken for the row to show.
+        if let Some((page, thing)) = chosen {
+            self.show_thing(page, thing, actions);
+        }
     }
 
-    fn thing_ui(
-        &mut self,
-        ui: &mut Ui,
-        page: Page,
-        thing: &Thing,
-        divided: bool,
-        actions: &mut Vec<SettingsAction>,
-    ) {
-        let row = widgets::Row {
-            title: &thing.title,
-            caption: &thing.caption,
-            divided,
-            ..Default::default()
-        };
-        let name = format!("Show {} in {}", thing.title, page.menu_label());
-        let mut open = false;
-        row.show_button(ui, "Show", &name, || open = true);
-        if !open {
-            return;
-        }
+    fn show_thing(&mut self, page: Page, thing: Thing, actions: &mut Vec<SettingsAction>) {
         self.open_page(page, actions);
-        widgets::reveal(ui.ctx(), &thing.title);
-        match &thing.target {
-            Target::Row => {}
-            Target::Model(id) => self.connections.show_model(id),
+        self.wanted = Some(match thing.target {
+            Target::Titled => thing.title,
+            Target::Record(id) => id,
+            Target::Model(id) => {
+                self.connections.show_model(&id);
+                id
+            }
             Target::Server(project, id) => {
                 let mut mcp = Vec::new();
-                self.mcp.show(project.clone(), id, &mut mcp);
+                self.mcp.show(project, &id, &mut mcp);
                 actions.extend(mcp.into_iter().map(SettingsAction::Mcp));
+                id.as_str().to_owned()
             }
-        }
+        });
     }
 
     /// Shows `page`, reading the provider records it shows.
@@ -302,4 +328,23 @@ impl SettingsScreen {
             actions.push(SettingsAction::OpenConnections);
         }
     }
+}
+
+/// Draws a result that opens on its page. Answers whether to show it. One of several with the
+/// same title is named with its caption.
+fn thing_ui(ui: &mut Ui, page: Page, thing: &Thing, divided: bool, alike: bool) -> bool {
+    let row = widgets::Row {
+        title: &thing.title,
+        caption: &thing.caption,
+        divided,
+        ..Default::default()
+    };
+    let mut name = format!("Show {}", thing.title);
+    if alike {
+        name.push_str(&format!(" ({})", thing.caption));
+    }
+    name.push_str(&format!(" in {}", page.menu_label()));
+    let mut show = false;
+    row.show_button(ui, "Show", &name, || show = true);
+    show
 }

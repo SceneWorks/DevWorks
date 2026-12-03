@@ -207,3 +207,89 @@ fn a_search_says_what_it_is_still_reading_and_what_it_could_not_read() {
     assert!(!has_text(&h, "could not be read"));
     assert!(has_button(&h, server));
 }
+
+#[test]
+fn things_named_alike_are_told_apart_and_each_comes_into_view() {
+    let root = Root::new("search-alike");
+    let (engine, _) = seeded(&root);
+    let backend = engine.backend();
+    for n in 0..30 {
+        let (id, name) = if n % 29 == 0 {
+            (format!("twin-{n}"), "Twin".to_owned())
+        } else {
+            (format!("other-{n:02}"), format!("Other {n:02}"))
+        };
+        configure(
+            &*backend,
+            json!({"kind": "Model", "model": {
+                "id": id, "displayName": name, "endpointProfile": "AnthropicMessages",
+                "upstreamModelId": id, "enabled": true, "tierMemberships": [], "efforts": [],
+                "imageInput": false, "tools": true, "revision": "1"}}),
+        );
+    }
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 700.0);
+    settle(&mut h);
+    open_settings(&mut h, Page::General);
+    for id in ["twin-29", "twin-0"] {
+        search(&mut h, "twin");
+        let start = format!("Show Twin ({id} · ");
+        let named = labels(&h, Role::Button);
+        let name = named.iter().find(|l| l.starts_with(&start));
+        let name = name.expect("a result of its own").clone();
+        click(&mut h, Role::Button, &name);
+        // The details of the one chosen are open, and in view.
+        let upstream = format!("Upstream model: {id}");
+        let shown = h.get_by_label(&upstream).rect();
+        assert!(
+            shown.top() > 150.0 && shown.bottom() < 700.0,
+            "{id}: {shown:?}"
+        );
+    }
+    // So does what is a section or a folded form.
+    search(&mut h, "by hand");
+    let name = "Show Add a model by hand in Models settings";
+    click(&mut h, Role::Button, name);
+    let form = h
+        .get_by_role_and_label(Role::TextInput, "New model ID")
+        .rect();
+    assert!(form.top() > 150.0 && form.top() < 700.0, "{form:?}");
+    search(&mut h, "own endpoint");
+    let name = "Show Add your own endpoint in Provider connections settings";
+    click(&mut h, Role::Button, name);
+    let section = h.get_by_label("Add your own endpoint").rect();
+    assert!(section.top() > 150.0 && section.bottom() < 700.0);
+}
+
+#[test]
+fn showing_a_server_keeps_an_open_change() {
+    let root = Root::new("search-open-edit");
+    let (engine, _) = seeded(&root);
+    add_server(&*engine.backend(), json!({"kind": "Workspace"}), "Second");
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1200.0);
+    settle(&mut h);
+    open_settings(&mut h, Page::Mcp);
+    click(&mut h, Role::Button, "Add an MCP server");
+    let name = "MCP server name";
+    h.get_by_role_and_label(Role::TextInput, name).focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, name)
+        .type_text("Half typed");
+    settle(&mut h);
+    search(&mut h, "second");
+    click(
+        &mut h,
+        Role::Button,
+        "Show Second in MCP & add-ons settings",
+    );
+    assert!(has_text(&h, "Save or discard the open change here first."));
+    let typed = h.get_by_role_and_label(Role::TextInput, name).value();
+    assert_eq!(typed.as_deref(), Some("Half typed"));
+    click(&mut h, Role::Button, "Cancel adding an MCP server");
+    search(&mut h, "second");
+    click(
+        &mut h,
+        Role::Button,
+        "Show Second in MCP & add-ons settings",
+    );
+    assert!(has_text(&h, "Catalog revision"));
+}

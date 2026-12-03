@@ -1001,6 +1001,7 @@ impl ConnectionsPanel {
         let in_catalog = !matches!(wire_profile.as_str(), "Embedding" | "SystemOne");
         let mut show_models = false;
         widgets::Row {
+            id: r.id.as_str(),
             title: &r.name.0,
             caption: &caption,
             divided,
@@ -1301,6 +1302,7 @@ impl ConnectionsPanel {
         let available = model.available == Some(true);
         let reason = model.availability_reason.as_ref().map(|r| r.0.as_str());
         let row = widgets::Row {
+            id: model.id.as_str(),
             title: &model.display_name.0,
             caption: &caption,
             divided,
@@ -2039,6 +2041,7 @@ impl ConnectionsPanel {
             widgets::row_group(ui, |ui| {
                 for (i, (m, names)) in latest.iter().enumerate() {
                     widgets::Row {
+                        id: m.id.as_str(),
                         title: &m.display_name.0,
                         caption: &format!("Current: {}", names.join(", ")),
                         divided: i > 0,
@@ -2070,9 +2073,13 @@ impl ConnectionsPanel {
         }
         self.missing_models_ui(ui);
         ui.add_space(16.0);
-        egui::CollapsingHeader::new("Add a model by hand")
+        let title = "Add a model by hand";
+        let wanted = widgets::is_wanted(ui.ctx(), title);
+        let custom = egui::CollapsingHeader::new(title)
             .id_salt("custom-model")
+            .open(wanted.then_some(true))
             .show(ui, |ui| self.new_model_ui(ui, actions));
+        widgets::show_if_wanted(&custom.header_response, title);
     }
 
     fn model_edited(&self, key: &str) -> bool {
@@ -2138,6 +2145,7 @@ impl ConnectionsPanel {
         let caption = caption.join(" · ");
         if row.alias {
             widgets::Row {
+                id: &key,
                 title: &name,
                 caption: &caption,
                 divided,
@@ -2154,6 +2162,7 @@ impl ConnectionsPanel {
         let problem = edit.problem().map(str::to_owned);
         let mut discard = false;
         widgets::Row {
+            id: &key,
             title: &name,
             caption: &caption,
             divided,

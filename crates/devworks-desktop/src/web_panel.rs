@@ -91,6 +91,7 @@ impl WebPanel {
                 Some(e) => Some((e, Tone::Bad)),
                 None => missing.map(|m| (m, Tone::Attention)),
             },
+            ..Default::default()
         }
         .show(
             ui,
@@ -127,6 +128,7 @@ impl WebPanel {
             divided: true,
             pinned: self.document.is_some(),
             alert: refused.as_deref().map(|e| (e, Tone::Bad)),
+            ..Default::default()
         }
         .show(
             ui,

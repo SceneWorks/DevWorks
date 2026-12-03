@@ -61,6 +61,8 @@ pub struct SettingsScreen {
     pub query: String,
     /// What the current search looks through was asked for.
     pub(crate) search_read: bool,
+    /// What a result asked to see on its page, until it is drawn.
+    wanted: Option<String>,
     pub(crate) servers: search::Servers,
     pub(crate) retention: retention::Panel,
     pub(crate) archives: archives::Panel,
@@ -175,6 +177,7 @@ impl SettingsScreen {
         if self.page != page {
             self.forget_successes();
         }
+        self.wanted = None;
         self.page = page;
         self.set_query(String::new());
     }
@@ -304,7 +307,7 @@ impl SettingsScreen {
         actions: &mut Vec<SettingsAction>,
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
-        let found = self.found();
+        let mut found = self.found();
         let full = ui.available_rect_before_wrap();
         let nav_width = 230.0_f32.min(full.width() * 0.35);
         let gap = 16.0;
@@ -314,7 +317,9 @@ impl SettingsScreen {
             full.max,
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            widgets::secondary_pane(ui, "Settings pages", |ui| self.nav(ui, &found, actions));
+            widgets::secondary_pane(ui, "Settings pages", |ui| {
+                self.nav(ui, &mut found, actions);
+            });
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
             let searching = self.searching();
@@ -363,7 +368,7 @@ impl SettingsScreen {
     fn nav(
         &mut self,
         ui: &mut Ui,
-        found: &BTreeMap<Page, Vec<search::Found>>,
+        found: &mut BTreeMap<Page, Vec<search::Found>>,
         actions: &mut Vec<SettingsAction>,
     ) {
         let mut query = self.query.clone();
@@ -375,6 +380,7 @@ impl SettingsScreen {
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search settings"));
         if r.changed() {
             self.set_query(query);
+            *found = self.found();
         }
         ui.add_space(6.0);
         let searching = self.searching();
@@ -493,7 +499,13 @@ impl SettingsScreen {
             if searching {
                 self.results_ui(ui, found, actions);
             } else {
+                if let Some(id) = &self.wanted {
+                    widgets::want(ui.ctx(), id);
+                }
                 self.page_ui(ui, online, actions, host);
+                if self.wanted.is_some() && !widgets::unwant(ui.ctx()) {
+                    self.wanted = None;
+                }
             }
         });
         scrolls.record(&salt, out.state.clamped_offset().y);

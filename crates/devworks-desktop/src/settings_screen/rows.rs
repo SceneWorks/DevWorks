@@ -66,6 +66,7 @@ impl SettingsScreen {
             alert = Some((format!("Credential store unavailable: {why}"), Tone::Bad));
         }
         let row = widgets::Row {
+            id: key,
             title: label,
             caption: text::line(key),
             divided,

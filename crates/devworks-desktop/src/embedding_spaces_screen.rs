@@ -199,6 +199,7 @@ impl EmbeddingSpacesPanel {
         let mut open = self.open.as_deref() == Some(id);
         let before = open;
         let row = widgets::Row {
+            id,
             title: &record.name.0,
             caption: &format!(
                 "{} · {} dimensions · {}",

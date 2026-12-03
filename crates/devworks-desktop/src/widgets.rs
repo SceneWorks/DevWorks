@@ -278,7 +278,8 @@ pub fn divider(ui: &mut Ui) {
 
 /// The title of a part of a page, with an optional line under it.
 pub fn section_title(ui: &mut Ui, title: &str, note: &str) {
-    ui.label(RichText::new(title).size(15.0).color(theme::TEXT));
+    let r = ui.label(RichText::new(title).size(15.0).color(theme::TEXT));
+    show_if_wanted(&r, title);
     if !note.is_empty() {
         caption(ui, note);
     }
@@ -307,6 +308,8 @@ pub fn row_group<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
 /// and is named for `title`; a row whose details must stay visible passes `pinned`.
 #[derive(Clone, Copy, Default)]
 pub struct Row<'a> {
+    /// What [`want`] knows it by, when that is not its title.
+    pub id: &'a str,
     pub title: &'a str,
     pub caption: &'a str,
     /// Draws a divider above the row (every row but the first).
@@ -393,11 +396,12 @@ impl Row<'_> {
                     details(ui, st);
                 }
             });
-        let wanted: Option<String> = ui.data(|d| d.get_temp(revealed()));
-        if wanted.as_deref() == Some(self.title) {
-            row.response.scroll_to_me(Some(egui::Align::Center));
-            ui.data_mut(|d| d.remove_temp::<String>(revealed()));
-        }
+        let id = if self.id.is_empty() {
+            self.title
+        } else {
+            self.id
+        };
+        show_if_wanted(&row.response, id);
     }
 }
 
@@ -447,12 +451,29 @@ pub fn together<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R
     ui.allocate_ui_with_layout(size, layout, add).inner
 }
 
-/// Scrolls the row titled `title` into view when it is next drawn.
-pub fn reveal(ctx: &egui::Context, title: &str) {
-    ctx.data_mut(|d| d.insert_temp(revealed(), title.to_owned()));
+/// While `id` is wanted, the row or section with it (or with it as its title) scrolls into view
+/// when it is drawn.
+pub fn want(ctx: &egui::Context, id: &str) {
+    ctx.data_mut(|d| d.insert_temp(wanted_id(), id.to_owned()));
 }
-fn revealed() -> egui::Id {
-    egui::Id::unique("revealed-row")
+/// Stops wanting it. Answers whether it was not drawn.
+pub fn unwant(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<String>(wanted_id()))
+        .is_some()
+}
+pub fn is_wanted(ctx: &egui::Context, id: &str) -> bool {
+    let wanted: Option<String> = ctx.data(|d| d.get_temp(wanted_id()));
+    wanted.as_deref() == Some(id)
+}
+/// Scrolls a drawn thing into view when it is the one wanted.
+pub fn show_if_wanted(r: &egui::Response, id: &str) {
+    if is_wanted(&r.ctx, id) {
+        r.scroll_to_me(Some(egui::Align::Center));
+        unwant(&r.ctx);
+    }
+}
+fn wanted_id() -> egui::Id {
+    egui::Id::unique("wanted-row")
 }
 
 /// Facts about one thing: each name with its value beside it.

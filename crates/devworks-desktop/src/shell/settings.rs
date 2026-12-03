@@ -577,7 +577,8 @@ impl SettingsCtl<'_, '_> {
 
     /// Reads what a search looks through besides the settings themselves.
     fn read_for_search(&mut self, project: Option<String>) {
-        if self.settings.view.is_none() && !self.settings.loading {
+        let unread = self.settings.view.is_none() || self.settings.error.is_some();
+        if unread && !self.settings.loading {
             self.load_settings();
         }
         self.load_connections();
