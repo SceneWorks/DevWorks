@@ -130,6 +130,33 @@ fn audited_receipt_is_consumed_once_and_revoked_on_stop() {
 }
 
 #[test]
+fn a_cancelled_original_keeps_successful_steering_in_both_response_orders() {
+    for original_first in [true, false] {
+        let mut results = PromptResults::default();
+        if original_first {
+            results.original = Some(Ok(TurnStop::Cancelled));
+            assert_eq!(results.take_finished(true), None);
+            results.steering_completed = true;
+        } else {
+            results.steering_completed = true;
+            assert_eq!(results.take_finished(false), None);
+            results.original = Some(Ok(TurnStop::Cancelled));
+        }
+        let stop = results.take_finished(false).unwrap().unwrap();
+        assert!(
+            matches!(turn_end(stop, "Steered reply".into(), HostedAgentPurpose::Chat, false),
+                HostedTurnEnd::Completed(text) if text == "Steered reply")
+        );
+    }
+
+    let mut refused = PromptResults {
+        original: Some(Ok(TurnStop::Cancelled)),
+        ..PromptResults::default()
+    };
+    assert_eq!(refused.take_finished(false), Some(Ok(TurnStop::Cancelled)));
+}
+
+#[test]
 fn vendor_end_turn_after_denial_cannot_complete_an_auto_child() {
     assert!(matches!(
         turn_end(

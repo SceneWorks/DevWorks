@@ -885,8 +885,7 @@ impl ActiveTurn<'_> {
         };
         type Steering<'a> = Pin<Box<dyn Future<Output = Result<bool, HostedTurnEnd>> + Send + 'a>>;
         let mut steering: Option<Steering<'_>> = None;
-        let mut original_result = None;
-        let mut continuation_completed = false;
+        let mut results = PromptResults::default();
         let prompt = session.prompt(content);
         tokio::pin!(prompt);
         loop {
@@ -908,7 +907,7 @@ impl ActiveTurn<'_> {
                         return end;
                     }
                 }
-                result = &mut prompt, if original_result.is_none() => {
+                result = &mut prompt, if results.original.is_none() => {
                     if let Some(message) = steering_slot.take().and_then(|slot| slot.finish()) {
                         if let Err(end) = self.save_steering(message).await {
                             return end;
@@ -919,7 +918,7 @@ impl ActiveTurn<'_> {
                     }
                     // Google can apply the instruction to an active turn or answer it as a
                     // follow-up. Keep collecting text and decisions until both RPCs settle.
-                    original_result = Some(result);
+                    results.original = Some(result.map(|outcome| outcome.stop));
                 },
                 queued = async { steering_slot.as_mut().expect("steering slot").receive.recv().await },
                     if steering_slot.is_some() && steering.is_none() =>
@@ -932,7 +931,7 @@ impl ActiveTurn<'_> {
                 result = async { steering.as_mut().expect("steering request").await }, if steering.is_some() => {
                     steering.take();
                     match result {
-                        Ok(applied) => continuation_completed = original_result.is_some() && applied,
+                        Ok(applied) => results.steering_completed |= applied,
                         Err(end) => return end,
                     }
                 }
@@ -946,21 +945,12 @@ impl ActiveTurn<'_> {
             if let Some(slot) = &steering_slot {
                 slot.set_waiting_for_review(!pending.is_empty());
             }
-            if steering.is_none()
-                && let Some(result) = original_result.take()
-            {
+            if let Some(result) = results.take_finished(steering.is_some()) {
                 if self.driver.owner.stopped() {
                     return stopped();
                 }
                 return match result {
-                    Ok(result) => {
-                        let stop = if continuation_completed && result.stop == TurnStop::Cancelled {
-                            TurnStop::EndTurn
-                        } else {
-                            result.stop
-                        };
-                        turn_end(stop, response, purpose, human_denied)
-                    }
+                    Ok(stop) => turn_end(stop, response, purpose, human_denied),
                     Err(fault) => {
                         if purpose == HostedAgentPurpose::Chat
                             && quota_fault(&fault)
@@ -1258,6 +1248,26 @@ impl ActiveTurn<'_> {
         .await
         .map_err(|_| unsettled())?
         .map_err(|_| unsettled())
+    }
+}
+
+#[derive(Default)]
+struct PromptResults {
+    original: Option<Result<TurnStop, RuntimeFault>>,
+    steering_completed: bool,
+}
+
+impl PromptResults {
+    fn take_finished(&mut self, steering_pending: bool) -> Option<Result<TurnStop, RuntimeFault>> {
+        if steering_pending {
+            return None;
+        }
+        self.original.take().map(|result| {
+            result.map(|stop| match stop {
+                TurnStop::Cancelled if self.steering_completed => TurnStop::EndTurn,
+                _ => stop,
+            })
+        })
     }
 }
 

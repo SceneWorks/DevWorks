@@ -1,11 +1,16 @@
 use super::*;
+#[cfg(unix)]
 use crate::process::stdio::OwnedStdio;
 use devworks_core::framing::MAX_FRAME_BYTES;
+#[cfg(unix)]
 use devworks_core::protocol::Id;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
+#[cfg(unix)]
 #[derive(Default)]
 struct Authority {
     revoked: AtomicBool,
@@ -14,6 +19,7 @@ struct Authority {
     funding: Mutex<Option<SubscriptionAccess>>,
     revoke_on_funding_check: bool,
 }
+#[cfg(unix)]
 impl SessionAuthority for Authority {
     fn current_generation(&self) -> Option<String> {
         (!self.revoked.load(Ordering::SeqCst)).then(|| "generation-1".into())
