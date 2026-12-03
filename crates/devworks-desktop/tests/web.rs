@@ -117,7 +117,9 @@ fn agent_tools_settings_fetch_search_and_show_web_activity() {
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1400.0);
     settle(&mut h);
     open_settings(&mut h, Page::Tools);
-    // The new settings are listed with the policy summary.
+    // The settings are listed with the policy summary; the rarely changed ones are folded.
+    assert!(!has_text(&h, "Redirect limit"));
+    click(&mut h, Role::DisclosureTriangle, "Advanced · 3");
     for label in [
         "Web page fetching",
         "Search provider",
