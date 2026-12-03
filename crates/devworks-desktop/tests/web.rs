@@ -156,6 +156,8 @@ fn agent_tools_settings_fetch_search_and_show_web_activity() {
     click(&mut h, Role::Button, "Search");
     assert!(has_text(&h, "UnsupportedCapability"));
     // The activity record lists every attempt.
+    assert!(!has_text(&h, "fetched"));
+    click(&mut h, Role::Button, "Details of Recent web activity");
     assert!(has_text(&h, "fetched"));
     assert!(has_text(&h, "web_destination_Loopback"));
     assert!(has_text(&h, "web_search_provider"));

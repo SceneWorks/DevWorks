@@ -449,7 +449,7 @@ fn home_chat_has_current_first_history_second_and_new_chat_in_the_header() {
     assert_eq!(h.state().route(), Route::Settings);
     assert_eq!(h.state().settings.query, "", "a link leaves an old search");
     assert_eq!(h.state().settings.page, Page::Roles);
-    assert!(has_text(&h, "Roles and skills"));
+    assert!(has_text(&h, "Role instructions"));
     assert!(has_text(&h, "Workspace coordinator"));
 }
 
@@ -1000,6 +1000,9 @@ fn edits_typed_during_the_re_read_after_a_save_are_kept() {
         .revision;
     click(&mut h, Role::Button, "Edit indexing sources");
     type_into(&mut h, "Exclusions", "\n**/saved/**");
+    h.get_by_role_and_label(Role::Button, "Save indexing sources")
+        .scroll_to_me();
+    settle(&mut h);
     gate.close();
     h.get_by_role_and_label(Role::Button, "Save indexing sources")
         .click();

@@ -157,7 +157,7 @@ fn roles_are_drafted_and_reset_and_harness_skills_are_created() {
             .map(|s| s.name.clone())
             .collect()
     };
-    click(&mut h, Role::Button, "Details of release-notes");
+    // A skill that was just created is open.
     wait(&mut h, "skill history", |s| history_latest(s).is_some());
     assert!(effective().contains(&"release-notes".to_owned()));
     click(&mut h, Role::Button, "Disable skill");
@@ -283,7 +283,6 @@ fn a_person_creates_and_edits_a_skill_for_one_project() {
     assert!(names(None).is_empty(), "the workspace is not offered it");
     assert!(has_text(&h, "Project: Skill project"));
     // Editing it again keeps it in the project's store.
-    click(&mut h, Role::Button, "Details of deploy");
     wait(&mut h, "skill history and text", |s| {
         history_latest(s).is_some() && matches!(s.settings.instructions.detail.text, Some(Ok(_)))
     });
