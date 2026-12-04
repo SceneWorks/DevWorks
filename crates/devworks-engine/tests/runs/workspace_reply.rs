@@ -608,6 +608,10 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
         let session = open_home(&f, &app);
         send_workspace(&f, &app, &session, "windowed-home", "Check the selected tools", "watch-model");
         wait_for_replies(&f, 1).await;
+        let entries = read(&*f.store, |snapshot| snapshot.sessions().entries(&session, 0, 100));
+        let answers: Vec<_> = entries.iter().filter(|entry| entry.kind == "AssistantAttempt")
+            .map(|entry| &entry.body["visibleText"]).collect();
+        assert_eq!(answers, [&json!("First answer")]);
         let (offered, selection) = read(&*f.store, |snapshot| {
             catalog.selected_tool_materials_with_fence(&f.user, snapshot)
         });

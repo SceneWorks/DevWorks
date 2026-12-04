@@ -1679,6 +1679,10 @@ impl ToolWindowSweep {
         self.completed = 0;
     }
 
+    pub(crate) fn has_more_windows(self) -> bool {
+        self.completed + 1 < self.total
+    }
+
     fn advance(&mut self) {
         self.window = (self.window + 1) % self.total;
     }

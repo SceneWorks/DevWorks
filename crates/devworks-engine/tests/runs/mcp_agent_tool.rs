@@ -69,6 +69,7 @@ struct ToolWire {
     tool: Mutex<String>,
     calls: Vec<(&'static str, &'static str)>,
     bodies: Mutex<Vec<Value>>,
+    call_in_later_window: bool,
 }
 struct Body(Option<Vec<u8>>);
 struct Close;
@@ -110,12 +111,25 @@ impl StreamingHttp for ToolWire {
         _: &StreamLimits,
         _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
-        let body = serde_json::from_slice(request.body.as_deref().unwrap_or(b"null"))
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or(b"null"))
             .unwrap_or(Value::Null);
         let mut bodies = self.bodies.lock().unwrap();
+        let tool = if self.call_in_later_window {
+            (bodies.len() == 1).then(|| {
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .find(|name| name.starts_with("mcp_"))
+                    .expect("later window offers a selected remote tool")
+                    .to_owned()
+            })
+        } else {
+            bodies.is_empty().then(|| self.tool.lock().unwrap().clone())
+        };
         bodies.push(body);
-        let wire = if bodies.len() == 1 {
-            let tool = self.tool.lock().unwrap().clone();
+        let wire = if let Some(tool) = tool {
             let calls: String = self
                 .calls
                 .iter()
@@ -184,6 +198,7 @@ async fn connected_echo(
     fx: &Fx,
     mut composed: Composition,
     handler: EchoServer,
+    tool_count: usize,
 ) -> (
     Arc<devworks_engine::Runtime>,
     rmcp::service::RunningService<rmcp::RoleServer, EchoServer>,
@@ -232,23 +247,29 @@ async fn connected_echo(
             &server,
             &Revision::new(1).unwrap(),
             RemoteCatalog {
-                tools: vec![RemoteTool {
-                    name: "echo_ticket".into(),
-                    description: "Echo a ticket key".into(),
-                    input_schema: json!({"type":"object",
+                tools: (0..tool_count)
+                    .map(|index| RemoteTool {
+                        name: if index == 0 {
+                            "echo_ticket".into()
+                        } else {
+                            format!("echo_ticket_{index}")
+                        },
+                        description: "Echo a ticket key".into(),
+                        input_schema: json!({"type":"object",
                         "properties":{"ticket":{"type":"string"}},
                         "required":["ticket"]}),
-                    output_schema: None,
-                    read_only_hint: true,
-                    title: None,
-                    destructive_hint: None,
-                }],
+                        output_schema: None,
+                        read_only_hint: true,
+                        title: None,
+                        destructive_hint: None,
+                    })
+                    .collect(),
                 resources: vec![],
                 prompts: vec![],
             },
         )
     });
-    let tool_id = read(&*fx.store, |s| {
+    let tool_ids = read(&*fx.store, |s| {
         // Each server's catalog is saved in its own namespace.
         let body = s
             .configuration()
@@ -262,18 +283,17 @@ async fn connected_echo(
             .as_array()
             .unwrap()
             .iter()
-            .find(|cap| cap["kind"] == "tool")
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned())
+            .filter(|cap| cap["kind"] == "tool")
+            .map(|cap| cap["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>())
     });
+    let tool_id = tool_ids.first().expect("an echo tool").clone();
     decision(
         &app,
         &fx.user,
         "mcp.select_tools",
         json!({"scope":{"kind":"Workspace"},"serverId":server_id,
-            "expectedRevision":"2","expectedCatalogRevision":"2","toolIds":[tool_id]}),
+            "expectedRevision":"2","expectedCatalogRevision":"2","toolIds":tool_ids}),
     );
     let capability = format!("mcp/{}", tool_id.strip_prefix("mcp-").unwrap());
     fx.tx(move |_, tx| {
@@ -355,11 +375,12 @@ fn agent_turn(calls: Vec<(&'static str, &'static str)>) -> Turn {
                 tool: Mutex::default(),
                 calls,
                 bodies: Mutex::default(),
+                call_in_later_window: false,
             });
             composed.config.providers =
                 Some(devworks_engine::providers::driver::ProviderComposition::new(wire.clone()));
             let (app, remote, connected_alias) =
-                connected_echo(&fx, composed, EchoServer::default()).await;
+                connected_echo(&fx, composed, EchoServer::default(), 1).await;
             let service = app.mcp_service().expect("the engine built the MCP service");
 
             // A coordinator agent session pinned to a tool-capable model.
@@ -560,6 +581,7 @@ fn a_workspace_reply_waits_for_the_selected_mcp_result_before_followup() {
         tool: Mutex::default(),
         calls: vec![("workspace-call", "DW-45")],
         bodies: Mutex::default(),
+        call_in_later_window: false,
     });
     let mut ports = workspace_ports(&fx, wire.clone());
     ports.application.mcp = true;
@@ -571,6 +593,7 @@ fn a_workspace_reply_waits_for_the_selected_mcp_result_before_followup() {
             EchoServer {
                 gate: Some(gate.clone()),
             },
+            1,
         )
         .await;
         *wire.tool.lock().unwrap() = alias;
@@ -610,6 +633,58 @@ fn a_workspace_reply_waits_for_the_selected_mcp_result_before_followup() {
                 "the follow-up lacked the remote MCP result: {result}"
             );
         }
+        let _ = remote.cancel().await;
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn a_workspace_reply_can_call_an_mcp_tool_from_the_later_window() {
+    use super::workspace_reply::{open_home, send_workspace, wait_for_replies, workspace_ports};
+
+    let _native_case = native_runtime_case();
+    let fx = Fx::new();
+    seed_local_route(&fx);
+    let wire = Arc::new(ToolWire {
+        tool: Mutex::default(),
+        calls: vec![("later-window-call", "DW-45")],
+        bodies: Mutex::default(),
+        call_in_later_window: true,
+    });
+    let mut ports = workspace_ports(&fx, wire.clone());
+    ports.application.mcp = true;
+    runtime().block_on(async {
+        let (app, remote, _) = connected_echo(&fx, ports, EchoServer::default(), 270).await;
+        let session = open_home(&fx, &app);
+        send_workspace(
+            &fx,
+            &app,
+            &session,
+            "later-window-echo",
+            "Use an echo tool",
+            "watch-model",
+        );
+        wait_for_replies(&fx, 1).await;
+        {
+            let requests = wire.bodies.lock().unwrap();
+            let [first, later, followup, _] = requests.as_slice() else {
+                panic!("expected both windows to be offered again after the tool result");
+            };
+            assert_eq!(first["tools"].as_array().unwrap().len(), 256);
+            assert_ne!(first["tools"], later["tools"]);
+            assert!(
+                tool_result(followup, "later-window-call")
+                    .to_string()
+                    .contains(ANSWER)
+            );
+        }
+        let entries = read(&*fx.store, |s| s.sessions().entries(&session, 0, 100));
+        let answers: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == "AssistantAttempt")
+            .map(|entry| &entry.body["visibleText"])
+            .collect();
+        assert_eq!(answers, [&json!("done")]);
         let _ = remote.cancel().await;
         app.shutdown().await;
     });
