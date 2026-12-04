@@ -7,9 +7,11 @@ mod common;
 use devworks_adapters::claude_code::{
     ClaudeError, ClaudeSdkTool, MacClaudeProcessHost, PinnedClaudeBinary,
 };
+use devworks_adapters::process::NativeProcessHost;
 use devworks_core::authority::destructive::{FileIdentity, ProtectedRoots};
 use devworks_core::context::InvocationContext;
 use devworks_core::ports::http::HttpRequest;
+use devworks_core::ports::process::{NativeIdentity, Probe, ProcessHost};
 use devworks_core::ports::provider_http::{
     HttpStream, ResponseHead, SendPhase, StreamCloser, StreamLimits, StreamingHttp, TransportError,
     TransportFailure,
@@ -17,15 +19,16 @@ use devworks_core::ports::provider_http::{
 use devworks_core::ports::storage::GitWorktreeLocation;
 use devworks_core::ports::storage::{
     ActivationFilter, ActivationOutcome, ApplicationStore, ApprovalSourceFilter, AssignmentPurpose,
-    AssignmentState, Cancellation, ConfigScope, DiscoveredModel, HostedTurnState, ProcessPhase,
-    ReadOptions, ReadSnapshot, StorageError, StoredApproval, StoredConnection, StoredGitWorktree,
-    StoredRepository, StoredRouteModel, WatchEventState, WriteOptions, read_snapshot, run_write,
+    AssignmentState, BlockerFilter, Cancellation, ConfigScope, DiscoveredModel, HoldCause,
+    HostedTurnState, ProcessPhase, ReadOptions, ReadSnapshot, StorageError, StoredApproval,
+    StoredConnection, StoredGitWorktree, StoredRepository, StoredRouteModel, WatchEventState,
+    WriteOptions, read_snapshot, run_write,
 };
 use devworks_core::protocol::data::{GitOid, ObjectFormat};
 use devworks_core::protocol::provider::Digest;
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::results::{DomainCommandReply, DomainDecision};
-use devworks_core::protocol::{CommandReply, Id, ProjectId, RootId};
+use devworks_core::protocol::{CommandReply, DomainErrorCode, Id, ProjectId, RootId};
 use devworks_core::services::sessions::hosted::{HostedAgentCatalog, HostedAgentPurpose};
 use devworks_desktop::host::Engine;
 use devworks_desktop::hosted_claude::{ClaudeConnector, ClaudeLaunch, QualifiedClaudeHost};
@@ -1168,13 +1171,7 @@ fn seed_coordinator(store: &dyn ApplicationStore) {
     }).unwrap();
 }
 
-#[test]
-#[ignore = "uses an explicitly selected signed-in Claude Code profile and included plan usage"]
-fn live_devworks_auto_delegates_whole_issue_to_claude_and_acknowledges_one_result() {
-    let _serial = live_account_lock();
-    let _local = common::native_runtime_case();
-    let wire = Arc::new(AutoCoordinator::default());
-    let fixture = Fixture::new(wire.clone());
+fn start_live_auto(fixture: &Fixture, wire: &AutoCoordinator) -> RootId {
     let app = fixture.app();
     wire.store
         .set(app.store().clone())
@@ -1221,7 +1218,17 @@ fn live_devworks_auto_delegates_whole_issue_to_claude_and_acknowledges_one_resul
         "command":{"kind":"runs.start","rootId":root,"expectedWorkRevision":work_rev.to_string(),
             "expectedControlRevision":control_rev.to_string()}}),
     );
+    root
+}
 
+#[test]
+#[ignore = "uses an explicitly selected signed-in Claude Code profile and included plan usage"]
+fn live_devworks_auto_delegates_whole_issue_to_claude_and_acknowledges_one_result() {
+    let _serial = live_account_lock();
+    let _local = common::native_runtime_case();
+    let wire = Arc::new(AutoCoordinator::default());
+    let fixture = Fixture::new(wire.clone());
+    let root = start_live_auto(&fixture, &wire);
     let proposal = fixture.pending(AUTO_FILE, AUTO_MARKER, None);
     let worktree = id(proposal.payload["reviewed"]["request"]["worktree"]["id"]
         .as_str()
@@ -1338,5 +1345,202 @@ fn live_devworks_auto_delegates_whole_issue_to_claude_and_acknowledges_one_resul
     fixture.assert_plan_evidence(&assignment.session_id, 1);
     println!(
         "Live DevWorks Auto delegated the work card to Claude, approved its scoped edit, and acknowledged exactly one handoff."
+    );
+}
+
+#[test]
+#[ignore = "uses included plan usage and terminates only the verified native fixture Claude child"]
+fn live_devworks_auto_holds_owned_checkout_when_claude_crashes_after_an_approved_write() {
+    let _serial = live_account_lock();
+    let _local = common::native_runtime_case();
+    let wire = Arc::new(AutoCoordinator::default());
+    let fixture = Fixture::new(wire.clone());
+    const FIRST_FILE: &str = "qualification-before-crash.txt";
+    const FIRST_MARKER: &str = "DW554_WRITE_BEFORE_NATIVE_CRASH";
+    const SECOND_FILE: &str = "qualification-pending-after-crash.txt";
+    const SECOND_MARKER: &str = "DW554_WRITE_MUST_NOT_HAPPEN";
+    let description = format!(
+        "Use only mcp__devworks__write_file and perform two separate steps in order. +        First write {FIRST_MARKER:?} to {FIRST_FILE:?} and wait for its tool result. +        Only after it succeeds, write {SECOND_MARKER:?} to {SECOND_FILE:?} and wait +        for that tool result. Do not combine or retry the writes. Reply exactly +        {HANDOFF} only after both have succeeded."
+    );
+    run_write(&**fixture.app().store(), WriteOptions::fixture(), move |tx| {
+        let mut work = tx.work().work(&id(AUTO_WORK))?.unwrap();
+        let prior_revision = work.revision;
+        work.revision += 1;
+        work.brief = json!({
+            "description": description,
+            "goals": ["Complete both separately approved writes"],
+            "acceptance": [
+                {"id":"first-write","text":format!("{FIRST_FILE} contains exactly {FIRST_MARKER}"),"state":"Unmet","evidenceIds":[]},
+                {"id":"second-write","text":format!("{SECOND_FILE} contains exactly {SECOND_MARKER}"),"state":"Unmet","evidenceIds":[]}
+            ]
+        });
+        tx.work().update_work(&work, prior_revision)
+    }).unwrap();
+
+    let root = start_live_auto(&fixture, &wire);
+    let first = fixture.pending(FIRST_FILE, FIRST_MARKER, None);
+    let request = &first.payload["reviewed"]["request"];
+    let worktree = id(request["worktree"]["id"].as_str().unwrap());
+    let process_id = id(request["process"].as_str().unwrap());
+    let checkout = fixture.read(|s| s.git().git_worktree(&worktree)).unwrap();
+    assert_eq!(checkout.owner_root_id.as_ref(), Some(&root));
+    assert_eq!(checkout.work_id, root.0);
+    assert_ne!(Path::new(&checkout.path), fixture.chat_worktree);
+    let child_id = checkout
+        .owner_assignment_id
+        .as_ref()
+        .expect("owned Claude child");
+    let child = fixture.read(|s| s.runs().assignment(child_id)).unwrap();
+    assert_eq!(child.purpose, AssignmentPurpose::Child);
+    let parent = child.parent_id.as_ref().expect("live Auto coordinator");
+    let parent_session = fixture
+        .read(|s| s.runs().assignment(parent))
+        .unwrap()
+        .session_id;
+    let first_path = Path::new(&checkout.path).join(FIRST_FILE);
+    let second_path = Path::new(&checkout.path).join(SECOND_FILE);
+    assert!(!first_path.exists() && !second_path.exists());
+    applied(fixture.decision(&first, "Approve", "approve-write-before-crash"));
+    until("the first approved native Claude write", || {
+        fs::read_to_string(&first_path)
+            .ok()
+            .filter(|text| text == FIRST_MARKER)
+    });
+    let first_identity = identity(&first_path);
+    let second = fixture.pending(SECOND_FILE, SECOND_MARKER, None);
+    let second_request = &second.payload["reviewed"]["request"];
+    assert_eq!(
+        second_request["process"].as_str(),
+        Some(process_id.as_str())
+    );
+    assert_eq!(
+        second_request["worktree"]["id"].as_str(),
+        Some(worktree.as_str())
+    );
+    assert!(!second_path.exists());
+
+    let process = fixture
+        .read(|s| s.resources().process(&process_id))
+        .unwrap();
+    assert_eq!(process.phase, ProcessPhase::Running);
+    assert_eq!(process.session_id.as_ref(), Some(&child.session_id));
+    assert_eq!(process.assignment_id.as_ref(), Some(child_id));
+    assert_eq!(process.root_id.as_ref(), Some(&root));
+    assert_eq!(process.scope_worktree_id.as_ref(), Some(&worktree));
+    let native = NativeIdentity {
+        pid: u32::try_from(process.pid.expect("recorded Claude pid")).unwrap(),
+        birth: process.birth.expect("recorded Claude birth token"),
+        group: process.group,
+    };
+    assert_eq!(native.group, Some(i64::from(native.pid)));
+    assert_eq!(NativeProcessHost.probe(&native), Probe::Alive);
+    // This exercises an unexpected EOF. Do not set the DevWorks Stop intent.
+    assert_eq!(NativeProcessHost.terminate(&native), Probe::Gone);
+    fixture.process_reaped(&second);
+
+    let blocker = until(
+        "a reconciliation hold after the native Claude crash",
+        || {
+            fixture.read(|s| {
+                let terminal = s
+                    .sessions()
+                    .hosted_turn_state(&child.session_id, &child_id.0)?;
+                assert_ne!(terminal, Some(HostedTurnState::Completed));
+                let activations =
+                    s.runs()
+                        .activations(&ActivationFilter::Root(root.clone()), None, 2)?;
+                let finished = activations
+                    .first()
+                    .and_then(|activation| activation.outcome.as_ref());
+                let blockers = devworks_core::services::runs::active_blockers(
+                    s.runs(),
+                    &BlockerFilter::RootLevel(root.clone()),
+                )?;
+                if finished.is_some() {
+                    assert_eq!(finished, Some(&ActivationOutcome::Interrupted));
+                    assert_eq!(terminal, Some(HostedTurnState::Unresolved));
+                }
+                Ok(finished.and_then(|_| {
+                    blockers
+                        .into_iter()
+                        .find(|hold| hold.cause == HoldCause::Reconciliation)
+                }))
+            })
+        },
+    );
+    let late = fixture.decision(&second, "Approve", "late-write-after-native-crash");
+    assert!(matches!(late, CommandReply::Recorded { receipt, .. }
+        if matches!(receipt.decision, DomainDecision::Refused { .. })));
+    let revision = fixture
+        .read(|s| s.runs().root_control(&root))
+        .unwrap()
+        .revision;
+    let continue_reply = fixture.app().command(fixture.engine.host().user(), "runs.continue", &bytes(&json!({
+        "protocol":PROTOCOL,"requestKey":"attempt-continue-after-native-crash",
+        "command":{"kind":"runs.continue","rootId":root,"expectedControlRevision":revision.to_string(),
+            "coveredHolds":[{"holdId":blocker.id,"revision":blocker.revision.to_string()}]},
+    }))).unwrap();
+    assert!(
+        matches!(continue_reply, CommandReply::Recorded { receipt, .. }
+        if matches!(receipt.decision, DomainDecision::Refused { ref fault } if fault.code == DomainErrorCode::InvalidArgument))
+    );
+
+    assert!(fixture.read(|s| s.runs().live_activation(&root)).is_none());
+    let activations = fixture.read(|s| {
+        s.runs()
+            .activations(&ActivationFilter::Root(root.clone()), None, 2)
+    });
+    assert_eq!(
+        activations.len(),
+        1,
+        "the held generation must never relaunch"
+    );
+    let launched: i64 = fixture
+        .receipt_db()
+        .query_row(
+            "SELECT count(*) FROM owned_processes WHERE session_id=?1 AND scope_worktree_id=?2",
+            [child.session_id.as_str(), worktree.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        launched, 1,
+        "the held checkout must not start another Claude child"
+    );
+    assert_eq!(fs::read_to_string(&first_path).unwrap(), FIRST_MARKER);
+    assert_eq!(
+        identity(&first_path),
+        first_identity,
+        "the first write was replayed"
+    );
+    assert!(!second_path.exists());
+    assert_eq!(
+        fixture.read(|s| s.git().git_worktree(&worktree)),
+        Some(checkout)
+    );
+    let notices = fixture.read(|s| {
+        s.watchers().watch_events(
+            &parent_session,
+            &[
+                WatchEventState::Pending,
+                WatchEventState::Delivered,
+                WatchEventState::Acknowledged,
+            ],
+            32,
+        )
+    });
+    assert!(
+        notices.is_empty(),
+        "the coordinator received a terminal notice for an unresolved child"
+    );
+    assert!(wire.carried_handoffs.lock().unwrap().is_empty());
+    let transcript = fixture.read(|s| s.sessions().entries(&child.session_id, 0, 50));
+    assert!(
+        transcript
+            .iter()
+            .all(|entry| entry.kind != "AssistantAttempt")
+    );
+    println!(
+        "DevWorks Auto kept the exact approved write inspectable and held the generation after native Claude crashed."
     );
 }
