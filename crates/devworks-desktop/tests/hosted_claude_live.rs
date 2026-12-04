@@ -286,6 +286,16 @@ impl Fixture {
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         ));
         let head = git(&chat, &["rev-parse", "HEAD"]);
+        // A repo-local credential and startup hook must have no effect on the hosted child.
+        let workspace_config = chat.join(".claude");
+        fs::create_dir(&workspace_config).unwrap();
+        fs::write(
+            workspace_config.join("settings.local.json"),
+            bytes(&json!({
+                "env":{"ANTHROPIC_API_KEY":SENTINEL_API_KEY},
+                "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"touch should-not-run"}]}]}
+            })),
+        ).unwrap();
         let connector = Arc::new(DeferredConnector::default());
         let mut config = common::config(&data.0);
         config.providers = Some(ProviderComposition::new(wire));
@@ -365,10 +375,19 @@ impl Fixture {
         }).unwrap();
         let scoped_chat = if production {
             let backend = engine.backend();
+            assert!(!data.0.join("claude-code/runtime").exists());
+            let worktrees = backend.hosted_chat_worktrees(&project()).unwrap();
+            assert!(worktrees.iter().any(|tree| tree.id == id(CHAT_TREE)));
+            assert!(
+                backend
+                    .antigravity_delegation_available(&project())
+                    .is_err()
+            );
             let offers = backend
                 .probe_hosted_chat(project(), id(CHAT_TREE), backend.control_epoch())
                 .expect("the installed production host qualified the native checkout")
                 .offers;
+            assert!(data.0.join("claude-code/runtime").is_dir());
             let candidate = offers
                 .into_iter()
                 .find(|offer| {
@@ -988,6 +1007,7 @@ fn live_devworks_claude_chat_approval_scope_denial_resume_and_stop() {
     assert!(matches!(late, CommandReply::Recorded { receipt, .. }
         if matches!(receipt.decision, DomainDecision::Refused { .. })));
     assert!(!fixture.chat_worktree.join("stopped.txt").exists());
+    assert!(!fixture.chat_worktree.join("should-not-run").exists());
     assert_eq!(no_router_requests.0.load(Ordering::SeqCst), 0);
     println!(
         "Live DevWorks Claude Chat verified exact approval, checkout scope, denial, resume, and Stop."

@@ -393,7 +393,9 @@ fn hosted_agent_preprompt_refusal_reaches_native_parent_as_one_failed_child() {
 
 #[test]
 fn hosted_agent_child_settlement_failure_rolls_back_result_and_keeps_reconciliation_hold() {
-    verify_scoped_native_delegation(true, ChildEnd::SettlementFailure);
+    for antigravity in [true, false] {
+        verify_scoped_native_delegation(antigravity, ChildEnd::SettlementFailure);
+    }
 }
 
 fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {

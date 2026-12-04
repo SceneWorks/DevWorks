@@ -26,9 +26,46 @@ use devworks_core::services::process::{
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+const SEALED_EFFECTS: u8 = 1;
+const ACTIVE_EFFECT: u8 = 2;
+
+#[derive(Default)]
+struct EffectGate(AtomicU8);
+
+impl EffectGate {
+    fn begin(self: &Arc<Self>) -> Result<SdkEffect, ClaudeError> {
+        self.0
+            .compare_exchange(0, ACTIVE_EFFECT, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| ClaudeError::Interrupted)?;
+        Ok(SdkEffect { gate: self.clone() })
+    }
+
+    fn seal(&self) -> bool {
+        self.0.fetch_or(SEALED_EFFECTS, Ordering::AcqRel) & ACTIVE_EFFECT == 0
+    }
+}
+
+/// Keeps a brokered SDK tool effect in the process supervisor's containment scope.
+pub struct SdkEffect {
+    gate: Arc<EffectGate>,
+}
+
+impl SdkEffect {
+    pub fn still_admitted(&self) -> bool {
+        self.gate.0.load(Ordering::Acquire) & SEALED_EFFECTS == 0
+    }
+}
+
+impl Drop for SdkEffect {
+    fn drop(&mut self) {
+        self.gate.0.fetch_and(!ACTIVE_EFFECT, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ClaudeSessionOptions {
@@ -49,6 +86,7 @@ pub enum ClaudeError {
     Unavailable,
     InvalidOptions,
     LaunchRefused,
+    CheckoutNeedsReconciliation,
     Transport,
     Protocol,
     Timeout,
@@ -258,6 +296,7 @@ pub struct ClaudeCodeSession {
     models: Vec<String>,
     conversation: Conversation,
     sdk: sdk_tools::SdkTools,
+    effects: Arc<EffectGate>,
     effective_sdk_tools_verified: bool,
     next_usage_check: u64,
     stopped: Option<StopOutcome>,
@@ -287,6 +326,8 @@ impl ClaudeCodeSession {
         spec.merge_output = false;
         let scoped_host = host.clone();
         let scoped_options = options.clone();
+        let effects = Arc::new(EffectGate::default());
+        let scoped_effects = effects.clone();
         let process = supervisor
             .launch_scoped(
                 context,
@@ -300,12 +341,16 @@ impl ClaudeCodeSession {
                 ProcessScope {
                     checkout: options.checkout.clone(),
                     verify_empty: Arc::new(move |process| {
-                        scoped_host.verify_stop(&scoped_options, process)
+                        let effects_quiet = scoped_effects.seal();
+                        scoped_host.verify_stop(&scoped_options, process) && effects_quiet
                     }),
                 },
             )
             .map_err(|error| match error {
                 LaunchRefusal::LateStopUnverified(process) => ClaudeError::StartUncertain(process),
+                LaunchRefusal::CheckoutNeedsReconciliation => {
+                    ClaudeError::CheckoutNeedsReconciliation
+                }
                 _ => ClaudeError::LaunchRefused,
             })?;
         let sdk = sdk_tools::SdkTools::new(options.sdk_tools.clone());
@@ -320,6 +365,7 @@ impl ClaudeCodeSession {
             models: Vec::new(),
             conversation: Conversation::default(),
             sdk,
+            effects,
             effective_sdk_tools_verified: false,
             next_usage_check: 0,
             stopped: None,
@@ -601,12 +647,13 @@ impl ClaudeCodeSession {
     }
 
     /// Check funding against the exact process before the desktop owner executes an SDK effect.
-    pub fn authorize_sdk_tool(&self, id: u64) -> Result<(), ClaudeError> {
+    pub fn begin_sdk_effect(&self, id: u64) -> Result<SdkEffect, ClaudeError> {
         if !self.sdk.has_call(id) {
             return Err(ClaudeError::StalePermission);
         }
         self.host
-            .admit_turn(&self.options, &self.process, self.plan)
+            .admit_turn(&self.options, &self.process, self.plan)?;
+        self.effects.begin()
     }
 
     pub fn reply_sdk_tool(

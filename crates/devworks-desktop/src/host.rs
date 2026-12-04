@@ -2175,12 +2175,10 @@ impl Backend for DesktopBackend {
         {
             use devworks_core::protocol::records::HostedAgentSelection;
 
-            if self.host.antigravity.is_err() && self.host.claude_code.is_none() {
-                return Err(
-                    "Install a supported Antigravity or Claude Code runtime to use hosted Chat."
-                        .into(),
-                );
-            }
+            self.host
+                .antigravity
+                .as_ref()
+                .map_err(|fault| fault.guidance().to_owned())?;
             let offers = self
                 .host
                 .runtime
@@ -2271,10 +2269,12 @@ impl Backend for DesktopBackend {
         {
             use crate::backend::HostedChatWorktree;
             use devworks_core::ports::storage::{ACTIVE, ReadOptions, read_snapshot};
-            self.host
-                .antigravity
-                .as_ref()
-                .map_err(|fault| fault.guidance().to_owned())?;
+            if self.host.antigravity.is_err() && self.host.claude_code.is_none() {
+                return Err(
+                    "Install a supported Antigravity or Claude Code runtime to use hosted Chat."
+                        .into(),
+                );
+            }
             let store = self.host.runtime.store();
             read_snapshot(&**store, &ReadOptions::default(), |read| {
                 if !read

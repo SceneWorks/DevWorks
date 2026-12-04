@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct NativeClaudeHost {
     store: Arc<dyn ApplicationStore>,
-    binary: Arc<PinnedClaudeBinary>,
+    source: PathBuf,
+    cache: PathBuf,
+    binary: Mutex<Option<Arc<PinnedClaudeBinary>>>,
     profile: PathBuf,
     stage: tempfile::TempDir,
     roots: ProtectedRoots,
@@ -50,7 +52,9 @@ impl NativeClaudeHost {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(&data_root)
             .map_err(|_| ClaudeError::Unavailable)?;
-        let binary = Arc::new(PinnedClaudeBinary::stage(binary, stage.path())?);
+        if !binary.is_file() {
+            return Err(ClaudeError::Unavailable);
+        }
         if !profile.exists() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -63,7 +67,9 @@ impl NativeClaudeHost {
             .map_err(|_| ClaudeError::Unavailable)?;
         Ok(Self {
             store,
-            binary,
+            source: binary.to_path_buf(),
+            cache: data_root.join("claude-code/runtime"),
+            binary: Mutex::new(None),
             profile,
             stage,
             roots,
@@ -79,8 +85,18 @@ impl NativeClaudeHost {
         Some(format!(
             "CLAUDE_CONFIG_DIR={} {} auth login --claudeai",
             quote(&self.profile)?,
-            quote(self.binary.path())?
+            quote(self.binary.locked().as_ref()?.path())?
         ))
+    }
+
+    fn binary(&self) -> Result<Arc<PinnedClaudeBinary>, ClaudeError> {
+        let mut binary = self.binary.locked();
+        if let Some(pinned) = &*binary {
+            return Ok(pinned.clone());
+        }
+        let pinned = Arc::new(PinnedClaudeBinary::cached(&self.source, &self.cache)?);
+        *binary = Some(pinned.clone());
+        Ok(pinned)
     }
 
     fn read_tree(&self, project: &ProjectId, id: &Id) -> Result<StoredGitWorktree, ClaudeError> {
@@ -176,7 +192,7 @@ impl NativeClaudeHost {
         let profile = self.profile.clone();
         let project = project.clone();
         MacClaudeProcessHost::new(
-            self.binary.clone(),
+            self.binary()?,
             &self.profile,
             self.stage.path(),
             move |_, _, _| {

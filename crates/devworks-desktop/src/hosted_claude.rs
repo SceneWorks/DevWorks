@@ -226,6 +226,16 @@ impl Driver {
                 || tree.location.is_none()
                 || &work.project_id != project
                 || grant.worktree.as_path() != std::path::Path::new(&tree.path)
+                || self.context.assignment_id().is_none()
+                    && self
+                        .turn
+                        .selection
+                        .chat_checkout()
+                        .is_none_or(|(id, revision)| {
+                            tree.id != *id
+                                || tree.ownership_revision != revision.get()
+                                || tree.owner_assignment_id.is_some()
+                        })
                 || self.context.assignment_id().is_some_and(|id| {
                     self.context.worktree().is_none()
                         || tree.owner_assignment_id.as_ref() != Some(id)
@@ -654,16 +664,17 @@ impl ActiveTurn<'_> {
         deadline: Instant,
     ) -> Result<bool, ClaudeError> {
         let id = pending.request.ordinal;
-        if approved {
-            session.authorize_sdk_tool(id)?;
-        }
         if !approved || !self.consume_approval(pending, deadline)? {
             session.reply_sdk_tool(id, "DevWorks denied this action.".into(), true)?;
             return Ok(false);
         }
+        let effect = session.begin_sdk_effect(id)?;
         let process = session.process().id.clone();
-        let still_current =
-            || self.ensure_running(deadline).is_ok() && self.authorize_dispatch(&process).is_ok();
+        let still_current = || {
+            effect.still_admitted()
+                && self.ensure_running(deadline).is_ok()
+                && self.authorize_dispatch(&process).is_ok()
+        };
         let result = checkout_effect(
             checkout,
             &pending.request.tool,
@@ -796,6 +807,11 @@ fn refused(error: ClaudeError) -> HostedTurnEnd {
     }
     if error == ClaudeError::UsageCreditsEnabled {
         return HostedTurnEnd::Refused("Turn off Usage credits in Claude, then retry.".into());
+    }
+    if error == ClaudeError::CheckoutNeedsReconciliation {
+        return HostedTurnEnd::Refused(
+            "Resolve the previous process on this worktree before retrying Claude Code.".into(),
+        );
     }
     if let ClaudeError::StartUncertain(process) = &error {
         return HostedTurnEnd::Unresolved(format!(

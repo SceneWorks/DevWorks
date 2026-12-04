@@ -106,6 +106,8 @@ pub enum LaunchRefusal {
     /// The invocation's project is archived or deleted: it allocates no work (nothing was
     /// started).
     ProjectClosed,
+    /// The worktree still has a process whose effects have not been reconciled.
+    CheckoutNeedsReconciliation,
     /// Project authority changed after spawning and process cleanup is unresolved.
     LateStopUnverified(Id),
     /// The native spawn failed (recorded `Failed`).
@@ -620,6 +622,25 @@ impl ProcessSupervisor {
                     })
                 {
                     return Err(StorageError::ScopeDenied);
+                }
+                let boot = tx.store().boot_id.clone();
+                let filter = ProcessFilter::UnsettledWorktree(tree.id);
+                let mut after = None;
+                loop {
+                    let page = tx.resources().processes(&filter, after.as_ref(), 100)?;
+                    if page.iter().any(|process| {
+                        boot.as_ref() != Some(&process.boot_id)
+                            || !matches!(
+                                process.phase,
+                                ProcessPhase::Launching | ProcessPhase::Running
+                            )
+                    }) {
+                        return Ok(Err(LaunchRefusal::CheckoutNeedsReconciliation));
+                    }
+                    if page.len() < 100 {
+                        break;
+                    }
+                    after = page.last().map(|process| process.id.clone());
                 }
             }
             let ticket = match &claim {

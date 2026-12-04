@@ -13,6 +13,19 @@ fn options() -> ClaudeSessionOptions {
         tools: vec!["Read".into()],
     }
 }
+
+#[test]
+fn stop_seals_sdk_admission_and_waits_for_the_external_effect_to_leave_scope() {
+    let gate = Arc::new(EffectGate::default());
+    let effect = gate.begin().unwrap();
+    let stop_gate = gate.clone();
+    assert!(!std::thread::spawn(move || stop_gate.seal()).join().unwrap());
+    assert!(!effect.still_admitted());
+    assert!(matches!(gate.begin(), Err(ClaudeError::Interrupted)));
+    drop(effect);
+    assert!(gate.seal());
+    assert!(matches!(gate.begin(), Err(ClaudeError::Interrupted)));
+}
 fn native_account(account: serde_json::Value) -> serde_json::Value {
     json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":{"account":account}}})
 }

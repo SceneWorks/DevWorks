@@ -994,6 +994,9 @@ impl BrowserService {
                     LaunchRefusal::GitPushOwnerRequired => {
                         "Git pushes must use the owned Git service".to_owned()
                     }
+                    LaunchRefusal::CheckoutNeedsReconciliation => {
+                        "a previous process still holds the worktree for reconciliation".to_owned()
+                    }
                     LaunchRefusal::Resource(f) => format!("the launch was refused: {f:?}"),
                     LaunchRefusal::Spawn(e) => format!("the browser could not be started: {e}"),
                     LaunchRefusal::Storage(e) => format!("the launch could not be recorded: {e}"),

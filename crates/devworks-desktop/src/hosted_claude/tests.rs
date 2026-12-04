@@ -478,29 +478,31 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         supervisor: Arc::new(supervisor.clone().into()),
         policy: fixture.clone(),
     };
-    let session = ClaudeCodeSession::start(
-        supervisor,
-        &context,
-        &LaunchPolicy {
-            fs: &NativeFilesystem::default(),
-            roots: &ProtectedRoots::new(Vec::new(), Vec::new(), None),
-            protected_branches: &[],
-        },
-        fixture,
-        ClaudeSessionOptions {
-            sdk_tools: Vec::new(),
-            checkout: Some(ScopedCheckout {
-                id: worktree.id.clone(),
-                revision: 1,
-            }),
-            worktree: work.clone(),
-            model: "haiku".into(),
-            session_id: SESSION.into(),
-            resume: false,
-            tools: vec!["Read".into()],
-        },
-    )
-    .unwrap();
+    let launch = || {
+        ClaudeCodeSession::start(
+            supervisor.clone(),
+            &context,
+            &LaunchPolicy {
+                fs: &NativeFilesystem::default(),
+                roots: &ProtectedRoots::new(Vec::new(), Vec::new(), None),
+                protected_branches: &[],
+            },
+            fixture.clone(),
+            ClaudeSessionOptions {
+                sdk_tools: Vec::new(),
+                checkout: Some(ScopedCheckout {
+                    id: worktree.id.clone(),
+                    revision: 1,
+                }),
+                worktree: work.clone(),
+                model: "haiku".into(),
+                session_id: SESSION.into(),
+                resume: false,
+                tools: vec!["Read".into()],
+            },
+        )
+    };
+    let session = launch().unwrap();
     let process = session.process().id.clone();
     let seen = RefCell::new(Vec::new());
     let events = |event| {
@@ -703,7 +705,7 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
     .dispatch(
         session,
         "fixture",
-        Instant::now() + Duration::from_secs(3),
+        Instant::now() + Duration::from_secs(if require_usage { 15 } else { 3 }),
         || {
             let session = context.session_id().unwrap().clone();
             let turn = turn_id.clone();
@@ -731,6 +733,12 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
             ProcessPhase::Reaped
         }
     );
+    if uncertain {
+        assert!(matches!(
+            launch(),
+            Err(ClaudeError::CheckoutNeedsReconciliation)
+        ));
+    }
     if matches!(review, Review::Cancel | Review::ChangeWorktree) {
         let row = current_approval(&*store, &project).unwrap();
         assert_eq!(row.state, "Expired");
