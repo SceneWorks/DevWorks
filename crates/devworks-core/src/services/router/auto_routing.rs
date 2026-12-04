@@ -1,7 +1,7 @@
 //! First-session automatic routing keeps the input and tier independent of the generation pin.
 use super::{
-    InferenceRouter, facts_with, is_retired_claude_subscription, retired_route_blocked, select,
-    session_has_retired_claude_pin, tier_members,
+    HistoricalRouteBlock, InferenceRouter, facts_with, historical_session_block,
+    is_retired_claude_subscription, select, tier_members,
 };
 use crate::ports::storage::{RouterRead, StorageError, WriteTransaction};
 use crate::protocol::Id;
@@ -111,8 +111,8 @@ impl InferenceRouter {
         extend: bool,
         elapsed_cooldowns: &[Id],
     ) -> Result<Result<Vec<LowCandidate>, super::RouteBlocked>, StorageError> {
-        if session_has_retired_claude_pin(tx.router(), Some(session))? {
-            return Ok(Err(retired_route_blocked()));
+        if let Some(block) = historical_session_block(tx.router(), Some(session))? {
+            return Ok(Err(block.blocked()));
         }
         let record = tx
             .router()
@@ -136,7 +136,7 @@ impl InferenceRouter {
             .iter()
             .any(|candidate| is_retired_claude_subscription(&candidate.endpoint))
         {
-            return Ok(Err(retired_route_blocked()));
+            return Ok(Err(HistoricalRouteBlock::RetiredClaude.blocked()));
         }
         if !extend && !prior.is_empty() {
             return Ok(Ok(prior));

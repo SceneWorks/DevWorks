@@ -681,7 +681,49 @@ fn include_recoverable_pin(pool: &mut Vec<Assessed>, pin: Option<&Assessed>) {
 /// Historical native Messages profile. Claude Code uses its own authenticated host.
 pub const RETIRED_CLAUDE_SUBSCRIPTION_PROFILE: &str = "ClaudeSubscriptionMessages";
 pub const CLAUDE_SUBSCRIPTION_RETIRED: &str = "ClaudeSubscriptionRetired";
+pub const CLAUDE_SUBSCRIPTION_RETIRED_BINDING: &str = "ClaudeSubscriptionRetiredBinding";
 pub const CLAUDE_SUBSCRIPTION_RETIRED_TARGET: &str = "claude_subscription_retired";
+pub const HISTORICAL_ROUTE_UNVERIFIED: &str = "HistoricalRouteUnverified";
+pub const HISTORICAL_ROUTE_UNVERIFIED_TARGET: &str = "historical_route_unverified";
+
+#[derive(Clone, Copy)]
+pub enum HistoricalRouteBlock {
+    RetiredClaude,
+    Unverified,
+}
+
+impl HistoricalRouteBlock {
+    fn code(self) -> &'static str {
+        match self {
+            Self::RetiredClaude => CLAUDE_SUBSCRIPTION_RETIRED_BINDING,
+            Self::Unverified => HISTORICAL_ROUTE_UNVERIFIED,
+        }
+    }
+
+    pub fn target(self) -> &'static str {
+        match self {
+            Self::RetiredClaude => CLAUDE_SUBSCRIPTION_RETIRED_TARGET,
+            Self::Unverified => HISTORICAL_ROUTE_UNVERIFIED_TARGET,
+        }
+    }
+
+    fn refusal(self, session: Option<&Id>) -> Failure {
+        Refusal::new(
+            DomainErrorCode::UnsupportedCapability,
+            self.target(),
+            session.cloned(),
+        )
+        .retry(RetryAdvice::Never)
+        .into()
+    }
+
+    fn blocked(self) -> RouteBlocked {
+        RouteBlocked {
+            unavailable: Unavailable::Unsupported,
+            codes: vec![self.code()],
+        }
+    }
+}
 
 pub fn is_retired_claude_subscription(profile: &str) -> bool {
     profile == RETIRED_CLAUDE_SUBSCRIPTION_PROFILE
@@ -694,18 +736,28 @@ pub fn can_replace_retired_claude_pin(intent: &RouteIntent) -> bool {
             && !matches!(model_id.as_str(), "openrouter-auto" | "openrouter-auto-beta"))
 }
 
-/// A concrete pin already records its billing lane. Older pins may need the retained
-/// connection and model records, including a migration-25 snapshot of an edited catalog.
-pub fn retired_claude_pin(read: &dyn RouterRead, pin: &StoredPin) -> Result<bool, StorageError> {
+/// A concrete pin proves its billing lane. A pin with unknown provenance cannot
+/// inherit the identity of catalog rows subsequently created with the same IDs.
+pub fn historical_pin_block(
+    read: &dyn RouterRead,
+    pin: &StoredPin,
+) -> Result<Option<HistoricalRouteBlock>, StorageError> {
+    use HistoricalRouteBlock::{RetiredClaude, Unverified};
     if let Some(profile) = pin.endpoint_profile.as_deref() {
         if is_retired_claude_subscription(profile) {
-            return Ok(true);
+            return Ok(Some(RetiredClaude));
         }
         if pin.identity_origin == "Resolved" {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    retired_claude_route(read, &pin.model_id, &pin.connection_id)
+    if retired_claude_route(read, &pin.model_id, &pin.connection_id)? {
+        Ok(Some(RetiredClaude))
+    } else if pin.identity_origin == "Unknown" {
+        Ok(Some(Unverified))
+    } else {
+        Ok(None)
+    }
 }
 
 fn retired_claude_route(
@@ -721,35 +773,22 @@ fn retired_claude_route(
             .is_some_and(|m| is_retired_claude_subscription(&m.endpoint_profile)))
 }
 
-fn session_has_retired_claude_pin(
+fn historical_session_block(
     read: &dyn RouterRead,
     session: Option<&Id>,
-) -> Result<bool, StorageError> {
+) -> Result<Option<HistoricalRouteBlock>, StorageError> {
     match session
         .map(|id| read.session_pin(id))
         .transpose()?
         .flatten()
     {
-        Some(pin) => retired_claude_pin(read, &pin),
-        None => Ok(false),
+        Some(pin) => historical_pin_block(read, &pin),
+        None => Ok(None),
     }
 }
 
 fn retired_route_refusal(session: Option<&Id>) -> Failure {
-    Refusal::new(
-        DomainErrorCode::UnsupportedCapability,
-        CLAUDE_SUBSCRIPTION_RETIRED_TARGET,
-        session.cloned(),
-    )
-    .retry(RetryAdvice::Never)
-    .into()
-}
-
-fn retired_route_blocked() -> RouteBlocked {
-    RouteBlocked {
-        unavailable: Unavailable::Unsupported,
-        codes: vec![CLAUDE_SUBSCRIPTION_RETIRED],
-    }
+    HistoricalRouteBlock::RetiredClaude.refusal(session)
 }
 
 const ROUTE: &str = "route";
@@ -1008,9 +1047,7 @@ impl InferenceRouter {
         };
         let reason = match &current {
             None => "Initial",
-            Some(pin) if !same_intent || retired_claude_pin(tx.router(), pin)? => {
-                "SelectionChanged"
-            }
+            Some(_) if !same_intent => "SelectionChanged",
             Some(_) if !same_effort => "EffortChanged",
             Some(p)
                 if p.model_id == chosen.model_id
@@ -1126,9 +1163,9 @@ impl InferenceRouter {
         .map_err(|_| invalid(CAPABILITY))?;
         let current = tx.router().session_pin(&session.id)?;
         if let Some(pin) = &current
-            && retired_claude_pin(tx.router(), pin)?
+            && let Some(block) = historical_pin_block(tx.router(), pin)?
         {
-            return Err(retired_route_refusal(Some(&session.id)));
+            return Err(block.refusal(Some(&session.id)));
         }
         if let Some(expected) = &i.expected_pin_revision
             && current.as_ref().map_or(0, |pin| pin.revision) != expected.get()
@@ -1185,20 +1222,20 @@ impl InferenceRouter {
                 rev(current.revision),
             )));
         }
-        if retired_claude_pin(tx.router(), &current)? {
+        if let Some(block) = historical_pin_block(tx.router(), &current)? {
             // An effort edit or a generic selection cannot authorize another billing lane.
             if ctx.principal_kind() != PrincipalKind::Human
                 || current.intent == intent_key(&i.intent)
                 || !can_replace_retired_claude_pin(&i.intent)
             {
-                return Err(retired_route_refusal(Some(&session.id)));
+                return Err(block.refusal(Some(&session.id)));
             }
             if let RouteIntent::Model { model_id } = &i.intent
                 && tx.router().route_model(model_id)?.is_some_and(|model| {
                     crate::ports::router::is_open_router_auto(&model.upstream_model_id)
                 })
             {
-                return Err(retired_route_refusal(Some(&session.id)));
+                return Err(block.refusal(Some(&session.id)));
             }
         }
         // The capabilities the session's requests need still apply to an explicit change.
@@ -1441,13 +1478,13 @@ impl InferenceRouter {
         legacy_auto: bool,
     ) -> Result<RouteAvailability, Failure> {
         if let Some(pin) = pin
-            && retired_claude_pin(snapshot.router(), pin)?
+            && let Some(block) = historical_pin_block(snapshot.router(), pin)?
         {
             return Ok(RouteAvailability {
                 intent: intent.clone(),
                 available: false,
                 eligible_model_ids: BoundedList(Vec::new()),
-                blocked_reason_codes: BoundedList(vec![wire_label(CLAUDE_SUBSCRIPTION_RETIRED)]),
+                blocked_reason_codes: BoundedList(vec![wire_label(block.code())]),
                 retry_at_ms: None,
                 pin: Some(choice_of(pin)?),
                 pin_eligible: Some(false),
@@ -1649,9 +1686,9 @@ impl InferenceRouter {
             .transpose()?
             .flatten();
         if let Some(pin) = &pin
-            && retired_claude_pin(snapshot.router(), pin)?
+            && let Some(block) = historical_pin_block(snapshot.router(), pin)?
         {
-            return Ok(Err(retired_route_blocked()));
+            return Ok(Err(block.blocked()));
         }
         let now = self.clock.now_ms().get();
         let need = Need::parse(
@@ -1760,12 +1797,24 @@ impl InferenceRouter {
         actor: Option<&crate::protocol::ActorId>,
         report_category: accounting::ReportCategory,
     ) -> Result<OperationId, StorageError> {
-        if retired_claude_route(tx.router(), &a.model_id, &a.connection_id)?
-            || session_has_retired_claude_pin(tx.router(), a.session_id.as_ref())?
+        let endpoint_profile = tx
+            .router()
+            .connection(&a.connection_id)?
+            .map(|row| row.profile);
+        if endpoint_profile
+            .as_deref()
+            .is_some_and(is_retired_claude_subscription)
+            || tx
+                .router()
+                .route_model(&a.model_id)?
+                .is_some_and(|model| is_retired_claude_subscription(&model.endpoint_profile))
         {
             return Err(StorageError::InvalidRecord(
                 CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
             ));
+        }
+        if let Some(block) = historical_session_block(tx.router(), a.session_id.as_ref())? {
+            return Err(StorageError::InvalidRecord(block.target().into()));
         }
         let operation_id = OperationId(tx.new_id(IdKind::Operation));
         tx.operations().record_intent(NewOperation {
@@ -1782,6 +1831,7 @@ impl InferenceRouter {
                 "purpose": a.purpose.as_str(),
                 "modelId": a.model_id.as_str(),
                 "connectionId": a.connection_id.as_str(),
+                "endpointProfile": endpoint_profile,
                 "sessionId": a.session_id.as_ref().map(Id::as_str),
                 "pinId": a.pin_id.as_ref().map(Id::as_str),
             }),

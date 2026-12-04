@@ -82,14 +82,23 @@ impl Failure {
     pub fn describe(&self) -> String {
         match self {
             Self::Refused(f) => {
-                if f.target_kind.as_ref().is_some_and(|target| {
-                    target.0 == devworks_core::services::router::CLAUDE_SUBSCRIPTION_RETIRED_TARGET
-                }) {
-                    return format!(
-                        "{} Reference {}.",
-                        crate::routing::CLAUDE_RETIREMENT_RECOVERY,
-                        f.correlation_id.0.as_str()
-                    );
+                use devworks_core::services::router::{
+                    CLAUDE_SUBSCRIPTION_RETIRED_TARGET, HISTORICAL_ROUTE_UNVERIFIED_TARGET,
+                };
+                if let Some(guidance) =
+                    f.target_kind
+                        .as_ref()
+                        .and_then(|target| match target.0.as_str() {
+                            CLAUDE_SUBSCRIPTION_RETIRED_TARGET => {
+                                Some(crate::routing::CLAUDE_RETIREMENT_RECOVERY)
+                            }
+                            HISTORICAL_ROUTE_UNVERIFIED_TARGET => {
+                                Some(crate::routing::HISTORICAL_ROUTE_RECOVERY)
+                            }
+                            _ => None,
+                        })
+                {
+                    return format!("{} Reference {}.", guidance, f.correlation_id.0.as_str());
                 }
                 let target = f
                     .target_kind

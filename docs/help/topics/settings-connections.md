@@ -12,7 +12,7 @@ On Apple silicon, use Claude Code for subscription-backed project Chat and DevWo
 
 Choose a Claude Code model under **Project Chat** for an interactive session in that worktree. To let DevWorks Auto hand Claude Code an assigned task, enable **Claude Code delegation** in that project's settings. DevWorks asks for approval before Claude Code can read or write files through DevWorks in the task's checkout.
 
-The former direct Claude subscription connection now shows **Retired**. Its connection and model records, chat history, and usage history remain available. To keep using a conversation that pinned the old connection, choose a specific available model. To use your subscription in Claude Code, start a new Project Chat after preparing its worktree.
+The former direct Claude subscription connection now shows **Retired**. Its connection and model records, chat history, and usage history remain available. To keep using a conversation that pinned the old connection, choose a different named model. To use your subscription in Claude Code, start a new Project Chat after preparing its worktree.
 
 Compatible Chat and Embedding accept configured local or remote endpoints, including keyless local services where supported. Plain HTTP is an explicit compatible/local configuration exception, not a downgrade for subscription/API profiles.
 

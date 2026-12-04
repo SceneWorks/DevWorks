@@ -667,7 +667,7 @@ impl Chat {
             return true;
         }
         let key = self.draft_key();
-        if self.retired_claude_for(&key) {
+        if self.route_replacement_guidance(&key).is_some() {
             return false;
         }
         if !self.managed() {
@@ -693,11 +693,11 @@ impl Chat {
                     }
             })
     }
-    pub(crate) fn retired_claude_for(&self, key: &str) -> bool {
+    pub(crate) fn route_replacement_guidance(&self, key: &str) -> Option<&'static str> {
         self.routing
             .status
             .get(key)
-            .is_some_and(routing::Status::retired_claude_route)
+            .and_then(routing::Status::replacement_guidance)
     }
 
     pub fn coordinator_reply_notice(&self) -> Option<(Tone, &str)> {
@@ -740,12 +740,11 @@ impl Chat {
                 Tone::Attention,
                 "The coordinator is checking the previous reply before it can continue.",
             )),
-            Unavailable if self.retired_claude_for(id) => {
-                Some((Tone::Attention, routing::CLAUDE_RETIREMENT_RECOVERY))
-            }
             Unavailable => Some((
                 Tone::Attention,
-                "The coordinator could not finish the reply. Check model availability below before sending again.",
+                self.route_replacement_guidance(id).unwrap_or(
+                    "The coordinator could not finish the reply. Check model availability below before sending again.",
+                ),
             )),
             BillingLimit => Some((
                 Tone::Attention,
@@ -1589,8 +1588,8 @@ fn composer(
                         reason
                     } else if chat.sending.is_some() {
                         "Saving the previous message…"
-                    } else if chat.retired_claude_for(&chat.draft_key()) {
-                        routing::CLAUDE_RETIREMENT_RECOVERY
+                    } else if let Some(guidance) = chat.route_replacement_guidance(&chat.draft_key()) {
+                        guidance
                     } else if !route_ready {
                         "Choose a confirmed route before sending."
                     } else if draft.is_some_and(Draft::busy) {
@@ -1682,7 +1681,7 @@ fn selectors(
 ) {
     let r = &chat.routing;
     let managed = chat.managed();
-    let retired_claude = chat.retired_claude_for(&chat.draft_key());
+    let needs_route_replacement = chat.route_replacement_guidance(&chat.draft_key()).is_some();
     let managed_default = managed && !r.selections.contains_key(&chat.draft_key());
     let route_ready = chat.managed_route_ready();
     let current = if managed_default {
@@ -1693,7 +1692,7 @@ fn selectors(
     let effort_text = format!("Effort: {}", routing::effort_label(&selection.effort));
     let mut picked = None;
     let route_hover = r.catalog_error.clone().unwrap_or_else(|| {
-        if retired_claude {
+        if needs_route_replacement {
             "Choose an available model to replace the retired pin with provider-default effort."
                 .into()
         } else {
@@ -1704,8 +1703,8 @@ fn selectors(
         egui::ComboBox::from_id_salt(("model", surface.salt()))
             .selected_text(current.clone())
             .show_ui(ui, |ui| {
-                let options = if retired_claude {
-                    routing::replacement_options(&r.catalog.items)
+                let options = if needs_route_replacement {
+                    routing::replacement_options(&r.catalog.items, &selection.intent)
                 } else {
                     routing::options(&r.catalog.items)
                 };
@@ -1724,7 +1723,7 @@ fn selectors(
             .on_hover_text(route_hover)
             .widget_info(|| combo_info(routing::ROUTE_LABEL, enabled, &current));
         let mut effort = None;
-        let can_pick_effort = enabled && !managed_default && !retired_claude;
+        let can_pick_effort = enabled && !managed_default && !needs_route_replacement;
         ui.add_enabled_ui(can_pick_effort, |ui| {
             egui::ComboBox::from_id_salt(("effort", surface.salt()))
                 .selected_text(effort_text.clone())
@@ -1753,7 +1752,7 @@ fn selectors(
         // default, as disclosed by the chooser, so the inherited effort cannot block the new model.
         actions.push(ChatAction::SetSelection(Selection {
             intent,
-            effort: if retired_claude {
+            effort: if needs_route_replacement {
                 devworks_core::protocol::records::EffortName::Default
             } else {
                 selection.effort.clone()

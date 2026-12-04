@@ -1255,6 +1255,61 @@ fn a_recorded_subscription_request_cannot_retry_with_a_paid_api_key() {
 }
 
 #[test]
+fn an_immutable_subscription_attempt_blocks_paid_retry_after_catalog_removal() {
+    let mut f = NativeFx::profile("AnthropicMessages");
+    let first = f.admitted();
+    // Import the historical billing identity into a disposable fixture. The current
+    // router forbids creating a direct Claude attempt through its admission API.
+    let attempt = first.attempt_id.clone();
+    let operation = first.operation_id.clone();
+    f.fx.store.with_writer_connection(move |conn| {
+        use super::super::super::conn::db;
+        let guard: String = db(conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='usage_attempts_immutable_binding'",
+            [], |row| row.get(0),
+        ))?;
+        db(conn.execute_batch("BEGIN IMMEDIATE; DROP TRIGGER usage_attempts_immutable_binding;"))?;
+        db(conn.execute(
+            "UPDATE usage_attempts SET endpoint_profile='ClaudeSubscriptionMessages',
+             access_mode='Subscription', catalog_model_id='removed-opus', connection_id='removed-claude'
+             WHERE attempt_id=?1", [attempt.as_str()],
+        ))?;
+        db(conn.execute(
+            "UPDATE router_requests SET model_id='removed-opus', connection_id='removed-claude'
+             WHERE request_id='logical'", [],
+        ))?;
+        db(conn.execute_batch(&guard))?;
+        db(conn.execute_batch("COMMIT;"))
+    }).unwrap();
+
+    f.request.admission_key = id("no-paid-retry");
+    assert!(matches!(f.admit(), Admission::SourceChanged(reason)
+        if reason == "claude_subscription_retired"));
+    let recorded =
+        f.fx.read(|read| read.operations().operation(&operation))
+            .unwrap();
+    assert_eq!(recorded.attempts.len(), 1);
+}
+
+#[test]
+fn an_old_request_without_immutable_billing_evidence_refuses_a_new_attempt() {
+    let f = NativeFx::profile("AnthropicMessages");
+    f.fx.store
+        .with_writer_connection(|conn| {
+            use super::super::super::conn::db;
+            db(conn.execute(
+            "UPDATE operations SET payload_json = json_remove(payload_json, '$.endpointProfile')
+             WHERE id = (SELECT operation_id FROM router_requests WHERE request_id='logical')",
+            [],
+        ))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(f.admit(), Admission::SourceChanged(reason)
+        if reason == "historical_route_unverified"));
+}
+
+#[test]
 fn subscription_reported_usd_never_becomes_api_charge_without_a_matching_tariff() {
     use devworks_core::ports::usage::{PriceResolver, PublishedTariff};
     let profile = "CodexSubscriptionResponses";

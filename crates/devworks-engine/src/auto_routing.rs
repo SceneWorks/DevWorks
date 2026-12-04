@@ -27,12 +27,16 @@ use devworks_core::services::artifacts::{
 use devworks_core::services::prices::CatalogPriceResolver;
 use devworks_core::services::router::auto_routing::Source;
 use devworks_core::services::router::{
-    CLAUDE_SUBSCRIPTION_RETIRED, CLAUDE_SUBSCRIPTION_RETIRED_TARGET, Purpose, RequestAdmission,
+    CLAUDE_SUBSCRIPTION_RETIRED_BINDING, CLAUDE_SUBSCRIPTION_RETIRED_TARGET, Purpose,
+    RequestAdmission,
     accounting::{AttemptSelection, ReportCategory},
     auto_routing::{
         self, Assignment, CLASSIFIER_INSTRUCTIONS, ClassifierKind, LowCandidate, RUBRIC,
         RUBRIC_VERSION,
     },
+};
+use devworks_core::services::router::{
+    HISTORICAL_ROUTE_UNVERIFIED, HISTORICAL_ROUTE_UNVERIFIED_TARGET,
 };
 use devworks_core::services::usage::{
     accounting::{Admission, AttemptEnd, AttemptRequest},
@@ -299,7 +303,7 @@ pub(crate) async fn assign_low(
                     Ok(plan) if !plan.is_empty() => plan,
                     other => {
                         if let Err(blocked) = &other
-                            && blocked.codes.contains(&CLAUDE_SUBSCRIPTION_RETIRED)
+                            && historical_route_failure(blocked).is_some()
                         {
                             return Err(low_route_failure(blocked));
                         }
@@ -360,16 +364,25 @@ pub(crate) async fn assign_low(
 }
 
 fn low_route_failure(blocked: &devworks_core::services::router::RouteBlocked) -> TurnError {
-    if blocked.codes.contains(&CLAUDE_SUBSCRIPTION_RETIRED) {
-        return failure(
-            CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
-            RetryAdvice::Never,
-        );
+    if let Some(reason) = historical_route_failure(blocked) {
+        return failure(reason.into(), RetryAdvice::Never);
     }
     failure(
         format!("No eligible Low classifier: {}.", blocked.codes.join(", ")),
         RetryAdvice::AfterBlockerClears,
     )
+}
+
+fn historical_route_failure(
+    blocked: &devworks_core::services::router::RouteBlocked,
+) -> Option<&'static str> {
+    if blocked.codes.contains(&CLAUDE_SUBSCRIPTION_RETIRED_BINDING) {
+        Some(CLAUDE_SUBSCRIPTION_RETIRED_TARGET)
+    } else if blocked.codes.contains(&HISTORICAL_ROUTE_UNVERIFIED) {
+        Some(HISTORICAL_ROUTE_UNVERIFIED_TARGET)
+    } else {
+        None
+    }
 }
 
 fn check_cancel(cancel: &Cancellation) -> Result<(), TurnError> {
@@ -1266,5 +1279,39 @@ async fn wait_until_clock(
     tokio::select! {
         _ = wake.changed_after(before) => check_cancel(cancel),
         _ = tokio::time::sleep(delay) => check_cancel(cancel),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devworks_core::services::router::{
+        CLAUDE_SUBSCRIPTION_RETIRED, RouteBlocked, select::Unavailable,
+    };
+
+    #[test]
+    fn only_a_retired_binding_permanently_stops_classifier_retry() {
+        let mixed_pool = RouteBlocked {
+            unavailable: Unavailable::Connection,
+            codes: vec![CLAUDE_SUBSCRIPTION_RETIRED, "CredentialsRequired"],
+        };
+        assert!(matches!(
+            low_route_failure(&mixed_pool),
+            TurnError::Command {
+                retry: RetryAdvice::AfterBlockerClears,
+                ..
+            }
+        ));
+        let retired_binding = RouteBlocked {
+            unavailable: Unavailable::Unsupported,
+            codes: vec![CLAUDE_SUBSCRIPTION_RETIRED_BINDING],
+        };
+        assert!(matches!(
+            low_route_failure(&retired_binding),
+            TurnError::Command {
+                retry: RetryAdvice::Never,
+                ..
+            }
+        ));
     }
 }

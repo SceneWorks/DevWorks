@@ -1164,7 +1164,7 @@ fn direct_claude_subscription_rows_are_historical_even_if_pre_cutover_state_is_e
     assert_retired(cx.configure(json!({"kind":"Model", "model":model})));
     model["id"] = json!(historical_model.id);
     model["endpointProfile"] = json!("AnthropicMessages");
-    model["connectionId"] = Value::Null;
+    model.as_object_mut().unwrap().remove("connectionId");
     assert_retired(cx.configure(json!({
         "kind":"Model", "model":model, "expectedRevision":historical_model.revision.to_string()
     })));

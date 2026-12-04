@@ -1394,7 +1394,7 @@ fn retired_subscription_pins_survive_restart_without_redirecting_any_request() {
             panic!("{availability:?}");
         };
         assert!(!value.available);
-        assert_eq!(codes(&value), ["ClaudeSubscriptionRetired"]);
+        assert_eq!(codes(&value), ["ClaudeSubscriptionRetiredBinding"]);
         assert_eq!(value.pin.unwrap().pin_id, old_pin.pin_id);
         blocked_target(refused(fx.command_keyed_at(
             &fx.user(),
@@ -1423,7 +1423,7 @@ fn retired_subscription_pins_survive_restart_without_redirecting_any_request() {
                 )
             })
             .unwrap_err();
-        assert_eq!(auxiliary.codes, ["ClaudeSubscriptionRetired"]);
+        assert_eq!(auxiliary.codes, ["ClaudeSubscriptionRetiredBinding"]);
         let router = fx.router.clone();
         let session_id = id(session);
         let refused = fx.write(move |tx| {
@@ -1486,6 +1486,45 @@ fn retired_subscription_pins_survive_restart_without_redirecting_any_request() {
 }
 
 #[test]
+fn a_pin_with_no_historical_billing_identity_waits_for_a_specific_human_selection() {
+    let fx = Fx::new();
+    fx.set_members("High", &["opus"]);
+    fx.write(|tx| {
+        tx.router().put_session_pin(
+            &StoredPin {
+                session_id: id("s1"),
+                pin_id: id("unverified-pin"),
+                revision: 1,
+                model_id: id("missing-legacy-model"),
+                connection_id: id("missing-legacy-connection"),
+                upstream_model_id: None,
+                endpoint_profile: None,
+                identity_origin: "Unknown".into(),
+                intent: tier("High").to_string(),
+                requested_effort: "Default".into(),
+                effective_effort: "Default".into(),
+                required_capabilities: Vec::new(),
+                replaced_pin_id: None,
+                reason: "Initial".into(),
+                updated_at_ms: T0,
+            },
+            None,
+        )
+    });
+    let fx = fx.restart();
+    let refusal = refused(fx.route("s1", tier("High"), "Default", &[]));
+    assert_eq!(
+        refusal.target_kind.unwrap().0,
+        "historical_route_unverified"
+    );
+    assert_eq!(refusal.retry, RetryAdvice::Never);
+    assert_eq!(fx.pin_row("s1").unwrap().pin_id, id("unverified-pin"));
+    assert_eq!(fx.read(|read| read.router().tier_cursor("High")), 0);
+    let (changed, _) = chosen(fx.pin("s1", 1, named("opus"), "Default"));
+    assert_eq!(changed.connection_id.as_str(), "conn-claude");
+}
+
+#[test]
 fn a_saved_low_plan_cannot_retry_a_retired_subscription_or_extend_to_paid_models() {
     let fx = Fx::new();
     let router = fx.router.clone();
@@ -1504,7 +1543,7 @@ fn a_saved_low_plan_cannot_retry_a_retired_subscription_or_extend_to_paid_models
                 .auto_low_candidates(tx, &session, &[], extend, &[])
                 .expect("read saved plan")
                 .unwrap_err();
-            assert_eq!(blocked.codes, ["ClaudeSubscriptionRetired"]);
+            assert_eq!(blocked.codes, ["ClaudeSubscriptionRetiredBinding"]);
             assert_eq!(tx.router().auto_low_cursor()?, cursor);
             assert_eq!(
                 tx.router().auto_route(&session)?.unwrap().low_plan.as_ref(),

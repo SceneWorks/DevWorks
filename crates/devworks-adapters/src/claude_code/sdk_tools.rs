@@ -215,6 +215,14 @@ impl SdkTools {
     }
 }
 
+fn reply(envelope: &str, id: Option<&Value>, result: Value) -> Value {
+    let mut rpc = json!({"jsonrpc":"2.0","result":result});
+    if let Some(id) = id {
+        rpc["id"] = id.clone();
+    }
+    json!({"type":"control_response","response":{"subtype":"success","request_id":envelope,"response":{"mcp_response":rpc}}})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,12 +295,4 @@ mod tests {
             "mcp_servers":[{"name":SERVER,"status":"connected"}]})
         ));
     }
-}
-
-fn reply(envelope: &str, id: Option<&Value>, result: Value) -> Value {
-    let mut rpc = json!({"jsonrpc":"2.0","result":result});
-    if let Some(id) = id {
-        rpc["id"] = id.clone();
-    }
-    json!({"type":"control_response","response":{"subtype":"success","request_id":envelope,"response":{"mcp_response":rpc}}})
 }

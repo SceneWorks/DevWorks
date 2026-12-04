@@ -1,5 +1,5 @@
 //! An inert local protocol peer exercises the actual adapter, supervisor and desktop turn loop.
-//! The peer uses shell builtins only; it never invokes Claude or a network client.
+//! The peer uses shell builtins and invokes neither Claude nor a network client.
 use super::*;
 use devworks_adapters::process::NativeProcessHost;
 use devworks_adapters::storage::sqlite::{SqliteConfig, SqliteStore};

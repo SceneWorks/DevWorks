@@ -854,4 +854,5 @@ fn end_detail(end: HostedTurnEnd) -> String {
 }
 
 #[cfg(all(test, unix))]
+#[path = "hosted_claude/fixture_tests.rs"]
 mod tests;

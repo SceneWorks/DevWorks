@@ -1041,19 +1041,20 @@ impl ChatCtl<'_, '_> {
     fn select_route(&mut self, sel: crate::routing::Selection) {
         let key = self.chat.draft_key();
         let managed = self.chat.managed();
-        let retired_claude = self.chat.retired_claude_for(&key);
+        let needs_replacement = self.chat.route_replacement_guidance(&key).is_some();
         if !self.chat.native_routing()
             || self.chat.input_block().is_some()
-            || (retired_claude
+            || (needs_replacement
                 && (!crate::routing::retirement_replacement(
                     &self.chat.routing.catalog.items,
                     &sel.intent,
-                ) || !matches!(
-                    sel.effort,
-                    devworks_core::protocol::records::EffortName::Default
-                )))
+                ) || crate::routing::same_intent(&sel.intent, &self.chat.selection().intent)
+                    || !matches!(
+                        sel.effort,
+                        devworks_core::protocol::records::EffortName::Default
+                    )))
             || (self.chat.selection() == sel
-                && !retired_claude
+                && !needs_replacement
                 && (!managed
                     || self.chat.managed_route_ready()
                         && self.chat.routing.selections.contains_key(&key)))
@@ -1238,7 +1239,7 @@ impl ChatCtl<'_, '_> {
             return;
         };
         if self.chat.sending.is_some()
-            || self.chat.retired_claude_for(&id)
+            || self.chat.route_replacement_guidance(&id).is_some()
             || draft.is_empty()
             || draft.busy()
         {

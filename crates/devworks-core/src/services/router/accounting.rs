@@ -117,10 +117,11 @@ impl InferenceRouter {
         selection: &AttemptSelection,
         query: &crate::ports::usage::PriceQuery,
     ) -> Result<Option<String>, StorageError> {
-        if is_retired_claude_subscription(&query.endpoint_profile)
-            || session_has_retired_claude_pin(tx.router(), session)?
-        {
+        if is_retired_claude_subscription(&query.endpoint_profile) {
             return Ok(Some(CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into()));
+        }
+        if let Some(block) = historical_session_block(tx.router(), session)? {
+            return Ok(Some(block.target().into()));
         }
         let connections = self.connections.connections(tx.router())?;
         if let AttemptSelection::NativeGeneration {
@@ -381,11 +382,13 @@ impl InferenceRouter {
         // a request originally recorded for the retired subscription.
         if is_retired_claude_subscription(&request.query.endpoint_profile)
             || retired_claude_route(tx.router(), &route.model_id, &route.connection_id)?
-            || session_has_retired_claude_pin(tx.router(), route.session_id.as_ref())?
         {
             return Ok(Admission::SourceChanged(
                 CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
             ));
+        }
+        if let Some(block) = historical_session_block(tx.router(), route.session_id.as_ref())? {
+            return Ok(Admission::SourceChanged(block.target().into()));
         }
         if (route.purpose == "Embedding")
             != matches!(
