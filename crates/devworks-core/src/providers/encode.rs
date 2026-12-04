@@ -186,9 +186,6 @@ pub fn prepare(
         headers.push(("OpenAI-Beta".into(), "responses=experimental".into()));
         headers.push(("originator".into(), profiles::CODEX_ORIGINATOR.into()));
         headers.push(("User-Agent".into(), profiles::CODEX_ORIGINATOR.into()));
-        if let Some(key) = &session_key {
-            headers.push(("session_id".into(), key.clone()));
-        }
     }
     Ok(PreparedRequest {
         identity,
@@ -816,7 +813,16 @@ impl Encoder<'_> {
                     body["tools"] = json!(
                         tools
                             .iter()
-                            .map(|t| tool_definition(t, ToolDialect::Responses))
+                            .map(|tool| {
+                                let mut definition = tool_definition(tool, ToolDialect::Responses);
+                                if profile == &EndpointProfile::CodexSubscriptionResponses {
+                                    // Codex's implicit strict mode rejects valid broker schemas
+                                    // such as RelativePath's lookaround. The broker still
+                                    // validates calls against the original schema.
+                                    definition["strict"] = json!(false);
+                                }
+                                definition
+                            })
                             .collect::<Vec<_>>()
                     );
                 }

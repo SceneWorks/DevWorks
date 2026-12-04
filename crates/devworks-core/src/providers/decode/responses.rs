@@ -147,9 +147,10 @@ impl Decoder {
                 self.provider_error(v.get("error").unwrap_or(v), out);
                 self.ended = true;
             }
-            // Native reasoning and annotations are retained in order, including signatures and
-            // encrypted items. They are not reclassified as user-visible assistant prose.
-            "response.reasoning_summary_text.delta"
+            // These events are evidence only. Preserve metadata, reasoning and annotations
+            // without adding them to the visible reply or continuation input.
+            "response.metadata"
+            | "response.reasoning_summary_text.delta"
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.added"
             | "response.reasoning_summary_part.done"

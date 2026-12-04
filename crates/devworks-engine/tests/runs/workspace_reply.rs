@@ -135,6 +135,19 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
         ) -> Result<Box<dyn HttpStream>, TransportError> {
             assert_eq!(request.url, format!("{ENDPOINT}/responses"));
             let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+            let values = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values("Content-Type"), ["application/json"]);
+            assert_eq!(
+                values("session_id"),
+                [payload["prompt_cache_key"].as_str().unwrap()]
+            );
             let model = payload["model"].as_str().unwrap();
             self.models_sent.lock().unwrap().push(model.to_owned());
             let input = payload["input"].as_array().unwrap();
@@ -146,7 +159,9 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
                 json!({"type":"message","id":"codex-answer","role":"assistant",
                     "content":[{"type":"output_text","text":"Codex tool round trip complete"}]})
             } else {
-                assert!(payload["tools"].as_array().unwrap().iter().any(|tool| {
+                let tools = payload["tools"].as_array().unwrap();
+                assert!(tools.iter().all(|tool| tool["strict"] == false));
+                assert!(tools.iter().any(|tool| {
                     tool["name"] == TOOL
                         && tool["type"] == "function"
                         && tool["parameters"].is_object()
@@ -156,6 +171,8 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
                     "status":"completed"})
             };
             let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+            let metadata = json!({"type":"response.metadata","response_id":"codex-reply",
+                "sequence_number":2,"metadata":{}});
             let completed = json!({"type":"response.completed","response":{"model":model,
                 "status":"completed","output":[item],"usage":{"input_tokens":1,"output_tokens":1}}});
             Ok(Box::new(AgentStream {
@@ -163,7 +180,10 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
                     status: 200,
                     headers: vec![("content-type".into(), "text/event-stream".into())],
                 },
-                body: Some(format!("data: {done}\n\ndata: {completed}\n\n").into_bytes()),
+                body: Some(
+                    format!("data: {done}\n\ndata: {metadata}\n\ndata: {completed}\n\n")
+                        .into_bytes(),
+                ),
             }))
         }
     }
