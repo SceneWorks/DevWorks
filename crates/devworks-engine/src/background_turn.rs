@@ -581,8 +581,9 @@ pub(crate) async fn drive(
             }
         }
         sent = true;
+        let intermediate = matches!(source, TurnSource::Workspace(_)) && sweep.has_more_windows();
         let progress = match engine
-            .produce_and_dispatch_native_turn(request, Some(stopping.clone()))
+            .produce_and_dispatch_window(request, Some(stopping.clone()), intermediate)
             .await
         {
             Ok(progress) => progress,

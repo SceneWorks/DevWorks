@@ -496,13 +496,23 @@ impl NativeProviders {
             .await
     }
 
+    pub(crate) async fn produce_tool_window(
+        self: &Arc<Self>,
+        invocation: NativeInvocation,
+        cancellation: Option<Cancellation>,
+        intermediate: bool,
+    ) -> Result<ProviderInvocation, StorageError> {
+        self.produce_with_private_dreaming(invocation, cancellation, None, None, intermediate)
+            .await
+    }
+
     pub(crate) async fn produce_with_custody(
         self: &Arc<Self>,
         invocation: NativeInvocation,
         cancellation: Option<Cancellation>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None, custody)
+        self.produce_with_private_dreaming(invocation, cancellation, None, custody, false)
             .await
     }
 
@@ -512,7 +522,7 @@ impl NativeProviders {
         cancellation: Cancellation,
         lease: devworks_core::services::dreaming::SweepLease,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None)
+        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None, false)
             .await
     }
 
@@ -522,6 +532,7 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         dream_lease: Option<devworks_core::services::dreaming::SweepLease>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+        intermediate: bool,
     ) -> Result<ProviderInvocation, StorageError> {
         let dreaming = dream_lease.is_some();
         let NativeInvocation {
@@ -944,6 +955,7 @@ impl NativeProviders {
             turn_start_sequence,
             managed_tools,
             private_route_health: custody.is_some(),
+            intermediate,
             detached,
             inner: None,
         };
@@ -1868,6 +1880,7 @@ struct LazySink {
     detached: bool,
     managed_tools: bool,
     private_route_health: bool,
+    intermediate: bool,
     inner: Option<ProviderSink>,
 }
 impl LazySink {
@@ -1922,6 +1935,8 @@ impl LazySink {
                     sink.with_dreaming()
                 } else if self.detached {
                     sink.with_sampled_text()
+                } else if self.intermediate {
+                    sink.with_intermediate_tool_window()
                 } else {
                     sink.with_live(self.owner.live.clone())
                 },

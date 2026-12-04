@@ -9,7 +9,7 @@
 //!   (the production adapter writes a host-owned file and mints an upload ticket at user
 //!   ingress), so an export becomes an ordinary artifact through the one artifact service.
 use crate::context::InvocationContext;
-use crate::ports::storage::{CompatibilityReport, IntegrityReport, StorageError};
+use crate::ports::storage::{Cancellation, CompatibilityReport, IntegrityReport, StorageError};
 use crate::protocol::data::ArtifactSource;
 
 /// A measured value, or why it could not be measured.
@@ -69,8 +69,8 @@ pub struct StorageDatabase {
 pub trait StorageHealthProbe: Send + Sync {
     fn files(&self) -> StorageFiles;
     fn database(&self) -> Result<StorageDatabase, StorageError>;
-    /// `PRAGMA integrity_check` plus the foreign-key check.
-    fn integrity(&self) -> Result<IntegrityReport, StorageError>;
+    /// `PRAGMA integrity_check` plus the foreign-key check, interruptible during shutdown.
+    fn integrity(&self, cancellation: &Cancellation) -> Result<IntegrityReport, StorageError>;
 }
 
 /// Why an export could not be staged.

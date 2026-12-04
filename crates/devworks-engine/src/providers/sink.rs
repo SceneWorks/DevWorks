@@ -84,6 +84,7 @@ pub struct ProviderSink {
     detached: Detached,
     managed: Option<super::managed_turn::ManagedFrames>,
     private_route_health: bool,
+    intermediate_tool_window: bool,
     assembler: TurnAssembler,
     /// Private content slots use provider item/sub-block positions, independently of when
     /// completion evidence becomes releasable. No placeholder enters the transcript.
@@ -137,6 +138,7 @@ impl ProviderSink {
             detached: Detached::No,
             managed: None,
             private_route_health: false,
+            intermediate_tool_window: false,
             assembler: TurnAssembler::positioned(),
             content: BTreeMap::new(),
             content_bytes: 0,
@@ -199,6 +201,13 @@ impl ProviderSink {
     }
     pub(crate) fn with_live(mut self, live: Arc<super::live::LiveTurns>) -> Self {
         self.live = Some(live);
+        self
+    }
+
+    /// A later window still needs to check its tools before Chat publishes a terminal answer.
+    /// Intermediate windows retain provider evidence and native continuations.
+    pub(crate) fn with_intermediate_tool_window(mut self) -> Self {
+        self.intermediate_tool_window = true;
         self
     }
     fn evidence(
@@ -1393,9 +1402,11 @@ impl ProviderSink {
             AttemptEnd::UnknownTail => TurnOutcome::OutcomeUnknown,
         };
         let successful = matches!(outcome, AttemptEnd::Completed | AttemptEnd::ToolCallsReady);
+        let provisional_answer = self.intermediate_tool_window && outcome == AttemptEnd::Completed;
         for (block, (_, bodies)) in std::mem::take(&mut self.content).into_iter().enumerate() {
             for mut body in bodies {
-                if !successful && !matches!(body, ProviderBody::TextDelta { .. }) {
+                let text = matches!(body, ProviderBody::TextDelta { .. });
+                if (!successful && !text) || (provisional_answer && text) {
                     continue;
                 }
                 if let ProviderBody::TextDelta { block_index, .. } = &mut body {

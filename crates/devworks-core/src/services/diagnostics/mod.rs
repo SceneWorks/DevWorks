@@ -76,7 +76,7 @@ use crate::ports::diagnostics::{
     ExportRefused, ExportStaging, Metric, StorageDatabase, StorageHealthProbe,
 };
 use crate::ports::storage::{
-    ApplicationStore, ArtifactState, AuthorityRead, ConfigScope, ConfigurationRead,
+    ApplicationStore, ArtifactState, AuthorityRead, Cancellation, ConfigScope, ConfigurationRead,
     DiagnosticAudience, DiagnosticFilter, ExportIntent, PrunedDiagnostics, ReadOptions,
     ReadSnapshot, StorageError, StoredDiagnostic, Unavailable, WriteOptions, WriteTransaction,
     read_snapshot, run_write, severity_rank,
@@ -962,24 +962,29 @@ impl DiagnosticService {
     /// one write owner, the memory-write probe's replacement). Call it outside any read
     /// snapshot: the inspection takes a reader of its own.
     pub fn refresh_monitor(&self) -> MonitorState {
-        self.refresh_monitor_unless(&|| false)
+        self.refresh_monitor_unless(&Cancellation::new())
     }
-    /// [`Self::refresh_monitor`], starting no further probe once `stopped` holds (the runtime's
-    /// shutdown): a probe that did not run keeps its previous reading.
-    pub fn refresh_monitor_unless(&self, stopped: &dyn Fn() -> bool) -> MonitorState {
-        let probes = self.storage.as_ref().filter(|_| !stopped());
+    /// [`Self::refresh_monitor`] with shutdown cancellation. A probe that was skipped or
+    /// cancelled keeps its previous reading.
+    pub fn refresh_monitor_unless(&self, cancellation: &Cancellation) -> MonitorState {
+        let probes = self
+            .storage
+            .as_ref()
+            .filter(|_| !cancellation.is_cancelled());
         let database = probes.map(|p| {
             let r = p.database().map_err(|e| self.error_text(&e));
             (self.now(), r)
         });
-        let integrity = probes.filter(|_| !stopped()).map(|p| {
-            let r = p
-                .integrity()
-                .map(|r| r.problems)
-                .map_err(|e| self.error_text(&e));
-            (self.now(), r)
-        });
-        let probe = (!stopped()).then(|| {
+        let integrity = probes
+            .filter(|_| !cancellation.is_cancelled())
+            .and_then(|p| match p.integrity(cancellation) {
+                Err(StorageError::Cancelled) => None,
+                result => Some((
+                    self.now(),
+                    result.map(|r| r.problems).map_err(|e| self.error_text(&e)),
+                )),
+            });
+        let probe = (!cancellation.is_cancelled()).then(|| {
             let start = self.clock.monotonic_now();
             run_write(&*self.store, WriteOptions::observed(), |tx| {
                 tx.committed_sequence()

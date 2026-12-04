@@ -532,9 +532,36 @@ pub(super) fn send_workspace(
 
 #[test]
 fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
-    use devworks_adapters::mcp::NativeMcpClients;
-    use devworks_core::ports::mcp::{RemoteCatalog, RemoteTool};
+    use devworks_core::ports::mcp::{
+        McpEndpoint, McpRemote, McpRemoteFault, RemoteCatalog, RemoteTool,
+    };
     use std::collections::HashSet;
+
+    #[derive(Default)]
+    struct LaterWindowTool(std::sync::atomic::AtomicUsize);
+    impl McpRemote for LaterWindowTool {
+        fn connect(&self, _: &InvocationContext, _: &McpEndpoint) -> Result<(), McpRemoteFault> {
+            Ok(())
+        }
+        fn discover(&self, _: &Id) -> Result<RemoteCatalog, McpRemoteFault> {
+            Err(McpRemoteFault::Unreachable)
+        }
+        fn call_tool(&self, _: &Id, name: &str, args: Value) -> Result<Value, McpRemoteFault> {
+            assert!(name.starts_with("fixture_"));
+            assert_eq!(args, json!({}));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"content":[{"type":"text","text":"later window tool succeeded"}]}))
+        }
+        fn read_resource(&self, _: &Id, _: &str) -> Result<Value, McpRemoteFault> {
+            Err(McpRemoteFault::Unreachable)
+        }
+        fn get_prompt(&self, _: &Id, _: &str, _: Value) -> Result<Value, McpRemoteFault> {
+            Err(McpRemoteFault::Unreachable)
+        }
+        fn disconnect(&self, _: &Id) -> Result<(), McpRemoteFault> {
+            Ok(())
+        }
+    }
 
     let _native_case = native_runtime_case();
     let f = Fx::new();
@@ -544,23 +571,17 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
         model.context_tokens = Some(128_000);
         tx.router().put_route_model(&model, Some(model.revision))
     });
-    let wire = Arc::new(WorkspaceWire::answers_only());
+    let wire = Arc::new(WorkspaceWire {
+        later_window_call_at: Some(3),
+        ..WorkspaceWire::answers_only()
+    });
+    let remote = Arc::new(LaterWindowTool::default());
+    let factory_remote = remote.clone();
     let mut ports = workspace_ports(&f, wire.clone());
     ports.application.mcp = true;
     ports.config.mcp = Some(devworks_engine::runtime::McpComposition {
         validator: Arc::new(devworks_adapters::packages::JsonSchemaValidator),
-        factory: Arc::new(|supervisor, handle| {
-            Arc::new(NativeMcpClients::new(
-                supervisor,
-                Default::default(),
-                Arc::new(devworks_core::ports::secrets::SessionSecrets::new()),
-                "workspace-tool-windows".into(),
-                Arc::new(NativeFilesystem::new()),
-                ProtectedRoots::new(vec![], vec![], None),
-                vec![],
-                handle,
-            ))
-        }),
+        factory: Arc::new(move |_, _| factory_remote.clone()),
     });
     runtime().block_on(async {
         let app = boot(ports).await.unwrap();
@@ -608,6 +629,10 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
         let session = open_home(&f, &app);
         send_workspace(&f, &app, &session, "windowed-home", "Check the selected tools", "watch-model");
         wait_for_replies(&f, 1).await;
+        let entries = read(&*f.store, |snapshot| snapshot.sessions().entries(&session, 0, 100));
+        let answers: Vec<_> = entries.iter().filter(|entry| entry.kind == "AssistantAttempt")
+            .map(|entry| &entry.body["visibleText"]).collect();
+        assert_eq!(answers, [&json!("First answer")]);
         let (offered, selection) = read(&*f.store, |snapshot| {
             catalog.selected_tool_materials_with_fence(&f.user, snapshot)
         });
@@ -654,6 +679,21 @@ fn a_workspace_reply_offers_and_finishes_every_selected_tool_window() {
         assert_eq!(current.len(), 269);
         assert!(current.iter().all(|tool| tool.capability_id != deselected.capability_id));
         f.tx(move |_, tx| refreshed.check(tx.configuration()));
+
+        send_workspace(&f, &app, &session, "later-window-tool", "Read a fixture tool", "watch-model");
+        wait_for_replies(&f, 2).await;
+        let entries = read(&*f.store, |snapshot| snapshot.sessions().entries(&session, 0, 100));
+        assert_eq!(remote.0.load(Ordering::SeqCst), 1, "{entries:?}");
+        {
+            let requests = wire.requests.lock().unwrap();
+            let [_, _, _, _, followup, final_window] = requests.as_slice() else {
+                panic!("expected two windows before and after the later tool call");
+            };
+            for request in [followup, final_window] {
+                assert!(request.to_string().contains("later window tool succeeded"));
+            }
+        }
+        assert_eq!(entries.iter().filter(|entry| entry.kind == "AssistantAttempt").count(), 2);
         app.shutdown().await;
     });
 }
@@ -808,6 +848,7 @@ struct WorkspaceWire {
     requests: Mutex<Vec<Value>>,
     release_first: (Mutex<bool>, std::sync::Condvar),
     answer_only: bool,
+    later_window_call_at: Option<usize>,
 }
 
 impl WorkspaceWire {
@@ -827,13 +868,34 @@ impl StreamingHttp for WorkspaceWire {
         _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
-        let index = {
+        let (index, later_tool) = {
             let mut requests = self.requests.lock().unwrap();
             let index = requests.len();
+            let later_tool = (self.later_window_call_at == Some(index)).then(|| {
+                payload["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .find(|name| {
+                        name.strip_prefix("mcp_").is_some_and(|digest| {
+                            digest.len() == 60
+                                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                    })
+                    .expect("later window has a selected remote tool")
+                    .to_owned()
+            });
             requests.push(payload);
-            index
+            (index, later_tool)
         };
-        let (delta, finish) = if index == 0 && !self.answer_only {
+        let (delta, finish) = if let Some(tool) = later_tool {
+            (
+                json!({"tool_calls":[{"index":0,"id":"later-window-tool","type":"function",
+                "function":{"name":tool,"arguments":"{}"}}]}),
+                "tool_calls",
+            )
+        } else if index == 0 && !self.answer_only {
             let (released, signal) = &self.release_first;
             let (_guard, wait) = signal
                 .wait_timeout_while(released.lock().unwrap(), Duration::from_secs(20), |v| !*v)

@@ -108,6 +108,16 @@ impl TurnEngine {
         invocation: crate::providers::driver::NativeInvocation,
         cancellation: Option<devworks_core::ports::storage::Cancellation>,
     ) -> Result<NativeTurnProgress, StorageError> {
+        self.produce_and_dispatch_window(invocation, cancellation, false)
+            .await
+    }
+
+    pub(crate) async fn produce_and_dispatch_window(
+        &self,
+        invocation: crate::providers::driver::NativeInvocation,
+        cancellation: Option<Cancellation>,
+        intermediate: bool,
+    ) -> Result<NativeTurnProgress, StorageError> {
         if matches!(
             invocation.request.purpose,
             devworks_core::protocol::provider::InferencePurpose::Compaction
@@ -137,7 +147,7 @@ impl TurnEngine {
         })?;
         let tool_cancellation = cancellation.clone();
         let provider = providers
-            .produce_cancellable(invocation, cancellation)
+            .produce_tool_window(invocation, cancellation, intermediate)
             .await?;
         let (tool_dispatches, continuation) = self
             .continue_recorded_turn(

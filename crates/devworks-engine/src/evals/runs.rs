@@ -1071,7 +1071,12 @@ impl Custody {
             self.paused.store(true, Ordering::SeqCst);
             return Err(StorageError::ScopeDenied);
         };
-        if exceeds_limit(spending.spent, spending.reserved, limit) {
+        if exceeds_limit(
+            spending.spent,
+            spending.reserved,
+            spending.current_spent,
+            limit,
+        ) {
             self.paused.store(true, Ordering::SeqCst);
             return Err(StorageError::ScopeDenied);
         }
@@ -1079,8 +1084,12 @@ impl Custody {
     }
 }
 
-fn exceeds_limit(spent: i64, reserved: i64, limit: i64) -> bool {
-    spent >= limit || i128::from(spent) + i128::from(reserved) > i128::from(limit)
+fn exceeds_limit(spent: i64, reserved: i64, current_spent: i64, limit: i64) -> bool {
+    let spent = i128::from(spent);
+    let limit = i128::from(limit);
+    // Usage can arrive before the terminal frame. An attempt that consumed its own
+    // reservation may finish at the cap, but prior attempts can exhaust admission.
+    spent - i128::from(current_spent) >= limit || spent + i128::from(reserved) > limit
 }
 
 impl AttemptCustody for Custody {
@@ -1160,9 +1169,11 @@ mod tests {
 
     #[test]
     fn paid_usage_pauses_at_limit_and_reserves_before_send() {
-        assert!(!exceeds_limit(40, 60, 100));
-        assert!(exceeds_limit(40, 61, 100));
-        assert!(exceeds_limit(100, 0, 100));
-        assert!(exceeds_limit(i64::MAX - 1, i64::MAX, i64::MAX));
+        assert!(!exceeds_limit(40, 60, 0, 100));
+        assert!(exceeds_limit(40, 61, 0, 100));
+        assert!(!exceeds_limit(100, 0, 60, 100));
+        assert!(exceeds_limit(100, 0, 0, 100));
+        assert!(exceeds_limit(101, 0, 61, 100));
+        assert!(exceeds_limit(i64::MAX - 1, i64::MAX, 0, i64::MAX));
     }
 }
