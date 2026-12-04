@@ -159,7 +159,9 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
                 json!({"type":"message","id":"codex-answer","role":"assistant",
                     "content":[{"type":"output_text","text":"Codex tool round trip complete"}]})
             } else {
-                assert!(payload["tools"].as_array().unwrap().iter().any(|tool| {
+                let tools = payload["tools"].as_array().unwrap();
+                assert!(tools.iter().all(|tool| tool["strict"] == false));
+                assert!(tools.iter().any(|tool| {
                     tool["name"] == TOOL
                         && tool["type"] == "function"
                         && tool["parameters"].is_object()
