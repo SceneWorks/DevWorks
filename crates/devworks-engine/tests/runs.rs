@@ -7839,8 +7839,12 @@ impl devworks_core::ports::diagnostics::StorageHealthProbe for BlockingProbe {
     fn database(&self) -> Result<devworks_core::ports::diagnostics::StorageDatabase, StorageError> {
         Err(StorageError::ViewUnavailable)
     }
-    fn integrity(&self) -> Result<IntegrityReport, StorageError> {
+    fn integrity(&self, cancellation: &Cancellation) -> Result<IntegrityReport, StorageError> {
         self.0.pass();
+        assert!(
+            cancellation.is_cancelled(),
+            "shutdown must signal the in-flight probe"
+        );
         Ok(IntegrityReport { problems: vec![] })
     }
 }
