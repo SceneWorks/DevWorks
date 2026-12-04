@@ -1853,6 +1853,152 @@ fn application_entries() -> impl Iterator<Item = &'static Migration> {
     MIGRATIONS[78..82].iter().chain(&MIGRATIONS[70..76])
 }
 
+#[test]
+fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
+    use crate::fs::workspace_archive::digest_private_file;
+
+    let old = Harness::new();
+    let legacy = &MIGRATIONS[..MIGRATIONS.len() - 1];
+    assert_eq!(legacy.last().unwrap().version, 90);
+    std::fs::create_dir_all(old.root.path()).unwrap();
+    let source = old.root.join(DATABASE_FILE);
+    let conn = old.raw();
+    migrations::prepare(
+        &conn,
+        legacy,
+        || "claude-cutover".into(),
+        old.now(),
+        "legacy",
+    )
+    .unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO actors VALUES ('user','Human','Fixture user');
+           INSERT INTO projects VALUES ('project','Fixture project','Active',1,1,1);
+           INSERT INTO conversations VALUES ('chat',NULL,1),('hosted-chat',NULL,1);
+           INSERT INTO sessions
+               (id,conversation_id,agent_id,project_id,context_epoch,revision,hosted_agent_json)
+           VALUES
+               ('old-chat','chat','user','project',1,1,NULL),
+               ('claude-code-chat','hosted-chat','user','project',1,1,
+                '{"kind":"ClaudeCode","model":"haiku","worktree":"scope","worktreeRevision":"1"}');
+           INSERT INTO transcript_chunks(session_id,seq,kind,payload_json)
+               VALUES ('old-chat',1,'UserMessage','{"content":[{"kind":"Text","text":"Historical Chat"}]}');
+           INSERT INTO usage_origins
+               (source_kind,source_id,session_id,payload_json,recorded_at,classification,
+                monetary_complete,incomplete,unknown_tail)
+           VALUES ('Legacy','legacy-usage','old-chat','{"profile":"ClaudeSubscriptionMessages"}',
+                   1,'Unknown',0,0,1);
+           INSERT INTO router_connections
+               (id,name,profile,endpoint,enabled,credential_ref,credential_revision,credential_epoch,
+                lifecycle,healthy,revision,created_at,updated_at)
+           VALUES
+               ('direct','Legacy Claude','ClaudeSubscriptionMessages','https://api.anthropic.com',1,
+                'legacy-owned-token',4,0,'Connected',1,12,1,1),
+               ('messages','Claude API','AnthropicMessages','https://api.anthropic.com',1,
+                'independent-owned-key',6,0,'Connected',1,10,1,1);
+           INSERT INTO router_pins
+               (session_id,pin_id,revision,model_id,connection_id,intent_json,requested_effort,
+                effective_effort,capabilities_json,reason,updated_at,upstream_model_id,
+                endpoint_profile,identity_origin)
+           VALUES
+               ('old-chat','historical-pin',8,'old-model','direct','{"kind":"Tier","tier":"Balanced"}',
+                'Default','Default','[]','Initial',1,'historic-upstream','ClaudeSubscriptionMessages',
+                'Resolved');"#,
+    ).unwrap();
+    let rows = |conn: &Connection, id: &str| {
+        conn.query_row(
+        "SELECT enabled,credential_ref,credential_revision,revision FROM router_connections WHERE id=?1",
+        [id], |row| Ok((row.get::<_, bool>(0)?,row.get::<_, String>(1)?,row.get::<_, i64>(2)?,row.get::<_, i64>(3)?)),
+    ).unwrap()
+    };
+    let pin = |conn: &Connection| {
+        conn.query_row(
+        "SELECT pin_id,revision,model_id,connection_id,endpoint_profile FROM router_pins WHERE session_id='old-chat'",
+        [], |row| Ok((row.get::<_, String>(0)?,row.get::<_, i64>(1)?,row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,row.get::<_, String>(4)?)),
+    ).unwrap()
+    };
+    let history = |conn: &Connection| {
+        conn.query_row(
+            "SELECT
+                 (SELECT payload_json FROM transcript_chunks WHERE session_id='old-chat' AND seq=1),
+                 (SELECT payload_json FROM usage_origins WHERE source_id='legacy-usage'),
+                 (SELECT hosted_agent_json FROM sessions WHERE id='claude-code-chat')",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert!(rows(&conn, "direct").0);
+    let (_, handle, token_revision, connection_revision) = rows(&conn, "direct");
+    let expected_history = (false, handle, token_revision, connection_revision);
+    let api = rows(&conn, "messages");
+    let before = pin(&conn);
+    let history_before = history(&conn);
+    drop(conn);
+
+    let active = Harness::new();
+    let store = active.store();
+    let cancel = Cancellation::default();
+    let reviewed = WorkspaceArchive {
+        format: ARCHIVE_FORMAT.into(),
+        revision: ARCHIVE_REVISION,
+        operation_id: Id::new("claude-restore").unwrap(),
+        app_build: "legacy".into(),
+        checkpoint: store.inspect_checkpoint(&source, old.now()).unwrap(),
+        database: digest_private_file(&source, u64::MAX, &cancel).unwrap(),
+    };
+    let restored = active.root.join("claude-cutover-restored.sqlite");
+    let prepared = store
+        .migrate_checkpoint(&source, &reviewed, &restored, "cutover", &cancel)
+        .unwrap();
+    assert_eq!(prepared.schema_version, 91);
+    assert_eq!(prepared.store_id, reviewed.checkpoint.store_id);
+    assert!(
+        rows(&old.raw(), "direct").0,
+        "reviewing a restore must leave its source intact"
+    );
+    let verify = |conn: &Connection| {
+        assert_eq!(rows(conn, "direct"), expected_history);
+        assert_eq!(rows(conn, "messages"), api);
+        assert_eq!(pin(conn), before);
+        assert_eq!(history(conn), history_before);
+        assert!(matches!(
+            migrations::check(conn, legacy),
+            Err(StorageError::IncompatibleSchema(reason)) if reason.contains("requires reader version 91")
+        ));
+    };
+    verify(&Connection::open(restored).unwrap());
+    for _ in 0..2 {
+        let upgraded = old.store();
+        assert_eq!(upgraded.compatibility().unwrap().store_schema_version, 91);
+        drop(upgraded);
+        verify(&old.raw());
+    }
+    // The release qualification can also pass the exact v90 desktop executable.
+    if let Some(legacy_desktop) = std::env::var_os("DEVWORKS_CUTOVER_LEGACY_DESKTOP") {
+        let output = std::process::Command::new(legacy_desktop)
+            .arg("--data-dir")
+            .arg(old.root.path())
+            .args(["--close-after-secs", "1"])
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("requires reader version 91; this build is 90"));
+        assert!(!stderr.contains("runtime booted"));
+        verify(&old.raw());
+    }
+}
+
 fn historical_application(
     prefix: usize,
     suffix: impl Iterator<Item = &'static Migration>,
