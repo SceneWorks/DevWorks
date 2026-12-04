@@ -1160,6 +1160,7 @@ pub fn usage_summary(
 pub struct Spending {
     pub spent: i64,
     pub reserved: i64,
+    pub current_spent: i64,
     pub current_reservation: i64,
 }
 
@@ -1184,6 +1185,7 @@ pub fn covered_spending(
         .map(|current_reservation| Spending {
             spent: totals.spent_micro_usd.get(),
             reserved: totals.reserved_micro_usd.get(),
+            current_spent: balance.priced_micro_usd.unwrap_or_default(),
             current_reservation,
         }))
 }

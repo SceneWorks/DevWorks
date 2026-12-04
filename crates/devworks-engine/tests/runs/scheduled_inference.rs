@@ -6,6 +6,7 @@ use super::*;
 #[path = "suite_runs.rs"]
 pub(crate) mod suite_runs;
 use devworks_core::protocol::provider::TranscriptBody;
+use std::sync::atomic::AtomicBool;
 
 struct JobEntropy;
 impl devworks_core::ports::http::Entropy for JobEntropy {
@@ -39,8 +40,9 @@ impl devworks_core::ports::AuthorityPort for JobAuthority {
 enum Answer {
     Text(&'static str),
     Paid(&'static str),
+    PaidWithheldEnd(&'static str, Arc<AtomicBool>),
     Refuse,
-    PaidAfter(&'static str, Arc<std::sync::atomic::AtomicBool>),
+    PaidAfter(&'static str, Arc<AtomicBool>),
     Tool {
         name: &'static str,
         arguments: &'static str,
@@ -71,11 +73,53 @@ struct BlockedStream {
     head: ResponseHead,
 }
 
+struct WithheldEnd {
+    stream: AgentStream,
+    release: Option<Arc<AtomicBool>>,
+}
+
+impl HttpStream for WithheldEnd {
+    fn closer(&self) -> Arc<dyn StreamCloser> {
+        self.stream.closer()
+    }
+
+    fn head(&self) -> &ResponseHead {
+        self.stream.head()
+    }
+
+    fn read(&mut self, buffer: &mut [u8], cancel: &Cancellation) -> Result<usize, TransportError> {
+        if self.stream.body.is_none()
+            && let Some(release) = self.release.take()
+        {
+            wait_for_release(&release, cancel)?;
+            self.stream.body = Some(b"data: [DONE]\n\n".to_vec());
+        }
+        self.stream.read(buffer, cancel)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.stream.close()
+    }
+}
+
 fn cancelled(phase: devworks_core::ports::provider_http::SendPhase) -> TransportError {
     TransportError {
         phase,
         kind: devworks_core::ports::provider_http::TransportFailure::Cancelled,
     }
+}
+
+fn wait_for_release(ready: &AtomicBool, cancel: &Cancellation) -> Result<(), TransportError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !ready.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+            return Err(cancelled(
+                devworks_core::ports::provider_http::SendPhase::AfterSend,
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 fn wait_cancelled(cancel: &Cancellation) {
@@ -120,17 +164,11 @@ impl StreamingHttp for JobWire {
             headers: vec![("content-type".into(), "text/event-stream".into())],
         };
         let (delta, finish) = match self.script.get(index).unwrap_or(&Answer::Text("extra")) {
-            Answer::Text(text) | Answer::Paid(text) => (json!({"content": text}), "stop"),
+            Answer::Text(text) | Answer::Paid(text) | Answer::PaidWithheldEnd(text, _) => {
+                (json!({"content": text}), "stop")
+            }
             Answer::PaidAfter(text, ready) => {
-                let deadline = std::time::Instant::now() + Duration::from_secs(20);
-                while !ready.load(Ordering::SeqCst) {
-                    if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
-                        return Err(cancelled(
-                            devworks_core::ports::provider_http::SendPhase::AfterSend,
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                wait_for_release(ready, cancel)?;
                 (json!({"content": text}), "stop")
             }
             Answer::Tool { name, arguments } => (
@@ -158,10 +196,19 @@ impl StreamingHttp for JobWire {
         let mut frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
         if matches!(
             self.script.get(index),
-            Some(Answer::Paid(_) | Answer::PaidAfter(..))
+            Some(Answer::Paid(_) | Answer::PaidAfter(..) | Answer::PaidWithheldEnd(..))
         ) {
             frame["usage"] =
                 json!({"prompt_tokens":100,"completion_tokens":128,"total_tokens":228});
+        }
+        if let Some(Answer::PaidWithheldEnd(_, release)) = self.script.get(index) {
+            return Ok(Box::new(WithheldEnd {
+                stream: AgentStream {
+                    head,
+                    body: Some(format!("data: {frame}\n\n").into_bytes()),
+                },
+                release: Some(release.clone()),
+            }));
         }
         Ok(Box::new(AgentStream {
             head,

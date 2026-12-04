@@ -109,6 +109,17 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
 
 fn native_suite_ports(f: &Fx, wire: Arc<JobWire>) -> Composition {
     let mut ports = job_ports(f, wire);
+    // The scripted provider reports uncached input separately from output.
+    ports
+        .config
+        .providers
+        .as_mut()
+        .unwrap()
+        .usage_semantics
+        .insert(
+            "watch-model".into(),
+            devworks_core::services::usage::meter::InputSemantics::Disjoint,
+        );
     ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
     ports.git = Some(devworks_engine::git::GitComposition {
         config: devworks_core::services::git::GitConfig {
@@ -217,9 +228,10 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         read.usage().price_override(&id("watch-model"))
     })
     .unwrap();
+    let release_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release_paid = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wire = JobWire::new(vec![
-        Answer::Paid(r#"{"answer":"outside acceptance"}"#),
+        Answer::PaidWithheldEnd(r#"{"answer":"outside acceptance"}"#, release_end.clone()),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
         Answer::Paid(FINISH),
@@ -253,10 +265,21 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
             other => panic!("suite command reply {other:?}"),
         };
         let manual_run_id = run.clone();
+        within("in-flight trial has reported usage at the cap", async {
+            while query(&f, &app, runs::READ, json!({"projectId":"project-a","runId":run}))
+                ["usage"]["estimatedMicroUsd"] != "128"
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await;
+        let cancellation = app.accounting().tick().await.unwrap();
+        release_end.store(true, Ordering::SeqCst);
         let manual = wait_eval(&f, &app, &run).await;
-        assert_eq!(manual["state"], "Paused", "{manual}, {:?}", wire.requests());
+        assert_eq!(manual["state"], "Paused", "{manual}, {cancellation:?}, {:?}", wire.requests());
+        assert_eq!(cancellation.cancelled, 0, "{cancellation:?}");
         assert_eq!(manual["usage"]["attempts"], "1", "{manual}");
         assert_eq!(manual["usage"]["estimatedMicroUsd"], "128", "{manual}");
+        assert_eq!(manual["usage"]["monetaryIncompleteAttempts"], "0", "{manual}");
         assert_eq!(manual["trialIds"].as_array().unwrap().len(), 1, "{manual}");
         let evidence = query(
             &f, &app, "evals.suite_run_evidence",
