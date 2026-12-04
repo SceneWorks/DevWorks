@@ -171,6 +171,8 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
                     "status":"completed"})
             };
             let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+            let metadata = json!({"type":"response.metadata","response_id":"codex-reply",
+                "sequence_number":2,"metadata":{}});
             let completed = json!({"type":"response.completed","response":{"model":model,
                 "status":"completed","output":[item],"usage":{"input_tokens":1,"output_tokens":1}}});
             Ok(Box::new(AgentStream {
@@ -178,7 +180,10 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
                     status: 200,
                     headers: vec![("content-type".into(), "text/event-stream".into())],
                 },
-                body: Some(format!("data: {done}\n\ndata: {completed}\n\n").into_bytes()),
+                body: Some(
+                    format!("data: {done}\n\ndata: {metadata}\n\ndata: {completed}\n\n")
+                        .into_bytes(),
+                ),
             }))
         }
     }

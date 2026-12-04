@@ -85,6 +85,20 @@ fn responses_profiles_preserve_native_identity_order_and_release_only_after_succ
             &mut d,
             json!({"type":"response.output_item.done","output_index":2,"item":tool}),
         ));
+        let metadata = json!({
+            "type":"response.metadata",
+            "response_id":"resp-native",
+            "sequence_number":9,
+            "metadata":{"test":"retained"}
+        });
+        observed.extend(event(&mut d, metadata.clone()));
+        assert!(observed.iter().any(|frame| matches!(
+            frame,
+            DecodedFrame::Native { observation }
+                if observation.kind == "response.metadata"
+                    && observation.value == metadata
+                    && observation.continuation.is_none()
+        )));
         assert!(calls(&observed).is_empty());
         observed.extend(event(
             &mut d,
